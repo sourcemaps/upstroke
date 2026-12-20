@@ -103,6 +103,23 @@ fn a_rate_limited_worker_naming_a_reset_writes_one_pool_exhausted_before_its_att
     );
 }
 
+const WEEKLY_LIMIT: &str = "You've hit your weekly limit · resets Nov 14, 5pm (UTC)";
+
+fn rate_limited_step_past_any_wait(
+    wide: &mut crate::engine::topology::scaffold::Wide,
+    hooks: &mut dyn TopologyHooks,
+) -> Progress {
+    use crate::engine::topology::scaffold::ScaffoldAdapters;
+
+    for _ in 0..64 {
+        let progress = step_answered_by(wide, ScaffoldAdapters::rate_limiting(), hooks);
+        if !matches!(progress, Progress::Waiting { .. }) {
+            return progress;
+        }
+    }
+    panic!("the run never came back from its wait toward the reset");
+}
+
 #[test]
 fn a_second_rate_limit_naming_the_same_reset_writes_no_second_pool_exhausted() {
     use crate::engine::topology::scaffold::WideTask;
@@ -312,6 +329,40 @@ fn a_failure_that_is_not_rate_limited_writes_no_pool_exhausted() {
         assert_eq!(failures_of(&wide, TaskKey(0)), [Some(kind)], "{tag}");
         assert_eq!(pools_exhausted(&wide), [], "{tag}");
     }
+}
+
+fn durable_on_claude_max(
+    tag: &str,
+    tasks: &[crate::engine::topology::scaffold::WideTask],
+    limited: &[(TaskKey, GenerationId, &'static str)],
+) -> crate::engine::topology::scaffold::Wide {
+    use crate::engine::topology::scaffold::{Wide, WidePlans};
+
+    Wide::durable(
+        tag,
+        tasks,
+        1,
+        WidePlans {
+            pool: Some("claude-max".to_owned()),
+            ..WidePlans::default()
+        },
+        limited_runner(tasks, limited, &[]),
+    )
+}
+
+fn resumed_limiting(
+    wide: crate::engine::topology::scaffold::Wide,
+    tasks: &[crate::engine::topology::scaffold::WideTask],
+    limited: &[(TaskKey, GenerationId, &'static str)],
+) -> crate::engine::topology::scaffold::Wide {
+    let (_, resumed) = wide
+        .resume(
+            "inc-2",
+            limited_runner(tasks, limited, &[]),
+            Ceiling::unlimited(),
+        )
+        .expect("the next process resumes the run");
+    resumed
 }
 
 #[test]
@@ -548,6 +599,32 @@ fn a_rate_limit_whose_reset_is_not_read_backs_off_as_before() {
     let sleeper = RecordingSleeper::default();
     let steps = stepped_until_waited(&mut wide, &RunClock, &sleeper, None, &mut hooks);
     assert_backs_off_as_before("unread", &steps, &sleeper);
+}
+
+struct AfterTheReset;
+
+impl TimeSource for AfterTheReset {
+    fn now_rfc3339(&self) -> String {
+        "2026-11-11T06:00:00Z".to_owned()
+    }
+}
+
+struct OnMarchThird;
+
+impl TimeSource for OnMarchThird {
+    fn now_rfc3339(&self) -> String {
+        "2026-03-03T00:00:00Z".to_owned()
+    }
+}
+
+struct MovingClock<'a>(&'a RecordingSleeper);
+
+impl TimeSource for MovingClock<'_> {
+    fn now_rfc3339(&self) -> String {
+        let from = unix_seconds_of(&RunClock.now_rfc3339()).expect("`RunClock` reads as UTC");
+        let slept: std::time::Duration = self.0.slept().iter().sum();
+        crate::util::rfc3339_utc(from + slept.as_secs())
+    }
 }
 
 #[test]
