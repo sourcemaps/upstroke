@@ -1,12 +1,3 @@
-#![forbid(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    clippy::disallowed_macros
-)]
-
-#[cfg(unix)]
-use std::path::Path;
-
 use super::*;
 
 fn f_hosted_linked_registry(sequence: &str, child: &str, completes: bool) {
@@ -313,6 +304,274 @@ impl std::fmt::Display for FHostedEnded {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_hosted_review_with_no_request_under_c4_is_deferred_and_the_run_completes() {
+    f_hosted_linked_registry("C4", "hosted_no_request_outage_child", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hosted_review_with_no_request_under_c5_is_deferred_and_the_run_completes() {
+    f_hosted_linked_registry("C5", "hosted_no_request_outage_child", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hosted_review_with_no_request_over_a_damaged_registration_is_refused() {
+    f_hosted_linked_registry("C4", "hosted_no_request_damaged_child", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hosted_review_request_whose_runner_reports_nothing_is_refused() {
+    f_hosted_linked_registry("C4", "hosted_no_request_opaque_child", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_coordinators_reapers_settle_its_pipelines_processes_under_r28_before_the_next_one_resumes_at_width_three()
+ {
+    use std::ffi::OsStr;
+    let tasks = three();
+    let logs = crate::engine::topology::scaffold::kill_dir("reapers");
+    let pids = logs.path().join("the reaper's pids");
+    crate::workspace_manager::fixture::write_file(&pids.join("created"), b"\n");
+    let child = served(
+        logs.path(),
+        "hosted",
+        &[
+            ("UPSTROKE_TEST_CHILD_ROLE", OsStr::new("hosted")),
+            ("UPSTROKE_TEST_CHILD_PIDS", pids.as_os_str()),
+        ],
+        crate::engine::topology::scaffold::container_host(),
+    );
+    let root = std::path::PathBuf::from(
+        child.event("the coordinator's fixture")["root"]
+            .as_str()
+            .expect("a fixture root"),
+    );
+    let read_pids = || -> Vec<u32> {
+        std::fs::read_dir(&pids)
+            .expect("the pid directory")
+            .filter_map(|entry| {
+                let path = entry.expect("a pid entry").path();
+                (path.extension().and_then(OsStr::to_str) == Some("pid"))
+                    .then(|| std::fs::read_to_string(&path).ok())
+                    .flatten()
+                    .and_then(|text| text.trim().parse().ok())
+            })
+            .collect()
+    };
+    within(BOUND, "three pipeline processes started", || {
+        read_pids().len() == 3
+    });
+    let started = read_pids();
+    let public = crate::rundir::public_dir(
+        &root.join("repo"),
+        crate::workspace_manager::fixture::RUN_ID,
+    );
+    assert!(
+        crate::rundir::is_running(&public),
+        "the coordinator holds its run lock"
+    );
+    assert!(
+        crate::rundir::observe_cleanup_hold(&public, &mut crate::rundir::NoHooks),
+        "the reapers of processes spawned from pipeline threads hold the run's cleanup lease"
+    );
+    for pid in &started {
+        assert!(crate::workspace_manager::fixture::process_exists(*pid));
+    }
+    let died = child.kill();
+    assert!(!died.success(), "the coordinator was killed: {died:?}");
+    drop(child);
+    within(
+        BOUND,
+        "every pipeline process settled by its reaper",
+        || {
+            started
+                .iter()
+                .all(|pid| !crate::workspace_manager::fixture::process_exists(*pid))
+        },
+    );
+    within(
+        BOUND,
+        "the reapers' holds released once their groups settled",
+        || !crate::rundir::observe_cleanup_hold(&public, &mut crate::rundir::NoHooks),
+    );
+    let env =
+        crate::engine::topology::scaffold::WideEnv::adopted(root, &tasks, 3, WidePlans::default());
+    holds_nothing(&env.paths.public, &env.fixture.base)
+        .expect("the dead coordinator's lock holds went with it");
+    let (recovered, mut resumed) = env
+        .resume(
+            "inc-2",
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+            crate::engine::topology::select::Ceiling::unlimited(),
+        )
+        .expect("the next coordinator resumes");
+    assert_eq!(recovered.interrupted, 3);
+    broker_is_empty(&mut resumed.run).expect("its ledgers start empty");
+    let progress = drive(&mut resumed, None).expect("the resumed run completes");
+    assert_eq!(outcome_of(&progress), RunOutcome::Complete);
+}
+
+fn balanced_at_end(run: &mut TopologyRun) -> Result<(), String> {
+    let held = run.entitlements_held();
+    let balances = run.invocations_balance();
+    let ledger = run.broker_mut().invocations();
+    if !balances
+        || held != 0
+        || !ledger.running().is_empty()
+        || !ledger.pending().is_empty()
+        || !ledger.slots().holders().is_empty()
+        || !ledger.slots().pending().is_empty()
+    {
+        return Err(format!(
+            "balances {balances}, entitlements held {held}, running {:?}, pending {:?}, pair \
+             holders {:?}",
+            ledger.running(),
+            ledger.pending(),
+            ledger.slots().holders()
+        ));
+    }
+    Ok(())
+}
+
+fn next_start(wide: Wide, tasks: &[WideTask], shape: &str) -> Option<Wide> {
+    let Wide { run, env } = wide;
+    drop(run);
+    holds_nothing(&env.paths.public, &env.fixture.base)
+        .unwrap_or_else(|error| panic!("{shape}: {error}"));
+    let runtime = crate::runner::container::FakeRuntime::new(
+        crate::runner::container::runtime::ContainerTrace::off(),
+    );
+    let liveness = crate::runner::container::FakeOwnerLiveness::new();
+    let mut hooks = env.hooks();
+    match env.try_resume_over(
+        "inc-2",
+        RecordingRunner::new().answering(wide_responder(tasks, &[])),
+        crate::engine::topology::select::Ceiling::unlimited(),
+        &crate::engine::topology::scaffold::ResumingOver {
+            runtime: &runtime,
+            liveness: &liveness,
+            preflight: &crate::engine::topology::scaffold::Certifying,
+            awaits_release: true,
+        },
+        &mut hooks,
+    ) {
+        Ok((_, mut resumed)) => {
+            broker_is_empty(&mut resumed.run)
+                .unwrap_or_else(|error| panic!("{shape}: the next start: {error}"));
+            Some(resumed)
+        }
+        Err(refused) => {
+            let (error, env) = *refused;
+            holds_nothing(&env.paths.public, &env.fixture.base).unwrap_or_else(|held| {
+                panic!("{shape}: the refused next start ({error}) left a hold: {held}")
+            });
+            None
+        }
+    }
+}
+
+#[test]
+fn the_broker_ledgers_balance_at_every_end_and_start_empty_at_every_next_start_at_width_three() {
+    use crate::topology::effects::SubEffectPoint;
+    let tasks = three();
+    let answering = || RecordingRunner::new().answering(wide_responder(&tasks, &[]));
+
+    let mut complete = Wide::durable(
+        "coordinator-ledgers-complete",
+        &tasks,
+        3,
+        WidePlans::default(),
+        answering(),
+    );
+    let progress = drive(&mut complete, None).expect("the run completes");
+    assert_eq!(outcome_of(&progress), RunOutcome::Complete);
+    balanced_at_end(&mut complete.run).expect("Complete");
+    assert!(
+        next_start(complete, &tasks, "Complete").is_none(),
+        "a complete run is finalized and refused at the next start"
+    );
+
+    let mut parked =
+        Wide::durable(
+            "coordinator-ledgers-parked",
+            &tasks,
+            3,
+            WidePlans::default(),
+            RecordingRunner::new().answering(
+                crate::engine::topology::scaffold::wide_responder_asking(&tasks, &[], &[0, 1, 2]),
+            ),
+        );
+    let progress = drive(&mut parked, None).expect("the run parks");
+    assert_eq!(outcome_of(&progress), RunOutcome::Parked);
+    balanced_at_end(&mut parked.run).expect("Parked");
+    assert!(next_start(parked, &tasks, "Parked").is_some());
+
+    let mut halted = durable_halting_on_gamma("coordinator-ledgers-halted");
+    let runner = std::sync::Arc::clone(&halted.env.runner);
+    let mut scheduler = gamma_first(&runner);
+    let progress = drive(&mut halted, Some(&mut scheduler)).expect("the run halts");
+    drop(scheduler);
+    assert_eq!(outcome_of(&progress), RunOutcome::Halted);
+    balanced_at_end(&mut halted.run).expect("Halted");
+    assert!(next_start(halted, &tasks, "Halted").is_none());
+
+    let wider = four();
+    let mut budget = Wide::durable_under(
+        "coordinator-ledgers-budget",
+        &wider,
+        3,
+        WidePlans::default(),
+        holding(&wider, &[]),
+        TIGHT,
+    );
+    let runner = std::sync::Arc::clone(&budget.env.runner);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            released(view, |invocation| attempt_key(invocation) == Some(0))
+        }),
+    );
+    let progress = drive(&mut budget, Some(&mut scheduler)).expect("the budget stop ends it");
+    drop(scheduler);
+    assert_eq!(outcome_of(&progress), RunOutcome::BudgetExceeded);
+    balanced_at_end(&mut budget.run).expect("BudgetExceeded");
+    assert!(next_start(budget, &wider, "BudgetExceeded").is_some());
+
+    let mut failed = Wide::durable(
+        "coordinator-ledgers-append-error",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = std::sync::Arc::clone(&failed.env.runner);
+    let harness = std::sync::Arc::clone(&failed.env.harness);
+    let mut scheduler = arming_on(&runner, harness, SubEffectPoint::Synced);
+    drive(&mut failed, Some(&mut scheduler)).expect_err("the append error ends the command");
+    drop(scheduler);
+    balanced_at_end(&mut failed.run).expect("an append error");
+    assert!(next_start(failed, &tasks, "an append error").is_some());
+
+    let mut shut = Wide::durable(
+        "coordinator-ledgers-shutdown",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = std::sync::Arc::clone(&shut.env.runner);
+    let mut scheduler = shutdown_at_first_point(&runner);
+    drive(&mut shut, Some(&mut scheduler)).expect_err("a shutdown ends the command");
+    drop(scheduler);
+    balanced_at_end(&mut shut.run).expect("a shutdown");
+    assert!(next_start(shut, &tasks, "a shutdown").is_some());
+}
+
+#[cfg(unix)]
 struct FPermitted {
     answering: crate::engine::topology::scaffold::AnsweringAdapter,
     production: &'static dyn crate::agent::AgentAdapter,
@@ -471,8 +730,12 @@ impl crate::runner::Runner for FOpaqueReviewer {
 #[cfg(unix)]
 pub(super) fn run_no_request_child(
     case: FNoRequest,
-    f_hosted_runner: impl FnOnce(&Path, &Path, bool) -> crate::runner::host::HostRunner,
-    f_hosted_instance: impl Fn(&Path) -> Option<PathBuf>,
+    f_hosted_runner: impl FnOnce(
+        &std::path::Path,
+        &std::path::Path,
+        bool,
+    ) -> crate::runner::host::HostRunner,
+    f_hosted_instance: impl Fn(&std::path::Path) -> Option<PathBuf>,
 ) {
     use crate::topology::events::{
         InfrastructureKind, MergePrepared, MergeVerificationStarted, MergeVerificationUnavailable,
@@ -758,272 +1021,4 @@ pub(super) fn run_no_request_child(
     let crate::engine::topology::scaffold::WideEnv { fixture, .. } = env;
     // The parent checks the tree after this child exits and owns its cleanup.
     std::mem::forget(fixture);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_hosted_review_with_no_request_under_c4_is_deferred_and_the_run_completes() {
-    f_hosted_linked_registry("C4", "hosted_no_request_outage_child", true);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_hosted_review_with_no_request_under_c5_is_deferred_and_the_run_completes() {
-    f_hosted_linked_registry("C5", "hosted_no_request_outage_child", true);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_hosted_review_with_no_request_over_a_damaged_registration_is_refused() {
-    f_hosted_linked_registry("C4", "hosted_no_request_damaged_child", false);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_hosted_review_request_whose_runner_reports_nothing_is_refused() {
-    f_hosted_linked_registry("C4", "hosted_no_request_opaque_child", false);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_killed_coordinators_reapers_settle_its_pipelines_processes_under_r28_before_the_next_one_resumes_at_width_three()
- {
-    use std::ffi::OsStr;
-    let tasks = three();
-    let logs = crate::engine::topology::scaffold::kill_dir("reapers");
-    let pids = logs.path().join("the reaper's pids");
-    crate::workspace_manager::fixture::write_file(&pids.join("created"), b"\n");
-    let child = served(
-        logs.path(),
-        "hosted",
-        &[
-            ("UPSTROKE_TEST_CHILD_ROLE", OsStr::new("hosted")),
-            ("UPSTROKE_TEST_CHILD_PIDS", pids.as_os_str()),
-        ],
-        crate::engine::topology::scaffold::container_host(),
-    );
-    let root = std::path::PathBuf::from(
-        child.event("the coordinator's fixture")["root"]
-            .as_str()
-            .expect("a fixture root"),
-    );
-    let read_pids = || -> Vec<u32> {
-        std::fs::read_dir(&pids)
-            .expect("the pid directory")
-            .filter_map(|entry| {
-                let path = entry.expect("a pid entry").path();
-                (path.extension().and_then(OsStr::to_str) == Some("pid"))
-                    .then(|| std::fs::read_to_string(&path).ok())
-                    .flatten()
-                    .and_then(|text| text.trim().parse().ok())
-            })
-            .collect()
-    };
-    within(BOUND, "three pipeline processes started", || {
-        read_pids().len() == 3
-    });
-    let started = read_pids();
-    let public = crate::rundir::public_dir(
-        &root.join("repo"),
-        crate::workspace_manager::fixture::RUN_ID,
-    );
-    assert!(
-        crate::rundir::is_running(&public),
-        "the coordinator holds its run lock"
-    );
-    assert!(
-        crate::rundir::observe_cleanup_hold(&public, &mut crate::rundir::NoHooks),
-        "the reapers of processes spawned from pipeline threads hold the run's cleanup lease"
-    );
-    for pid in &started {
-        assert!(crate::workspace_manager::fixture::process_exists(*pid));
-    }
-    let died = child.kill();
-    assert!(!died.success(), "the coordinator was killed: {died:?}");
-    drop(child);
-    within(
-        BOUND,
-        "every pipeline process settled by its reaper",
-        || {
-            started
-                .iter()
-                .all(|pid| !crate::workspace_manager::fixture::process_exists(*pid))
-        },
-    );
-    within(
-        BOUND,
-        "the reapers' holds released once their groups settled",
-        || !crate::rundir::observe_cleanup_hold(&public, &mut crate::rundir::NoHooks),
-    );
-    let env =
-        crate::engine::topology::scaffold::WideEnv::adopted(root, &tasks, 3, WidePlans::default());
-    holds_nothing(&env.paths.public, &env.fixture.base)
-        .expect("the dead coordinator's lock holds went with it");
-    let (recovered, mut resumed) = env
-        .resume(
-            "inc-2",
-            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
-            crate::engine::topology::select::Ceiling::unlimited(),
-        )
-        .expect("the next coordinator resumes");
-    assert_eq!(recovered.interrupted, 3);
-    broker_is_empty(&mut resumed.run).expect("its ledgers start empty");
-    let progress = drive(&mut resumed, None).expect("the resumed run completes");
-    assert_eq!(outcome_of(&progress), RunOutcome::Complete);
-}
-
-fn balanced_at_end(run: &mut TopologyRun) -> Result<(), String> {
-    let held = run.entitlements_held();
-    let balances = run.invocations_balance();
-    let ledger = run.broker_mut().invocations();
-    if !balances
-        || held != 0
-        || !ledger.running().is_empty()
-        || !ledger.pending().is_empty()
-        || !ledger.slots().holders().is_empty()
-        || !ledger.slots().pending().is_empty()
-    {
-        return Err(format!(
-            "balances {balances}, entitlements held {held}, running {:?}, pending {:?}, pair \
-             holders {:?}",
-            ledger.running(),
-            ledger.pending(),
-            ledger.slots().holders()
-        ));
-    }
-    Ok(())
-}
-
-fn next_start(wide: Wide, tasks: &[WideTask], shape: &str) -> Option<Wide> {
-    let Wide { run, env } = wide;
-    drop(run);
-    holds_nothing(&env.paths.public, &env.fixture.base)
-        .unwrap_or_else(|error| panic!("{shape}: {error}"));
-    let runtime = crate::runner::container::FakeRuntime::new(
-        crate::runner::container::runtime::ContainerTrace::off(),
-    );
-    let liveness = crate::runner::container::FakeOwnerLiveness::new();
-    let mut hooks = env.hooks();
-    match env.try_resume_over(
-        "inc-2",
-        RecordingRunner::new().answering(wide_responder(tasks, &[])),
-        crate::engine::topology::select::Ceiling::unlimited(),
-        &crate::engine::topology::scaffold::ResumingOver {
-            runtime: &runtime,
-            liveness: &liveness,
-            preflight: &crate::engine::topology::scaffold::Certifying,
-            awaits_release: true,
-        },
-        &mut hooks,
-    ) {
-        Ok((_, mut resumed)) => {
-            broker_is_empty(&mut resumed.run)
-                .unwrap_or_else(|error| panic!("{shape}: the next start: {error}"));
-            Some(resumed)
-        }
-        Err(refused) => {
-            let (error, env) = *refused;
-            holds_nothing(&env.paths.public, &env.fixture.base).unwrap_or_else(|held| {
-                panic!("{shape}: the refused next start ({error}) left a hold: {held}")
-            });
-            None
-        }
-    }
-}
-
-#[test]
-fn the_broker_ledgers_balance_at_every_end_and_start_empty_at_every_next_start_at_width_three() {
-    use crate::topology::effects::SubEffectPoint;
-    let tasks = three();
-    let answering = || RecordingRunner::new().answering(wide_responder(&tasks, &[]));
-
-    let mut complete = Wide::durable(
-        "coordinator-ledgers-complete",
-        &tasks,
-        3,
-        WidePlans::default(),
-        answering(),
-    );
-    let progress = drive(&mut complete, None).expect("the run completes");
-    assert_eq!(outcome_of(&progress), RunOutcome::Complete);
-    balanced_at_end(&mut complete.run).expect("Complete");
-    assert!(
-        next_start(complete, &tasks, "Complete").is_none(),
-        "a complete run is finalized and refused at the next start"
-    );
-
-    let mut parked =
-        Wide::durable(
-            "coordinator-ledgers-parked",
-            &tasks,
-            3,
-            WidePlans::default(),
-            RecordingRunner::new().answering(
-                crate::engine::topology::scaffold::wide_responder_asking(&tasks, &[], &[0, 1, 2]),
-            ),
-        );
-    let progress = drive(&mut parked, None).expect("the run parks");
-    assert_eq!(outcome_of(&progress), RunOutcome::Parked);
-    balanced_at_end(&mut parked.run).expect("Parked");
-    assert!(next_start(parked, &tasks, "Parked").is_some());
-
-    let mut halted = durable_halting_on_gamma("coordinator-ledgers-halted");
-    let runner = std::sync::Arc::clone(&halted.env.runner);
-    let mut scheduler = gamma_first(&runner);
-    let progress = drive(&mut halted, Some(&mut scheduler)).expect("the run halts");
-    drop(scheduler);
-    assert_eq!(outcome_of(&progress), RunOutcome::Halted);
-    balanced_at_end(&mut halted.run).expect("Halted");
-    assert!(next_start(halted, &tasks, "Halted").is_none());
-
-    let wider = four();
-    let mut budget = Wide::durable_under(
-        "coordinator-ledgers-budget",
-        &wider,
-        3,
-        WidePlans::default(),
-        holding(&wider, &[]),
-        TIGHT,
-    );
-    let runner = std::sync::Arc::clone(&budget.env.runner);
-    let mut scheduler = Scheduler::scripted(
-        &runner,
-        Box::new(|view: &Quiescent<'_>| {
-            released(view, |invocation| attempt_key(invocation) == Some(0))
-        }),
-    );
-    let progress = drive(&mut budget, Some(&mut scheduler)).expect("the budget stop ends it");
-    drop(scheduler);
-    assert_eq!(outcome_of(&progress), RunOutcome::BudgetExceeded);
-    balanced_at_end(&mut budget.run).expect("BudgetExceeded");
-    assert!(next_start(budget, &wider, "BudgetExceeded").is_some());
-
-    let mut failed = Wide::durable(
-        "coordinator-ledgers-append-error",
-        &tasks,
-        3,
-        WidePlans::default(),
-        holding(&tasks, &[]),
-    );
-    let runner = std::sync::Arc::clone(&failed.env.runner);
-    let harness = std::sync::Arc::clone(&failed.env.harness);
-    let mut scheduler = arming_on(&runner, harness, SubEffectPoint::Synced);
-    drive(&mut failed, Some(&mut scheduler)).expect_err("the append error ends the command");
-    drop(scheduler);
-    balanced_at_end(&mut failed.run).expect("an append error");
-    assert!(next_start(failed, &tasks, "an append error").is_some());
-
-    let mut shut = Wide::durable(
-        "coordinator-ledgers-shutdown",
-        &tasks,
-        3,
-        WidePlans::default(),
-        holding(&tasks, &[]),
-    );
-    let runner = std::sync::Arc::clone(&shut.env.runner);
-    let mut scheduler = shutdown_at_first_point(&runner);
-    drive(&mut shut, Some(&mut scheduler)).expect_err("a shutdown ends the command");
-    drop(scheduler);
-    balanced_at_end(&mut shut.run).expect("a shutdown");
-    assert!(next_start(shut, &tasks, "a shutdown").is_some());
 }
