@@ -132,8 +132,6 @@ use scenario_harness::WARDEN;
 #[cfg(unix)]
 use scenario_harness::WARDEN_BOUND;
 #[cfg(unix)]
-use scenario_harness::Writing;
-#[cfg(unix)]
 use scenario_harness::cut_answered;
 #[cfg(target_os = "linux")]
 use scenario_harness::descendants_named_in;
