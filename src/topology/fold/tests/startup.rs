@@ -26,8 +26,10 @@ fn bindings_for(tiers: &[Tier]) -> Vec<BindingSummary> {
         .collect()
 }
 
-fn run_started_with_ladder(break_it: BreakFrozenInputs) -> (FrozenInputs, TopologyEvent) {
-    let mut record = run_started();
+fn run_started_with_ladder(
+    mut record: RunStarted4,
+    break_it: BreakFrozenInputs,
+) -> (FrozenInputs, TopologyEvent) {
     let mut plan = plan();
     let chain = record
         .chains
@@ -519,7 +521,20 @@ fn a_malformed_ladder_is_refused_before_it_is_stored() {
     ];
     let mut defects: BTreeSet<String> = BTreeSet::new();
     for (label, break_it) in cases {
-        let (inputs, event) = run_started_with_ladder(break_it);
+        let record = run_started();
+        assert!(
+            !record.chains.is_empty(),
+            "the {label} case needs a nonempty chain vector"
+        );
+        let original = record.chains.as_ptr();
+        let (inputs, event) = run_started_with_ladder(record, break_it);
+        let TopologyEventBody::RunStarted { data } = &event.body else {
+            panic!("the {label} case must build a `run_started` event");
+        };
+        assert!(
+            std::ptr::eq(original, data.chains.as_ptr()),
+            "the {label} case must reuse the original chains allocation"
+        );
         let error = refuse(&TopologyFold::new(inputs), &event);
         let FoldError::MalformedLadder { key, defect } = error else {
             panic!("the {label} case was refused for another reason: {error}");
