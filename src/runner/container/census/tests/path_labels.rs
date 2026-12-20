@@ -9,15 +9,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use super::super::DiscoveredBy;
-use super::super::{LABEL_FILTER, ReaperContainerScope, private_root_label};
+use super::super::private_root_label;
 #[cfg(unix)]
-use super::helpers::{Harness, INC_3, REPO_KEY_B, RUN_B, RUN_C, agent_probe, fresh};
-use super::helpers::{INC_1, INC_2, Owner, REPO_KEY_A, RUN_A, shell_probe};
+use super::helpers::{Harness, INC_2, INC_3, REPO_KEY_B, RUN_B, RUN_C, agent_probe, fresh};
+use super::helpers::{INC_1, Owner, REPO_KEY_A, RUN_A, shell_probe};
 #[cfg(unix)]
 use super::{Present, seed};
-use crate::runner::container::intent::{
-    LABEL_INCARNATION, LABEL_PRIVATE_ROOT, decode_path_label, path_label,
-};
+use crate::runner::container::intent::{LABEL_PRIVATE_ROOT, decode_path_label, path_label};
 #[cfg(unix)]
 use crate::runner::container::runtime::Liveness;
 
@@ -152,105 +150,6 @@ pub(super) fn the_private_root_label_is_injective_over_hostile_roots() {
             "`{label}` would change what `--filter label=…` selects"
         );
     }
-}
-
-pub(super) fn the_reapers_container_selector_names_the_incarnation_and_not_the_root_alone() {
-    let roots = [Path::new("/srv/a"), Path::new("/srv/b")];
-    let incarnations = [INC_1, INC_2];
-    let mut rendered = BTreeSet::new();
-    for root in roots {
-        for incarnation in incarnations {
-            let scope =
-                ReaperContainerScope::new("/usr/bin/docker", root, incarnation).expect("a scope");
-            let argv = scope.list_argv();
-            assert_eq!(argv[0], "/usr/bin/docker");
-            assert_eq!(argv[1], "ps");
-            assert!(
-                argv.contains(&"--all".to_owned()),
-                "an exited container still holds its name, its labels and its layer: {argv:?}"
-            );
-            let filters: Vec<&String> = argv
-                .iter()
-                .filter(|argument| argument.starts_with("label="))
-                .collect();
-            assert_eq!(filters.len(), 2, "{argv:?}");
-            assert!(filters.contains(&&format!(
-                "label={LABEL_PRIVATE_ROOT}={}",
-                private_root_label(root)
-            )));
-            assert!(filters.contains(&&format!("label={LABEL_INCARNATION}={incarnation}")));
-            assert_eq!(
-                filters.iter().collect::<BTreeSet<_>>().len(),
-                2,
-                "two filters carrying one value is one filter"
-            );
-            rendered.insert(argv.join(" "));
-        }
-    }
-    assert_eq!(
-        rendered.len(),
-        4,
-        "two roots and two incarnations, varied independently, must give four distinct \
-         selectors; a selector that dropped either component gives two"
-    );
-
-    let scope = ReaperContainerScope::new("docker", roots[0], INC_1).expect("a scope");
-    assert_eq!(scope.kill_argv("abc"), vec!["docker", "kill", "abc"]);
-    assert_eq!(
-        scope.remove_argv("abc"),
-        vec!["docker", "rm", "--force", "--volumes", "abc"]
-    );
-    assert_eq!(scope.program(), Path::new("docker"));
-}
-
-pub(super) fn a_reaper_scope_whose_label_value_could_widen_the_filter_cannot_reach_the_reaper() {
-    let good_root = Path::new("/srv/private");
-    let hostile = ["", "01KZ\nlabel=upstroke.run", "a,b", "a=b"];
-    assert_eq!(
-        hostile.iter().collect::<BTreeSet<_>>().len(),
-        4,
-        "four distinct hostile values"
-    );
-    for value in hostile {
-        assert!(
-            ReaperContainerScope::new("docker", good_root, value).is_err(),
-            "`{value}` was accepted as an incarnation"
-        );
-    }
-
-    assert!(
-        ReaperContainerScope::new("docker", Path::new(""), INC_1).is_err(),
-        "an empty private root renders an empty filter value"
-    );
-    for value in ["01KZ\nlabel=upstroke.run", "a,b", "a=b"] {
-        let scope =
-            ReaperContainerScope::new("docker", Path::new(value), INC_1).unwrap_or_else(|error| {
-                panic!("`{value}` is a legal directory name and was refused: {error}")
-            });
-        let argv = scope.list_argv();
-        let filters: Vec<&String> = argv
-            .iter()
-            .filter(|argument| argument.starts_with(LABEL_FILTER))
-            .collect();
-        assert_eq!(
-            filters.len(),
-            2,
-            "`{value}` produced {filters:?}, not two filters"
-        );
-        assert!(
-            filters.contains(&&format!(
-                "{LABEL_FILTER}{LABEL_PRIVATE_ROOT}={}",
-                private_root_label(Path::new(value))
-            )),
-            "{argv:?}"
-        );
-        assert!(
-            filters.contains(&&format!("{LABEL_FILTER}{LABEL_INCARNATION}={INC_1}")),
-            "{argv:?}"
-        );
-    }
-
-    assert!(ReaperContainerScope::new("docker", good_root, INC_1).is_ok());
 }
 
 fn colliding_run_dir_pairs() -> Vec<(&'static str, PathBuf, PathBuf)> {
