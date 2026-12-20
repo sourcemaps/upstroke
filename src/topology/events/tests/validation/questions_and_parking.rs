@@ -80,7 +80,7 @@ pub(super) fn run_an_answer_and_its_override_must_name_the_same_question_task_an
         },
     ] {
         let TopologyEventBody::QuestionAnswered { data } = answered_with(answer) else {
-            unreachable!("built as a question_answered")
+            panic!("answered_with must build a question_answered event")
         };
         assert_eq!(data.self_consistency(), Ok(()));
     }
