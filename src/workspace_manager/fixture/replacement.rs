@@ -8,7 +8,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
 
-use super::{create_dir, git, neutral_git_config, scratch, write_file};
+use super::{
+    create_dir, git, neutral_git_config, run_challenged_replacement_witness_child, scratch,
+    write_file,
+};
 
 // -----------------------------------------------------------------------
 // The ambient controls over `refs/replace/*`
@@ -342,4 +345,36 @@ pub(crate) fn assert_replacement_refs_are_live(tag: &str) {
              weakening this check"
         ),
     }
+}
+
+/// Where a replacement witness tells its helper to do the work.
+///
+/// Guarded by a variable because each helper is `#[ignore]`, and a run with
+/// `--include-ignored` would otherwise execute its body in a process that still
+/// carries whatever the machine exported -- which is the one environment a
+/// replacement witness must never be measured in.
+pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS";
+
+/// Run this test binary again at `test`, `--exact --ignored`, with **every**
+/// ambient control over `refs/replace/*` taken away from the child, and return
+/// its exit status.
+///
+/// [`super::run_kill_child`] sets variables; this one takes away the ones that would
+/// make a witness pass for the wrong reason. `Command` inherits the parent's
+/// environment, so a suite run under an exported `GIT_NO_REPLACE_OBJECTS=1` --
+/// which is what this pull request makes upstroke's own gates supply -- would
+/// hand the child the protection the child exists to prove the code installs.
+/// Round 2 removed that one variable and the reviewer reached the same silent
+/// pass through `core.useReplaceRefs=false` instead, so what is removed here is
+/// the enumeration [`super::without_ambient_replacement_controls`] carries, and the
+/// child measures what is left before it trusts it.
+///
+/// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
+/// extra challenge variables (called by replacement witnesses in
+/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
+/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
+/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
+/// each keeping its child helper in its own test module).
+pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
+    run_challenged_replacement_witness_child(test, &[])
 }

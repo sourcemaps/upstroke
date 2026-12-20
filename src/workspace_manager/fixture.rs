@@ -62,9 +62,9 @@ pub(crate) use self::paths::{
 };
 pub(crate) use self::replacement::{
     REPLACEMENT_CONTROL_PREFIXES, REPLACEMENT_CONTROLS_REMOVED, REPLACEMENT_DISABLED_EXIT,
-    ReplacementLiveness, ambient_replacement_controls, assert_replacement_controls_pinned,
-    environment_without_ambient_replacement_controls, pinned_replacement_controls,
-    replacement_liveness,
+    REPLACEMENT_WITNESS, ReplacementLiveness, ambient_replacement_controls,
+    assert_replacement_controls_pinned, environment_without_ambient_replacement_controls,
+    pinned_replacement_controls, replacement_liveness, run_replacement_witness_child,
 };
 pub(crate) use self::sampling::{KillBudget, died_by_abort, died_by_kill, time_git};
 
@@ -2187,38 +2187,6 @@ pub(crate) fn write_include_path(file: &Path, included: &Path) {
         file.display(),
         String::from_utf8_lossy(&out.stderr)
     );
-}
-
-/// Where a replacement witness tells its helper to do the work.
-///
-/// Guarded by a variable because each helper is `#[ignore]`, and a run with
-/// `--include-ignored` would otherwise execute its body in a process that still
-/// carries whatever the machine exported -- which is the one environment a
-/// replacement witness must never be measured in.
-pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS";
-
-/// Run this test binary again at `test`, `--exact --ignored`, with **every**
-/// ambient control over `refs/replace/*` taken away from the child, and return
-/// its exit status.
-///
-/// [`run_kill_child`] sets variables; this one takes away the ones that would
-/// make a witness pass for the wrong reason. `Command` inherits the parent's
-/// environment, so a suite run under an exported `GIT_NO_REPLACE_OBJECTS=1` --
-/// which is what this pull request makes upstroke's own gates supply -- would
-/// hand the child the protection the child exists to prove the code installs.
-/// Round 2 removed that one variable and the reviewer reached the same silent
-/// pass through `core.useReplaceRefs=false` instead, so what is removed here is
-/// the enumeration [`without_ambient_replacement_controls`] carries, and the
-/// child measures what is left before it trusts it.
-///
-/// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
-/// extra challenge variables (called by replacement witnesses in
-/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
-/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
-/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
-/// each keeping its child helper in its own test module).
-pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
-    run_challenged_replacement_witness_child(test, &[])
 }
 
 /// The common child-launch door for replacement witnesses, with `challenge` set
