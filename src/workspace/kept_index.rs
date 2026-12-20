@@ -8,8 +8,53 @@
 
 use std::collections::BTreeSet;
 
-use super::{CheckoutCapture, TreeChange, Workspace, controlled, rendered_paths, stopped_part_way};
+use super::{CAPTURE_CONTROLS, Workspace};
 use crate::error::UpstrokeError;
+
+pub(super) struct CheckoutCapture {
+    pub(super) view: Workspace,
+    pub(super) tree: String,
+    pub(super) footprint: Vec<Vec<u8>>,
+}
+
+pub(super) struct TreeChange {
+    pub(super) path: Vec<u8>,
+    pub(super) status: u8,
+    pub(super) submodule: bool,
+    pub(super) old_mode: Vec<u8>,
+    pub(super) old_oid: Vec<u8>,
+}
+
+impl CheckoutCapture {
+    pub(super) fn footprint_holds(&self, path: &[u8]) -> bool {
+        self.footprint.iter().any(|way| {
+            path.strip_prefix(way.as_slice())
+                .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'))
+        })
+    }
+}
+
+pub(super) fn controlled<'a>(command: &[&'a str]) -> Vec<&'a str> {
+    let mut args: Vec<&'a str> = CAPTURE_CONTROLS.to_vec();
+    args.extend_from_slice(command);
+    args
+}
+
+pub(super) fn stopped_part_way(pin_ref: &str, detail: &str) -> UpstrokeError {
+    UpstrokeError::Git {
+        message: format!(
+            "the discard of what `{pin_ref}` and its copy hold stopped part-way: {detail}"
+        ),
+    }
+}
+
+pub(super) fn rendered_paths(paths: &[Vec<u8>]) -> String {
+    paths
+        .iter()
+        .map(|path| format!("`{}`", String::from_utf8_lossy(path)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 impl Workspace {
     pub(super) fn leave_out(

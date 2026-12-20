@@ -10,7 +10,34 @@ use crate::agent;
 use crate::config::{self, Config};
 use crate::error::UpstrokeError;
 use crate::ir::Plan;
-use crate::route::ResolvedChain;
+use crate::route::{self, ResolvedChain};
+
+use super::{ValidateOptions, builtin_adapter, graph};
+
+pub(super) fn validate_and_resolve(
+    plan: &Plan,
+    config: &Config,
+    opts: &ValidateOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ResolvedChain>, UpstrokeError> {
+    graph::check_graph(plan, warnings)?;
+    let default_config_path = opts.config_root.join("upstroke.toml");
+    let config_path = opts.config_path.as_deref().unwrap_or(&default_config_path);
+    check_pin_adapters(&config.pins, builtin_adapter, config_path)?;
+    let chains: Vec<ResolvedChain> = plan
+        .tasks
+        .iter()
+        .map(|t| route::resolve(t, config))
+        .collect();
+    let fresh = matches!(
+        opts.engine_limits,
+        config::EngineLimits::Fresh | config::EngineLimits::Topology
+    );
+    if fresh {
+        check_worker_efforts(plan, &chains, config)?;
+    }
+    Ok(chains)
+}
 
 fn adapter_list() -> String {
     agent::ADAPTERS
