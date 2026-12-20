@@ -1,6 +1,6 @@
 //! Bounded polling and exit status reporting for the Unix guard and reaper.
-//! The caller supplies the wait operation. The native calls and their seccomp
-//! tests stay in `termination`.
+//! `termination` supplies the native waits. `agent::proc::tests::termination_seccomp` drives
+//! the ignored Linux seccomp fixtures in `agent::proc::termination::tests`.
 
 #![forbid(
     clippy::disallowed_methods,
