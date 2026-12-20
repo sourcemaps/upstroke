@@ -370,11 +370,13 @@ pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS
 /// child measures what is left before it trusts it.
 ///
 /// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
-/// extra challenge variables (called by replacement witnesses in
-/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
-/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
-/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
-/// each keeping its child helper in its own test module).
+/// extra challenge variables. Witnesses in `gates::tests` and
+/// `workspace::tests::replacements_and_census` keep their ignored helpers in
+/// the same module. Witnesses in `workspace_manager::tests::snapshots_and_diffs`,
+/// `engine::tests::legacy_interaction::replacement_witnesses`,
+/// `engine::tests::topology_public::git_env_and_object_graph`, and
+/// `runner::host::tests::recorded_graph_and_context` use ignored helpers
+/// defined in their respective parent modules.
 pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
     run_challenged_replacement_witness_child(test, &[])
 }
