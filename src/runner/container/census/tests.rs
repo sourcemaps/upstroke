@@ -12,14 +12,11 @@ use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use super::{
-    Boundary, Census, CensusStart, DiscoveredBy, LABEL_FILTER, Ownership, private_root_label,
-    run_startup_census, view_path,
+    Boundary, Census, CensusStart, DiscoveredBy, Ownership, run_startup_census, view_path,
 };
 #[cfg(unix)]
 use crate::error::UpstrokeError;
-use crate::runner::container::intent::{
-    ContainerName, LABEL_INCARNATION, LABEL_PRIVATE_ROOT, containers_dir,
-};
+use crate::runner::container::intent::{ContainerName, containers_dir};
 use crate::runner::container::runtime::{
     ContainerRuntime, ContainerTrace, Liveness, QuestionBound, RuntimeOp,
 };
@@ -863,103 +860,12 @@ fn a_container_that_never_terminates_exhausts_the_bounded_observation_and_refuse
 
 #[test]
 fn the_reapers_container_selector_names_the_incarnation_and_not_the_root_alone() {
-    let roots = [Path::new("/srv/a"), Path::new("/srv/b")];
-    let incarnations = [INC_1, INC_2];
-    let mut rendered = BTreeSet::new();
-    for root in roots {
-        for incarnation in incarnations {
-            let scope = super::ReaperContainerScope::new("/usr/bin/docker", root, incarnation)
-                .expect("a scope");
-            let argv = scope.list_argv();
-            assert_eq!(argv[0], "/usr/bin/docker");
-            assert_eq!(argv[1], "ps");
-            assert!(
-                argv.contains(&"--all".to_owned()),
-                "an exited container still holds its name, its labels and its layer: {argv:?}"
-            );
-            let filters: Vec<&String> = argv
-                .iter()
-                .filter(|argument| argument.starts_with("label="))
-                .collect();
-            assert_eq!(filters.len(), 2, "{argv:?}");
-            assert!(filters.contains(&&format!(
-                "label={LABEL_PRIVATE_ROOT}={}",
-                private_root_label(root)
-            )));
-            assert!(filters.contains(&&format!("label={LABEL_INCARNATION}={incarnation}")));
-            assert_eq!(
-                filters.iter().collect::<BTreeSet<_>>().len(),
-                2,
-                "two filters carrying one value is one filter"
-            );
-            rendered.insert(argv.join(" "));
-        }
-    }
-    assert_eq!(
-        rendered.len(),
-        4,
-        "two roots and two incarnations, varied independently, must give four distinct \
-         selectors; a selector that dropped either component gives two"
-    );
-
-    let scope = super::ReaperContainerScope::new("docker", roots[0], INC_1).expect("a scope");
-    assert_eq!(scope.kill_argv("abc"), vec!["docker", "kill", "abc"]);
-    assert_eq!(
-        scope.remove_argv("abc"),
-        vec!["docker", "rm", "--force", "--volumes", "abc"]
-    );
-    assert_eq!(scope.program(), Path::new("docker"));
+    path_labels::the_reapers_container_selector_names_the_incarnation_and_not_the_root_alone();
 }
 
 #[test]
 fn a_reaper_scope_whose_label_value_could_widen_the_filter_cannot_reach_the_reaper() {
-    let good_root = Path::new("/srv/private");
-    let hostile = ["", "01KZ\nlabel=upstroke.run", "a,b", "a=b"];
-    assert_eq!(
-        hostile.iter().collect::<BTreeSet<_>>().len(),
-        4,
-        "four distinct hostile values"
-    );
-    for value in hostile {
-        assert!(
-            super::ReaperContainerScope::new("docker", good_root, value).is_err(),
-            "`{value}` was accepted as an incarnation"
-        );
-    }
-
-    assert!(
-        super::ReaperContainerScope::new("docker", Path::new(""), INC_1).is_err(),
-        "an empty private root renders an empty filter value"
-    );
-    for value in ["01KZ\nlabel=upstroke.run", "a,b", "a=b"] {
-        let scope = super::ReaperContainerScope::new("docker", Path::new(value), INC_1)
-            .unwrap_or_else(|error| {
-                panic!("`{value}` is a legal directory name and was refused: {error}")
-            });
-        let argv = scope.list_argv();
-        let filters: Vec<&String> = argv
-            .iter()
-            .filter(|argument| argument.starts_with(LABEL_FILTER))
-            .collect();
-        assert_eq!(
-            filters.len(),
-            2,
-            "`{value}` produced {filters:?}, not two filters"
-        );
-        assert!(
-            filters.contains(&&format!(
-                "{LABEL_FILTER}{LABEL_PRIVATE_ROOT}={}",
-                private_root_label(Path::new(value))
-            )),
-            "{argv:?}"
-        );
-        assert!(
-            filters.contains(&&format!("{LABEL_FILTER}{LABEL_INCARNATION}={INC_1}")),
-            "{argv:?}"
-        );
-    }
-
-    assert!(super::ReaperContainerScope::new("docker", good_root, INC_1).is_ok());
+    path_labels::a_reaper_scope_whose_label_value_could_widen_the_filter_cannot_reach_the_reaper();
 }
 
 fn real_docker_census_owners() -> (Owner, Owner) {
@@ -1365,58 +1271,8 @@ fn st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery(
 
 #[test]
 fn an_intent_only_candidate_after_the_reaper_still_has_its_view_pruned() {
-    for (label, present, view_seeded) in [
-        ("crashed before docker create", Present::IntentOnly, false),
-        (
-            "the Unix reaper removed the container",
-            Present::IntentAndViewAfterReaper,
-            true,
-        ),
-    ] {
-        let harness = Harness::new(&format!("post-reaper-{}", present as u8));
-        let dead = Owner::new(RUN_A, INC_1, REPO_KEY_A);
-        let name = seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            &shell_probe(),
-            present,
-            Liveness::Gone,
-        );
-        assert_eq!(
-            harness.view_exists(&name),
-            view_seeded,
-            "[{label}] the fixture did not build the state it names"
-        );
-        assert!(!harness.holds(&name), "[{label}] the container is gone");
-        assert!(harness.intent_exists(&name));
-
-        let complete = harness
-            .census(&resume(RUN_A, INC_2))
-            .expect("the census completes");
-        let report = complete.report();
-        assert_eq!(report.reclaimed.len(), 1, "[{label}]");
-        assert_eq!(
-            report.reclaimed[0].discovered_by,
-            DiscoveredBy::IntentOnly,
-            "[{label}] both situations report the same discovery, which is why the view cannot \
-             be handled by discovery"
-        );
-        assert!(
-            !harness.view_exists(&name),
-            "[{label}] the R19 view survived the reclaim; R19's `NoRunFinished` cell is `pruned \
-             at the next write-command start after the owning container is observed terminated`, \
-             and the intent that named it has just been removed"
-        );
-        assert!(!harness.intent_exists(&name), "[{label}]");
-        assert_eq!(
-            fs::read_dir(containers_dir(&harness.root))
-                .expect("the namespace")
-                .count(),
-            0,
-            "[{label}]"
-        );
-    }
+    evidence_and_reachability::an_intent_only_candidate_after_the_reaper_still_has_its_view_pruned(
+    );
 }
 
 #[test]
@@ -1426,59 +1282,7 @@ fn an_unpruned_view_is_reclaimed_because_its_intent_survived() {
 
 #[test]
 fn every_reclaimed_container_settles_its_owner_interrupted_with_unknown_spend() {
-    use crate::runner::container::census::OwnerSettlement;
-
-    let cells = [
-        (Present::Both, DiscoveredBy::IntentAndLabel),
-        (Present::IntentOnly, DiscoveredBy::IntentOnly),
-        (Present::IntentAndViewAfterReaper, DiscoveredBy::IntentOnly),
-        (Present::LabelOnly, DiscoveredBy::LabelOnly),
-    ];
-    let mut covered = BTreeSet::new();
-    for (present, expected) in cells {
-        let harness = Harness::new(&format!("settle-{}", present as u8));
-        let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-        let name = seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            &shell_probe(),
-            present,
-            Liveness::Running,
-        );
-        let complete = harness.census(&fresh(INC_2)).expect("the census completes");
-        let report = complete.report();
-        assert_eq!(report.reclaimed.len(), 1, "{present:?}");
-        let entry = &report.reclaimed[0];
-        assert_eq!(entry.name, name);
-        assert_eq!(entry.discovered_by, expected, "{present:?}");
-        assert_eq!(
-            entry.settlement,
-            OwnerSettlement::InterruptedWithUnknownSpend,
-            "{present:?}: a reclaimed container's owning identity settles interrupted, and its \
-             spend is unknown — a container with no record and no runtime object is the state \
-             the Unix reaper leaves behind, not evidence that nothing ran"
-        );
-        assert!(
-            !entry.settlement.spend_is_known(),
-            "{present:?}: `authoritative_state` opens `unknown spend`"
-        );
-        covered.insert(entry.discovered_by);
-    }
-    assert_eq!(
-        covered,
-        DiscoveredBy::ALL.iter().copied().collect::<BTreeSet<_>>(),
-        "every cell of the discovery grid must produce a settlement"
-    );
-    assert_eq!(
-        OwnerSettlement::ALL.len(),
-        1,
-        "a second settlement would need a rule saying which candidates get it"
-    );
-    assert_eq!(
-        OwnerSettlement::InterruptedWithUnknownSpend.name(),
-        "interrupted-unknown-spend"
-    );
+    evidence_and_reachability::every_reclaimed_container_settles_its_owner_interrupted_with_unknown_spend();
 }
 
 #[test]
