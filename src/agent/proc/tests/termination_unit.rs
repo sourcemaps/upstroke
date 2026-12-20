@@ -4,6 +4,7 @@
     clippy::disallowed_macros
 )]
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -232,6 +233,84 @@ pub(in crate::agent::proc) fn logged(dir: &std::path::Path, verb: &str) -> Vec<S
         .filter(|line| line.split_whitespace().next() == Some(verb))
         .map(str::to_owned)
         .collect()
+}
+
+fn killed_and_removed_ids(dir: &std::path::Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let killed = logged(dir, "kill")
+        .into_iter()
+        .map(|line| {
+            line.get("kill ".len()..)
+                .expect("the logged kill command reaches the container ID offset")
+                .to_owned()
+        })
+        .collect();
+    let removed = logged(dir, "rm")
+        .into_iter()
+        .map(|line| {
+            line.get("rm --force --volumes ".len()..)
+                .expect("the logged rm command reaches the container ID offset")
+                .to_owned()
+        })
+        .collect();
+    (killed, removed)
+}
+
+pub(in crate::agent::proc) fn assert_reaper_settled_all_rounds(
+    dir: &std::path::Path,
+    rounds: usize,
+) {
+    let (killed, removed) = killed_and_removed_ids(dir);
+    let expected: BTreeSet<String> = (1..=rounds).map(|n| format!("{n:064}")).collect();
+    assert_eq!(
+        killed,
+        expected,
+        "the reaper stopped early: it killed {} of {rounds}",
+        killed.len()
+    );
+    assert_eq!(removed, expected, "kill and rm did not settle the same set");
+    assert!(
+        logged(dir, "ps").len() > rounds,
+        "{} listings for {rounds} rounds plus the empty one that ends the loop",
+        logged(dir, "ps").len()
+    );
+}
+
+pub(in crate::agent::proc) fn assert_reaper_settled_multiple_listings(
+    dir: &std::path::Path,
+    containers: usize,
+    expected: &BTreeSet<String>,
+) {
+    let (killed, removed) = killed_and_removed_ids(dir);
+    assert_eq!(
+        killed,
+        *expected,
+        "{} of {containers} containers were killed; the ids past the end of the first \
+         listing were dropped rather than settled by a later round",
+        killed.len()
+    );
+    assert_eq!(removed, *expected);
+    assert_eq!(
+        std::fs::read_dir(dir.join("ids"))
+            .expect("the id set")
+            .count(),
+        0,
+        "the stub still holds containers the reaper never removed"
+    );
+    assert!(
+        logged(dir, "ps").len() >= 3,
+        "one listing cannot hold 130 ids"
+    );
+}
+
+pub(in crate::agent::proc) fn assert_reaper_stopped_on_repeated_listing(dir: &std::path::Path) {
+    assert_eq!(
+        logged(dir, "ps").len(),
+        2,
+        "a repeated listing was acted on again: {:?}",
+        logged(dir, "ps")
+    );
+    assert_eq!(logged(dir, "kill").len(), 2, "{:?}", logged(dir, "kill"));
+    assert_eq!(logged(dir, "rm").len(), 2, "{:?}", logged(dir, "rm"));
 }
 
 #[test]
