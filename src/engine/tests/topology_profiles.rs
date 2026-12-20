@@ -77,6 +77,119 @@ fn assert_a_refused_creation_left_nothing(repo: &Path, said: &str) {
     );
 }
 
+/// The model the default bindings give the frontier tier (`catalog::example_binding`).
+const FRONTIER_MODEL: &str = "claude-opus-5";
+
+/// The mark a task's body carries to make its workers below the frontier end without an
+/// edit, so that its ladder must escalate onto the frontier.
+pub(super) const ESCALATES: &str = "UPSTROKE-ESCALATES";
+
+/// A ladder from the mid tier onto the frontier for implementation tasks, an approval once the
+/// run has reported half a cent of spend, and nobody at a terminal.
+const SPEND_APPROVAL_CONFIG: &str = "[routing]\n\
+     implement = { chain = [\"mid\", \"frontier\"], attempts_per = 1 }\n\n\
+     [interaction]\nmode = \"never\"\nask_before = { frontier_escalation_over_usd = 0.005 }\n";
+
+/// What [`ObservedStub`] was asked to build.
+#[derive(Debug, Clone)]
+pub(super) struct Built {
+    model: String,
+    pub(super) reviewer: bool,
+    pub(super) prompt: String,
+}
+
+/// The topology stub, recording every worker and reviewer it is asked to build: the model, whether
+/// it reviews, and the prompt it was handed. A worker below the frontier tier whose prompt
+/// carries [`ESCALATES`] ends without an edit.
+pub(super) struct ObservedStub {
+    stub: TopologyStub,
+    // Pipeline threads append one record per build. Tests read it after the TaskRun borrow ends.
+    built: Mutex<Vec<Built>>,
+}
+
+impl ObservedStub {
+    pub(super) fn new(questions: usize) -> Self {
+        Self {
+            stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, questions),
+            built: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// An owned snapshot lets tests compare runs without holding the lock across a resume.
+    pub(super) fn built(&self) -> Vec<Built> {
+        self.built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The model each worker ran on, in order.
+    pub(super) fn workers(&self) -> Vec<String> {
+        self.built()
+            .into_iter()
+            .filter(|built| !built.reviewer)
+            .map(|built| built.model)
+            .collect()
+    }
+}
+
+impl AgentAdapter for ObservedStub {
+    fn id(&self) -> &'static str {
+        self.stub.id()
+    }
+
+    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
+        self.stub.probe(runner)
+    }
+
+    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        let reviewer = run.profile.permissions == PermissionMode::ReadOnly;
+        self.built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Built {
+                model: run.profile.model.clone(),
+                reviewer,
+                prompt: run.prompt.clone(),
+            });
+        if !reviewer && run.profile.model != FRONTIER_MODEL && run.prompt.contains(ESCALATES) {
+            return Ok(shell_spec("exit 0"));
+        }
+        self.stub.build(run)
+    }
+
+    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        self.stub.parse(out)
+    }
+}
+
+/// [`ObservedStub`], shareable across the coordinator's pipeline threads.
+pub(super) struct SharedObserved(pub(super) std::sync::Arc<ObservedStub>);
+
+impl AdapterSource for SharedObserved {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
+    }
+
+    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
+        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
+    }
+}
+
+/// [`ObservedStub`] behind a source that cannot be shared: the step loop.
+pub(super) struct BorrowedObserved<'a>(pub(super) &'a ObservedStub);
+
+impl AdapterSource for BorrowedObserved<'_> {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(self.0 as &dyn AgentAdapter)
+    }
+}
+
+/// One task whose ladder escalates from the mid tier onto the frontier.
+fn escalating_plan() -> String {
+    format!("## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n{ESCALATES}\n")
+}
+
 struct CountedStub {
     stub: TopologyStub,
     probes: std::sync::atomic::AtomicUsize,

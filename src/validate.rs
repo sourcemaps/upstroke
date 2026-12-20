@@ -2,6 +2,7 @@
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
 
+mod checks;
 pub(crate) mod graph;
 mod render;
 
@@ -16,7 +17,7 @@ use crate::gates::{self, ShellGate};
 use crate::ir::Plan;
 use crate::plan::{self, Parsed};
 use crate::review;
-use crate::route::{self, ResolvedChain};
+use crate::route::ResolvedChain;
 
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
@@ -145,28 +146,10 @@ pub fn analyze_captured(
             Ok(config) => config,
             Err(error) => return Err(error.with_warnings(all_warnings)),
         };
-    if let Err(error) = graph::check_graph(&plan, &mut all_warnings) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let default_config_path = opts.config_root.join("upstroke.toml");
-    let config_path = opts.config_path.as_deref().unwrap_or(&default_config_path);
-    if let Err(error) = check_pin_adapters(&config.pins, builtin_adapter, config_path) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let chains: Vec<ResolvedChain> = plan
-        .tasks
-        .iter()
-        .map(|t| route::resolve(t, &config))
-        .collect();
-    let fresh = matches!(
-        opts.engine_limits,
-        config::EngineLimits::Fresh | config::EngineLimits::Topology
-    );
-    if fresh {
-        if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
-            return Err(error.with_warnings(all_warnings));
-        }
-    }
+    let chains = match checks::validate_and_resolve(&plan, &config, opts, &mut all_warnings) {
+        Ok(chains) => chains,
+        Err(error) => return Err(error.with_warnings(all_warnings)),
+    };
     let gates_from_config = config.gates.is_some();
     let gates = match &config.gates {
         Some(configured) => configured
@@ -192,61 +175,6 @@ pub fn analyze_captured(
 
 pub fn builtin_adapter(agent: &str) -> bool {
     agent::by_id(agent).is_some()
-}
-
-fn adapter_list() -> String {
-    agent::ADAPTERS
-        .iter()
-        .map(|a| a.id())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn check_pin_adapters(
-    pins: &[config::Pin],
-    has_adapter: impl Fn(&str) -> bool,
-    config_path: &Path,
-) -> Result<(), UpstrokeError> {
-    for pin in pins {
-        if !has_adapter(&pin.agent) {
-            return Err(UpstrokeError::Config {
-                path: config_path.to_path_buf(),
-                message: format!(
-                    "pin for tier `{}` names agent `{}`, which has no adapter in this build \
-                     (available: {})",
-                    pin.tier,
-                    pin.agent,
-                    adapter_list()
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn check_worker_efforts(
-    plan: &Plan,
-    chains: &[ResolvedChain],
-    config: &Config,
-) -> Result<(), UpstrokeError> {
-    for (task, chain) in plan.tasks.iter().zip(chains) {
-        for rung in &chain.rungs {
-            if rung.binding.agent != agent::antigravity::ADAPTER_ID {
-                continue;
-            }
-            let model = &rung.binding.model;
-            let effort = config.implementation_effort(rung.tier);
-            agent::antigravity::validate_effort(model, Some(effort)).map_err(|refusal| {
-                UpstrokeError::Refused {
-                    message: format!(
-                        "task `{}` cannot run at tier `{}`: {refusal}",
-                        task.id, rung.tier
-                    ),
-                }
-            })?;
-        }
-    }
-    Ok(())
 }
 
 /// Validates the plan and configuration `opts` names and builds its `Report`.
@@ -338,7 +266,9 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    use super::checks::check_pin_adapters;
     use super::*;
+    use crate::route;
     use crate::rundir::scratch_tree::{ScratchTree, acquire};
     use std::env;
     use std::io;

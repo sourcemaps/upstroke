@@ -419,6 +419,142 @@ pub(super) const LINK_BELOW_TARGET_CASES: [(&str, &str); 3] = [
     ("its locked", "locked"),
 ];
 
+pub(super) fn assert_exchanged_target_refused(handed: &PinChild) {
+    let manager = handed.derive("derive the manager over the linked store");
+    let slot = Slot::Task {
+        key: "alpha".to_owned(),
+        generation: 1,
+    };
+    let checkout = manager.slot_path(&slot);
+    let target = pinned_target(&handed.root.join("pinned"));
+    let name = checkout.file_name().expect("a checkout name").to_owned();
+    let victim = handed.root.join("victim");
+    copy_entry(&target.join(&name), &victim.join(&name));
+    let victim_before = snapshot(&victim.join(&name));
+    let original_before = snapshot(&target.join(&name));
+    let checkout_before = snapshot(&checkout);
+    let moved = target.with_extension("moved-away");
+    let mut hooks = SubstituteAtBefore {
+        site: slot.remove_site(),
+        target,
+        moved: moved.clone(),
+        victim: victim.clone(),
+        file_link: false,
+    };
+    let error = manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect_err("an exchanged target refuses");
+    let message = refusal_of(&error);
+    assert!(
+        message.contains("when this run's manager was derived")
+            && message.contains("now resolves to"),
+        "the refusal names the store's new resolution: {message}"
+    );
+    assert_eq!(
+        snapshot(&victim.join(&name)),
+        victim_before,
+        "the victim is untouched"
+    );
+    assert_eq!(
+        snapshot(&moved.join(&name)),
+        original_before,
+        "the original entry, moved aside with its target, is untouched"
+    );
+    assert_eq!(
+        snapshot(&checkout),
+        checkout_before,
+        "the checkout is untouched"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn assert_linked_registry_reads(sequence: &OsStr) {
+    let sequence = sequence.to_string_lossy().into_owned();
+    let root = PathBuf::from(std::env::var_os(F_LINKED_ROOT).expect("the scratch root"));
+    let below = PathBuf::from(std::env::var_os(F_LINKED_BASE).expect("the base below the root"));
+    let base = root.join(&below);
+    let head = git(&base, &["rev-parse", "HEAD"]);
+    let manager = WorkspaceManager::derive(
+        &base,
+        &root.join("private"),
+        super::fixture::RUN_ID,
+        "inc-linked",
+    )
+    .unwrap_or_else(|error| panic!("{sequence}: derive: {error}"));
+    if sequence == "C4 with nothing inherited" {
+        super::fixture::link_directory(
+            &root.join("other").join(".git").join("worktrees"),
+            &base.join(".git").join("worktrees"),
+        );
+    }
+    assert_eq!(
+        manager.common_git_dir(),
+        fs::canonicalize(base.join(".git"))
+            .expect("the run's common directory")
+            .as_path(),
+        "{sequence}: the run's common directory is the base's own"
+    );
+    manager
+        .create_execution_root(&mut NoHooks)
+        .expect("the execution root");
+    let slot = Slot::Task {
+        key: "linked".to_owned(),
+        generation: 1,
+    };
+    manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("the slot's intent");
+    let path = manager
+        .add_worktree(&mut NoHooks, &slot, &head)
+        .unwrap_or_else(|error| panic!("{sequence}: the slot add: {error}"));
+    let pointer = fs::read_to_string(path.join(".git")).expect("the slot's .git");
+    let entry = fs::canonicalize(
+        pointer
+            .trim()
+            .strip_prefix("gitdir:")
+            .expect("a gitdir pointer")
+            .trim(),
+    )
+    .expect("the slot's registration entry");
+    assert!(
+        entry.starts_with(
+            fs::canonicalize(root.join("other").join(".git").join("worktrees"))
+                .expect("the other repository's store")
+        ),
+        "{sequence}: the slot's registration is in the linked store: {}",
+        entry.display()
+    );
+    write_file(&path.join("worker.txt"), b"a file the worker made\n");
+    let staged = manager.candidate_stage(&mut NoHooks, &slot, &[]);
+    if sequence == "C4 with nothing inherited" {
+        match staged {
+            Err(UpstrokeError::RegistryRefused { message })
+                if message.contains("which is not this repository's common git dir") => {}
+            other => panic!(
+                "{sequence}: with nothing inherited the guarded read refuses by the original \
+                 rule: {other:?}"
+            ),
+        }
+        return;
+    }
+    staged.unwrap_or_else(|error| panic!("{sequence}: the capture stages: {error}"));
+    let captured = manager
+        .candidate_write_tree(&mut NoHooks, &slot)
+        .unwrap_or_else(|error| panic!("{sequence}: the capture writes its tree: {error}"));
+    assert_eq!(
+        git(&base, &["ls-tree", "--name-only", &captured]),
+        "a.txt\nworker.txt",
+        "{sequence}: the capture holds the slot's work"
+    );
+    let kept = manager
+        .kept_instances(&mut NoHooks, &slot)
+        .unwrap_or_else(|error| panic!("{sequence}: the kept-instance read: {error}"));
+    assert!(
+        kept.is_empty(),
+        "{sequence}: the populated slot's registration reads whole: {kept:?}"
+    );
+}
+
 /// The variables an isolated work-tree-context child reads: the sequence it
 /// runs, the scratch root it runs it in, and the canonical common directory the
 /// sequence's `derive` must read.
@@ -462,7 +598,7 @@ pub(super) fn context_tree_bytes(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// `runner`, which composes the role's environment the way a production
 /// runner would.
 #[cfg(unix)]
-pub(super) fn context_worker(
+fn context_worker(
     runner: &crate::runner::host::HostRunner,
     slot: &Path,
     args: &[&str],
@@ -490,6 +626,218 @@ pub(super) fn context_worker(
     runner
         .run_blocking(&request)
         .unwrap_or_else(|error| panic!("the worker in {}: {args:?}: {error}", slot.display()))
+}
+
+#[cfg(unix)]
+pub(super) fn run_work_tree_context_sequence(sequence: &OsStr) {
+    let sequence = sequence.to_string_lossy().into_owned();
+    let root = PathBuf::from(std::env::var_os(CONTEXT_ROOT).expect("the scratch root"));
+    let private = root.join("private");
+    let base = match sequence.as_str() {
+        "D1" => root.join("A/work"),
+        "newline" => root.join("repo\nname"),
+        "C4" => root.join("base"),
+        "C5" => root.join("checkouts/user/x/y/z/base"),
+        _ => root.join("managed"),
+    };
+    let head = git(&base, &["rev-parse", "HEAD"]);
+    let manager = WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-context")
+        .unwrap_or_else(|error| panic!("{sequence}: derive: {error}"));
+    if matches!(sequence.as_str(), "D1" | "C4" | "C5") {
+        assert_eq!(
+            manager.common_git_dir(),
+            Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
+            "{sequence}: derive reads the common directory the inherited names select"
+        );
+    }
+    manager
+        .create_execution_root(&mut NoHooks)
+        .expect("the execution root");
+    let slot = Slot::Task {
+        key: "context".to_owned(),
+        generation: 1,
+    };
+    manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("the slot's intent");
+    let path = manager
+        .add_worktree(&mut NoHooks, &slot, &head)
+        .unwrap_or_else(|error| panic!("{sequence}: the slot add: {error}"));
+    match sequence.as_str() {
+        "FUB-D9-ENV" => {
+            assert!(
+                context_own_index_lists(&path).contains("tracked.txt"),
+                "{sequence}: the slot has an index of its own"
+            );
+        }
+        "CR-1" => {
+            let earlier =
+                WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-earlier")
+                    .expect("the earlier incarnation");
+            let early = Slot::Task {
+                key: "earlier".to_owned(),
+                generation: 1,
+            };
+            earlier
+                .write_intent(&mut NoHooks, &early)
+                .expect("the earlier slot's intent");
+            earlier
+                .add_worktree(&mut NoHooks, &early, &head)
+                .expect("the earlier slot");
+            write_file(&path.join("paid.txt"), b"paid output\n");
+            manager
+                .candidate_stage(&mut NoHooks, &slot, &[])
+                .expect("the successor stages its paid output");
+            let side = git(&base, &["rev-parse", "side"]);
+            earlier
+                .repair_materialize(&mut NoHooks, &early, &side)
+                .expect("the earlier incarnation's materialization");
+            let captured = manager
+                .candidate_write_tree(&mut NoHooks, &slot)
+                .expect("the successor's capture");
+            assert_eq!(
+                git(&base, &["ls-tree", "--name-only", &captured]),
+                "README.md\npaid.txt\ntracked.txt",
+                "{sequence}: the successor's capture holds its paid output"
+            );
+        }
+        "quiescence" => {
+            let tree = git(&base, &["rev-parse", "HEAD^{tree}"]);
+            write_file(&base.join("tracked.txt"), b"user staged after the add\n");
+            git(&base, &["add", "tracked.txt"]);
+            let verified = manager
+                .quiescence(&path, &Quiescence::HoldsTree(tree))
+                .expect("the quiescence read");
+            assert!(
+                verified.is_ok(),
+                "{sequence}: the slot's own index holds the tree it was made at: {verified:?}"
+            );
+        }
+        "newline" => {
+            write_file(&path.join("worker-new.txt"), b"a file the worker made\n");
+            let added = context_worker(
+                &crate::runner::host::HostRunner::new(),
+                &path,
+                &["add", "worker-new.txt"],
+            );
+            assert_eq!(added.code, Some(0), "{sequence}: {added:?}");
+            assert!(
+                context_own_index_lists(&path).contains("worker-new.txt"),
+                "{sequence}: the worker's add lands in the slot's own index"
+            );
+        }
+        _ => {
+            let include = private.join("git/recorded-objects.gitconfig");
+            write_file(&include, crate::runner::host::RECORDED_OBJECTS_INCLUDE);
+            let runner = crate::runner::host::HostRunner::new().with_environment(
+                crate::runner::host::HostEnvironment::from_process().reading(
+                    crate::runner::host::ObjectGraph::RecordedIn(
+                        crate::runner::host::ManagedRepository::new(
+                            manager.common_git_dir(),
+                            &include,
+                            crate::runner::host::GitdirRule::native(),
+                        )
+                        .expect("the run's repository"),
+                    ),
+                ),
+            );
+            write_file(&path.join("worker-new.txt"), b"a file the worker made\n");
+            let added = context_worker(&runner, &path, &["add", "worker-new.txt"]);
+            assert_eq!(added.code, Some(0), "{sequence}: {added:?}");
+            manager
+                .candidate_stage(&mut NoHooks, &slot, &[])
+                .expect("the capture stages");
+            let captured = manager
+                .candidate_write_tree(&mut NoHooks, &slot)
+                .expect("the capture writes its tree");
+            let verified = manager
+                .quiescence(&path, &Quiescence::HoldsTree(captured.clone()))
+                .expect("the verification");
+            assert!(
+                verified.is_ok(),
+                "{sequence}: the slot's verification reads the run's common directory: {verified:?}"
+            );
+            let commit = manager
+                .candidate_commit_tree(&mut NoHooks, &captured, &head, "candidate")
+                .unwrap_or_else(|error| panic!("{sequence}: the commit at the base: {error}"));
+            assert!(
+                manager
+                    .object_exists(&commit)
+                    .expect("the base reads its objects"),
+                "{sequence}: the candidate commit is in the run's repository"
+            );
+            assert!(
+                git(&base, &["ls-tree", "-r", "--name-only", &captured])
+                    .lines()
+                    .any(|line| line == "worker-new.txt"),
+                "{sequence}: the capture holds the worker's file"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn assert_relative_common_dir_in_slot(root: &Path) {
+    let base = root.join("managed");
+    let head = git(&base, &["rev-parse", "HEAD"]);
+    let manager = WorkspaceManager::derive(
+        &base,
+        &root.join("private"),
+        super::fixture::RUN_ID,
+        "inc-relative",
+    )
+    .expect("derive");
+    assert_eq!(
+        manager.common_git_dir(),
+        Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
+        "derive reads the common directory the relative value names at the base"
+    );
+    manager
+        .create_execution_root(&mut NoHooks)
+        .expect("the execution root");
+    let slot = Slot::Task {
+        key: "relative".to_owned(),
+        generation: 1,
+    };
+    let beside = manager
+        .slot_path(&slot)
+        .parent()
+        .expect("the slot's namespace")
+        .join("common");
+    context_copy_tree(&root.join("common"), &beside);
+    manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("the slot's intent");
+    let path = manager
+        .add_worktree(&mut NoHooks, &slot, &head)
+        .expect("the slot add");
+    let before = context_tree_bytes(&beside);
+    write_file(&path.join("staged.txt"), b"staged in the slot\n");
+    manager
+        .candidate_stage(&mut NoHooks, &slot, &[])
+        .expect("the capture stages");
+    let captured = manager
+        .candidate_write_tree(&mut NoHooks, &slot)
+        .expect("the capture writes its tree");
+    let verified = manager
+        .quiescence(&path, &Quiescence::HoldsTree(captured.clone()))
+        .expect("the verification");
+    assert!(
+        verified.is_ok(),
+        "the common directory the verification reads in the slot is the base's: {verified:?}"
+    );
+    let commit = manager
+        .candidate_commit_tree(&mut NoHooks, &captured, &head, "candidate")
+        .expect("the commit at the base");
+    assert_eq!(
+        git(&base, &["rev-parse", &format!("{commit}^{{tree}}")]),
+        captured,
+        "the commit at the base holds the captured tree"
+    );
+    assert!(
+        context_tree_bytes(&beside) == before,
+        "the common directory beside the slot was written"
+    );
 }
 
 /// What [`refuse_relative_repository_wide_values`] is given when the
@@ -628,3 +976,110 @@ pub(super) fn derive_in_a_child(layout: &RelativeNameLayout, name: &str, value: 
 pub(super) const IGNORECASE_SCOPE: &str = "UPSTROKE_D7_IGNORECASE_SCOPE";
 
 pub(super) const IGNORECASE_MARKER: &str = "UPSTROKE_D7_IGNORECASE_MARKER";
+
+pub(super) fn assert_core_ignorecase(scope: &str) {
+    let read = |configure: &dyn Fn(&Fixture)| {
+        let fixture = Fixture::new("d7-ignorecase");
+        // The fixture-local unset baseline (root's
+        // PR12-D7-UNSET-FIXTURE-PRECONDITION). `git init` writes
+        // `core.ignorecase = true` into a repository it creates on a folding
+        // filesystem, and neither the neutral environment nor the pinned
+        // global file reaches that. So the key is taken out of this fixture's
+        // own file, and its absence there is checked, before the case applies
+        // its configuration. Only the new fixture's file is written, and the
+        // child's global or environment challenge is left as it was.
+        let unset = git_out(
+            &fixture.base,
+            &["config", "--local", "--unset-all", "core.ignorecase"],
+        );
+        assert!(
+            matches!(unset.status.code(), Some(0 | 5)),
+            "clearing the fixture's own core.ignorecase: {unset:?}"
+        );
+        let left = git_out(
+            &fixture.base,
+            &["config", "--local", "--get-all", "core.ignorecase"],
+        );
+        assert_eq!(
+            left.status.code(),
+            Some(1),
+            "the baseline: the fixture's own file sets no core.ignorecase: {left:?}"
+        );
+        configure(&fixture);
+        fixture.manager.core_ignorecase()
+    };
+    let local = |value: &'static str| {
+        move |fixture: &Fixture| {
+            git(&fixture.base, &["config", "core.ignorecase", value]);
+        }
+    };
+    let included = |value: Option<&'static str>| {
+        move |fixture: &Fixture| {
+            let file = fixture.root.join("included.gitconfig");
+            let text = value.map_or_else(String::new, |value| {
+                format!("[core]\n\tignorecase = {value}\n")
+            });
+            write_file(&file, text.as_bytes());
+            write_include_path(&fixture.base.join(".git").join("config"), &file);
+        }
+    };
+    match scope {
+        "neutral" => {
+            assert_eq!(read(&|_| {}).expect("an unset key reads"), None);
+            assert_eq!(read(&local("true")).expect("reads"), Some(true));
+            assert_eq!(read(&local("false")).expect("reads"), Some(false));
+            assert_eq!(
+                read(&local("yes")).expect("reads"),
+                Some(true),
+                "Git's own boolean spellings"
+            );
+            assert_eq!(
+                read(&included(Some("true"))).expect("reads"),
+                Some(true),
+                "a file the repository's config includes"
+            );
+            assert_eq!(
+                read(&included(None)).expect("reads"),
+                None,
+                "the control: the same include, without the key"
+            );
+            let malformed = read(&local("sometimes")).expect_err("a value that is not a boolean");
+            assert!(
+                malformed.to_string().contains("core.ignorecase"),
+                "{malformed}"
+            );
+            let unparseable = read(&|fixture: &Fixture| {
+                let config = fixture.base.join(".git").join("config");
+                let mut text = fs::read_to_string(&config).expect("the repository's config");
+                text.push_str("[core\n");
+                write_file(&config, text.as_bytes());
+            })
+            .expect_err("a configuration file Git cannot parse");
+            assert!(
+                unparseable.to_string().contains("ended Some("),
+                "{unparseable}"
+            );
+        }
+        "global" => {
+            assert_eq!(
+                read(&|_| {}).expect("reads"),
+                Some(true),
+                "the fixture's global file sets it, and nothing outranks it"
+            );
+            assert_eq!(
+                read(&local("false")).expect("reads"),
+                Some(false),
+                "the repository's own file outranks the global one"
+            );
+        }
+        "environment" => {
+            assert_eq!(read(&|_| {}).expect("reads"), Some(true));
+            assert_eq!(
+                read(&local("false")).expect("reads"),
+                Some(true),
+                "the environment's pair outranks the repository's own file"
+            );
+        }
+        other => panic!("no scope `{other}`"),
+    }
+}

@@ -9,6 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use super::super::*;
 use crate::events::{EventBody, GateSummary, PoolExhausted, TaskCommitted};
 use crate::gates::ShellKind;
@@ -429,4 +431,67 @@ pub(super) fn appended_timestamps(path: &Path, skip: usize) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+pub(super) fn digest_of(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(super) fn seeded_prefix(tag: &str) -> (LogFixture, Vec<u8>, Vec<TopologyEvent>) {
+    let path = log_path(tag);
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
+    log.append_topology(EventSite::Append, &topology_line(7))
+        .expect("the before-append prefix");
+    drop(log);
+    let bytes = fs::read(&path).expect("the seeded log");
+    let events = TopologyFold::parse_log(&bytes).expect("the seed replays");
+    (path, bytes, events)
+}
+
+pub(super) fn after_append_events(before: &[TopologyEvent]) -> Vec<TopologyEvent> {
+    let mut events = before.to_vec();
+    events.push(topology_event(1));
+    events
+}
+
+pub(super) fn replayable_prefix(tag: &str) -> (LogFixture, Vec<u8>) {
+    let mut started = run_started_event();
+    let TopologyEventBody::RunStarted { data } = &mut started.body else {
+        panic!("`run_started_event` builds a `run_started`");
+    };
+    let digest = crate::topology::registry::TaskRegistry::originals_with_agents(
+        &inputs().plan,
+        &data.registry_record(),
+        &data.probed_agents,
+    )
+    .expect("the fixture record derives a registry")
+    .digest();
+    data.registry_digest = digest;
+    let line = TopologyLine::round_trip(&started)
+        .expect("a run_started survives its own wire format")
+        .0;
+    let path = log_path(tag);
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
+    log.append_topology(EventSite::AppendFirst, &line)
+        .expect("the replayable prefix");
+    drop(log);
+    let bytes = fs::read(&path).expect("the seeded log");
+    (path, bytes)
+}
+
+#[track_caller]
+pub(super) fn assert_replays_twice_to(path: &Path, recovered: &TopologyFold) {
+    let bytes = fs::read(path).expect("the log after the next open");
+    let events = TopologyFold::parse_log(&bytes).expect("the surviving prefix parses");
+    let once = TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays");
+    let twice =
+        TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays again");
+    assert_eq!(once.state(), twice.state(), "two replays disagree");
+    assert_eq!(
+        recovered.state(),
+        once.state(),
+        "the next open's fold and a replay of the surviving prefix disagree"
+    );
 }

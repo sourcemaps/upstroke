@@ -1,4 +1,397 @@
+use std::ops::Deref;
+use std::panic::AssertUnwindSafe;
+
 use super::*;
+use crate::rundir::NoHooks;
+use crate::rundir::scratch_tree::{
+    ScratchReclaimFailure, ScratchTree, ScratchTreeOwnership, acquire, proves_absent,
+    refuse_to_reclaim, remove_scratch_tree, report_reclaim_failure,
+};
+
+// ---------------------------------------------------------------------------
+// The scratch tree these fixtures own
+// ---------------------------------------------------------------------------
+
+/// What a refused reclaim leaves behind.
+///
+/// **The token**, because a reclaim that did not happen returns it rather than
+/// dropping it ([`ScratchReclaimFailure::into_token`]): a refusal does not say
+/// whether the tree is still there, so nothing may treat it as gone and somebody
+/// has to keep owning it. A `Drop` cannot return anything, so it parks the
+/// token here and the witness that arranged the refusal re-arms a guard over it.
+///
+/// **A copy of what the arm did with the report**, so that a witness can assert
+/// on it. This is an *extra* channel and never the only one: every fixture's
+/// report goes out through the scratch subsystem's reporter or is raised, and
+/// `PR78-EMIT-UNWIND-REPORT-LOST` is what it cost when this slot was the whole
+/// of it — an ordinary fixture holds no external handle on its own slot, so the
+/// slot died with the tree's owner and the refusal went unreported.
+#[derive(Debug, Default)]
+struct Parked {
+    /// The token handed back, for the holder to reclaim with.
+    token: Option<ScratchTreeOwnership>,
+    /// What the arm that ran did with the report.
+    reported: Option<Report>,
+}
+
+/// What became of a refused reclaim's report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Report {
+    /// Raised, on the normal path, where a panic is the report.
+    Raised(String),
+    /// Handed to [`report_reclaim_failure`] on the unwinding path, where a
+    /// panic would abort the process — with what the reporter answered.
+    Reported {
+        /// The line the subsystem was asked to write.
+        message: String,
+        /// Whether it managed to. A `false` here is suppressed, not raised.
+        delivered: bool,
+    },
+}
+
+/// The slot itself, shared with whoever holds the [`Scratch`].
+/// A witness can outlive the guard. One lock keeps the returned token and
+/// its report together across that handoff.
+type ParkedSlot = Arc<Mutex<Parked>>;
+
+/// What a reclaim did.
+enum Reclaimed {
+    /// The tree is gone and the token is spent.
+    Done,
+    /// The reclaim was refused and the token came back. That says nothing about
+    /// whether the tree is still there: on [`spend`]'s path the refusal follows
+    /// something the funnel checked or observed, and on [`refuses`]'s nothing
+    /// was observed at all. **Slice 1's own refusal**, carrying the token
+    /// it handed back and the error slice 1 recorded: on [`spend`]'s path, what
+    /// the identity check, the remover or the root-absence observation
+    /// answered; on [`refuses`]'s, the synthetic `PermissionDenied` that
+    /// [`refuse_to_reclaim`] builds without touching the filesystem. Nothing
+    /// here fabricates one: the only way to build this variant is to be given a
+    /// [`ScratchReclaimFailure`].
+    Refused(ScratchReclaimFailure),
+}
+
+/// How a [`Scratch`] spends its token.
+///
+/// A function pointer rather than a hook site: three witnesses need a reclaim
+/// that fails, and giving the engine a registration point for a test's benefit
+/// would put a production seam in the tree. It selects between the two whole
+/// operations `scratch_tree` exports — [`remove_scratch_tree`] and
+/// [`refuse_to_reclaim`] — and carries no path and no removal behaviour of its
+/// own, so it is a choice between funnels rather than a callback into one.
+type Reclaim = fn(ScratchTreeOwnership) -> Reclaimed;
+
+/// The real reclaim, and the only one any fixture uses.
+///
+/// [`remove_scratch_tree`] is slice 1's test-only funnel: it takes the token
+/// **by value**, so the call spends it and it cannot authorise a second
+/// deletion, and it removes the token's own root rather than any path this file
+/// could name, once that root's current directory matches the identity the
+/// token captured. It succeeds only on an **observed absent root**: a fresh
+/// stat of the root itself that answers `NotFound` ([`proves_absent`]). A
+/// remover's own `NotFound` can name a child and is not that proof, and nor is
+/// a remover's `Ok(())`; every other outcome — a refused identity check, a
+/// removal error, a root whose absence the stat did not prove — comes back
+/// carrying the token.
+fn spend(token: ScratchTreeOwnership) -> Reclaimed {
+    match remove_scratch_tree(token) {
+        Ok(()) => Reclaimed::Done,
+        Err(failure) => Reclaimed::Refused(failure),
+    }
+}
+
+/// A reclaim that refuses, deterministically and on every platform.
+///
+/// **The refusal is slice 1's, not this file's, and it is synthetic.**
+/// [`refuse_to_reclaim`] does not drive [`remove_scratch_tree`]'s funnel: it
+/// builds a `PermissionDenied` [`ScratchReclaimFailure`] around the by-value
+/// token, unchanged, and runs no filesystem operation — no identity check, no
+/// removal, no observation of the root — so it refuses even an absent root.
+/// The failure the witness unpacks is therefore one slice 1 built, and the
+/// token it carries is the token handed in, its original claim intact. What
+/// the three cleanup-failure witnesses exercise is this file's handling of a
+/// refusal — the report, the parked token, the re-armed guard — and not the
+/// reclaim path: a real reclaim is [`spend`]'s, and succeeds only on an
+/// observed absent root. An earlier revision fabricated that variant here; a
+/// hand-built refusal proves only that the hand that built it agreed with
+/// itself.
+///
+/// **This file supplies no remover, and cannot.** `refuse_to_reclaim` takes no
+/// path and no callback and has no success case in its return type, so the only
+/// authority it hands over is the authority to fail. An earlier revision reached
+/// a crate-visible generic funnel instead, under which any caller's remover
+/// could have deleted an ancestor of the root it was given, ignored that root
+/// and deleted something else, or returned `Ok(())` having removed nothing —
+/// which last reports a live tree as reclaimed. `PR78-SCRATCH-REMOVER-SEAM-AUTHORITY`.
+///
+/// A deterministic refusal is what a witness has to have: `src/engine/topology/**`
+/// is a `TOPOLOGY_MODULE`, so no raw `fs` call here can arrange an unwritable
+/// directory, and the shapes that fail without one — an open handle, the
+/// process's own working directory — fail on Windows and succeed on Linux. A
+/// witness that is a witness on one host is not one.
+fn refuses(token: ScratchTreeOwnership) -> Reclaimed {
+    Reclaimed::Refused(refuse_to_reclaim(token))
+}
+
+/// The single owner of one scratch tree: one token, one reclaim, one `Drop`.
+struct OwnedTree {
+    /// The token's root, kept beside the token so a witness can still name the
+    /// tree after `Drop` has spent it. **A label, never a path a reclaim
+    /// names** — [`remove_scratch_tree`] removes the token's own root and takes
+    /// no path from this file at all.
+    root: PathBuf,
+    /// The run directories beneath that root.
+    paths: RunPaths,
+    /// **Exactly one token, and it is not `Clone`.** `Some` until `Drop` takes
+    /// it; there is no other state, and no second copy anywhere.
+    token: Option<ScratchTreeOwnership>,
+    /// [`spend`] everywhere except the three cleanup-failure witnesses.
+    reclaim: Reclaim,
+    /// Where a refused reclaim leaves the token it got back, and its reason.
+    parked: ParkedSlot,
+}
+
+impl Drop for OwnedTree {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            // Unreachable: nothing else takes the token. Returning is the safe
+            // direction regardless — a bookkeeping slip must not be the thing
+            // that aborts a run.
+            return;
+        };
+        match (self.reclaim)(token) {
+            Reclaimed::Done => {}
+            Reclaimed::Refused(failure) => {
+                // Both halves come off slice 1's own failure: the root it
+                // recorded when it built the refusal, and the error it was
+                // given. Only then is the token taken back out of it.
+                let message = format!(
+                    "scratch tree {} was not reclaimed: {}",
+                    failure.root().display(),
+                    failure.source()
+                );
+                // The report goes out FIRST, and on the unwinding path it goes
+                // out through the scratch subsystem's own fallible reporter —
+                // the one channel an ordinary fixture has. Nothing here depends
+                // on somebody holding a handle on the slot below.
+                let record = if std::thread::panicking() {
+                    // SUPPRESSED, and only here, and explicitly. The reporter
+                    // returns its write error rather than raising it, because
+                    // this runs while the thread is already unwinding and a
+                    // panic there aborts the process — which would replace the
+                    // diagnosis of whatever actually failed with nothing at all.
+                    // `PR77-SCRATCH-UNWIND-REPORT-PANICS`. There is genuinely
+                    // nothing to do with the error: the channel that would carry
+                    // a complaint is the one that just failed. It is matched
+                    // rather than discarded so that a future arm which *could*
+                    // act has a place to be written.
+                    let delivered = match report_reclaim_failure(&failure) {
+                        Ok(()) => true,
+                        Err(_reporting_failed) => false,
+                    };
+                    Report::Reported {
+                        message: message.clone(),
+                        delivered,
+                    }
+                } else {
+                    Report::Raised(message.clone())
+                };
+                let token = failure.into_token();
+                // Then the token, and a copy of the record, for a witness that
+                // holds this slot. Both before either arm below runs, so the
+                // holder has something to reclaim with whichever way this exits.
+                {
+                    let mut parked = self
+                        .parked
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    parked.token = Some(token);
+                    parked.reported = Some(record);
+                }
+                if std::thread::panicking() {
+                    // SUPPRESSED, and only here. A panic raised while the thread
+                    // is already unwinding aborts the process, which would
+                    // replace the failing assertion's report with nothing at all
+                    // — the leak would cost the diagnosis of whatever actually
+                    // failed.
+                    //
+                    // Already reported, above, on the subsystem's reporter.
+                    // `let _ =` on the reclaim's outcome would read the same
+                    // here and make a leaked tree invisible on *every* path,
+                    // the one below included; the match is why it cannot.
+                } else {
+                    panic!("{message}");
+                }
+            }
+        }
+    }
+}
+
+/// A run-directory tree this file owns outright, reclaimed on both exits.
+///
+/// # The root is created, never found
+///
+/// [`acquire`] mints it with a non-recursive, exclusive `fs::create_dir` under
+/// a name carrying a fresh ULID, so the call succeeds only if nothing was
+/// there at acquisition. The token pins that directory's identity. Access
+/// through this fixture and reclaim check the current pathname against it;
+/// replacement after a check remains outside that observation.
+///
+/// The helper this replaces built `temp_dir()/upstroke-emit-<tag>-<pid>-<n>`
+/// and created the run directories over whatever it found. `temp_dir()` is
+/// shared and a pid is recycled, so that name is reachable by another holder,
+/// and a fixture that pre-cleaned it deleted a tree it had no claim on. Nothing
+/// here reclaims to make room: an occupied root and an undecidable one are both
+/// refusals. `PR64-OWNERSHIP-001`.
+///
+/// # Shared, because two of these tests are two processes
+///
+/// `open_syncs_surviving_prefix_before_any_recovery_effect` and
+/// `open_sync_failure_refuses_resumably_with_no_fold_derived_effect` drop the
+/// first fixture and keep its paths — that drop is how they reach a *fresh
+/// process's* view of one run. So a handle is an `Arc` over one [`OwnedTree`]:
+/// cloning shares the tree and the **last** holder reclaims it. There is still
+/// exactly one [`ScratchTreeOwnership`] per tree; the token is not `Clone`, and
+/// only the `Arc` is.
+#[derive(Clone)]
+pub(super) struct Scratch {
+    /// The one owner. `Arc::strong_count` is the holder count, and the tree
+    /// outlives every handle.
+    inner: Arc<OwnedTree>,
+}
+
+/// So every `paths.public`, `paths.events()` and `resume(&paths)` in these tests
+/// reads exactly as it did before the guard existed.
+impl Deref for Scratch {
+    type Target = RunPaths;
+
+    fn deref(&self) -> &RunPaths {
+        self.inner
+            .token
+            .as_ref()
+            .expect("a live fixture owns its token")
+            .checked_path()
+            .expect("the acquired tree is current before using its run paths");
+        &self.inner.paths
+    }
+}
+
+impl Scratch {
+    /// A tree with the run directories created in it.
+    pub(super) fn acquire(tag: &str) -> Self {
+        let (scratch, created) = Self::acquire_hooked(tag, &mut NoHooks);
+        created.expect("the run directories");
+        scratch
+    }
+
+    /// [`acquire`](Self::acquire) with the creation observed, and its outcome
+    /// handed back rather than unwrapped.
+    fn acquire_hooked(tag: &str, hooks: &mut dyn RunDirHooks) -> (Self, Result<(), UpstrokeError>) {
+        Self::acquire_under(&std::env::temp_dir(), tag, spend, hooks)
+    }
+
+    /// A tree whose reclaim refuses — the three cleanup-failure witnesses, and
+    /// nothing else. Parented explicitly so those witnesses can nest it.
+    fn acquire_refusing_reclaim(parent: &Path, tag: &str) -> Self {
+        let (scratch, created) = Self::acquire_under(parent, tag, refuses, &mut NoHooks);
+        created.expect("the run directories");
+        scratch
+    }
+
+    /// The one acquisition path.
+    ///
+    /// **Ownership is taken before anything fallible runs.**
+    /// `RunPaths::create_hooked` creates the public half and then the private
+    /// one, so a refusal at the second leaves the first on disk — and a guard
+    /// built from the *return value* of that call does not exist on the very
+    /// path that leaks. Here the token is minted first, and the two statements
+    /// between [`ScratchTree::disarm`] and the armed guard are infallible, so
+    /// the tree is guarded again before the creation is even attempted.
+    /// `PR64-CONSTRUCT-002`.
+    fn acquire_under(
+        parent: &Path,
+        tag: &str,
+        reclaim: Reclaim,
+        hooks: &mut dyn RunDirHooks,
+    ) -> (Self, Result<(), UpstrokeError>) {
+        let tree = acquire(parent, tag)
+            .unwrap_or_else(|refusal| panic!("a scratch tree under {parent:?}: {refusal:?}"));
+        let root = tree.path().to_path_buf();
+        let token = tree.disarm();
+        let paths = RunPaths::with_private_root(&root, RUN_ID, &root);
+        let scratch = Self {
+            inner: Arc::new(OwnedTree {
+                root,
+                paths,
+                token: Some(token),
+                reclaim,
+                parked: ParkedSlot::default(),
+            }),
+        };
+        let created = scratch.create_hooked(hooks);
+        (scratch, created)
+    }
+
+    /// The token's root: the whole tree, above both halves.
+    fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// The slot a refused reclaim parks its returned token and reason in.
+    fn parked(&self) -> ParkedSlot {
+        Arc::clone(&self.inner.parked)
+    }
+
+    /// How many handles share this tree.
+    fn holders(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+}
+
+/// Absence, proved rather than assumed.
+///
+/// `Path::exists` answers `false` for "not there" **and** for every error a
+/// stat can return — a permission denial, an IO error, a Windows sharing
+/// violation — so an absence assertion written on it reports a path as gone on
+/// the evidence that the filesystem refused to answer. That is a leak spelled
+/// as a reclaim. This is conjunct 12's predicate, reached through slice 1's
+/// [`proves_absent`] so the two cannot drift: only `NotFound` is proof.
+#[must_use]
+pub(super) fn confirmed_absent(path: &Path) -> bool {
+    proves_absent(path)
+}
+
+/// Presence, answered by the same stat rather than by a predicate that folds
+/// every error into `false`.
+///
+/// The `is_dir` and `is_file` assertions in the emit tests keep their own
+/// predicates deliberately: each claims a *shape*, and an error direction there
+/// fails the assertion it is written under, which is the safe way round. Only
+/// the absence direction had to move.
+#[must_use]
+pub(super) fn confirmed_present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A `RunDirHooks` double that refuses one site at `Before`, so the primitive
+/// it guards never runs.
+///
+/// Local rather than armed on the shared [`HookHarness`] because
+/// `RunDir.CreatePrivateDir` exposes no [`SubEffectPoint`] and `HookHarness::arm`
+/// reaches only points — the shape `settle.rs` established. Refusing at
+/// `Before` means the directory is never created, so the partial-creation
+/// witness sees exactly the public half and nothing else.
+struct RefuseSite(EffectSiteId);
+
+impl RunDirHooks for RefuseSite {
+    fn hook(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+        if site == self.0 && phase == HookPhase::Before {
+            Injection::Error
+        } else {
+            Injection::Proceed
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The scratch guard itself
@@ -8,9 +401,86 @@ use super::*;
 // creation which fails part-way still leaves a guard over what it did create,
 // that a failed reclaim is reported on the normal path and suppressed on the
 // unwinding one, and that an absence claim is proof rather than a stat that
-// declined to answer (reclaim on an unwind and an unwinding failure with no
-// observer on the slot stay in `tests.rs`).
+// declined to answer. The first two witnesses keep their test entry points
+// in `tests.rs` so `rundir::scratch_tree` can select them by name.
 // ---------------------------------------------------------------------------
+
+/// The payload of a caught panic, as a string.
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+pub(super) fn run_a_guard_reclaims_on_an_unwind_as_well_as_on_a_normal_return() {
+    let scratch = Scratch::acquire("normal-return");
+    let returned = scratch.root().to_path_buf();
+    assert!(
+        confirmed_present(&returned),
+        "the tree is there to begin with"
+    );
+    drop(scratch);
+    assert!(
+        confirmed_absent(&returned),
+        "a normal return left its tree behind"
+    );
+
+    let scratch = Scratch::acquire("unwound");
+    let unwound = scratch.root().to_path_buf();
+    assert!(
+        confirmed_present(&unwound),
+        "the tree is there to begin with"
+    );
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _held_across_the_panic = scratch;
+        panic!("a fixture failing the way a failing fixture fails");
+    }));
+    assert!(
+        outcome.is_err(),
+        "the closure panics, or nothing was measured"
+    );
+    assert!(
+        confirmed_absent(&unwound),
+        "a tree survived the unwind that dropped its guard"
+    );
+}
+
+pub(super) fn run_an_unwinding_reclaim_failure_reports_with_no_observer_on_the_slot() {
+    /// The failure under test — the one an abort would erase.
+    const UNDER_TEST: &str = "the failure an unobserved fixture is carrying";
+
+    let outer = acquire(&std::env::temp_dir(), "unobserved-outer").expect("the outer tree");
+    let scratch = Scratch::acquire_refusing_reclaim(outer.path(), "unobserved");
+    let root = scratch.root().to_path_buf();
+
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _dropped_while_unwinding = scratch;
+        panic!("{UNDER_TEST}");
+    }));
+    // The control: a refusal that had removed the tree anyway would leave
+    // nothing for the arm under test to report.
+    let survived = confirmed_present(&root);
+
+    drop(outer);
+    let reclaimed = confirmed_absent(&root);
+
+    assert!(
+        survived,
+        "the refusing remover removed the tree anyway, so nothing here was measured"
+    );
+    let message = panic_message(&outcome.expect_err("the closure panics"));
+    assert_eq!(
+        message, UNDER_TEST,
+        "an unobserved fixture's reclaim failure replaced the failure under test"
+    );
+    assert!(
+        reclaimed,
+        "the outer guard did not take the tree its refused child left behind"
+    );
+}
 
 /// Two acquisitions under one tag get two roots, and neither touches the other.
 ///

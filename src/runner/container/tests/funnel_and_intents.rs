@@ -127,6 +127,143 @@ fn windows_orphan_window_documented() {
     );
 }
 
+pub(super) fn assert_funnel_site_guards() {
+    let mut accepted = 0;
+    let mut refused = 0;
+    for (index, own_site) in ContainerSite::ALL.iter().copied().enumerate() {
+        let tree = scratch(&format!("site-guard-{index}"));
+        let root = tree.path();
+        // A shared trace catches effects from the runtime, view or hooks on a refused call.
+        let trace = ContainerTrace::recording();
+        let runtime = FakeRuntime::new(trace.clone());
+        runtime.add_image(IMAGE_ID, Some(MANIFEST_DIGEST));
+        let view = DisposableDirView::new(trace.clone());
+        let ordinal = u32::try_from(index).expect("eight sites");
+        let invocation =
+            InvocationId::probe(ProbeTarget::Shell, ordinal).expect("a probe identity");
+        let name = name_for(RUN_A, INCARNATION_1, &invocation);
+        let record = intent_for(RUN_A, INCARNATION_1, &invocation);
+        let spec = spec_for(&name, &record, root, IMAGE_ID);
+        let (view_path, intent_path, proof) =
+            super::prepare_funnel_site(own_site, &tree, &runtime, &name, &record);
+        let request = GitViewRequest {
+            // Keep the expected path independent of the owned request for the checks below.
+            path: view_path.clone(),
+            workspace: PathBuf::from("/srv/work/task"),
+            head: None,
+        };
+
+        let drive = |site: ContainerSite, hooks: &mut RecordingHooks| match own_site {
+            ContainerSite::WriteIntent => {
+                write_intent(hooks, site, root, &name, &record).map(|_| ())
+            }
+            ContainerSite::Create => {
+                let proof = proof.as_ref().expect("the Create cell mints one");
+                create_container(
+                    hooks,
+                    site,
+                    &runtime,
+                    proof,
+                    CoveredCreate::without_a_reaper(&spec),
+                )
+                .map(|_| ())
+            }
+            ContainerSite::Start => {
+                let proof = proof.as_ref().expect("the Start cell mints one");
+                start_container(
+                    hooks,
+                    site,
+                    &runtime,
+                    proof,
+                    CoveredStart::without_a_reaper(name.as_str()),
+                )
+                .map_err(|failure| failure.error)
+            }
+
+            ContainerSite::MountGitView => mount_git_view(hooks, site, &view, &request).map(|_| ()),
+            ContainerSite::Stop => {
+                stop_container(hooks, site, &runtime, &name, StopMode::Graceful).map(|_| ())
+            }
+            ContainerSite::Remove => remove_container(hooks, site, &runtime, &name).map(|_| ()),
+
+            ContainerSite::UnmountGitView => unmount_git_view(hooks, site, &view, &view_path),
+            ContainerSite::RemoveIntent => remove_intent(hooks, site, root, &name),
+        };
+
+        for wrong in ContainerSite::ALL.iter().copied() {
+            if wrong == own_site {
+                continue;
+            }
+            trace.clear();
+            let mut hooks = RecordingHooks::new(trace.clone());
+            let Err(error) = drive(wrong, &mut hooks) else {
+                panic!(
+                    "{} accepted `Container.{}`, which names another operation",
+                    own_site.name(),
+                    wrong.name()
+                );
+            };
+            assert!(
+                matches!(error, UpstrokeError::Refused { .. }),
+                "{}/{}: {error}",
+                own_site.name(),
+                wrong.name()
+            );
+            assert_eq!(
+                trace.rendered(),
+                Vec::<String>::new(),
+                "{} under `Container.{}` refused and something still happened",
+                own_site.name(),
+                wrong.name()
+            );
+            let held = runtime.container(name.as_str());
+            match own_site {
+                ContainerSite::WriteIntent => assert!(!intent_path.exists()),
+                ContainerSite::Create => {
+                    assert_eq!(runtime.container_names(), Vec::<String>::new())
+                }
+                ContainerSite::Start => {
+                    assert_eq!(held.map(|c| c.state), Some(Liveness::Exited));
+                }
+                ContainerSite::MountGitView => assert!(!view_path.exists()),
+                ContainerSite::Stop => {
+                    assert_eq!(held.map(|c| c.state), Some(Liveness::Running));
+                }
+                ContainerSite::Remove => assert!(held.is_some()),
+                ContainerSite::UnmountGitView => assert!(view_path.exists()),
+                ContainerSite::RemoveIntent => assert!(intent_path.exists()),
+            }
+            refused += 1;
+        }
+
+        trace.clear();
+        let mut hooks = RecordingHooks::new(trace.clone());
+        drive(own_site, &mut hooks).expect("the site that names the operation is accepted");
+        assert!(
+            !trace.rendered().is_empty(),
+            "{}: the accepted call recorded nothing, so the refusals above are vacuous",
+            own_site.name()
+        );
+        let held = runtime.container(name.as_str());
+        match own_site {
+            ContainerSite::WriteIntent => assert!(intent_path.exists()),
+            ContainerSite::Create => assert!(held.is_some()),
+            ContainerSite::Start => assert_eq!(held.map(|c| c.state), Some(Liveness::Running)),
+            ContainerSite::MountGitView => assert!(view_path.is_dir()),
+            ContainerSite::Stop => assert_eq!(held.map(|c| c.state), Some(Liveness::Exited)),
+            ContainerSite::Remove => assert!(held.is_none()),
+            ContainerSite::UnmountGitView => assert!(!view_path.exists()),
+            ContainerSite::RemoveIntent => assert!(!intent_path.exists()),
+        }
+        accepted += 1;
+    }
+    assert_eq!(
+        (accepted, refused),
+        (8, 56),
+        "eight APIs, each accepting its own site and refusing the other seven"
+    );
+}
+
 #[test]
 fn every_container_site_is_taken_by_value_by_a_funnel_that_hooks_both_phases() {
     let fixture = Fixture::new("all-sites", RUN_A, INCARNATION_1, &shell_probe());

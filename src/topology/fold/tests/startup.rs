@@ -1,4 +1,63 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
 use super::*;
+
+type BreakRunner = fn(&mut RunnerPolicy);
+
+type BreakLadder = fn(&mut FrozenLadder);
+
+type BreakFrozenInputs = fn(&mut Plan, &mut ChainSummary);
+
+type BreakSpawn = fn(&mut FrozenSpawn);
+
+fn bindings_for(tiers: &[Tier]) -> Vec<BindingSummary> {
+    tiers
+        .iter()
+        .map(|tier| BindingSummary {
+            tier: *tier,
+            agent: format!("zeta-{tier}-agent"),
+            model: format!("zeta-{tier}-model"),
+            pinned: *tier == Tier::Frontier,
+        })
+        .collect()
+}
+
+fn run_started_with_ladder(
+    mut record: RunStarted4,
+    break_it: BreakFrozenInputs,
+) -> (FrozenInputs, TopologyEvent) {
+    let mut plan = plan();
+    let chain = record
+        .chains
+        .iter_mut()
+        .find(|chain| chain.task == "zeta")
+        .expect("zeta's chain");
+    break_it(&mut plan, chain);
+
+    let digest = TaskRegistry::originals_with_agents(
+        &plan,
+        &record.registry_record(),
+        &record.probed_agents,
+    )
+    .expect("the derivation accepts every ladder in this table")
+    .digest();
+    (
+        FrozenInputs {
+            plan,
+            normalized_plan_digest: NORMALIZED_DIGEST.to_owned(),
+        },
+        ev(TopologyEventBody::RunStarted {
+            data: Box::new(RunStarted4 {
+                registry_digest: digest,
+                ..record
+            }),
+        }),
+    )
+}
 
 #[test]
 fn a_topology_log_is_folded_from_its_run_started_and_from_nothing_else() {
@@ -462,7 +521,20 @@ fn a_malformed_ladder_is_refused_before_it_is_stored() {
     ];
     let mut defects: BTreeSet<String> = BTreeSet::new();
     for (label, break_it) in cases {
-        let (inputs, event) = run_started_with_ladder(break_it);
+        let record = run_started();
+        assert!(
+            !record.chains.is_empty(),
+            "the {label} case needs a nonempty chain vector"
+        );
+        let original = record.chains.as_ptr();
+        let (inputs, event) = run_started_with_ladder(record, break_it);
+        let TopologyEventBody::RunStarted { data } = &event.body else {
+            panic!("the {label} case must build a `run_started` event");
+        };
+        assert!(
+            std::ptr::eq(original, data.chains.as_ptr()),
+            "the {label} case must reuse the original chains allocation"
+        );
         let error = refuse(&TopologyFold::new(inputs), &event);
         let FoldError::MalformedLadder { key, defect } = error else {
             panic!("the {label} case was refused for another reason: {error}");

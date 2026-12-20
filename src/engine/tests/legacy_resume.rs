@@ -19,6 +19,13 @@ mod run_directories;
 #[cfg(test)]
 mod status_and_follow;
 
+#[cfg(windows)]
+pub(super) use self::questions_and_answers::run_ambient_job_join_error_resume;
+pub(super) use self::questions_and_answers::{
+    a_kill_at_the_question_payload_write_is_recovered_by_the_resume,
+    run_parking_settlement_kill_child, run_question_payload_kill_child,
+};
+
 #[test]
 fn resume_refuses_schema_two_failed_attempt_without_recorded_decision() {
     resume_refusals::run_resume_refuses_schema_two_failed_attempt_without_recorded_decision();

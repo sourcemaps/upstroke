@@ -3,13 +3,16 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod kept_index;
+
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use self::kept_index::{CheckoutCapture, TreeChange, controlled, rendered_paths, stopped_part_way};
 use crate::error::UpstrokeError;
 use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
@@ -1560,27 +1563,6 @@ impl Workspace {
         Ok(unheld)
     }
 
-    fn leave_out(
-        &self,
-        capture: &CheckoutCapture,
-        changes: &[TreeChange],
-        paths: &[Vec<u8>],
-    ) -> Result<String, UpstrokeError> {
-        let mut input = Vec::new();
-        for change in changes.iter().filter(|change| paths.contains(&change.path)) {
-            input.extend_from_slice(&change.old_mode);
-            input.push(b' ');
-            input.extend_from_slice(&change.old_oid);
-            input.push(b'\t');
-            input.extend_from_slice(&change.path);
-            input.push(0);
-        }
-        capture
-            .view
-            .git_output_with_input(&controlled(&["update-index", "-z", "--index-info"]), input)?;
-        capture.view.private_tree()
-    }
-
     fn attempt_copies(
         &self,
         copies: &KeptCopies<'_>,
@@ -1762,117 +1744,6 @@ impl Workspace {
         Ok(relative)
     }
 
-    fn revert(
-        &self,
-        capture: &CheckoutCapture,
-        head: &str,
-        head_tree: &str,
-        reverted: &str,
-    ) -> Result<Option<String>, UpstrokeError> {
-        let restored: Vec<TreeChange> = capture
-            .view
-            .changed_paths(head_tree, reverted)?
-            .into_iter()
-            .filter(|change| change.status == b'D')
-            .collect();
-        let target = self.tree_without(head, &restored)?;
-        capture.view.git_with_private_hooks(&controlled(&[
-            "read-tree",
-            "-m",
-            "-u",
-            reverted,
-            &target,
-        ]))?;
-        if restored.is_empty() {
-            return Ok(None);
-        }
-        let mut entries = Vec::new();
-        let mut paths = Vec::new();
-        for change in &restored {
-            entries.extend_from_slice(&change.old_mode);
-            entries.push(b' ');
-            entries.extend_from_slice(&change.old_oid);
-            entries.push(b'\t');
-            entries.extend_from_slice(&change.path);
-            entries.push(0);
-            paths.extend_from_slice(&change.path);
-            paths.push(0);
-        }
-        capture.view.git_output_with_input(
-            &controlled(&["update-index", "-z", "--index-info"]),
-            entries,
-        )?;
-        Ok(capture
-            .view
-            .git_output_with_input(&controlled(&["checkout-index", "-z", "--stdin"]), paths)
-            .err()
-            .map(|error| error.to_string()))
-    }
-
-    fn tree_without(&self, head: &str, without: &[TreeChange]) -> Result<String, UpstrokeError> {
-        let view = self.with_private_index(self.private_index_file("-tree")?);
-        let built = view.tree_of(head, without);
-        view.remove_private_index();
-        built
-    }
-
-    fn tree_of(&self, head: &str, without: &[TreeChange]) -> Result<String, UpstrokeError> {
-        self.git_output_with_private_hooks(&controlled(&["read-tree", head]))?;
-        if !without.is_empty() {
-            let mut paths = Vec::new();
-            for change in without {
-                paths.extend_from_slice(&change.path);
-                paths.push(0);
-            }
-            self.git_output_with_input(
-                &controlled(&["update-index", "--force-remove", "-z", "--stdin"]),
-                paths,
-            )?;
-        }
-        self.private_tree()
-    }
-
-    fn check_reverted(
-        &self,
-        pin_ref: &str,
-        head: &str,
-        head_tree: &str,
-        reverted: &str,
-        refused: Option<String>,
-    ) -> Result<(), UpstrokeError> {
-        let after = self.capture_checkout(head, head_tree, false)?;
-        let still = after.view.changed_paths(head_tree, &after.tree);
-        let changed = after.view.changed_paths(head_tree, reverted);
-        after.remove();
-        let still: BTreeSet<Vec<u8>> = still?.into_iter().map(|change| change.path).collect();
-        let unreverted: Vec<Vec<u8>> = changed?
-            .into_iter()
-            .filter(|change| !change.submodule && still.contains(&change.path))
-            .map(|change| change.path)
-            .collect();
-        if !unreverted.is_empty() || refused.is_some() {
-            return Err(stopped_part_way(
-                pin_ref,
-                &format!(
-                    "{} not reverted{}",
-                    rendered_paths(&unreverted),
-                    refused
-                        .map(|refusal| format!("; {refusal}"))
-                        .unwrap_or_default()
-                ),
-            ));
-        }
-        let now = self.head_sha_full()?;
-        if now != head {
-            return Err(UpstrokeError::Git {
-                message: format!(
-                    "the run branch moved from {head} to {now} during the discard; what the discard removed is kept at `{pin_ref}` and its copy"
-                ),
-            });
-        }
-        Ok(())
-    }
-
     fn capture_checkout(
         &self,
         base: &str,
@@ -2018,67 +1889,6 @@ impl Workspace {
             let _ = fs::remove_file(index);
         }
     }
-
-    fn private_tree(&self) -> Result<String, UpstrokeError> {
-        let tree = self
-            .git_with_private_hooks(&controlled(&["write-tree"]))?
-            .trim()
-            .to_owned();
-        self.validate_tree_oid(&tree)?;
-        Ok(tree)
-    }
-
-    fn commit_tree_oid(&self, commit: &str) -> Result<String, UpstrokeError> {
-        let revision = format!("{commit}^{{tree}}");
-        let tree = self
-            .git(&["rev-parse", "--verify", &revision])?
-            .trim()
-            .to_owned();
-        self.validate_tree_oid(&tree)?;
-        Ok(tree)
-    }
-
-    fn changed_paths(&self, from: &str, to: &str) -> Result<Vec<TreeChange>, UpstrokeError> {
-        let output = self.git_output_with_private_hooks(&controlled(&[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--raw",
-            "--ignore-submodules=none",
-            from,
-            to,
-        ]))?;
-        let mut fields = output
-            .split(|byte| *byte == 0)
-            .filter(|field| !field.is_empty());
-        let mut changed = Vec::new();
-        while let Some(record) = fields.next() {
-            let mut parts = record
-                .strip_prefix(b":")
-                .unwrap_or(record)
-                .split(|byte| *byte == b' ');
-            let (Some(old_mode), Some(new_mode), Some(old_oid), Some(status), Some(path)) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                record.last().copied(),
-                fields.next(),
-            ) else {
-                return Err(UpstrokeError::Git {
-                    message: "git diff-tree returned a malformed raw record".to_owned(),
-                });
-            };
-            changed.push(TreeChange {
-                path: path.to_vec(),
-                status,
-                submodule: old_mode == b"160000" || new_mode == b"160000",
-                old_mode: old_mode.to_vec(),
-                old_oid: old_oid.to_vec(),
-            });
-        }
-        Ok(changed)
-    }
 }
 
 pub(crate) struct KeptPin<'a> {
@@ -2099,37 +1909,10 @@ pub(crate) struct KeptDiscard {
     pub(crate) left_in_place: Vec<String>,
 }
 
-struct CheckoutCapture {
-    view: Workspace,
-    tree: String,
-    footprint: Vec<Vec<u8>>,
-}
-
-struct TreeChange {
-    path: Vec<u8>,
-    status: u8,
-    submodule: bool,
-    old_mode: Vec<u8>,
-    old_oid: Vec<u8>,
-}
-
 impl CheckoutCapture {
-    fn footprint_holds(&self, path: &[u8]) -> bool {
-        self.footprint.iter().any(|way| {
-            path.strip_prefix(way.as_slice())
-                .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'))
-        })
-    }
-
     fn remove(&self) {
         self.view.remove_private_index();
     }
-}
-
-fn controlled<'a>(command: &[&'a str]) -> Vec<&'a str> {
-    let mut args: Vec<&'a str> = CAPTURE_CONTROLS.to_vec();
-    args.extend_from_slice(command);
-    args
 }
 
 fn is_attempt_copy(name: &str, stem: &str) -> bool {
@@ -2142,22 +1925,6 @@ fn is_attempt_copy(name: &str, stem: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
         })
-}
-
-fn stopped_part_way(pin_ref: &str, detail: &str) -> UpstrokeError {
-    UpstrokeError::Git {
-        message: format!(
-            "the discard of what `{pin_ref}` and its copy hold stopped part-way: {detail}"
-        ),
-    }
-}
-
-fn rendered_paths(paths: &[Vec<u8>]) -> String {
-    paths
-        .iter()
-        .map(|path| format!("`{}`", String::from_utf8_lossy(path)))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 const GIT_FLOOR: (u32, u32) = (2, 41);
@@ -2721,8 +2488,8 @@ mod tests;
 // clippy::disallowed_types, clippy::disallowed_macros)]` so no file in `src/`
 // silently inherits `src/workspace.rs`'s frozen `[[legacy]]` allowlist
 // (`PR6-LANEF-004`). Placing these narrow `#[cfg(test)]` helpers after
-// `#[cfg(test)] mod tests;` keeps `effects::production_region` and all 2,713
-// production lines of `src/workspace.rs` unchanged while confining test-only
+// `#[cfg(test)] mod tests;` keeps them out of the source returned by
+// `effects::production_region` while confining test-only
 // filesystem mutations to this allowlisted parent file (never constructing a
 // `std::process::Command` here, preserving the `git_command` census).
 #[cfg(test)]

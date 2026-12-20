@@ -297,3 +297,163 @@ pub(super) fn the_p7_p8_step_runs_after_the_refusals_that_bound_it() {
         assert_eq!(given.refs.target(), None);
     }
 }
+
+fn integration_ref_reflog(fixture: &Fixture) -> Vec<String> {
+    crate::workspace_manager::fixture::git(
+        &fixture.repo_root,
+        &[
+            "reflog",
+            "show",
+            "--format=%H",
+            fixture.started.integration_ref.as_str(),
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+pub(in super::super) fn upstroke_refs_on_disk(fixture: &Fixture) -> Vec<String> {
+    crate::workspace_manager::fixture::git(
+        &fixture.repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/upstroke/",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+pub(in super::super) fn a_resume_over_a_creation_that_stopped_after_its_marker_was_removed_converges(
+    ref_created: bool,
+    tag: &str,
+    before_the_resume: &dyn Fn(&Fixture),
+) {
+    let fixture = Fixture::healthy(tag);
+    crate::workspace_manager::fixture::git(
+        &fixture.repo_root,
+        &["config", "core.logAllRefUpdates", "always"],
+    );
+    let manager = fixture.manager();
+    let integration_ref = fixture.started.integration_ref.as_str().to_owned();
+    // Give each target check an owned copy and keep the original SHA for the reflog.
+    let base = fixture.started.base_sha.as_str().to_owned();
+    let remove_marker = EffectSiteId::RunDir(RunDirSite::RemoveMarker);
+    let create_ref = EffectSiteId::Ref(RefSite::CreateIntegration);
+    let committed = fixture.log_bytes();
+    let marker = fixture.public().join(rundir::MARKER);
+    assert!(
+        marker.exists(),
+        "{tag}: the fixture's creator left its marker standing (P6)"
+    );
+
+    // The marker and ref hooks share a history with the test. Inspect each
+    // harness under its lock only after the writers return.
+    let constructed = harness();
+    rundir::remove_marker(
+        &fixture.public(),
+        &mut rundir::HarnessHooks::new(Arc::clone(&constructed)),
+    )
+    .expect("P7: the creator's marker is removed through its funnel");
+    if ref_created {
+        ensure_integration_ref(
+            &manager,
+            &mut crate::workspace_manager::HarnessEffects::new(Arc::clone(&constructed)),
+            &integration_ref,
+            &base,
+        )
+        .expect("P8: the integration ref is created through its funnel");
+    }
+    {
+        let seen = constructed.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            seen.observed(remove_marker, HookPhase::After)
+                && seen.observed(create_ref, HookPhase::After) == ref_created,
+            "{tag}: the prefix was built through the funnels whose phases it ends at"
+        );
+    }
+    assert!(!marker.exists(), "{tag}: the marker is gone");
+    assert_eq!(
+        ref_target(&fixture, &integration_ref),
+        ref_created.then(|| base.clone()),
+        "{tag}: the ref exists exactly when its creation was performed"
+    );
+    assert_eq!(
+        upstroke_refs_on_disk(&fixture),
+        if ref_created {
+            vec![format!("{integration_ref} {base}")]
+        } else {
+            Vec::new()
+        },
+        "{tag}: and it is the repository's own ref, as Git lists it, beside no other ref of the run"
+    );
+    assert!(
+        !manager.execution_root().exists(),
+        "{tag}: nothing the run does after its creation is on disk"
+    );
+    assert_eq!(
+        fixture.log_bytes(),
+        committed,
+        "{tag}: the log is the creator's committed prefix"
+    );
+
+    before_the_resume(&fixture);
+    // This process wrote the prefix above through the funnels, as the
+    // creator's incarnation, and P8's ref write held the run's cleanup lease
+    // here: the resume is a later incarnation's, and this process's own copies
+    // of the lease are waited out first, as before every later resume, with
+    // its bound and its refusal's note. Only a lease an observation finds held
+    // is waited on: an observation that fails fails here at once.
+    let past_bound = match await_own_lease_copies_release(&fixture) {
+        Ok(()) => None,
+        Err(LeaseCopyWait::PastBound(held)) => Some(held),
+        Err(unobservable) => {
+            panic!("{tag}: the run's cleanup lease, observed before the resume: {unobservable}")
+        }
+    };
+    let recovery = harness();
+    let (_, handle) = resume_with_real_refs(&fixture, &recovery)
+        .map_err(|error| refusal_after_an_expired_wait(error, past_bound))
+        .expect("the resume over the creation's prefix converges");
+    drop(handle);
+    assert_eq!(
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(remove_marker, HookPhase::Before),
+        0,
+        "{tag}: the resume adopts the marker's removal and enters no `{remove_marker}`"
+    );
+    assert_eq!(
+        create_ref_entries(&recovery),
+        u32::from(!ref_created),
+        "{tag}: the resume creates the ref only when the prefix does not hold it"
+    );
+    assert_eq!(
+        ref_target(&fixture, &integration_ref),
+        Some(base.clone()),
+        "{tag}"
+    );
+    assert_eq!(
+        upstroke_refs_on_disk(&fixture),
+        vec![format!("{integration_ref} {base}")],
+        "{tag}: the repository holds the run's integration ref at the recorded base, and no \
+         other ref of the run"
+    );
+    assert_eq!(
+        integration_ref_reflog(&fixture),
+        vec![base],
+        "{tag}: across the prefix and the resume the ref was created once, at the recorded name \
+         and base"
+    );
+    let after = fixture.log_bytes();
+    assert!(
+        after.starts_with(&committed)
+            && event_kinds(&after).last().map(String::as_str) == Some("run_resumed"),
+        "{tag}: the resume appended its `run_resumed` after the committed prefix"
+    );
+    assert_replays_twice_equal(&fixture, tag);
+}
