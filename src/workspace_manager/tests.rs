@@ -5931,18 +5931,7 @@ fn after_each_object_primitive_the_object_is_referenced_by_the_row_row_names() {
     );
     checked.push(ObjectSite::RepairMaterialize);
 
-    // And the domain is the enum's, not the author's memory.
-    checked.sort();
-    checked.dedup();
-    assert_eq!(
-        checked.len(),
-        ObjectSite::ALL.len(),
-        "every Object site the frozen enum declares has a row observation; missing: {:?}",
-        ObjectSite::ALL
-            .iter()
-            .filter(|site| !checked.contains(site))
-            .collect::<Vec<_>>()
-    );
+    residue_and_locks::assert_object_row_coverage(checked);
 
     // The scrub releases what the worktree held — and `cleanup` states the
     // disjunction the release obeys: "objects released to R27 **or
@@ -6057,23 +6046,7 @@ fn a_kill_at_id_unread_aborts_before_the_id_is_recorded() {
     let repository = PathBuf::from(lines.next().expect("repository path"));
     let tree = lines.next().expect("tree").to_owned();
 
-    // The child died at `IdUnread`: the object is in the store and no id
-    // was ever recorded anywhere.
-    let unreachable = unreachable_objects(&repository).expect("fsck");
-    assert!(
-        !unreachable.is_empty(),
-        "the object the child wrote survives its death"
-    );
-    assert_eq!(
-        classify_object_residue(
-            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
-            &ResidueTarget::new(&repository)
-        )
-        .expect("classify"),
-        ObjectResidue::Internal,
-        "and the durable state classifies as the internal residue class"
-    );
-    assert!(!tree.is_empty());
+    residue_and_locks::assert_id_unread_residue(&repository, &tree);
     let _ = fs::remove_dir_all(repository.parent().unwrap_or(&repository));
 }
 
@@ -6572,55 +6545,7 @@ fn every_registered_residue_element_is_constructed_and_recovers() {
         }
     }
 
-    // Distinct-value counts rather than prose: the grid is 24 (site,
-    // element) pairs, and the two halves of the Verify boundary are 12 and
-    // 12. A site that grows an element, or an element that changes side,
-    // moves one of these.
-    assert_eq!(
-        records.len(),
-        residue_classified_sites()
-            .iter()
-            .map(|site| site.residue_elements().len())
-            .sum::<usize>(),
-        "one record per (site, element) the frozen enums register"
-    );
-    assert_eq!(records.len(), 24, "the frozen grid is 24 pairs");
-    assert_eq!(
-        quiescence_broken, 12,
-        "elements that make a worktree non-quiescent"
-    );
-    assert_eq!(object_store_only, 12, "elements that are R27 and Git's");
-    assert!(
-        records
-            .iter()
-            .all(|(_, record)| record.classified == ObjectResidue::Internal),
-        "every element of every registered class classifies into that class"
-    );
-
-    // The evidence record, in the packet's own type, per site.
-    for site in residue_classified_sites() {
-        let synthetic: Vec<SyntheticRecord> = records
-            .iter()
-            .filter(|(seen, _)| *seen == site)
-            .map(|(_, record)| *record)
-            .collect();
-        assert_eq!(synthetic.len(), site.residue_elements().len());
-        let evidence = Evidence::RecoveryProven {
-            synthetic,
-            sampling: SamplingRecord {
-                n: SAMPLING_N,
-                histogram: ClassHistogram::default(),
-                unclassified: 0,
-                recovered: true,
-            },
-        };
-        assert_eq!(
-            evidence.label(),
-            EvidenceLabel::RecoveryProven,
-            "a residue class never carries an executed-hook claim"
-        );
-        assert!(!evidence.claims_execution());
-    }
+    residue_and_locks::assert_synthetic_recovery(&records, quiescence_broken, object_store_only);
 
     // The synthetic half of the residue-class evidence, the tracked file the
     // sequential registry (`engine::topology::coverage`) embeds: one record
