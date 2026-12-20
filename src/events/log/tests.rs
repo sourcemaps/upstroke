@@ -1119,60 +1119,6 @@ fn unstable_reread_after_open_sync_refuses_resumably() {
     );
 }
 
-#[derive(Debug)]
-struct BuildRefusal {
-    code: String,
-    line: usize,
-    body: String,
-}
-
-fn declared_build_refusals() -> Vec<BuildRefusal> {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/events/log.rs"))
-            .expect("the event log funnel source");
-    let mut refusals = Vec::new();
-    let mut open: Option<BuildRefusal> = None;
-    for (index, raw_line) in source.lines().enumerate() {
-        let Some(doc) = raw_line
-            .trim_start()
-            .strip_prefix("//!")
-            .or_else(|| raw_line.trim_start().strip_prefix("///"))
-        else {
-            continue;
-        };
-        let doc = doc.strip_prefix(' ').unwrap_or(doc);
-        if let Some(refusal) = open.as_mut() {
-            if doc.trim_end() == "```" {
-                refusals.push(open.take().expect("a block is open"));
-            } else {
-                refusal.body.push_str(doc);
-                refusal.body.push('\n');
-            }
-            continue;
-        }
-        if let Some(info) = doc.trim_end().strip_prefix("```compile_fail") {
-            let code = info.trim_start_matches(',').trim().to_owned();
-            assert!(
-                code.len() == 5 && code.starts_with('E') && code[1..].chars().all(char::is_numeric),
-                "a compile_fail fence at src/events/log.rs:{} declares `{code}`, which is not an \
-                 error code — a fence with no code is green whether it failed for the intended \
-                 reason or a typo",
-                index + 1
-            );
-            open = Some(BuildRefusal {
-                code,
-                line: index + 1,
-                body: String::new(),
-            });
-        }
-    }
-    assert!(
-        open.is_none(),
-        "an unterminated compile_fail block in src/events/log.rs"
-    );
-    refusals
-}
-
 fn typecheck(dir: &Path, name: &str, body: &str) -> (bool, String) {
     let built = crate::effects::tests::crate_under_test();
     let source = dir.join(format!("{name}.rs"));
@@ -1199,83 +1145,9 @@ fn typecheck(dir: &Path, name: &str, body: &str) -> (bool, String) {
     )
 }
 
-fn error_codes(stderr: &str) -> BTreeSet<String> {
-    stderr
-        .match_indices("error[")
-        .filter_map(|(at, _)| {
-            let rest = &stderr[at + "error[".len()..];
-            let end = rest.find(']')?;
-            Some(rest[..end].to_owned())
-        })
-        .collect()
-}
-
 #[test]
 fn every_declared_build_refusal_fails_for_the_reason_it_declares() {
-    let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("the manifest");
-    assert!(
-        manifest.contains("edition = \"2024\""),
-        "this harness compiles its fixtures at edition 2024 and the crate no longer is"
-    );
-
-    let tree = scratch("build-refusal");
-    let dir = tree.path();
-
-    let (control_ok, control_stderr) = typecheck(
-        dir,
-        "control",
-        "use std::path::Path;\n\
-         use upstroke::events::{EventLog, LogTail, read_all};\n\
-         use upstroke::topology::effects::EventSite;\n\
-         let mut warnings = Vec::new();\n\
-         let log = EventLog::open(EventSite::OpenLog, Path::new(\"events.jsonl\"), &mut warnings)\n\
-         .expect(\"open\");\n\
-         let _ = log.path();\n\
-         let _ = read_all(Path::new(\"events.jsonl\"), &mut warnings);\n\
-         let _ = LogTail::new(Path::new(\"events.jsonl\").to_path_buf());\n",
-    );
-    assert!(
-        control_ok,
-        "the control did not compile. Either this harness cannot tell a refusal from a broken \
-         invocation, or a public path an external caller names has moved:\n{control_stderr}"
-    );
-
-    let refusals = declared_build_refusals();
-    assert_eq!(
-        refusals.len(),
-        3,
-        "three build-refusal fixtures: the private handle, the schema-4 event handed to the \
-         schema-1..3 append, and the un-round-tripped line. Found {:?}",
-        refusals.iter().map(|r| &r.code).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        refusals
-            .iter()
-            .map(|refusal| refusal.code.clone())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        3,
-        "three fixtures, three distinct reasons; two that fail the same way test one thing twice"
-    );
-
-    for refusal in &refusals {
-        let name = format!("refusal-{}", refusal.code);
-        let (compiled, stderr) = typecheck(dir, &name, &refusal.body);
-        assert!(
-            !compiled,
-            "src/events/log.rs:{} declares `{}` and the fixture compiled",
-            refusal.line, refusal.code
-        );
-        assert_eq!(
-            error_codes(&stderr),
-            BTreeSet::from([refusal.code.clone()]),
-            "src/events/log.rs:{} must fail with exactly `{}` — anything else means it failed for \
-             a reason the fixture is not about:\n{stderr}",
-            refusal.line,
-            refusal.code
-        );
-    }
+    censuses::every_declared_build_refusal_fails_for_the_reason_it_declares();
 }
 
 #[test]
