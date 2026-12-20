@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use super::git_out;
+use super::{KillableGitChild, git_out};
 
 /// Whether `status` is the death `std::process::abort()` produces.
 ///
@@ -81,6 +81,112 @@ pub(crate) fn time_git(cwd: &Path, args: &[String]) -> std::time::Duration {
         String::from_utf8_lossy(&output.stderr)
     );
     elapsed
+}
+
+impl KillableGitChild {
+    /// Leave the child running until `aim` after its spawn or until it
+    /// exits on its own, and say which the parent saw: `Some` with how long
+    /// it ran, as the parent saw it, if a poll found it gone before the
+    /// parent read the aim passed; `None` if none did — and then **the kill
+    /// has been attempted**, straight after the last poll, which did not
+    /// find the child gone, and [`Self::fired`] says when the attempt
+    /// returned. Not finding it gone is all that poll observed: its
+    /// `try_wait` answered either that the child was still running or with
+    /// an error — `ECHILD`, say, if another reaper had collected it — and
+    /// [`Self::exited`] answers `None` to both alike. That poll came before
+    /// the clock read that found the aim passed — by however long the
+    /// parent took between the two, descheduled or not — so it fell at a
+    /// time this does not claim is the aim: `None` says the last poll did
+    /// not find the child gone, not that the child was running then, at the
+    /// aim or at the kill.
+    ///
+    /// Polled, never slept through. `sleep(aim)` then `kill` reports nothing
+    /// about the child and wakes when the scheduler pleases, so on a loaded
+    /// host the kill is late by the wake-up and the sampler cannot tell a
+    /// child it missed from one it never aimed inside. Here [`Self::exited`]
+    /// is asked once a millisecond while the aim is far and continuously
+    /// once it is within [`Self::SPIN_WITHIN`], each poll that does not find
+    /// the child gone is followed by a read of the clock, and when that read
+    /// finds the aim passed the kill is attempted at once, with no return to
+    /// the caller between that poll and the kill. What remains is the
+    /// platform's: between that poll's `try_wait` and the kill's own system
+    /// call the parent can be descheduled, and a child that exits in that
+    /// window, whether before the aim or after it, is missed by the kill and
+    /// ends on its own terms — its status is a completion, not the kill's
+    /// signature, and the samplers feed it back like any completion, as
+    /// [`Self::reaped`], the clock once [`Self::wait`] has returned that
+    /// status.
+    pub(crate) fn run_until(&mut self, aim: std::time::Duration) -> Option<std::time::Duration> {
+        let deadline = self.origin + aim;
+        loop {
+            if let Some(ran) = self.exited() {
+                return Some(ran);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                self.kill();
+                return None;
+            }
+            if deadline - now > Self::SPIN_WITHIN {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// How close to its aim [`Self::run_until`] stops sleeping and polls
+    /// continuously: wider than a loaded host's wake-up from a
+    /// one-millisecond sleep.
+    const SPIN_WITHIN: std::time::Duration = std::time::Duration::from_millis(4);
+
+    /// The clock once `Command::spawn` had returned, from the origin read
+    /// before it: the spawn's own latency, which [`Self::fired`],
+    /// [`Self::exited`] and [`Self::reaped`] all include. The two samplers
+    /// of this fixture aim from the origin, feed back from it and subtract
+    /// nothing. The `T-ATTEMPT` sampler (`engine::topology::attempt::tests`)
+    /// sets each rung as a delay after the spawn's return and asserts that
+    /// its kill fired no sooner than the rung, so it subtracts this from
+    /// `fired`, and from the clock `exited` read, to bring both to the
+    /// reference its rungs and its retry budget have. Read from the origin,
+    /// its `fired` counted the spawn's latency toward the rung: the ultra
+    /// review of `ec87d6ed` (finding 1) paused the spawn one second after
+    /// the origin and removed that sampler's deadline loop, and every kill,
+    /// fired the instant the spawn returned, read 1.0002 s against rungs of
+    /// 0.66–7.5 ms and passed.
+    pub(crate) fn spawned(&self) -> std::time::Duration {
+        self.spawned
+    }
+
+    /// The clock once a kill attempt at this child had returned, if one was
+    /// ever made — whatever it returned. It orders the attempt against the
+    /// child's clock and says nothing else: not that the signal was sent
+    /// ([`Self::kill_error`]), not that the child had exited
+    /// ([`Self::reaped`]).
+    pub(crate) fn fired(&self) -> Option<std::time::Duration> {
+        self.fired
+    }
+
+    /// What the kill attempt returned when it was not `Ok`: nothing was
+    /// sent, and the child ran on to an end of its own.
+    pub(crate) fn kill_error(&self) -> Option<&std::io::Error> {
+        self.kill_error.as_ref()
+    }
+
+    /// The clock once [`Self::wait`] had returned the child's status, if it
+    /// has, from the origin read before its spawn — whichever way the child
+    /// ended: killed, missed by the kill, or never reached by a failed
+    /// attempt. For a child that ended with a completion's status this is
+    /// what the samplers feed back.
+    pub(crate) fn reaped(&self) -> Option<std::time::Duration> {
+        self.reaped
+    }
+
+    /// How long after the leader's reap its whole process group was gone
+    /// ([`super::await_group_end`]), once [`Self::wait`] has run.
+    pub(crate) fn group_ended(&self) -> Option<std::time::Duration> {
+        self.group_ended
+    }
 }
 
 /// A kill sampler's budget: how long an uninterrupted run of the sampled
