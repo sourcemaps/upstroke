@@ -5781,8 +5781,6 @@ fn review_timeouts_obey_the_platform_deadline_range() {
 #[test]
 #[ignore = "owned helper for the bounded review deadline guard"]
 fn review_deadline_child() {
-    use crate::error::ProcessFate;
-
     let tree = repo::scratch("review-deadline-config");
     let configuration = tree.path().join("upstroke.toml");
     std::fs::write(
@@ -5816,85 +5814,7 @@ fn review_deadline_child() {
     .expect("the review plan resolves")
     .pass_timeout()
     .expect("and accepts the timeout");
-    assert_eq!(
-        timeout,
-        Duration::from_secs(9_223_372_036_854_775_807),
-        "the premise: both readers accept the configured timeout"
-    );
-
-    for (case, timeout, representable) in [
-        (
-            "configured",
-            timeout,
-            Instant::now().checked_add(timeout).is_some(),
-        ),
-        ("representable", Duration::from_secs(60), true),
-        ("unrepresentable", Duration::MAX, false),
-    ] {
-        assert_eq!(
-            Instant::now().checked_add(timeout).is_some(),
-            representable,
-            "{case}: the platform holds the intended deadline premise"
-        );
-        let fixture = Fixture::new(&format!("review-deadline-{case}"), true);
-        let request = review_request(
-            ShellKind::Sh.spec("exit 0"),
-            fixture.task_a.clone(),
-            AgentId::new("claude-code"),
-            timeout,
-            InvocationId::attempt(
-                TaskKey(0),
-                GenerationId(0),
-                AttemptNumber(1),
-                AttemptRole::ReviewPass(0),
-                0,
-            ),
-        );
-        let runner = fixture.runner().with_poll(Duration::from_millis(10));
-        let Ok(ran) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runner.run_blocking(&request)
-        })) else {
-            panic!("{case}: the runner unwound on a review timeout");
-        };
-        if representable {
-            let output = ran.expect("a representable review deadline permits the invocation");
-            assert_eq!(output.code, Some(0), "{case}: {output:?}");
-            assert!(!output.timed_out, "{case}: {output:?}");
-            let trace = fixture.trace.rendered();
-            for operation in ["rt:start:", "rt:collect:", "rt:remove:"] {
-                assert!(
-                    trace.iter().any(|entry| entry.starts_with(operation)),
-                    "{case}: {trace:?}"
-                );
-            }
-        } else {
-            let error =
-                ran.expect_err("an invocation whose deadline no instant can hold is refused");
-            assert_eq!(error.fate, ProcessFate::NeverStarted, "{case}: {error}");
-            assert!(!error.is_cancelled(), "{case}: {error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("{} s", timeout.as_secs())),
-                "{case}: the refusal names the timeout: {error}"
-            );
-            assert_eq!(
-                fixture.trace.rendered(),
-                Vec::<String>::new(),
-                "{case}: nothing was asked of the funnel or the runtime"
-            );
-        }
-        assert!(
-            list_intents(&fixture.private_root)
-                .expect("the container namespace reads")
-                .is_empty(),
-            "{case}: no intent remains"
-        );
-        assert!(
-            fixture.runtime.fake().container_names().is_empty(),
-            "{case}: no container remains"
-        );
-    }
+    subprocess_guards::assert_review_deadline_cases(timeout);
 }
 
 // ---------------------------------------------------------------------------
