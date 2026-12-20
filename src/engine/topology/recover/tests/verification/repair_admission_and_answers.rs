@@ -482,9 +482,8 @@ impl rundir::RunDirHooks for IngestKilledAt {
 
 struct FunnelAnswers {
     dir: PathBuf,
-    // AnswerSource takes &self. Serialize each ingest across both phases,
-    // taking this lock before the shared harness lock inside the hooks.
-    hooks: Mutex<IngestKilledAt>,
+    // The child polls through &self on one thread. Only the harness is shared.
+    hooks: std::cell::RefCell<IngestKilledAt>,
 }
 
 impl crate::interaction::AnswerSource for FunnelAnswers {
@@ -498,9 +497,9 @@ impl crate::interaction::AnswerSource for FunnelAnswers {
 
     fn poll(&self, question: &crate::ir::Question) -> Result<crate::ir::Answer, UpstrokeError> {
         let component = crate::util::filename_component(question.id.as_str());
-        let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
         // Ingest errors already identify the answer path or the failed hook.
-        match rundir::ingest_answer(&self.dir, &component, &mut *hooks)? {
+        let answer = rundir::ingest_answer(&self.dir, &component, &mut *self.hooks.borrow_mut())?;
+        match answer {
             Some(text) => serde_json::from_str(&text).map_err(|error| UpstrokeError::Parse {
                 message: format!("{component}: {error}"),
             }),
@@ -589,7 +588,7 @@ pub(in super::super) fn run_answer_ingest_kill_child() {
     };
     let answers = FunnelAnswers {
         dir: paths.answers(),
-        hooks: Mutex::new(IngestKilledAt {
+        hooks: std::cell::RefCell::new(IngestKilledAt {
             inner: rundir::HarnessHooks::new(Arc::clone(&harness)),
             at,
         }),
