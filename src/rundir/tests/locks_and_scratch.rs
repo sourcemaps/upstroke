@@ -1119,30 +1119,50 @@ pub(super) fn an_interrupted_sentinel_read_is_made_again_within_the_same_bound()
     );
 }
 
-/// An EOF that a sentinel read begun within the bound answers only after it
-/// is refused, on a real [`sentinel_pair`] with its own 50 ms read tick: the
-/// other end is closed twenty milliseconds after a twenty millisecond bound,
-/// and the read waiting on it returns EOF late
-/// (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`). Before, EOF was returned
-/// at once and the bound looked at only after a read that found a copy open,
-/// so this read as a close within the bound. A closing thread held off past
-/// the read's tick leaves the copy open at the tick instead, which is the
-/// bound's report all the same. The closing thread is joined before any
-/// assertion.
+/// A real [`sentinel_pair`] has a 50 ms read tick. EOF at 40 ms must be
+/// refused against the 20 ms bound (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`).
+/// If the closer misses the tick, the reader reports a copy still open.
+/// Delaying entry past the old close time must exercise the same refusal
+/// (`PR320-R8-REG-001`).
 #[cfg(unix)]
 pub(super) fn a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused() {
+    assert_late_sentinel_eof_refused(Duration::ZERO);
+    assert_late_sentinel_eof_refused(Duration::from_millis(60));
+}
+
+#[cfg(unix)]
+fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
     let (sentinel, mut observer) = sentinel_pair();
     let bound = Duration::from_millis(20);
-    let started = Instant::now();
-    let closing = std::thread::spawn(move || {
-        let late = started + bound + Duration::from_millis(20);
-        while Instant::now() < late {
-            std::thread::sleep(late.saturating_duration_since(Instant::now()));
+    let answer = std::thread::scope(|scope| {
+        let (arm, deadline) = std::sync::mpsc::sync_channel::<Instant>(1);
+        let closing = scope.spawn(move || {
+            let late = deadline
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the reader starts its first read");
+            while Instant::now() < late {
+                std::thread::sleep(late.saturating_duration_since(Instant::now()));
+            }
+            drop(sentinel);
+        });
+
+        // The reader's bound is running by the first read. Send the absolute
+        // deadline once so neither a retry nor a late wakeup restarts it.
+        let mut arm = Some(arm);
+        let mut reader = Answering(move |buffer: &mut [u8]| {
+            if let Some(arm) = arm.take() {
+                arm.try_send(Instant::now() + Duration::from_millis(40))
+                    .expect("the closer waits for the first read");
+            }
+            observer.read(buffer)
+        });
+        if !entry_delay.is_zero() {
+            std::thread::sleep(entry_delay);
         }
-        drop(sentinel);
+        let answer = sentinel_closed_within(&mut reader, bound, &mut |_| {});
+        closing.join().expect("the closing thread ends");
+        answer
     });
-    let answer = sentinel_closed_within(&mut observer, bound, &mut |_| {});
-    closing.join().expect("the closing thread ends");
     let held = match answer {
         Ok((took, observations)) => panic!(
             "an EOF read only after the bound is not a close within it: read as one after \
@@ -1179,7 +1199,7 @@ pub(super) fn a_sentinel_eof_read_within_the_bound_on_a_real_socket_is_accepted(
 /// which the release write is driven with the answers a socket gives -- the
 /// byte taken, nothing taken, an interruption -- and its attempts counted.
 #[cfg(unix)]
-pub(super) struct Writing<F: FnMut(&[u8]) -> std::io::Result<usize>>(pub(super) F);
+struct Writing<F: FnMut(&[u8]) -> std::io::Result<usize>>(F);
 #[cfg(unix)]
 impl<F: FnMut(&[u8]) -> std::io::Result<usize>> std::io::Write for Writing<F> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
