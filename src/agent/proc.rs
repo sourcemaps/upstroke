@@ -1681,6 +1681,21 @@ mod termination {
     use crate::error::UpstrokeError;
     use crate::topology::effects::ProcessSite;
 
+    mod helper_ack;
+    mod helper_wait;
+
+    use self::helper_ack::{
+        AckRead, acknowledged, await_ready, describe_ready_wait, read_guard_ack,
+        read_guard_ack_blocking,
+    };
+    pub(super) use self::helper_ack::{ReadyWait, SetupFailure, SetupStep};
+    pub(super) use self::helper_wait::{
+        EndingRest, EndingRetry, HelperEnd, STILL_THERE_AT_THE_BUDGET,
+    };
+    use self::helper_wait::{HELPER_END_BUDGET, describe_helper_end, poll_for_an_ended_helper};
+    #[cfg(target_os = "linux")]
+    use self::helper_wait::{rest_between_polls, wait_status_of};
+
     static PENDING_TERMINATION: AtomicI32 = AtomicI32::new(0);
     static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
     static CONTINUE_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1714,41 +1729,8 @@ mod termination {
     const REAPER_CANCEL: u8 = 0x86;
     pub(super) const REAPER_RESUME_STABLE_POLLS: u8 = 50;
     const HELPER_ABORT: u8 = 0x71;
-    const SETUP_FAILURE_FRAME_LEN: usize = 7;
 
     const HELPER_READY_BUDGET: Duration = Duration::from_secs(2);
-
-    /// How long a **bounded** ending of a helper polls for it after the
-    /// `SIGKILL`, before leaving it behind. The signal is the only thing this
-    /// process can do about a helper it is abandoning; the wait after it is a
-    /// courtesy, and a courtesy that can be waited on for ever is a defect.
-    /// A helper that has not become collectable within this is one the kernel
-    /// is not ready to hand back — it is in uninterruptible I/O with the
-    /// signal pending, say — so the caller is told that and released, and the
-    /// helper is left for this process's own exit to collect. The same two
-    /// seconds `HELPER_READY_BUDGET` gives a helper to start.
-    ///
-    /// The wait after a CLEANUP or CANCEL the reaper **acknowledged** is
-    /// deliberately not bounded by this; see `ReaperEnding::AcknowledgedExit`.
-    /// The wait after a CLEANUP it did not acknowledge is, and so is every
-    /// ending of a helper that is being abandoned.
-    const HELPER_END_BUDGET: Duration = Duration::from_secs(2);
-
-    /// The pause between the polls a bounded ending makes inside
-    /// `HELPER_END_BUDGET`. A helper that ends when it is signalled is
-    /// collectable within one of these, so the common ending costs one pause
-    /// and not the budget.
-    const HELPER_END_POLL_SLICE: Duration = Duration::from_millis(1);
-
-    /// What a bounded wait answers when its budget ran out with a child of
-    /// that number still there: the zero `waitpid(pid, ..., WNOHANG)` itself
-    /// returned. It says *not collectable yet* and never *this pid*, which is
-    /// the distinction row `PR125-CLOSE-PID-IDENTITY-UNDER-A-HOST-WILDCARD-WAITER`
-    /// turns on — an embedding host's wildcard reap may already have taken the
-    /// helper and left its number to another of that host's forks, and no
-    /// `WNOHANG` zero tells the two apart. Nothing downstream may read it as
-    /// the helper.
-    pub(super) const STILL_THERE_AT_THE_BUDGET: libc::pid_t = 0;
 
     #[derive(Clone, Copy)]
     struct SignalPolicy {
@@ -3204,72 +3186,6 @@ mod termination {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[must_use = "the end of a helper is what its kill and its wait answered; report it"]
-    pub(super) struct HelperEnd {
-        pub(super) kill_errno: libc::c_int,
-        pub(super) waited: libc::pid_t,
-        pub(super) wait_errno: libc::c_int,
-        pub(super) status: Option<libc::c_int>,
-        pub(super) through_identity: bool,
-    }
-
-    fn describe_helper_end(end: HelperEnd) -> String {
-        let (by, wait) = if end.through_identity {
-            (" through the helper's identity", "the wait through it")
-        } else {
-            ("", "the wait")
-        };
-        let signalled = match end.kill_errno {
-            0 => format!("SIGKILL was delivered{by}"),
-            libc::ESRCH if end.through_identity => {
-                "SIGKILL answered ESRCH through the helper's identity, so nothing it named was \
-                 there"
-                    .to_owned()
-            }
-            libc::ESRCH => "SIGKILL answered ESRCH, so nothing of that number was there".to_owned(),
-            errno => format!(
-                "SIGKILL{by} failed: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        };
-        let reaped = if end.waited > 0 {
-            match end.status {
-                None => format!("and {wait} collected it, asking for no exit status"),
-                Some(status) if libc::WIFSIGNALED(status) => format!(
-                    "and {wait} collected it, killed by signal {}",
-                    libc::WTERMSIG(status)
-                ),
-                Some(status) if libc::WIFEXITED(status) => format!(
-                    "and {wait} collected it, having already exited with status {}",
-                    libc::WEXITSTATUS(status)
-                ),
-                Some(status) => format!("and {wait} collected it with raw status {status}"),
-            }
-        } else if end.waited == STILL_THERE_AT_THE_BUDGET && end.wait_errno == 0 {
-            // A `WNOHANG` zero says *not collectable yet*. By number that is
-            // all it says, so this names what it saw rather than the helper;
-            // through an identity the descriptor does name the helper.
-            let left = if end.through_identity {
-                "the helper"
-            } else {
-                "a child of that number"
-            };
-            format!(
-                "and {wait} collected nothing within {HELPER_END_BUDGET:?}, so {left} is left for \
-                 this process's exit to collect"
-            )
-        } else if end.through_identity && end.wait_errno == 0 {
-            "and nothing was waited for, because the signal was not delivered".to_owned()
-        } else {
-            format!(
-                "and {wait} collected nothing: {}",
-                std::io::Error::from_raw_os_error(end.wait_errno)
-            )
-        };
-        format!("{signalled}, {reaped}")
-    }
-
     pub(super) const NO_HELPER_IDENTITY: libc::c_int = -1;
 
     #[cfg(target_os = "linux")]
@@ -3423,331 +3339,12 @@ mod termination {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn wait_status_of(code: libc::c_int, value: libc::c_int) -> libc::c_int {
-        const EXIT_SHIFT: libc::c_int = 8;
-        const EXIT_MASK: libc::c_int = 0xff;
-        const SIGNAL_MASK: libc::c_int = 0x7f;
-        const CORE_FLAG: libc::c_int = 0x80;
-        match code {
-            libc::CLD_EXITED => (value & EXIT_MASK) << EXIT_SHIFT,
-            libc::CLD_DUMPED => (value & SIGNAL_MASK) | CORE_FLAG,
-            _ => value & SIGNAL_MASK,
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum SetupStep {
-        SignalDispositions,
-        OwnProcessGroup,
-        OpenCleanupLease,
-        LockCleanupLease,
-        ForkProbe,
-    }
-
-    impl SetupStep {
-        fn to_byte(self) -> u8 {
-            match self {
-                Self::SignalDispositions => 1,
-                Self::OwnProcessGroup => 2,
-                Self::OpenCleanupLease => 3,
-                Self::LockCleanupLease => 4,
-                Self::ForkProbe => 5,
-            }
-        }
-
-        fn from_byte(byte: u8) -> Option<Self> {
-            match byte {
-                1 => Some(Self::SignalDispositions),
-                2 => Some(Self::OwnProcessGroup),
-                3 => Some(Self::OpenCleanupLease),
-                4 => Some(Self::LockCleanupLease),
-                5 => Some(Self::ForkProbe),
-                _ => None,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct SetupFailure {
-        pub(super) step: SetupStep,
-        pub(super) index: u8,
-        pub(super) errno: libc::c_int,
-    }
-
-    impl SetupFailure {
-        fn at(step: SetupStep, errno: libc::c_int) -> Self {
-            Self {
-                step,
-                index: 0,
-                errno,
-            }
-        }
-
-        fn encode(self) -> [u8; SETUP_FAILURE_FRAME_LEN] {
-            let [e0, e1, e2, e3] = self.errno.to_ne_bytes();
-            [
-                HELPER_ABORT,
-                self.step.to_byte(),
-                self.index,
-                e0,
-                e1,
-                e2,
-                e3,
-            ]
-        }
-
-        fn decode(frame: [u8; SETUP_FAILURE_FRAME_LEN]) -> Option<Self> {
-            let [marker, step, index, e0, e1, e2, e3] = frame;
-            if marker != HELPER_ABORT {
-                return None;
-            }
-            Some(Self {
-                step: SetupStep::from_byte(step)?,
-                index,
-                errno: libc::c_int::from_ne_bytes([e0, e1, e2, e3]),
-            })
-        }
-    }
-
     fn report_setup_failure_and_exit(ack_fd: libc::c_int, failure: SetupFailure) -> ! {
         // Best-effort by design: this process ends with status 1 whether or
         // not the frame arrives, and a parent that does not receive it reports
         // "closed with no report", which `helper_ready_failure_helper` pins.
         let _ = write_raw(ack_fd, &failure.encode());
         unsafe { libc::_exit(1) }
-    }
-
-    fn describe_setup_failure(failure: SetupFailure, lease_paths: &[std::ffi::CString]) -> String {
-        use std::os::unix::ffi::OsStrExt;
-
-        let lease = || match lease_paths.get(usize::from(failure.index)) {
-            Some(path) => std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
-                .display()
-                .to_string(),
-            None => format!("number {}", failure.index),
-        };
-        let step = match failure.step {
-            SetupStep::SignalDispositions => "installing its signal dispositions".to_owned(),
-            SetupStep::OwnProcessGroup => "moving into its own process group".to_owned(),
-            SetupStep::OpenCleanupLease => format!("opening the cleanup lease {}", lease()),
-            SetupStep::LockCleanupLease => {
-                format!("taking the shared lock on the cleanup lease {}", lease())
-            }
-            SetupStep::ForkProbe => "forking its probe".to_owned(),
-        };
-        format!(
-            "{step} failed: {}",
-            std::io::Error::from_raw_os_error(failure.errno)
-        )
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum AckRead {
-        Byte(u8),
-        EndOfFile,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Readiness {
-        Readable,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    fn read_guard_ack(fd: libc::c_int, timeout: Duration) -> AckRead {
-        let started = std::time::Instant::now();
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return AckRead::TimedOut;
-            }
-            match wait_readable(fd, remaining) {
-                Readiness::Readable => {}
-                Readiness::TimedOut => return AckRead::TimedOut,
-                Readiness::Failed(libc::EINTR) => continue,
-                Readiness::Failed(errno) => return AckRead::Failed(errno),
-            }
-            let mut ack = 0_u8;
-            // SAFETY: `fd` is the dedicated helper-to-parent pipe and `ack` is
-            // valid writable storage for exactly one byte.
-            let read = unsafe { libc::read(fd, (&mut ack as *mut u8).cast(), 1) };
-            if read == 1 {
-                return AckRead::Byte(ack);
-            }
-            if read == 0 {
-                return AckRead::EndOfFile;
-            }
-            let errno = last_errno();
-            if errno != libc::EINTR {
-                return AckRead::Failed(errno);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn wait_readable(fd: libc::c_int, timeout: Duration) -> Readiness {
-        let timeout_ms = libc::c_int::try_from(timeout.as_millis())
-            .unwrap_or(libc::c_int::MAX)
-            .max(1);
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP,
-            revents: 0,
-        };
-        // SAFETY: `poll_fd` is valid storage for exactly one entry for the
-        // duration of the call, and the timeout is finite.
-        let polled = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-        match polled {
-            0 => Readiness::TimedOut,
-            ready if ready > 0 => Readiness::Readable,
-            _ => Readiness::Failed(last_errno()),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    unsafe extern "C" {
-        #[link_name = "select$DARWIN_EXTSN"]
-        fn select_beyond_fd_setsize(
-            nfds: libc::c_int,
-            readfds: *mut u32,
-            writefds: *mut u32,
-            errorfds: *mut u32,
-            timeout: *mut libc::timeval,
-        ) -> libc::c_int;
-    }
-
-    #[cfg(target_os = "macos")]
-    fn wait_readable(fd: libc::c_int, timeout: Duration) -> Readiness {
-        const BITS_PER_WORD: usize = 32;
-        let (Ok(slot), Some(nfds)) = (usize::try_from(fd), fd.checked_add(1)) else {
-            return Readiness::Failed(libc::EBADF);
-        };
-        let mut readfds = vec![0_u32; slot / BITS_PER_WORD + 1];
-        if let Some(word) = readfds.get_mut(slot / BITS_PER_WORD) {
-            *word |= 1_u32 << (slot % BITS_PER_WORD);
-        }
-        // `subsec_micros` is below one million, so the second conversion
-        // cannot fail; a `Duration` past `tv_sec`'s range is clamped, not
-        // refused.
-        let mut remaining = libc::timeval {
-            tv_sec: saturating_tv_sec(timeout.as_secs()),
-            tv_usec: libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0),
-        };
-        // SAFETY: `readfds` holds `slot / 32 + 1` words, so every bit below
-        // `nfds` lies inside it, which is the contract of the unlimited
-        // variant; the write and error sets may be null; `remaining` is valid
-        // for the call, which may write the time left back into it. The
-        // function is `select(2)` under the symbol the header binds when
-        // `_DARWIN_UNLIMITED_SELECT` is defined, with the same signature.
-        let ready = unsafe {
-            select_beyond_fd_setsize(
-                nfds,
-                readfds.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut remaining,
-            )
-        };
-        match ready {
-            0 => Readiness::TimedOut,
-            ready if ready > 0 => Readiness::Readable,
-            _ => Readiness::Failed(last_errno()),
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum ReadyWait {
-        Ready,
-        SetupFailed(SetupFailure),
-        TruncatedReport,
-        Unexpected(u8),
-        EndOfFile,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    fn await_ready(fd: libc::c_int, ready: u8, budget: Duration) -> ReadyWait {
-        let started = std::time::Instant::now();
-        match read_guard_ack(fd, budget) {
-            AckRead::Byte(byte) if byte == ready => ReadyWait::Ready,
-            AckRead::Byte(HELPER_ABORT) => {
-                let mut frame = [HELPER_ABORT; SETUP_FAILURE_FRAME_LEN];
-                for slot in frame.iter_mut().skip(1) {
-                    match read_guard_ack(fd, budget.saturating_sub(started.elapsed())) {
-                        AckRead::Byte(byte) => *slot = byte,
-                        AckRead::EndOfFile | AckRead::TimedOut | AckRead::Failed(_) => {
-                            return ReadyWait::TruncatedReport;
-                        }
-                    }
-                }
-                SetupFailure::decode(frame)
-                    .map_or(ReadyWait::TruncatedReport, ReadyWait::SetupFailed)
-            }
-            AckRead::Byte(other) => ReadyWait::Unexpected(other),
-            AckRead::EndOfFile => ReadyWait::EndOfFile,
-            AckRead::TimedOut => ReadyWait::TimedOut,
-            AckRead::Failed(errno) => ReadyWait::Failed(errno),
-        }
-    }
-
-    fn describe_ready_wait(
-        helper: &str,
-        wait: ReadyWait,
-        lease_paths: &[std::ffi::CString],
-    ) -> String {
-        match wait {
-            ReadyWait::Ready => format!("the {helper} said READY"),
-            ReadyWait::SetupFailed(failure) => format!(
-                "the {helper} reported that {}",
-                describe_setup_failure(failure, lease_paths)
-            ),
-            ReadyWait::TruncatedReport => format!("the {helper}'s failure report was cut short"),
-            ReadyWait::Unexpected(byte) => {
-                format!("the acknowledgement pipe carried {byte:#04x} where READY was expected")
-            }
-            ReadyWait::EndOfFile => "the acknowledgement pipe closed with no report".to_owned(),
-            ReadyWait::TimedOut => {
-                "the budget elapsed with nothing on the acknowledgement pipe".to_owned()
-            }
-            ReadyWait::Failed(errno) => format!(
-                "waiting on the acknowledgement pipe failed: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        }
-    }
-
-    fn acknowledged(fd: libc::c_int, expected: u8, timeout: Duration) -> bool {
-        let started = std::time::Instant::now();
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            match read_guard_ack(fd, remaining) {
-                AckRead::Byte(byte) if byte == expected => return true,
-                AckRead::Byte(_) => continue,
-                AckRead::EndOfFile | AckRead::TimedOut | AckRead::Failed(_) => return false,
-            }
-        }
-    }
-
-    fn read_guard_ack_blocking(fd: libc::c_int) -> Option<u8> {
-        loop {
-            let mut ack = 0_u8;
-            // SAFETY: `fd` is the dedicated guard-to-parent pipe and `ack` is
-            // valid writable storage for exactly one byte. This intentionally
-            // blocks for the whole user-controlled suspension interval.
-            let read = unsafe { libc::read(fd, (&mut ack as *mut u8).cast(), 1) };
-            if read == 1 {
-                return Some(ack);
-            }
-            if read == 0 {
-                return None;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return None;
-            }
-        }
     }
 
     fn write_byte(fd: libc::c_int, byte: u8) -> bool {
@@ -3936,22 +3533,6 @@ mod termination {
         AskingForNoStatus,
     }
 
-    /// How a site answers an interrupted wait, which is a per-site choice for
-    /// the same reason `EndingWait` is: these sites do not all wait alike.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum EndingRetry {
-        /// Report the first interrupted wait rather than making it again. This
-        /// is what the descriptor-configuration failure and the readiness
-        /// failure have each always done.
-        Once,
-        /// Make the wait again while it is interrupted, up to
-        /// `INTERRUPTED_WAIT_ATTEMPTS` times, because giving up on the first
-        /// `EINTR` is what would leave the killed helper unreaped. This is what
-        /// `Guard::abort_setup` has always done, now with the bound §7 requires:
-        /// a wait that is always interrupted returns instead of never returning.
-        WhileInterrupted,
-    }
-
     /// The bound on `EndingRetry::WhileInterrupted`. A wait is interrupted by a
     /// signal that arrived while it blocked, so the retry exists for a handful
     /// of deliveries, not for a stream of them; a wait that is refused this many
@@ -3968,19 +3549,6 @@ mod termination {
     /// `the_retry_bound_counts_interruptions_in_an_ending_and_not_calls` holds
     /// each.
     pub(super) const INTERRUPTED_WAIT_ATTEMPTS: u32 = 1024;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum EndingRest {
-        Resuming,
-        SingleAttempt,
-    }
-
-    fn rest_between_polls(rest: EndingRest) {
-        match rest {
-            EndingRest::Resuming => thread::sleep(HELPER_END_POLL_SLICE),
-            EndingRest::SingleAttempt => rest_once(HELPER_END_POLL_SLICE),
-        }
-    }
 
     /// Clamps `seconds` to the representable range of a Unix `tv_sec` field
     /// (`i64` on 64-bit Unix and time64 targets, `i32` on legacy 32-bit Unix),
@@ -4002,16 +3570,6 @@ mod termination {
         // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
         // for the call, and writes nothing: the remainder pointer is null.
         let _ = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
-    }
-
-    impl EndingRetry {
-        /// How many interrupted waits a site tolerates before it reports one.
-        fn attempts(self) -> u32 {
-            match self {
-                EndingRetry::Once => 1,
-                EndingRetry::WhileInterrupted => INTERRUPTED_WAIT_ATTEMPTS,
-            }
-        }
     }
 
     fn end_unready_guard(
@@ -4085,50 +3643,6 @@ mod termination {
             let wait_errno = if waited < 0 { last_errno() } else { 0 };
             (waited, wait_errno, status)
         })
-    }
-
-    /// `wait_for_an_ended_helper`'s loop, over what each `ask` answered: the
-    /// value `waitpid` returned, the errno it left, and the status it filled.
-    /// Split from the call so the loop's two bounds can be driven with *not
-    /// yet* and `EINTR` interleaved, a sequence the stateless seccomp policies
-    /// this module's tests install cannot produce.
-    ///
-    /// A collected pid returns at once. *Not yet* is asked again after
-    /// `HELPER_END_POLL_SLICE` until `budget` has passed, and is never counted.
-    /// `EINTR` is counted, across the whole ending, and returns once the count
-    /// reaches `retry`'s attempts or `budget` has passed. Any other answer
-    /// returns as it was given.
-    fn poll_for_an_ended_helper(
-        budget: Duration,
-        retry: EndingRetry,
-        rest: EndingRest,
-        mut ask: impl FnMut() -> (libc::pid_t, libc::c_int, libc::c_int),
-    ) -> (libc::pid_t, libc::c_int, libc::c_int) {
-        let deadline = std::time::Instant::now() + budget;
-        let attempts = retry.attempts();
-        let mut interruptions = 0_u32;
-        loop {
-            let (waited, wait_errno, status) = ask();
-            if waited > 0 {
-                return (waited, 0, status);
-            }
-            if waited == STILL_THERE_AT_THE_BUDGET {
-                // Not collectable yet. Never read as the pid: see
-                // `STILL_THERE_AT_THE_BUDGET`.
-                if std::time::Instant::now() >= deadline {
-                    return (STILL_THERE_AT_THE_BUDGET, 0, 0);
-                }
-                rest_between_polls(rest);
-                continue;
-            }
-            if wait_errno != libc::EINTR {
-                return (waited, wait_errno, 0);
-            }
-            interruptions = interruptions.saturating_add(1);
-            if interruptions >= attempts || std::time::Instant::now() >= deadline {
-                return (waited, wait_errno, 0);
-            }
-        }
     }
 
     /// `wait_for_an_ended_helper` through a helper's own identity: the same
@@ -5889,7 +5403,9 @@ mod termination {
             seccomp_refuse_with, seccomp_succeed_without_acting,
         };
         use crate::agent::proc::tests::termination_unit::{
-            ReportedEnding, logged, reported_ending, the_identity_path_is_on,
+            ReportedEnding, assert_reaper_settled_all_rounds,
+            assert_reaper_settled_multiple_listings, assert_reaper_stopped_on_repeated_listing,
+            reported_ending, the_identity_path_is_on,
         };
         #[cfg(target_os = "linux")]
         use crate::agent::proc::tests::termination_unit::{
@@ -6562,28 +6078,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            let expected: std::collections::BTreeSet<String> =
-                (1..=ROUNDS).map(|n| format!("{n:064}")).collect();
-            assert_eq!(
-                killed,
-                expected,
-                "the reaper stopped early: it killed {} of {ROUNDS}",
-                killed.len()
-            );
-            assert_eq!(removed, expected, "kill and rm did not settle the same set");
-            assert!(
-                logged(dir, "ps").len() > ROUNDS,
-                "{} listings for {ROUNDS} rounds plus the empty one that ends the loop",
-                logged(dir, "ps").len()
-            );
+            assert_reaper_settled_all_rounds(dir, ROUNDS);
         }
 
         #[test]
@@ -6616,33 +6111,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            assert_eq!(
-                killed,
-                expected,
-                "{} of {CONTAINERS} containers were killed; the ids past the end of the first \
-                 listing were dropped rather than settled by a later round",
-                killed.len()
-            );
-            assert_eq!(removed, expected);
-            assert_eq!(
-                std::fs::read_dir(dir.join("ids"))
-                    .expect("the id set")
-                    .count(),
-                0,
-                "the stub still holds containers the reaper never removed"
-            );
-            assert!(
-                logged(dir, "ps").len() >= 3,
-                "one listing cannot hold 130 ids"
-            );
+            assert_reaper_settled_multiple_listings(dir, CONTAINERS, &expected);
         }
 
         #[test]
@@ -6663,14 +6132,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            assert_eq!(
-                logged(dir, "ps").len(),
-                2,
-                "a repeated listing was acted on again: {:?}",
-                logged(dir, "ps")
-            );
-            assert_eq!(logged(dir, "kill").len(), 2, "{:?}", logged(dir, "kill"));
-            assert_eq!(logged(dir, "rm").len(), 2, "{:?}", logged(dir, "rm"));
+            assert_reaper_stopped_on_repeated_listing(dir);
         }
 
         #[test]

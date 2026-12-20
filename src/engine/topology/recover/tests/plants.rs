@@ -451,3 +451,94 @@ pub(super) fn plant_queued_beta(fixture: &Fixture) -> crate::topology::events::C
     );
     candidate
 }
+
+pub(super) fn plant_over_limit_repair(
+    fixture: &Fixture,
+) -> (crate::topology::events::MergeRejected, TaskKey) {
+    let (rejection, key) = plant_rejected_repair(fixture);
+    assert!(
+        matches!(
+            rejection.repair.admission,
+            crate::topology::events::SpawnAdmission::HumanRequired { limit: 0, .. }
+        ),
+        "with no automatic repairs the first repair asks a person"
+    );
+    (rejection, key)
+}
+
+/// A stale verification of alpha's candidate at beta's published head,
+/// rejected by review: the rejection registers alpha's first repair, admitted
+/// as the fixture's `max_merge_repairs` decides (`Runnable` at the default of
+/// one, `HumanRequired` under `no_automatic_repairs`).
+pub(super) fn plant_rejected_repair(
+    fixture: &Fixture,
+) -> (crate::topology::events::MergeRejected, TaskKey) {
+    let (candidate, head, _pin) = plant_stale_verification(fixture);
+    let rejection = {
+        let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
+        let fold = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
+        crate::engine::topology::repair::merge_rejected(
+            &fold,
+            &FixedIds,
+            &candidate,
+            head,
+            crate::topology::events::SequenceId(1),
+            crate::topology::events::RejectionDisposition::CodeRejected {
+                verification: crate::engine::topology::repair::code_rejection_record(
+                    true,
+                    Vec::new(),
+                    "the reviewer rejected the proposal".to_owned(),
+                ),
+            },
+            PathSet::Prefixes {
+                paths: vec![GitPath("candidate.txt".to_owned())],
+            },
+        )
+        .expect("the rejection registers a repair")
+    };
+    let key = rejection.repair.key;
+    append_events(
+        fixture,
+        &[TopologyEventBody::MergeRejected {
+            data: Box::new(rejection.clone()),
+        }],
+    );
+    (rejection, key)
+}
+
+/// The repair's worktree as the killed creator left it: registered at the
+/// slot the manager derives, at the recorded base, with nothing done in it.
+pub(super) fn plant_repair_worktree(fixture: &Fixture, key: TaskKey, base: &str) -> PathBuf {
+    plant_task_worktree(fixture, key, base)
+}
+
+/// Any task's generation-0 worktree as a dead incarnation left it: intent
+/// written, worktree added at `base`, nothing done in it.
+pub(super) fn plant_task_worktree(fixture: &Fixture, key: TaskKey, base: &str) -> PathBuf {
+    let manager = fixture.manager();
+    let slot = crate::engine::topology::dispatch::task_slot(key, GEN);
+    manager
+        .write_intent(&mut crate::workspace_manager::NoHooks, &slot)
+        .expect("the repair's intent");
+    manager
+        .add_worktree(&mut crate::workspace_manager::NoHooks, &slot, base)
+        .expect("the repair's worktree")
+}
+
+pub(super) fn repair_dispatches(log: &[TopologyEvent], key: TaskKey) -> Vec<&TaskDispatched> {
+    log.iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskDispatched { data } if data.key == key => Some(data),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn attempt_starts_of(log: &[TopologyEvent], key: TaskKey) -> Vec<&AttemptStarted4> {
+    log.iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::AttemptStarted { data } if data.key == key => Some(data),
+            _ => None,
+        })
+        .collect()
+}

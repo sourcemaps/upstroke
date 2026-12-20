@@ -17,6 +17,12 @@ mod records_and_barrier;
 #[cfg(test)]
 mod runner_and_preflight;
 
+pub(super) use self::integration_refs::{
+    a_resume_over_a_creation_that_stopped_after_its_marker_was_removed_converges,
+    upstroke_refs_on_disk,
+};
+pub(super) use self::records_and_barrier::run_an_error_after_the_logs_torn_tail_is_truncated_refuses_the_resume_before_any_effect_and_the_next_resume_converges;
+
 pub(super) struct ProbeContainerRunner<'a> {
     pub(super) runtime: &'a dyn ContainerRuntime,
     pub(super) private_root: PathBuf,

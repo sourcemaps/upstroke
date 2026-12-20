@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use super::finish_failed_supervision_cleanup;
+#[cfg(all(unix, target_os = "macos"))]
+use super::DARWIN_PROC_FLAG_INEXIT;
 #[cfg(not(windows))]
 use super::join_ambient_job;
 #[cfg(windows)]
@@ -20,6 +20,11 @@ use super::{
     SubEffectPoint, UpstrokeError,
     a_fault_at_the_terminate_funnel_settles_the_child_and_reports_its_fate, finish_pipe_reports,
     held_command, memoised_outcome, run_with_timeout, run_with_timeout_and_limit, shell, worker,
+};
+#[cfg(unix)]
+use super::{
+    ReapedChild, await_exit_without_reaping, finish_failed_supervision_cleanup,
+    observe_child_group, termination,
 };
 
 #[test]
@@ -580,5 +585,190 @@ fn the_kill_hook_rationale_separates_unwinding_exit_handlers_and_abort() {
         !rationale.contains("both of those run destructors"),
         "the retired claim that `panic!` and `std::process::exit` both run \
          destructors must not come back:\n{rationale}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn assert_unreaped_leader_keeps_its_group(
+    mut child: ReapedChild,
+    supervisor: &mut termination::Supervisor,
+) {
+    let pid = child.pid();
+    supervisor
+        .register(pid)
+        .expect("register the child's group with the supervisor");
+
+    let alive = observe_child_group(pid);
+    assert!(
+        !alive.had_exited_before_the_look(),
+        "the child exited before it was looked at while running, so this witnesses \
+         nothing about a running child: {alive}"
+    );
+    assert!(
+        alive.leads_own_group(),
+        "the pre-exec closure did not run at all, so this witnesses nothing: {alive}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let answer = alive
+            .zombie_group
+            .expect("macOS proc_pidinfo answers for a running child");
+        assert_ne!(
+            answer.status,
+            libc::SZOMB,
+            "a live running child cannot carry SZOMB: {alive}"
+        );
+        assert_eq!(
+            answer.flags & DARWIN_PROC_FLAG_INEXIT,
+            0,
+            "a live running child cannot carry PROC_FLAG_INEXIT: {alive}"
+        );
+    }
+
+    child.close_stdin();
+    if let Err(reason) = await_exit_without_reaping(pid, Duration::from_secs(30)) {
+        panic!("{reason}");
+    }
+
+    let exited = observe_child_group(pid);
+    assert!(
+        exited.had_exited_before_the_look(),
+        "the premise: the child is an exited, unreaped zombie when it is looked at: {exited}"
+    );
+    assert!(
+        exited.leads_own_group(),
+        "an exited, unreaped child stopped answering for its own group: {exited}"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let answer = exited
+            .zombie_group
+            .expect("macOS proc_pidinfo answers for an exited, unreaped child");
+        assert_eq!(answer.pgid, pid, "zombie record pgid: {exited}");
+        assert_eq!(answer.status, libc::SZOMB, "zombie record status: {exited}");
+        assert_ne!(
+            answer.flags & DARWIN_PROC_FLAG_INEXIT,
+            0,
+            "an exited XNU child must carry PROC_FLAG_INEXIT (0x4): {exited}"
+        );
+    }
+
+    supervisor.finish().expect("settle the child's group");
+    let status = child.wait().expect("reap the child");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+#[cfg(unix)]
+pub(super) fn assert_child_in_parent_group_is_not_leader(
+    mut child: ReapedChild,
+    this_group: libc::pid_t,
+) {
+    let pid = child.pid();
+
+    let alive = observe_child_group(pid);
+    assert_eq!(
+        alive.group,
+        Ok(this_group),
+        "the control child is not in this process's group: {alive}"
+    );
+    assert!(
+        !alive.leads_own_group(),
+        "a running child nothing moved answered for its own group: {alive}"
+    );
+
+    child.close_stdin();
+    if let Err(reason) = await_exit_without_reaping(pid, Duration::from_secs(30)) {
+        panic!("{reason}");
+    }
+
+    let exited = observe_child_group(pid);
+    assert!(
+        exited.had_exited_before_the_look(),
+        "the premise: the control child is an exited, unreaped zombie when it is looked at: \
+         {exited}"
+    );
+    assert!(
+        !exited.leads_own_group(),
+        "an exited child nothing moved answered for its own group: {exited}"
+    );
+
+    let status = child.wait().expect("reap the control child");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+#[cfg(unix)]
+pub(super) fn assert_group_leadership_ends_at_reap(
+    mut child: ReapedChild,
+    supervisor: &mut termination::Supervisor,
+) {
+    let pid = child.pid();
+    supervisor
+        .register(pid)
+        .expect("register the child's group with the supervisor");
+
+    child.close_stdin();
+    if let Err(reason) = await_exit_without_reaping(pid, Duration::from_secs(30)) {
+        panic!("{reason}");
+    }
+    let zombie = observe_child_group(pid);
+    assert!(
+        zombie.had_exited_before_the_look() && zombie.leads_own_group(),
+        "the premise: as an exited, unreaped child this pid answers for its own group, \
+         so the reap below is the only thing that changes: {zombie}"
+    );
+
+    supervisor.finish().expect("settle the child's group");
+    let status = child.wait().expect("reap the child");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+
+    let reaped = observe_child_group(pid);
+    assert_eq!(
+        reaped.exited_before,
+        Err(libc::ECHILD),
+        "the premise: the reaped pid is no longer a child of this process: {reaped}"
+    );
+    assert!(
+        !reaped.leads_own_group(),
+        "a reaped pid answered for its own group: whatever holds that pid now, this \
+         process cannot see it as its own child, so the answer is about a stranger: \
+         {reaped}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn assert_unwind_reaps_child(mut child: ReapedChild) {
+    let pid = child.pid();
+
+    child.close_stdin();
+    if let Err(reason) = await_exit_without_reaping(pid, Duration::from_secs(30)) {
+        panic!("{reason}");
+    }
+    let exited = observe_child_group(pid);
+    assert!(
+        exited.had_exited_before_the_look(),
+        "the premise: the child is an exited, unreaped zombie when it is looked at: {exited}"
+    );
+
+    const DELIBERATE: &str = "the premise assertion the scheduling case makes fail";
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _owned_across_the_unwind = child;
+        panic!("{DELIBERATE}");
+    }));
+    let payload = unwound.expect_err("the body must have left through a panic");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&'static str>().copied());
+    assert_eq!(
+        message,
+        Some(DELIBERATE),
+        "the body left through some other panic, so the reap this observes is not the one claimed"
+    );
+
+    let after = observe_child_group(pid);
+    assert_eq!(
+        after.exited_before,
+        Err(libc::ECHILD),
+        "the child outlived the body that owned it as an unreaped zombie: {after}"
     );
 }

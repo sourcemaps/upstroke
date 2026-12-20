@@ -26,7 +26,7 @@ Found by reading the code, not by running it: this box cannot run the Windows pa
    be running. The check fails open, and it fails open in the case where a survivor is most likely
    to go unseen.
 3. The same `false` is read as gone by other callers on `master`:
-   - `src/engine/topology/recover/tests/fault_matrix.rs:1240`
+   - `src/engine/topology/recover/tests/fault_matrix.rs:890`
      (`a_kill_in_the_workers_spawn_converges_on_the_next_resume`): the wait for the worker spawned
      by a dead coordinator;
    - `src/runner/host/tests.rs:4757-4765`: `wait_until_gone`, which returns `true` on the first
@@ -59,7 +59,7 @@ What still catches a survivor:
   `:1223-1234`.
 - **An unobserved result fails the test.** Every gone-check listed under the failure sequence
   moves to the probe: `coverage/tests.rs:1430`,
-  `recover/tests/fault_matrix.rs:1240` (`a_kill_in_the_workers_spawn_converges_on_the_next_resume`),
+  `recover/tests/fault_matrix.rs:890` (`a_kill_in_the_workers_spawn_converges_on_the_next_resume`),
   `runner/host/tests.rs:4757-4765`, and `agent/proc/tests.rs:366,1907`.
 - **Why the probe cannot be written in `coverage/tests.rs`.** `src/engine/topology.rs:4-8` sets
   `forbid(clippy::disallowed_methods)` across the whole topology tree, and `clippy.toml` (near

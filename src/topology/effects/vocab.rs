@@ -644,22 +644,6 @@ impl fmt::Display for Host {
     }
 }
 
-impl Platform {
-    /// Whether a point declared for `self` has to be observed on `host`.
-    ///
-    /// Every pair is written out. No wildcard stands in for the two negative
-    /// answers, so a host value added later fails to compile here instead of
-    /// quietly joining the `false` arm and excusing a platform's points from
-    /// the bijection.
-    pub const fn required_on(self, host: Host) -> bool {
-        match (self, host) {
-            (Self::Any, Host::Windows) | (Self::Any, Host::Unix) => true,
-            (Self::Windows, Host::Windows) | (Self::Unix, Host::Unix) => true,
-            (Self::Windows, Host::Unix) | (Self::Unix, Host::Windows) => false,
-        }
-    }
-}
-
 /// A parent-side point inside a funnel, between two steps of one logical
 /// effect.
 ///
@@ -780,71 +764,6 @@ impl SubEffectPoint {
             Self::Exec => "Exec",
             Self::Registered => "Registered",
         }
-    }
-
-    /// The injection modes this point supports.
-    ///
-    /// Kill is all but universal: a coordinator can die anywhere, and
-    /// [`Self::WrittenFull`] is the one point that does not declare it — for
-    /// the reason its own documentation gives, that a kill there leaves the
-    /// complete-unsynced prefix [`Self::Written`]'s kill entry already covers,
-    /// so declaring the mode would manufacture a coverage obligation
-    /// `structure` does not table. Error-return is
-    /// narrower — it exists where the design gives the funnel an error contract
-    /// to return *through*. The Event points all have one (the append-error
-    /// protocol, and `SyncPrefix`'s resumable refusal), and Windows'
-    /// `AmbientJobJoined` has one ("failure refuses the write command").
-    /// [`Self::IdUnread`] has none: the packet describes it only as a durable
-    /// prefix a kill leaves, and inventing an error contract for it would be
-    /// inventing a resume action nothing tables.
-    pub const fn modes(self) -> &'static [InjectionMode] {
-        match self {
-            Self::Written
-            | Self::Synced
-            | Self::Create
-            | Self::TruncateTornTail
-            | Self::SyncPrefix
-            | Self::AmbientJobJoined => InjectionMode::ALL,
-            Self::WrittenFull => &[InjectionMode::ErrorReturn],
-            Self::IdUnread
-            | Self::CreatedSuspended
-            | Self::PrivateJobAssigned
-            | Self::Resumed
-            | Self::ReaperStarted
-            | Self::PreExecPgidAndRegister
-            | Self::Exec
-            | Self::Registered => &[InjectionMode::Kill],
-        }
-    }
-
-    /// The platform this point exists on.
-    ///
-    /// A property of the point and not of a machine, which is why the answer is
-    /// a [`Platform`] and not a [`Host`]: [`Platform::Any`] is "exists wherever
-    /// the parent runs", and no host has that value. [`Platform::required_on`]
-    /// is what turns this into a requirement on a given host.
-    pub const fn platform(self) -> Platform {
-        match self {
-            Self::AmbientJobJoined
-            | Self::CreatedSuspended
-            | Self::PrivateJobAssigned
-            | Self::Resumed => Platform::Windows,
-            Self::ReaperStarted | Self::PreExecPgidAndRegister | Self::Exec | Self::Registered => {
-                Platform::Unix
-            }
-            Self::IdUnread
-            | Self::Written
-            | Self::WrittenFull
-            | Self::Synced
-            | Self::Create
-            | Self::TruncateTornTail
-            | Self::SyncPrefix => Platform::Any,
-        }
-    }
-
-    /// Whether this point supports `mode`.
-    pub fn supports(self, mode: InjectionMode) -> bool {
-        self.modes().contains(&mode)
     }
 }
 

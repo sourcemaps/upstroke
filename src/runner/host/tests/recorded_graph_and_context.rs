@@ -238,14 +238,14 @@ fn a_repository_whose_path_differs_from_the_managed_one_only_in_case_keeps_its_r
     );
 }
 
-pub(super) const INHERITED_SELECTORS: [(&str, &str); 4] = [
+const INHERITED_SELECTORS: [(&str, &str); 4] = [
     ("GIT_DIR", "/inherited/selected.git"),
     ("GIT_WORK_TREE", "/inherited/work"),
     ("GIT_IMPLICIT_WORK_TREE", "1"),
     ("GIT_INDEX_FILE", "/inherited/selected.git/index"),
 ];
 
-pub(super) const KEPT_INHERITED: [(&str, &str); 16] = [
+const KEPT_INHERITED: [(&str, &str); 16] = [
     ("GIT_OBJECT_DIRECTORY", "/inherited/objects"),
     ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/inherited/pool"),
     ("GIT_NAMESPACE", "tenant"),
@@ -265,7 +265,7 @@ pub(super) const KEPT_INHERITED: [(&str, &str); 16] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CommonDirForm {
+enum CommonDirForm {
     Absent,
     Absolute,
     Relative,
@@ -373,12 +373,305 @@ pub(super) fn dumped_value<'a>(environment: &'a [String], name: &str) -> Option<
     })
 }
 
-pub(super) const fn keeps_the_inherited_context(legacy: bool, role: &ExecutionRole) -> bool {
+const fn keeps_the_inherited_context(legacy: bool, role: &ExecutionRole) -> bool {
     match role {
         ExecutionRole::Probe(_) => true,
         ExecutionRole::Implement => legacy,
         ExecutionRole::Gate | ExecutionRole::Review => false,
     }
+}
+
+pub(super) fn assert_work_tree_context() {
+    #[cfg(unix)]
+    let (absolute, relative): (Vec<OsString>, Vec<OsString>) = {
+        use std::os::unix::ffi::OsStringExt;
+        (
+            vec![
+                os("/abs/common"),
+                OsString::from_vec(b"/abs/common-\xff".to_vec()),
+            ],
+            vec![os("../common"), os("common"), os("")],
+        )
+    };
+    #[cfg(windows)]
+    let (absolute, relative): (Vec<OsString>, Vec<OsString>) = (
+        vec![os(r"C:\abs\common"), os(r"\\server\share\common")],
+        vec![
+            os(r"\abs\common"),
+            os(r"C:abs\common"),
+            os(r"..\common"),
+            os("../common"),
+            os("common"),
+            os(""),
+        ],
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for value in &absolute {
+        if !keeps_common_dir(value) {
+            failures.push(format!(
+                "keeps_common_dir({value:?}): an absolute path on this platform is kept as it is"
+            ));
+        }
+    }
+    for value in &relative {
+        if keeps_common_dir(value) {
+            failures.push(format!(
+                "keeps_common_dir({value:?}): a value that is not an absolute path here is not \
+                 kept as it is"
+            ));
+        }
+    }
+
+    let (_tree, repository, workspace) = work_tree_fixture();
+    // Both spelling grids take their per-row expected strings from this pre-spawn snapshot.
+    let run_common_dir = repository.common_dir().to_string_lossy().into_owned();
+    let runner_for = |legacy: bool, base: Vec<(OsString, OsString)>, case: KeyCase| {
+        if legacy {
+            // Both the legacy constructor and the injected environment take an owned repository.
+            HostRunner::for_legacy_workspace(repository.clone()).with_environment(
+                HostEnvironment::with_base(base, case)
+                    .reading(ObjectGraph::RecordedIn(repository.clone())),
+            )
+        } else {
+            HostRunner::new().with_environment(HostEnvironment::with_base(base, case))
+        }
+    };
+    let constructor = |legacy: bool| {
+        if legacy {
+            "for_legacy_workspace"
+        } else {
+            "new"
+        }
+    };
+    let inherited = || {
+        let mut base = synthetic_base();
+        base.extend(
+            INHERITED_SELECTORS
+                .iter()
+                .map(|(name, value)| (os(name), os(value))),
+        );
+        base.extend(
+            KEPT_INHERITED
+                .iter()
+                .map(|(name, value)| (os(name), os(value))),
+        );
+        base.push((os(NO_REPLACEMENT_OBJECTS.0), os("the-operators-own")));
+        base
+    };
+    // The rows keep native spellings independent of the base consumed by each runner.
+    let mut rows: Vec<(Option<OsString>, CommonDirForm)> = vec![(None, CommonDirForm::Absent)];
+    rows.extend(
+        absolute
+            .iter()
+            .filter(|value| value.to_str().is_some())
+            .map(|value| (Some(value.clone()), CommonDirForm::Absolute)),
+    );
+    rows.extend(
+        relative
+            .iter()
+            .map(|value| (Some(value.clone()), CommonDirForm::Relative)),
+    );
+    let mismatch = |label: &str, environment: &[String], name: &str, expected: Option<&str>| {
+        let found = dumped_value(environment, name);
+        (found != expected).then(|| format!("{label}: {name} is {found:?}, expected {expected:?}"))
+    };
+
+    let mut rows_run = 0_usize;
+    let mut refused = 0_usize;
+    for case in KeyCase::ALL {
+        for legacy in [true, false] {
+            for role in ExecutionRole::all() {
+                let keeps = keeps_the_inherited_context(legacy, &role);
+                for (common, form) in &rows {
+                    rows_run += 1;
+                    let mut base = inherited();
+                    if let Some(value) = common {
+                        base.push((os(COMMON_DIR), value.clone()));
+                    }
+                    let runner = runner_for(legacy, base, *case);
+                    let request = context_dump_request(&role, &workspace, &[]);
+                    let label = format!(
+                        "{role} ({case:?}, {}, inherited {COMMON_DIR} {common:?})",
+                        constructor(legacy)
+                    );
+                    let outcome = dumped_or_refused(&runner, &request);
+                    if !keeps && !legacy && *form == CommonDirForm::Relative {
+                        match outcome {
+                            Err(refusal)
+                                if refusal.fate == ProcessFate::NeverStarted
+                                    && refusal.source.to_string().contains(COMMON_DIR) =>
+                            {
+                                refused += 1;
+                            }
+                            Err(refusal) => failures.push(format!(
+                                "{label}: refused, but not as never started for the common \
+                                 directory: {refusal}"
+                            )),
+                            Ok(_) => failures.push(format!(
+                                "{label}: started, where a runner that holds no managed \
+                                 repository has no common directory to give and must refuse"
+                            )),
+                        }
+                        continue;
+                    }
+                    let environment = match outcome {
+                        Ok(environment) => environment,
+                        Err(error) => {
+                            failures.push(format!("{label}: refused: {error}"));
+                            continue;
+                        }
+                    };
+                    let given = common
+                        .as_ref()
+                        .map(|value| value.to_string_lossy().into_owned());
+                    let expected_common = match form {
+                        CommonDirForm::Absent => None,
+                        CommonDirForm::Absolute => given,
+                        CommonDirForm::Relative if keeps => given,
+                        CommonDirForm::Relative => Some(run_common_dir.clone()),
+                    };
+                    let no_replacement = if legacy {
+                        "the-operators-own"
+                    } else {
+                        NO_REPLACEMENT_OBJECTS.1
+                    };
+                    failures.extend(
+                        INHERITED_SELECTORS
+                            .iter()
+                            .map(|(name, value)| (*name, keeps.then_some(*value)))
+                            .chain([(COMMON_DIR, expected_common.as_deref())])
+                            .chain(
+                                KEPT_INHERITED
+                                    .iter()
+                                    .map(|(name, value)| (*name, Some(*value))),
+                            )
+                            .chain([(NO_REPLACEMENT_OBJECTS.0, Some(no_replacement))])
+                            .chain([
+                                ("LANG", Some("C.UTF-8")),
+                                ("UPSTROKE_RUN", Some("01ABCDEF")),
+                            ])
+                            .filter_map(|(name, expected)| {
+                                mismatch(&label, &environment, name, expected)
+                            }),
+                    );
+                }
+            }
+        }
+    }
+
+    let overlay: Vec<(String, String)> = [
+        ("GIT_DIR", "/overlay/selected.git"),
+        ("GIT_WORK_TREE", "/overlay/work"),
+        ("GIT_IMPLICIT_WORK_TREE", "0"),
+        ("GIT_INDEX_FILE", "/overlay/index"),
+        (COMMON_DIR, "../overlay-common"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    for case in KeyCase::ALL {
+        for legacy in [true, false] {
+            for role in ExecutionRole::all() {
+                rows_run += 1;
+                let mut base = inherited();
+                base.push((os(COMMON_DIR), os("../common")));
+                let runner = runner_for(legacy, base, *case);
+                let label = format!("{role} ({case:?}, {}, overlaid)", constructor(legacy));
+                match dumped_or_refused(&runner, &context_dump_request(&role, &workspace, &overlay))
+                {
+                    Ok(environment) => {
+                        failures.extend(overlay.iter().filter_map(|(name, value)| {
+                            mismatch(&label, &environment, name, Some(value))
+                        }))
+                    }
+                    Err(error) => failures.push(format!(
+                        "{label}: refused, where the overlay's own values are kept: {error}"
+                    )),
+                }
+            }
+        }
+    }
+
+    let absolute_spelling = absolute
+        .iter()
+        .find_map(|value| value.to_str())
+        .expect("an absolute value a dump can carry")
+        .to_owned();
+    for case in KeyCase::ALL {
+        for legacy in [true, false] {
+            for role in ExecutionRole::all() {
+                for (common, form) in [
+                    ("../lower-common", CommonDirForm::Relative),
+                    (absolute_spelling.as_str(), CommonDirForm::Absolute),
+                ] {
+                    rows_run += 1;
+                    let mut base = synthetic_base();
+                    base.push((os("git_dir"), os("/inherited/lower.git")));
+                    base.push((os("git_common_dir"), os(common)));
+                    let runner = runner_for(legacy, base, *case);
+                    let request = context_dump_request(&role, &workspace, &[]);
+                    let label = format!(
+                        "{role} ({case:?}, {}, git_dir and git_common_dir {common:?})",
+                        constructor(legacy)
+                    );
+                    let matched = *case == KeyCase::Insensitive;
+                    let keeps = keeps_the_inherited_context(legacy, &role) || !matched;
+                    let outcome = dumped_or_refused(&runner, &request);
+                    if !keeps && !legacy && form == CommonDirForm::Relative {
+                        match outcome {
+                            Err(refusal) if refusal.fate == ProcessFate::NeverStarted => {
+                                refused += 1;
+                            }
+                            Err(refusal) => failures.push(format!(
+                                "{label}: refused, but not as never started: {refusal}"
+                            )),
+                            Ok(_) => failures.push(format!(
+                                "{label}: started, where it must be refused before it starts"
+                            )),
+                        }
+                        continue;
+                    }
+                    let environment = match outcome {
+                        Ok(environment) => environment,
+                        Err(error) => {
+                            failures.push(format!("{label}: refused: {error}"));
+                            continue;
+                        }
+                    };
+                    let expected_common = if keeps || form == CommonDirForm::Absolute {
+                        common.to_owned()
+                    } else {
+                        run_common_dir.clone()
+                    };
+                    failures.extend(
+                        [
+                            ("git_dir", keeps.then_some("/inherited/lower.git")),
+                            ("git_common_dir", Some(expected_common.as_str())),
+                        ]
+                        .into_iter()
+                        .filter_map(|(name, expected)| {
+                            mismatch(&label, &environment, name, expected)
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        rows_run,
+        KeyCase::ALL.len() * 2 * 5 * (rows.len() + 1 + 2),
+        "every row ran"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} mismatch(es) over {rows_run} rows ({refused} refused as expected):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(
+        refused >= KeyCase::ALL.len() * 3 * relative.len(),
+        "the refusal rows ran: {refused}"
+    );
 }
 
 #[cfg(unix)]

@@ -6,6 +6,18 @@
 
 use super::super::*;
 
+fn merged(events: &[TopologyEvent]) -> Vec<(u32, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskMerged { data } => {
+                Some((data.sequence.0, data.merged_sha.0.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn two_independent_tasks_overlap_merge_through_one_queue_and_the_dependent_starts_on_both()
  {
     let tasks = [

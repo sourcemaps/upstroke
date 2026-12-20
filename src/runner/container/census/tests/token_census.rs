@@ -7,7 +7,89 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::helpers::{Harness, INC_1, fresh};
+use super::super::WriteCommand;
+use super::helpers::{
+    Harness, INC_1, INC_2, Owner, REPO_KEY_A, RUN_A, RUN_B, fresh, refusal, resume, shell_probe,
+};
+use super::{Present, seed};
+use crate::runner::container::runtime::{Liveness, RuntimeOp};
+
+pub(super) fn every_topology_write_command_performs_the_census() {
+    let mut reclaimed_by = Vec::new();
+    for command in WriteCommand::ALL {
+        let harness = Harness::new(&format!("write-command-{}", command.name()));
+        let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
+        let name = seed(
+            &harness.root,
+            &harness.runtime,
+            &dead,
+            &shell_probe(),
+            Present::Both,
+            Liveness::Running,
+        );
+        let start = match command {
+            WriteCommand::Run => fresh(INC_2),
+            WriteCommand::Resume => resume(RUN_A, INC_2),
+        };
+        let complete = harness.census(&start).expect("the census completes");
+        assert_eq!(complete.report().command, *command);
+        assert_eq!(complete.report().reclaimed.len(), 1);
+        assert!(!harness.holds(&name));
+        reclaimed_by.push(*command);
+    }
+    assert_eq!(reclaimed_by, WriteCommand::ALL.to_vec());
+    assert_eq!(WriteCommand::ALL.len(), 2);
+}
+
+pub(super) fn st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery() {
+    let harness = Harness::new("st16-j-before-any-effect");
+    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
+    let name = seed(
+        &harness.root,
+        &harness.runtime,
+        &dead,
+        &shell_probe(),
+        Present::IntentOnly,
+        Liveness::Gone,
+    );
+    harness.runtime.set_unreachable(RuntimeOp::ListByLabel);
+
+    let outcome = harness.census(&fresh(INC_2));
+    let message = refusal(
+        outcome
+            .as_ref()
+            .expect_err("intents exist, runtime unreachable"),
+    );
+    assert!(message.contains("cannot be reached"), "{message}");
+
+    assert!(
+        harness.trace.sites().is_empty(),
+        "a funnel site ran before the refusal: {:#?}",
+        harness.trace.rendered()
+    );
+    assert_eq!(
+        harness.runtime.calls(),
+        vec![RuntimeOp::ListByLabel],
+        "the census asked the runtime something other than the reachability question before \
+         refusing: {:?}",
+        harness.runtime.calls()
+    );
+    assert!(
+        harness.intent_exists(&name),
+        "the record was touched before the refusal"
+    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.is_empty(),
+            "an owner's lock was probed on behalf of a write command that refused: {log:?}"
+        );
+    });
+
+    assert!(
+        outcome.is_err(),
+        "a refusing census must produce no CensusComplete"
+    );
+}
 
 pub(super) fn census_returns_the_only_token_that_reaches_a_consumer() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

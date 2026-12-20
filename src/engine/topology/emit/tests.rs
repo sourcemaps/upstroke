@@ -25,16 +25,17 @@
 //! * Cumulative ledgers hide orderings (`PR5-WORKSPACE-022`). Every ordering
 //!   assertion below clears its ledger first and reads the sequence that
 //!   follows.
+//!
+//! The coverage registry and the subprocess witnesses in `rundir::scratch_tree`
+//! name tests by their full paths. Their entry points stay here even when a
+//! child module owns the scenario.
 
-use std::ops::Deref;
-use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
 use crate::engine::topology::identity::{AttemptIdentities, ReservationKind};
-use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
 use crate::engine::topology::seams::HarnessTopologyHooks;
 use crate::events::log::{
     HarnessEventHooks, INJECTED_PREFIX, StablePrefix, SyncTarget, WrittenShape,
@@ -47,13 +48,9 @@ use crate::ir::{
     Tier,
 };
 use crate::review::ReviewPlan;
-use crate::rundir::scratch_tree::{
-    ScratchReclaimFailure, ScratchTree, ScratchTreeOwnership, acquire, proves_absent,
-    refuse_to_reclaim, remove_scratch_tree, report_reclaim_failure,
-};
 use crate::rundir::{
-    CommitRecord, CommitRecordPresence, NoHooks, RunDirClass, RunDirHooks, RunPaths,
-    classify_run_dir, commit_record_after_error, publish_commit_record, stage_commit_record,
+    CommitRecord, CommitRecordPresence, RunDirClass, RunDirHooks, RunPaths, classify_run_dir,
+    commit_record_after_error, publish_commit_record, stage_commit_record,
 };
 use crate::topology::effects::{
     EffectSiteId, EventSite, HookHarness, HookPhase, Injection, InjectionMode, RunDirSite,
@@ -77,6 +74,9 @@ mod protocol;
 #[cfg(test)]
 mod scratch_guard;
 
+use self::kills::an_error_at_the_informational_append_runs_the_protocol_and_the_next_open_converges;
+use self::scratch_guard::{Scratch, confirmed_absent, confirmed_present};
+
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -87,404 +87,8 @@ const NORMALIZED_DIGEST: &str =
     "sha256:9999999999999999999999999999999999999999999999999999999999999999";
 const AAY: TaskKey = TaskKey(0);
 
-/// The gate timeout the fixture builds, and the one a replay of it yields.
-/// Written out rather than computed from the codec, which would make the codec
-/// its own oracle.
+/// The gate timeout the fixture builds.
 const LOSSY_CONSTRUCTED: Duration = Duration::from_micros(60_000_123);
-const LOSSY_AS_READ_BACK: Duration = Duration::from_millis(60_000);
-
-/// The gate timeout a run record — live or replayed — actually holds.
-#[track_caller]
-fn gate_timeout(started: &RunStarted4) -> Duration {
-    started
-        .gate_cmds
-        .first()
-        .expect("the fixture records one gate")
-        .timeout
-}
-
-// ---------------------------------------------------------------------------
-// The scratch tree these fixtures own
-// ---------------------------------------------------------------------------
-
-/// What a refused reclaim leaves behind.
-///
-/// **The token**, because a reclaim that did not happen returns it rather than
-/// dropping it ([`ScratchReclaimFailure::into_token`]): a refusal does not say
-/// whether the tree is still there, so nothing may treat it as gone and somebody
-/// has to keep owning it. A `Drop` cannot return anything, so it parks the
-/// token here and the witness that arranged the refusal re-arms a guard over it.
-///
-/// **A copy of what the arm did with the report**, so that a witness can assert
-/// on it. This is an *extra* channel and never the only one: every fixture's
-/// report goes out through the scratch subsystem's reporter or is raised, and
-/// `PR78-EMIT-UNWIND-REPORT-LOST` is what it cost when this slot was the whole
-/// of it — an ordinary fixture holds no external handle on its own slot, so the
-/// slot died with the tree's owner and the refusal went unreported.
-#[derive(Debug, Default)]
-struct Parked {
-    /// The token handed back, for the holder to reclaim with.
-    token: Option<ScratchTreeOwnership>,
-    /// What the arm that ran did with the report.
-    reported: Option<Report>,
-}
-
-/// What became of a refused reclaim's report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Report {
-    /// Raised, on the normal path, where a panic is the report.
-    Raised(String),
-    /// Handed to [`report_reclaim_failure`] on the unwinding path, where a
-    /// panic would abort the process — with what the reporter answered.
-    Reported {
-        /// The line the subsystem was asked to write.
-        message: String,
-        /// Whether it managed to. A `false` here is suppressed, not raised.
-        delivered: bool,
-    },
-}
-
-/// The slot itself, shared with whoever holds the [`Scratch`].
-type ParkedSlot = Arc<Mutex<Parked>>;
-
-/// What a reclaim did.
-enum Reclaimed {
-    /// The tree is gone and the token is spent.
-    Done,
-    /// The reclaim was refused and the token came back. That says nothing about
-    /// whether the tree is still there: on [`spend`]'s path the refusal follows
-    /// something the funnel checked or observed, and on [`refuses`]'s nothing
-    /// was observed at all. **Slice 1's own refusal**, carrying the token
-    /// it handed back and the error slice 1 recorded: on [`spend`]'s path, what
-    /// the identity check, the remover or the root-absence observation
-    /// answered; on [`refuses`]'s, the synthetic `PermissionDenied` that
-    /// [`refuse_to_reclaim`] builds without touching the filesystem. Nothing
-    /// here fabricates one: the only way to build this variant is to be given a
-    /// [`ScratchReclaimFailure`].
-    Refused(ScratchReclaimFailure),
-}
-
-/// How a [`Scratch`] spends its token.
-///
-/// A function pointer rather than a hook site: two witnesses need a reclaim
-/// that fails, and giving the engine a registration point for a test's benefit
-/// would put a production seam in the tree. It selects between the two whole
-/// operations `scratch_tree` exports — [`remove_scratch_tree`] and
-/// [`refuse_to_reclaim`] — and carries no path and no removal behaviour of its
-/// own, so it is a choice between funnels rather than a callback into one.
-type Reclaim = fn(ScratchTreeOwnership) -> Reclaimed;
-
-/// The real reclaim, and the only one any fixture uses.
-///
-/// [`remove_scratch_tree`] is slice 1's test-only funnel: it takes the token
-/// **by value**, so the call spends it and it cannot authorise a second
-/// deletion, and it removes the token's own root rather than any path this file
-/// could name, once that root's current directory matches the identity the
-/// token captured. It succeeds only on an **observed absent root**: a fresh
-/// stat of the root itself that answers `NotFound` ([`proves_absent`]). A
-/// remover's own `NotFound` can name a child and is not that proof, and nor is
-/// a remover's `Ok(())`; every other outcome — a refused identity check, a
-/// removal error, a root whose absence the stat did not prove — comes back
-/// carrying the token.
-fn spend(token: ScratchTreeOwnership) -> Reclaimed {
-    match remove_scratch_tree(token) {
-        Ok(()) => Reclaimed::Done,
-        Err(failure) => Reclaimed::Refused(failure),
-    }
-}
-
-/// A reclaim that refuses, deterministically and on every platform.
-///
-/// **The refusal is slice 1's, not this file's, and it is synthetic.**
-/// [`refuse_to_reclaim`] does not drive [`remove_scratch_tree`]'s funnel: it
-/// builds a `PermissionDenied` [`ScratchReclaimFailure`] around the by-value
-/// token, unchanged, and runs no filesystem operation — no identity check, no
-/// removal, no observation of the root — so it refuses even an absent root.
-/// The failure the witness unpacks is therefore one slice 1 built, and the
-/// token it carries is the token handed in, its original claim intact. What
-/// the two cleanup-failure witnesses exercise is this file's handling of a
-/// refusal — the report, the parked token, the re-armed guard — and not the
-/// reclaim path: a real reclaim is [`spend`]'s, and succeeds only on an
-/// observed absent root. An earlier revision fabricated that variant here; a
-/// hand-built refusal proves only that the hand that built it agreed with
-/// itself.
-///
-/// **This file supplies no remover, and cannot.** `refuse_to_reclaim` takes no
-/// path and no callback and has no success case in its return type, so the only
-/// authority it hands over is the authority to fail. An earlier revision reached
-/// a crate-visible generic funnel instead, under which any caller's remover
-/// could have deleted an ancestor of the root it was given, ignored that root
-/// and deleted something else, or returned `Ok(())` having removed nothing —
-/// which last reports a live tree as reclaimed. `PR78-SCRATCH-REMOVER-SEAM-AUTHORITY`.
-///
-/// A deterministic refusal is what a witness has to have: `src/engine/topology/**`
-/// is a `TOPOLOGY_MODULE`, so no raw `fs` call here can arrange an unwritable
-/// directory, and the shapes that fail without one — an open handle, the
-/// process's own working directory — fail on Windows and succeed on Linux. A
-/// witness that is a witness on one host is not one.
-fn refuses(token: ScratchTreeOwnership) -> Reclaimed {
-    Reclaimed::Refused(refuse_to_reclaim(token))
-}
-
-/// The single owner of one scratch tree: one token, one reclaim, one `Drop`.
-struct OwnedTree {
-    /// The token's root, kept beside the token so a witness can still name the
-    /// tree after `Drop` has spent it. **A label, never a path a reclaim
-    /// names** — [`remove_scratch_tree`] removes the token's own root and takes
-    /// no path from this file at all.
-    root: PathBuf,
-    /// The run directories beneath that root.
-    paths: RunPaths,
-    /// **Exactly one token, and it is not `Clone`.** `Some` until `Drop` takes
-    /// it; there is no other state, and no second copy anywhere.
-    token: Option<ScratchTreeOwnership>,
-    /// [`spend`] everywhere except the two cleanup-failure witnesses.
-    reclaim: Reclaim,
-    /// Where a refused reclaim leaves the token it got back, and its reason.
-    parked: ParkedSlot,
-}
-
-impl Drop for OwnedTree {
-    fn drop(&mut self) {
-        let Some(token) = self.token.take() else {
-            // Unreachable: nothing else takes the token. Returning is the safe
-            // direction regardless — a bookkeeping slip must not be the thing
-            // that aborts a run.
-            return;
-        };
-        match (self.reclaim)(token) {
-            Reclaimed::Done => {}
-            Reclaimed::Refused(failure) => {
-                // Both halves come off slice 1's own failure: the root it
-                // recorded when it built the refusal, and the error it was
-                // given. Only then is the token taken back out of it.
-                let message = format!(
-                    "scratch tree {} was not reclaimed: {}",
-                    failure.root().display(),
-                    failure.source()
-                );
-                // The report goes out FIRST, and on the unwinding path it goes
-                // out through the scratch subsystem's own fallible reporter —
-                // the one channel an ordinary fixture has. Nothing here depends
-                // on somebody holding a handle on the slot below.
-                let record = if std::thread::panicking() {
-                    // SUPPRESSED, and only here, and explicitly. The reporter
-                    // returns its write error rather than raising it, because
-                    // this runs while the thread is already unwinding and a
-                    // panic there aborts the process — which would replace the
-                    // diagnosis of whatever actually failed with nothing at all.
-                    // `PR77-SCRATCH-UNWIND-REPORT-PANICS`. There is genuinely
-                    // nothing to do with the error: the channel that would carry
-                    // a complaint is the one that just failed. It is matched
-                    // rather than discarded so that a future arm which *could*
-                    // act has a place to be written.
-                    let delivered = match report_reclaim_failure(&failure) {
-                        Ok(()) => true,
-                        Err(_reporting_failed) => false,
-                    };
-                    Report::Reported {
-                        message: message.clone(),
-                        delivered,
-                    }
-                } else {
-                    Report::Raised(message.clone())
-                };
-                let token = failure.into_token();
-                // Then the token, and a copy of the record, for a witness that
-                // holds this slot. Both before either arm below runs, so the
-                // holder has something to reclaim with whichever way this exits.
-                {
-                    let mut parked = self
-                        .parked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    parked.token = Some(token);
-                    parked.reported = Some(record);
-                }
-                if std::thread::panicking() {
-                    // SUPPRESSED, and only here. A panic raised while the thread
-                    // is already unwinding aborts the process, which would
-                    // replace the failing assertion's report with nothing at all
-                    // — the leak would cost the diagnosis of whatever actually
-                    // failed.
-                    //
-                    // Already reported, above, on the subsystem's reporter.
-                    // `let _ =` on the reclaim's outcome would read the same
-                    // here and make a leaked tree invisible on *every* path,
-                    // the one below included; the match is why it cannot.
-                } else {
-                    panic!("{message}");
-                }
-            }
-        }
-    }
-}
-
-/// A run-directory tree this file owns outright, reclaimed on both exits.
-///
-/// # The root is created, never found
-///
-/// [`acquire`] mints it with a non-recursive, exclusive `fs::create_dir` under
-/// a name carrying a fresh ULID, so the call succeeds only if nothing was
-/// there at acquisition. The token pins that directory's identity. Access
-/// through this fixture and reclaim check the current pathname against it;
-/// replacement after a check remains outside that observation.
-///
-/// The helper this replaces built `temp_dir()/upstroke-emit-<tag>-<pid>-<n>`
-/// and created the run directories over whatever it found. `temp_dir()` is
-/// shared and a pid is recycled, so that name is reachable by another holder,
-/// and a fixture that pre-cleaned it deleted a tree it had no claim on. Nothing
-/// here reclaims to make room: an occupied root and an undecidable one are both
-/// refusals. `PR64-OWNERSHIP-001`.
-///
-/// # Shared, because two of these tests are two processes
-///
-/// `open_syncs_surviving_prefix_before_any_recovery_effect` and
-/// `open_sync_failure_refuses_resumably_with_no_fold_derived_effect` drop the
-/// first fixture and keep its paths — that drop is how they reach a *fresh
-/// process's* view of one run. So a handle is an `Arc` over one [`OwnedTree`]:
-/// cloning shares the tree and the **last** holder reclaims it. There is still
-/// exactly one [`ScratchTreeOwnership`] per tree; the token is not `Clone`, and
-/// only the `Arc` is.
-#[derive(Clone)]
-struct Scratch {
-    /// The one owner. `Arc::strong_count` is the holder count, and the tree
-    /// outlives every handle.
-    inner: Arc<OwnedTree>,
-}
-
-/// So every `paths.public`, `paths.events()` and `resume(&paths)` in this file
-/// reads exactly as it did before the guard existed.
-impl Deref for Scratch {
-    type Target = RunPaths;
-
-    fn deref(&self) -> &RunPaths {
-        self.inner
-            .token
-            .as_ref()
-            .expect("a live fixture owns its token")
-            .checked_path()
-            .expect("the acquired tree is current before using its run paths");
-        &self.inner.paths
-    }
-}
-
-impl Scratch {
-    /// A tree with the run directories created in it.
-    fn acquire(tag: &str) -> Self {
-        let (scratch, created) = Self::acquire_hooked(tag, &mut NoHooks);
-        created.expect("the run directories");
-        scratch
-    }
-
-    /// [`acquire`](Self::acquire) with the creation observed, and its outcome
-    /// handed back rather than unwrapped.
-    fn acquire_hooked(tag: &str, hooks: &mut dyn RunDirHooks) -> (Self, Result<(), UpstrokeError>) {
-        Self::acquire_under(&std::env::temp_dir(), tag, spend, hooks)
-    }
-
-    /// A tree whose reclaim refuses — the two cleanup-failure witnesses, and
-    /// nothing else. Parented explicitly so those witnesses can nest it.
-    fn acquire_refusing_reclaim(parent: &Path, tag: &str) -> Self {
-        let (scratch, created) = Self::acquire_under(parent, tag, refuses, &mut NoHooks);
-        created.expect("the run directories");
-        scratch
-    }
-
-    /// The one acquisition path.
-    ///
-    /// **Ownership is taken before anything fallible runs.**
-    /// `RunPaths::create_hooked` creates the public half and then the private
-    /// one, so a refusal at the second leaves the first on disk — and a guard
-    /// built from the *return value* of that call does not exist on the very
-    /// path that leaks. Here the token is minted first, and the two statements
-    /// between [`ScratchTree::disarm`] and the armed guard are infallible, so
-    /// the tree is guarded again before the creation is even attempted.
-    /// `PR64-CONSTRUCT-002`.
-    fn acquire_under(
-        parent: &Path,
-        tag: &str,
-        reclaim: Reclaim,
-        hooks: &mut dyn RunDirHooks,
-    ) -> (Self, Result<(), UpstrokeError>) {
-        let tree = acquire(parent, tag)
-            .unwrap_or_else(|refusal| panic!("a scratch tree under {parent:?}: {refusal:?}"));
-        let root = tree.path().to_path_buf();
-        let token = tree.disarm();
-        let paths = RunPaths::with_private_root(&root, RUN_ID, &root);
-        let scratch = Self {
-            inner: Arc::new(OwnedTree {
-                root,
-                paths,
-                token: Some(token),
-                reclaim,
-                parked: ParkedSlot::default(),
-            }),
-        };
-        let created = scratch.create_hooked(hooks);
-        (scratch, created)
-    }
-
-    /// The token's root: the whole tree, above both halves.
-    fn root(&self) -> &Path {
-        &self.inner.root
-    }
-
-    /// The slot a refused reclaim parks its returned token and reason in.
-    fn parked(&self) -> ParkedSlot {
-        Arc::clone(&self.inner.parked)
-    }
-
-    /// How many handles share this tree.
-    fn holders(&self) -> usize {
-        Arc::strong_count(&self.inner)
-    }
-}
-
-/// Absence, proved rather than assumed.
-///
-/// `Path::exists` answers `false` for "not there" **and** for every error a
-/// stat can return — a permission denial, an IO error, a Windows sharing
-/// violation — so an absence assertion written on it reports a path as gone on
-/// the evidence that the filesystem refused to answer. That is a leak spelled
-/// as a reclaim. This is conjunct 12's predicate, reached through slice 1's
-/// [`proves_absent`] so the two cannot drift: only `NotFound` is proof.
-#[must_use]
-fn confirmed_absent(path: &Path) -> bool {
-    proves_absent(path)
-}
-
-/// Presence, answered by the same stat rather than by a predicate that folds
-/// every error into `false`.
-///
-/// The `is_dir` and `is_file` assertions elsewhere in this file keep their own
-/// predicates deliberately: each claims a *shape*, and an error direction there
-/// fails the assertion it is written under, which is the safe way round. Only
-/// the absence direction had to move.
-#[must_use]
-fn confirmed_present(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
-/// A `RunDirHooks` double that refuses one site at `Before`, so the primitive
-/// it guards never runs.
-///
-/// Local rather than armed on the shared [`HookHarness`] because
-/// `RunDir.CreatePrivateDir` exposes no [`SubEffectPoint`] and `HookHarness::arm`
-/// reaches only points — the shape `settle.rs` established. Refusing at
-/// `Before` means the directory is never created, so the partial-creation
-/// witness sees exactly the public half and nothing else.
-struct RefuseSite(EffectSiteId);
-
-impl RunDirHooks for RefuseSite {
-    fn hook(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-        if site == self.0 && phase == HookPhase::Before {
-            Injection::Error
-        } else {
-            Injection::Proceed
-        }
-    }
-}
 
 /// A clock that does not move, so a committed line is a literal.
 #[derive(Debug, Clone, Copy)]
@@ -693,7 +297,7 @@ struct Fixture {
     /// and `log` holds an open handle on `events.jsonl` inside this very tree.
     /// Windows refuses to remove a directory while a handle beneath it is open,
     /// so a `paths` declared first would turn every fixture drop on that host
-    /// into a failed reclaim, which [`OwnedTree`]'s `Drop` raises.
+    /// into a failed reclaim, which `OwnedTree`'s `Drop` raises.
     ///
     /// The rule inverts for locals: a block drops its bindings in *reverse*
     /// declaration order, so a [`Scratch`] bound before its `EventLog` is
@@ -1040,82 +644,7 @@ fn torn_first_line_is_husk_or_possibly_committed_per_commit_record() {
 /// memory, cleanup, or fold mutation".
 #[test]
 fn append_error_with_failed_prefix_sync_reports_undetermined_without_effects() {
-    let mut fixture = Fixture::started("undetermined");
-    let before = fixture.log_bytes();
-
-    // Both faults at once: the append fails, and so does the barrier the
-    // protocol then tries to establish.
-    fixture.arm(
-        EventSite::Append,
-        SubEffectPoint::WrittenFull,
-        InjectionMode::ErrorReturn,
-    );
-    fixture.arm(
-        EventSite::OpenLog,
-        SubEffectPoint::SyncPrefix,
-        InjectionMode::ErrorReturn,
-    );
-    let error = fixture
-        .emit(budget_body())
-        .expect_err("the flush was made to fail");
-    let failed = append_error(&error);
-
-    match &failed.outcome {
-        AppendOutcome::Undetermined { step, detail } => {
-            assert_eq!(*step, BarrierStep::SyncPrefix);
-            assert!(!detail.is_empty(), "the refusal says what it found");
-        }
-        other => panic!("a barrier that did not hold asserted an outcome: {other:?}"),
-    }
-    // Asserting *neither* is the point, so both words are checked absent.
-    let rendered = failed.to_string();
-    assert!(rendered.contains("undetermined"), "{rendered}");
-    assert!(
-        !rendered.contains("committed and durable"),
-        "it asserted presence: {rendered}"
-    );
-    assert!(
-        !rendered.contains("the previous prefix stands"),
-        "it asserted absence: {rendered}"
-    );
-
-    // No retry: exactly one line was appended and nothing touched it after.
-    let after = read(&fixture.log_path());
-    assert!(after.starts_with(&before));
-    assert_eq!(
-        after.len() - before.len(),
-        after[before.len()..].len(),
-        "arithmetic sanity for the slice below"
-    );
-    assert!(after[before.len()..].ends_with(b"\n"));
-    assert_eq!(
-        after
-            .windows(after.len() - before.len())
-            .filter(|w| *w == &after[before.len()..])
-            .count(),
-        1,
-        "the append was retried"
-    );
-
-    // No effects, and the fold is poisoned rather than mutated.
-    assert!(fixture.fold.is_poisoned());
-    assert_eq!(fixture.fold.budget_stop(), None);
-    assert!(
-        fixture.non_event_sites().is_empty(),
-        "a fold-derived effect ran: {:?}",
-        fixture.non_event_sites()
-    );
-    assert!(confirmed_absent(&fixture.paths.public.join("report.json")));
-    assert!(failed.resumable());
-
-    // The control: the scan can see a fold-derived effect when there is one.
-    fixture.drive_a_report();
-    assert!(
-        fixture
-            .non_event_sites()
-            .contains(&EffectSiteId::RunDir(RunDirSite::WriteReport)),
-        "the absence above was not measurable"
-    );
+    durability::run_append_error_with_failed_prefix_sync_reports_undetermined_without_effects();
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,56 +661,7 @@ fn append_error_with_failed_prefix_sync_reports_undetermined_without_effects() {
 /// reservations, reopen the log — for an append that never touched a byte.
 #[test]
 fn a_refusal_before_the_append_was_entered_does_not_run_the_protocol() {
-    let mut fixture = Fixture::started("not-entered");
-    let sealed = fixture.log_bytes();
-
-    // Poison the handle without poisoning the fold, which is exactly the state
-    // the funnel is in after an entered failure and the fold is not.
-    fixture.arm(
-        EventSite::Append,
-        SubEffectPoint::Synced,
-        InjectionMode::ErrorReturn,
-    );
-    let error = fixture.emit(budget_body()).expect_err("the sync fails");
-    assert!(error.append_error().is_some());
-    assert!(fixture.log.poisoned_at().is_some());
-    fixture.disarm();
-
-    // Now un-poison the fold, leaving the handle poisoned. A real coordinator
-    // never reaches this state; the point is that if it did, the protocol would
-    // not run a second time on an append that was refused at the door.
-    fixture.fold = resume(&fixture.paths).into_log_and_fold().3;
-    let after_reopen = fixture.log_bytes();
-    let error = fixture
-        .emit(pool_body())
-        .expect_err("a poisoned handle appends nothing");
-    match &error {
-        EmitError::NotEntered(cause) => {
-            assert!(cause.to_string().contains("handle is poisoned"), "{cause}")
-        }
-        other => panic!("a pre-entry refusal ran the protocol: {other}"),
-    }
-    assert!(error.wrote_nothing());
-    assert_eq!(
-        fixture.log_bytes(),
-        after_reopen,
-        "a refusal at the door still wrote"
-    );
-    assert!(
-        after_reopen.starts_with(&sealed) && after_reopen.len() > sealed.len(),
-        "the first failure's line is durable, so the second emit really is a later one"
-    );
-    assert!(
-        !fixture.fold.is_poisoned(),
-        "the protocol ran for an append that was never entered"
-    );
-    // And nothing else the protocol does happened either.
-    assert!(fixture.reservations.is_empty() && fixture.invocations.balances());
-    assert!(
-        fixture.non_event_sites().is_empty(),
-        "{:?}",
-        fixture.non_event_sites()
-    );
+    protocol::run_a_refusal_before_the_append_was_entered_does_not_run_the_protocol();
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,22 +669,12 @@ fn a_refusal_before_the_append_was_entered_does_not_run_the_protocol() {
 //
 // Everything above owns a run-directory tree for the length of one test. The
 // two tests below measure reclaim on both exits and an unwinding failure with
-// no observer on the slot; `scratch_guard` measures the rest of that ownership
+// no observer on the slot. The other tests in `scratch_guard` cover the rest
 // (that a root is taken rather than found, that a creation which fails part-way
 // still leaves a guard over what it did create, that a failed reclaim is
 // reported on the normal path and suppressed on the unwinding one, and that an
 // absence claim is proof rather than a stat that declined to answer).
 // ---------------------------------------------------------------------------
-
-/// The payload of a caught panic, as a string.
-fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or_default()
-        .to_owned()
-}
 
 /// The guard reclaims on an unwind as well as on a normal return.
 ///
@@ -1214,58 +684,30 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// reports free space.
 #[test]
 fn a_guard_reclaims_on_an_unwind_as_well_as_on_a_normal_return() {
-    let scratch = Scratch::acquire("normal-return");
-    let returned = scratch.root().to_path_buf();
-    assert!(
-        confirmed_present(&returned),
-        "the tree is there to begin with"
-    );
-    drop(scratch);
-    assert!(
-        confirmed_absent(&returned),
-        "a normal return left its tree behind"
-    );
-
-    let scratch = Scratch::acquire("unwound");
-    let unwound = scratch.root().to_path_buf();
-    assert!(
-        confirmed_present(&unwound),
-        "the tree is there to begin with"
-    );
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let _held_across_the_panic = scratch;
-        panic!("a fixture failing the way a failing fixture fails");
-    }));
-    assert!(
-        outcome.is_err(),
-        "the closure panics, or nothing was measured"
-    );
-    assert!(
-        confirmed_absent(&unwound),
-        "a tree survived the unwind that dropped its guard"
-    );
+    scratch_guard::run_a_guard_reclaims_on_an_unwind_as_well_as_on_a_normal_return();
 }
 
 /// An **ordinary** fixture's unwinding reclaim failure still reports, with
 /// nobody holding its slot.
 ///
 /// `PR78-EMIT-UNWIND-REPORT-LOST`. The suppressed arm used to put its line in
-/// the fixture's own [`ParkedSlot`] and nowhere else. Every `Scratch` owns that
+/// the fixture's own `ParkedSlot` and nowhere else. Every `Scratch` owns that
 /// slot, and an ordinary fixture is the only thing holding it — so the slot died
 /// with the owner and the leak was silent. It read as covered because the two
 /// injected witnesses clone the slot out first, which is precisely the shape no
 /// real fixture has.
 ///
-/// So this witness takes **no** `parked()` clone. What is left is the channel
-/// every fixture actually has: [`report_reclaim_failure`], the scratch
-/// subsystem's own fallible reporter. Three things are measured — the process
-/// did not abort, the payload that comes back is still the closure's own, and
-/// the refused tree really was left on disk for the outer guard to take.
+/// So this witness takes **no** `parked()` clone. It relies on the channel every
+/// fixture has, the scratch subsystem's own fallible reporter
+/// [`crate::rundir::scratch_tree::report_reclaim_failure`].
+/// Three things are measured — the process did not abort, the payload that
+/// comes back is still the closure's own, and the refused tree really was
+/// left on disk for the outer guard to take.
 ///
 /// That the line reaches **stderr** is not assertable from here: redirecting
 /// fd 2 needs `unsafe`, and a subprocess needs `Command`, which a
 /// `TOPOLOGY_MODULE` may not name. Nor is it assertable from any branch of
-/// this file — the `Report::Reported { delivered }` record is written by the
+/// the guard — the `Report::Reported { delivered }` record is written by the
 /// same arm whose behaviour is in question, so a reporter rewritten to format
 /// the line and return `Ok(())` without writing certifies itself and stays
 /// green (`PR78-EMIT-UNWIND-REPORT-ORACLE`). Delivery is therefore asserted
@@ -1282,37 +724,7 @@ fn a_guard_reclaims_on_an_unwind_as_well_as_on_a_normal_return() {
 /// the whole subject of the finding.
 #[test]
 fn an_unwinding_reclaim_failure_reports_with_no_observer_on_the_slot() {
-    /// The failure under test — the one an abort would erase.
-    const UNDER_TEST: &str = "the failure an unobserved fixture is carrying";
-
-    let outer = acquire(&std::env::temp_dir(), "unobserved-outer").expect("the outer tree");
-    let scratch = Scratch::acquire_refusing_reclaim(outer.path(), "unobserved");
-    let root = scratch.root().to_path_buf();
-
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let _dropped_while_unwinding = scratch;
-        panic!("{UNDER_TEST}");
-    }));
-    // The control: a refusal that had removed the tree anyway would leave
-    // nothing for the arm under test to report.
-    let survived = confirmed_present(&root);
-
-    drop(outer);
-    let reclaimed = confirmed_absent(&root);
-
-    assert!(
-        survived,
-        "the refusing remover removed the tree anyway, so nothing here was measured"
-    );
-    let message = panic_message(&outcome.expect_err("the closure panics"));
-    assert_eq!(
-        message, UNDER_TEST,
-        "an unobserved fixture's reclaim failure replaced the failure under test"
-    );
-    assert!(
-        reclaimed,
-        "the outer guard did not take the tree its refused child left behind"
-    );
+    scratch_guard::run_an_unwinding_reclaim_failure_reports_with_no_observer_on_the_slot();
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,18 +804,6 @@ impl TopologyHooks for InformationalKillHooks {
     }
 }
 
-/// The `pool_exhausted` line an append stamped at `ts` writes, byte for byte.
-fn informational_line(ts: &str) -> Vec<u8> {
-    TopologyLine::round_trip(&TopologyEvent {
-        ts: ts.to_owned(),
-        body: pool_body(),
-    })
-    .expect("a pool_exhausted survives its own wire format")
-    .0
-    .committed_bytes()
-    .to_vec()
-}
-
 /// Reopens the parent's started run through the barrier, as a fresh process
 /// does, and emits one `pool_exhausted` with a kill armed at the coordinate
 /// `UPSTROKE_TEST_INFORMATIONAL_COORDINATE` names. Reaching the panic means the
@@ -1473,65 +873,6 @@ fn informational_append_kill_child() {
     panic!("the kill at `{coordinate}` did not take this process: {emitted:?}");
 }
 
-/// A started run, and the child killed at `coordinate` while it appends.
-///
-/// The child must die by the armed abort within `KILL_CHILD_BOUND`. Its exit status
-/// is read through `workspace_manager::fixture::died_by_abort`, so a child still
-/// running at the bound (killed and reaped there), a child that exits on its own
-/// and a child something else ended all fail here, naming the coordinate. The
-/// process funnel's `ProcessOutput` could not tell those apart from the abort: on
-/// Unix it carries no signal, and the funnel's own terminations at its timeout and
-/// its output limit left no code either.
-fn kill_the_informational_append(tag: &str, coordinate: &str) -> (Fixture, Vec<u8>) {
-    use crate::workspace_manager::fixture::{died_by_abort, run_kill_child_within};
-
-    let fixture = Fixture::started(tag);
-    let before = fixture.log_bytes();
-    let log = fixture.log_path();
-    let status = run_kill_child_within(
-        INFORMATIONAL_KILL_CHILD,
-        &[
-            (INFORMATIONAL_LOG_ENV, log.as_os_str()),
-            (
-                INFORMATIONAL_COORDINATE_ENV,
-                std::ffi::OsStr::new(coordinate),
-            ),
-        ],
-        KILL_CHILD_BOUND,
-    );
-    assert!(
-        status.as_ref().is_some_and(died_by_abort),
-        "`{coordinate}`: the kill child did not die by the armed abort within {KILL_CHILD_BOUND:?}: \
-         {status:?} (`None` is a child still running at the bound, killed and reaped there)"
-    );
-    (fixture, before)
-}
-
-/// The next open over what the kill left, and the log replayed twice.
-#[track_caller]
-fn the_next_open_converges(fixture: &Fixture, expected: &[u8], coordinate: &str) -> StablePrefix {
-    let prefix = resume(&fixture.paths);
-    assert_eq!(
-        String::from_utf8_lossy(prefix.bytes()),
-        String::from_utf8_lossy(expected),
-        "`{coordinate}`: the prefix the next open proves"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&read(&fixture.log_path())),
-        String::from_utf8_lossy(expected),
-        "`{coordinate}`"
-    );
-    let once = TopologyFold::replay(inputs(), prefix.events()).expect("the prefix replays");
-    let twice = TopologyFold::replay(inputs(), prefix.events()).expect("the prefix replays again");
-    assert_eq!(
-        once.state(),
-        twice.state(),
-        "`{coordinate}`: replay twice equal"
-    );
-    assert_eq!(prefix.fold().state(), once.state(), "`{coordinate}`");
-    prefix
-}
-
 /// Gate 5's strict re-audit, row 115: `Event.AppendInformational` before.
 ///
 /// Nothing of the line is written, and the tabled action is the site's own
@@ -1541,117 +882,7 @@ fn the_next_open_converges(fixture: &Fixture, expected: &[u8], coordinate: &str)
 #[test]
 fn a_kill_before_the_informational_append_leaves_the_prefix_and_the_next_process_appends_the_line()
 {
-    let (fixture, before) = kill_the_informational_append("informational-before", "before");
-    let (mut log, _bytes, mut events, mut fold) =
-        the_next_open_converges(&fixture, &before, "before").into_log_and_fold();
-    let harness = Arc::new(Mutex::new(HookHarness::new()));
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let mut reservations = Reservations::new();
-    let mut warnings = Vec::new();
-    emit(
-        &RunIdentity {
-            run_id: RUN_ID.to_owned(),
-            inputs: inputs(),
-            committed_first_line_sha256: None,
-        },
-        &mut EmitState {
-            fold: &mut fold,
-            log: &mut log,
-            events: &mut events,
-            reservations: &mut reservations,
-            warnings: &mut warnings,
-        },
-        &FixedClock(INFORMATIONAL_TS),
-        pool_body(),
-        &mut hooks,
-    )
-    .expect("the next process performs the append");
-    drop(log);
-    let appended = [
-        before.as_slice(),
-        informational_line(INFORMATIONAL_TS).as_slice(),
-    ]
-    .concat();
-    the_next_open_converges(&fixture, &appended, "before, appended");
-}
-
-/// Gate 5's strict re-audit, rows 118 and 119: `Event.AppendInformational`'s
-/// `Written` and `WrittenFull` points in error-return mode.
-///
-/// The tabled action is the append-error protocol with the stable-prefix
-/// barrier at its reopen, and `emit` performs it: the fold is poisoned, nothing
-/// but the Event group runs, and the barrier decides the outcome — `Absent`
-/// for the torn line it truncates, `Present` for the complete line it syncs.
-/// The next process's open proves the same prefix and replays it twice; where
-/// the line is absent, its append through the handle the barrier hands out
-/// lands the line.
-fn an_error_at_the_informational_append_runs_the_protocol_and_the_next_open_converges(
-    point: SubEffectPoint,
-    outcome: &AppendOutcome,
-    tag: &str,
-) {
-    let mut fixture = Fixture::started(tag);
-    let before = fixture.log_bytes();
-    fixture.arm(
-        EventSite::AppendInformational,
-        point,
-        InjectionMode::ErrorReturn,
-    );
-    let error = fixture
-        .emit(pool_body())
-        .expect_err("the injected error fails the append");
-    let failed = append_error(&error);
-    assert_eq!(failed.site, EventSite::AppendInformational, "{tag}");
-    assert_eq!(failed.kind, "pool_exhausted", "{tag}");
-    assert_eq!(&failed.outcome, outcome, "{tag}: the barrier's answer");
-    assert!(fixture.fold.is_poisoned(), "{tag}: the fold is poisoned");
-    assert!(
-        fixture.non_event_sites().is_empty(),
-        "{tag}: nothing outside the Event group ran: {:?}",
-        fixture.non_event_sites()
-    );
-    fixture.disarm();
-    let expected = if *outcome == AppendOutcome::Present {
-        [
-            before.as_slice(),
-            informational_line(fixture.clock.0).as_slice(),
-        ]
-        .concat()
-    } else {
-        before.clone()
-    };
-    let prefix = the_next_open_converges(&fixture, &expected, tag);
-    if *outcome == AppendOutcome::Absent {
-        let (mut log, _bytes, mut events, mut fold) = prefix.into_log_and_fold();
-        let mut hooks = HarnessTopologyHooks::new(Arc::new(Mutex::new(HookHarness::new())));
-        let mut reservations = Reservations::new();
-        let mut warnings = Vec::new();
-        emit(
-            &RunIdentity {
-                run_id: RUN_ID.to_owned(),
-                inputs: inputs(),
-                committed_first_line_sha256: None,
-            },
-            &mut EmitState {
-                fold: &mut fold,
-                log: &mut log,
-                events: &mut events,
-                reservations: &mut reservations,
-                warnings: &mut warnings,
-            },
-            &FixedClock(INFORMATIONAL_TS),
-            pool_body(),
-            &mut hooks,
-        )
-        .expect("the next process appends the line the torn write lost");
-        drop(log);
-        let line = [
-            before.as_slice(),
-            informational_line(INFORMATIONAL_TS).as_slice(),
-        ]
-        .concat();
-        the_next_open_converges(&fixture, &line, tag);
-    }
+    kills::run_a_kill_before_the_informational_append_leaves_the_prefix_and_the_next_process_appends_the_line();
 }
 
 #[test]

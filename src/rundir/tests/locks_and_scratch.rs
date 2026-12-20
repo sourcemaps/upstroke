@@ -652,19 +652,16 @@ pub(super) unsafe fn identity_answered_by(
     // what the caller promised of it.
     Ok(Some(unsafe { identity.assume_init() }))
 }
-/// What [`sentinel_closed_within`] reports when a copy of the sentinel end
-/// was still open at the end of its bound: the bound, the time actually
-/// waited and how many reads found a copy open, which is what tells a copy
-/// that never closed from one observed at a single instant, and whether a
-/// read begun within the bound answered EOF only after it (`eof_late`).
+/// When [`sentinel_closed_within`] observes no EOF within its bound, it
+/// reports the bound, the time waited, the number of read timeouts and
+/// whether the last read returned EOF late (`eof_late`).
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SentinelHeldPastBound {
     pub(super) bound: Duration,
     pub(super) waited: Duration,
     pub(super) observations: u32,
-    /// The last read answered EOF, but only once the bound had passed: a
-    /// close observed late, never accepted as one within the bound
+    /// The last read answered EOF only after the bound had passed
     /// (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`).
     pub(super) eof_late: bool,
 }
@@ -689,12 +686,15 @@ impl std::fmt::Display for SentinelHeldPastBound {
 }
 /// Read `observer`, this process's end of a [`sentinel_pair`], every 50 ms --
 /// its read timeout, set when the pair was made -- until it answers EOF or
-/// `bound` runs out: how long that took and how many reads it was, or the
-/// report of a copy that outlasted the bound. EOF is the
-/// kernel's answer that no copy of the other end is open in any process, so
-/// it proves that the fork under test closed its inherited one only once
-/// every other copy is accounted for: a sibling's fork made while that end
-/// was open carries a copy into its own window exactly as it does the lease,
+/// `bound` runs out. On timely EOF, return the elapsed time and read count.
+/// Otherwise return [`SentinelHeldPastBound`].
+///
+/// The lock protocol controls both ends of the pair. Holders drop their
+/// sender descriptors without shutting down writes, so EOF proves that
+/// every sender copy has closed. Test controls that call
+/// `shutdown(Shutdown::Write)` force EOF even while a duplicate remains open.
+///
+/// A sibling fork can inherit a copy of the sender just as it does the lease,
 /// which is why the read is observed within the bound the lease observations
 /// use and never at one instant. `on_held` runs after each read that found a
 /// copy open, with that read's number and before the bound is checked: how a
@@ -704,12 +704,10 @@ impl std::fmt::Display for SentinelHeldPastBound {
 /// timeout (`Interrupted`) observed nothing -- neither a copy open nor EOF --
 /// so it is neither counted nor acknowledged; the bound, absolute from the
 /// start, decides whether the read is made again, and no interruption
-/// restarts it (`PR320-R3-MAIN-005`). An EOF is a close within the bound
-/// only when the clock, read once the read has returned, is still inside
-/// it: a read begun in time can return after the bound, its timeout being
-/// the socket's and not the bound, and an EOF it answered then is reported
-/// as the bound's end with the EOF late (`eof_late`), never as a close within
-/// it; before, EOF was returned at once and the bound looked at only after a
+/// restarts it (`PR320-R3-MAIN-005`). EOF counts as timely only if the clock
+/// is still within the bound when the read returns. A read can outlast the
+/// bound because it uses the socket's timeout. The reader reports such an
+/// EOF as late (`eof_late`). Previously the bound was checked only after a
 /// read that found a copy open (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`,
 /// `a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused`). On
 /// Linux a report is paired by the caller with the fork under test's own
@@ -835,8 +833,8 @@ pub(super) fn sentinel_attribution(
 /// On Linux, the fork under test's own descriptor table, read from `/proc`:
 /// exactly stdio, its lease copy and its socket end, the lease entry naming
 /// `cleanup.lock`. The child-specific proof of what the fork holds, which no
-/// read of a sentinel from this process can be: EOF is a fact about every
-/// copy of an end at once.
+/// read of a sentinel from this process can be. In the lock protocol, EOF
+/// reflects the last sender copy closing across all processes.
 #[cfg(target_os = "linux")]
 pub(super) fn assert_the_forks_table_is_stdio_the_lease_and_its_socket(
     holder: libc::pid_t,
@@ -872,5 +870,571 @@ pub(super) fn assert_the_forks_table_is_stdio_the_lease_and_its_socket(
     assert!(
         lease_target.ends_with("cleanup.lock"),
         "{under}: the kept descriptor is the run's lease: {lease_target:?}"
+    );
+}
+
+/// The warden's one line of word, `warden armed <group>` or `warden refused:
+/// <why>`, read from `words` -- whose reads each wait at most their timeout
+/// -- one read per turn, `deadline` looked at before every turn: before a
+/// word a read completed is accepted, as well as before another read is
+/// made. A read begun in time can return after the deadline, its timeout
+/// being the socket's and not the caller's, and a word it completed then
+/// came late and is refused, as a report complete only after its deadline
+/// is (`read_report_within_by`); before, the word was accepted first and the
+/// deadline looked at only before the next read (`PR320-R7-MAIN-001`,
+/// `PR320-R7-REG-001`,
+/// `a_warden_word_completed_after_the_deadline_on_a_real_socket_is_refused`).
+/// The lines libtest itself writes first are skipped.
+///
+/// # Errors
+///
+/// No word by the deadline -- none said, or one complete only after it --
+/// the warden's end closed with none, or a read that failed.
+#[cfg(unix)]
+pub(super) fn read_the_wardens_word_within(
+    words: &mut impl std::io::Read,
+    deadline: Instant,
+) -> Result<String, String> {
+    let mut text = Vec::new();
+    let mut buffer = [0_u8; 256];
+    loop {
+        let word = String::from_utf8_lossy(&text)
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .find(|line| line.starts_with("warden "))
+            .map(|word| word.trim_end().to_owned());
+        if Instant::now() >= deadline {
+            return Err(match word {
+                Some(word) => {
+                    format!("the warden's word was complete only after its deadline: {word}")
+                }
+                None => format!(
+                    "the warden said nothing within {WARDEN_BOUND:?}: {}",
+                    String::from_utf8_lossy(&text)
+                ),
+            });
+        }
+        if let Some(word) = word {
+            return Ok(word);
+        }
+        match words.read(&mut buffer) {
+            Ok(0) => {
+                return Err(format!(
+                    "the warden closed its end unsaid: {}",
+                    String::from_utf8_lossy(&text)
+                ));
+            }
+            Ok(count) => text.extend_from_slice(buffer.get(..count).unwrap_or_default()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(format!("the warden's word could not be read: {error}")),
+        }
+    }
+}
+
+/// A reader whose every read answers what `answer` says: the seam through
+/// which the drain, the report read and the sentinel observation are driven
+/// with the answers a pipe or a socket gives -- bytes, EOF, `WouldBlock`,
+/// `TimedOut`, `Interrupted` -- in an order a test chooses, without a signal
+/// or a policy to arrange them.
+#[cfg(unix)]
+struct Answering<F: FnMut(&mut [u8]) -> std::io::Result<usize>>(F);
+#[cfg(unix)]
+impl<F: FnMut(&mut [u8]) -> std::io::Result<usize>> std::io::Read for Answering<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        (self.0)(buffer)
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn answering(
+    answer: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> impl std::io::Read {
+    Answering(answer)
+}
+
+/// The report read keeps one deadline across interruptions: a socket that
+/// answers `Interrupted` to every read is asked again until the deadline,
+/// which no answer restarts, and the read then fails with `TimedOut`
+/// (`PR320-R3-MAIN-004`). `read_exact` would retry inside itself, each
+/// retry a fresh socket timeout.
+#[cfg(unix)]
+pub(super) fn a_report_read_keeps_one_deadline_across_interruptions() {
+    use crate::workspace_manager::fixture::read_report_within;
+
+    let mut reads = 0_u32;
+    let mut interrupted = Answering(|_: &mut [u8]| {
+        reads += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+    });
+    let bound = Duration::from_millis(100);
+    let started = Instant::now();
+    let error = read_report_within(&mut interrupted, started + bound)
+        .expect_err("a report that never arrives is a timeout, not a wait");
+    let took = started.elapsed();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert!(
+        took >= bound && took < bound * 20,
+        "the deadline was kept, once: {took:?} against {bound:?} after {reads} interrupted reads"
+    );
+    assert!(reads > 1, "the interrupted read was made again: {reads}");
+    assert!(
+        error.to_string().contains("0 of 9 bytes read"),
+        "the error says how much arrived: {error}"
+    );
+}
+
+/// The report read keeps what a short read delivered: a socket answering one
+/// byte at a time, with timeouts and interruptions between, assembles the
+/// nine bytes; one that closes early fails with how much had arrived.
+#[cfg(unix)]
+pub(super) fn a_report_read_assembles_short_answers_and_reports_an_early_close() {
+    use crate::workspace_manager::fixture::{REPORT_LEN, read_report_within};
+
+    let report: Vec<u8> = (1..=REPORT_LEN).map(|byte| byte as u8).collect();
+    let mut next = 0_usize;
+    let mut interruptions = 0_u32;
+    let mut byte_at_a_time = Answering(|buffer: &mut [u8]| {
+        if interruptions < 2 * next as u32 + 1 {
+            interruptions += 1;
+            return Err(std::io::Error::from(if next % 2 == 0 {
+                std::io::ErrorKind::Interrupted
+            } else {
+                std::io::ErrorKind::TimedOut
+            }));
+        }
+        let byte = *report
+            .get(next)
+            .expect("the script ends at the report's length");
+        *buffer.first_mut().expect("a buffer with room") = byte;
+        next += 1;
+        Ok(1)
+    });
+    let read = read_report_within(&mut byte_at_a_time, Instant::now() + Duration::from_secs(5))
+        .expect("the report assembles from short reads");
+    assert_eq!(read.to_vec(), report);
+    assert_eq!(next, REPORT_LEN);
+    let mut remaining = 3_usize;
+    let mut early_close = Answering(|buffer: &mut [u8]| {
+        if remaining == 0 {
+            return Ok(0);
+        }
+        remaining -= 1;
+        *buffer.first_mut().expect("a buffer with room") = 7;
+        Ok(1)
+    });
+    let error = read_report_within(&mut early_close, Instant::now() + Duration::from_secs(5))
+        .expect_err("a reader that closes before the report is an error");
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(
+        error.to_string().contains("after 3 of 9 report bytes"),
+        "{error}"
+    );
+}
+
+/// The report read looks at its deadline before every turn, a successful
+/// short read included: a reader answering one byte per read, under a clock
+/// that advances thirty milliseconds a reading against a fifty millisecond
+/// deadline, is asked twice and the third turn is the timeout, naming the
+/// two bytes; a deadline consulted only on a read that failed would accept
+/// all nine bytes at 270 ms (`PR320-R4-MAIN-002`, `PR320-R4-REG-001`).
+#[cfg(unix)]
+pub(super) fn a_report_read_looks_at_its_deadline_before_every_turn_a_successful_short_read_included()
+ {
+    use crate::workspace_manager::fixture::read_report_within_by;
+
+    let origin = Instant::now();
+    let mut readings = 0_u32;
+    let mut reads = 0_u32;
+    let mut one_byte = Answering(|buffer: &mut [u8]| {
+        reads += 1;
+        *buffer.first_mut().expect("a buffer with room") = 7;
+        Ok(1)
+    });
+    let error = read_report_within_by(&mut one_byte, origin + Duration::from_millis(50), || {
+        let now = origin + Duration::from_millis(30) * readings;
+        readings += 1;
+        now
+    })
+    .expect_err("a report still arriving when the deadline passes is a timeout");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        reads, 2,
+        "two reads were made before the deadline was found passed"
+    );
+    assert_eq!(
+        readings, 3,
+        "the clock was read at the top of each of the three turns"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("2 of 9 bytes read; the last read delivered bytes"),
+        "the error says how much arrived and what the last read answered: {error}"
+    );
+}
+
+/// A report complete only after its deadline is not accepted: a reader that
+/// answers the nine bytes in one read, under a clock that reads past the
+/// deadline on the completion turn, is a timeout naming nine of nine bytes,
+/// and the same reader under a clock that has not passed it is the report.
+/// One deadline, on completion as on progress.
+#[cfg(unix)]
+pub(super) fn a_report_complete_only_after_its_deadline_is_not_accepted() {
+    use crate::workspace_manager::fixture::{REPORT_LEN, read_report_within_by};
+
+    let origin = Instant::now();
+    let deadline = origin + Duration::from_millis(50);
+    let whole = |buffer: &mut [u8]| {
+        assert_eq!(
+            buffer.len(),
+            REPORT_LEN,
+            "the first read is offered the whole report"
+        );
+        buffer.fill(7);
+        Ok(REPORT_LEN)
+    };
+    let mut readings = 0_u32;
+    let error = read_report_within_by(&mut Answering(whole), deadline, || {
+        readings += 1;
+        // Before the deadline at the first turn, before the read; past it at
+        // the second, the completion turn.
+        origin + Duration::from_millis(60) * (readings - 1)
+    })
+    .expect_err("a report complete only after the deadline is not accepted");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    assert_eq!(readings, 2, "the clock was read at both turns");
+    assert!(
+        error.to_string().contains("9 of 9 bytes read"),
+        "the error says the whole report had arrived, late: {error}"
+    );
+    let report = read_report_within_by(&mut Answering(whole), deadline, || origin)
+        .expect("a report complete before the deadline is accepted");
+    assert_eq!(report, [7; REPORT_LEN]);
+}
+
+/// An interrupted sentinel read is made again within the same bound: it
+/// observed nothing, so it is neither counted nor acknowledged, and a socket
+/// that answers `Interrupted` to every read ends in the bound's report with
+/// zero observations, never a panic and never past the bound
+/// (`PR320-R3-MAIN-005`); interruptions between timeouts and the EOF change
+/// neither the count nor the acknowledgements.
+#[cfg(unix)]
+pub(super) fn an_interrupted_sentinel_read_is_made_again_within_the_same_bound() {
+    let mut reads = 0_u32;
+    let mut interrupted = Answering(|_: &mut [u8]| {
+        reads += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+    });
+    let bound = Duration::from_millis(100);
+    let mut acknowledged = Vec::new();
+    let started = Instant::now();
+    let held = sentinel_closed_within(&mut interrupted, bound, &mut |read| acknowledged.push(read))
+        .expect_err("a sentinel that is never read as closed is reported at the bound");
+    let took = started.elapsed();
+    assert_eq!(
+        held.observations, 0,
+        "an interrupted read observed nothing: {held}"
+    );
+    assert!(
+        held.waited >= bound && took < bound * 20,
+        "the bound was kept, once, across {reads} interruptions: {took:?}"
+    );
+    assert!(reads > 1, "the interrupted read was made again: {reads}");
+    assert!(
+        acknowledged.is_empty(),
+        "and nothing was acknowledged: {acknowledged:?}"
+    );
+
+    let mut answers = vec![
+        Ok(0),
+        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+        Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+    ];
+    let mut scripted = Answering(move |_: &mut [u8]| {
+        answers
+            .pop()
+            .expect("the script ends at EOF, which ends the observation")
+    });
+    let mut acknowledged = Vec::new();
+    let (_, observations) =
+        sentinel_closed_within(&mut scripted, Duration::from_secs(5), &mut |read| {
+            acknowledged.push(read);
+        })
+        .expect("EOF ends the observation");
+    assert_eq!(
+        observations, 3,
+        "two reads found a copy open and the third read EOF; the interruptions counted for nothing"
+    );
+    assert_eq!(
+        acknowledged,
+        vec![1, 2],
+        "each read that found a copy open was acknowledged, once"
+    );
+}
+
+/// A real [`sentinel_pair`] has a 50 ms read tick. EOF at 40 ms must be
+/// refused against the 20 ms bound (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`).
+/// If the closer misses the tick, the reader reports a copy still open.
+/// Delaying entry past the old close time must exercise the same refusal
+/// (`PR320-R8-REG-001`).
+#[cfg(unix)]
+pub(super) fn a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused() {
+    assert_late_sentinel_eof_refused(Duration::ZERO);
+    assert_late_sentinel_eof_refused(Duration::from_millis(60));
+    assert_late_eof_after_synchronous_close();
+}
+
+#[cfg(unix)]
+fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
+    let (sentinel, mut observer) = sentinel_pair();
+    let bound = Duration::from_millis(20);
+    let answer = std::thread::scope(|scope| {
+        let (arm, deadline) = std::sync::mpsc::sync_channel::<Instant>(1);
+        let closing = scope.spawn(move || {
+            let late = deadline
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the reader starts its first read");
+            while Instant::now() < late {
+                std::thread::sleep(late.saturating_duration_since(Instant::now()));
+            }
+            drop(sentinel);
+        });
+
+        // The reader's bound is running by the first read. Send the absolute
+        // deadline once so neither a retry nor a late wakeup restarts it.
+        let mut arm = Some(arm);
+        let mut reader = Answering(move |buffer: &mut [u8]| {
+            if let Some(arm) = arm.take() {
+                arm.try_send(Instant::now() + Duration::from_millis(40))
+                    .expect("the closer waits for the first read");
+            }
+            observer.read(buffer)
+        });
+        if !entry_delay.is_zero() {
+            std::thread::sleep(entry_delay);
+        }
+        let answer = sentinel_closed_within(&mut reader, bound, &mut |_| {});
+        closing.join().expect("the closing thread ends");
+        answer
+    });
+    let held = match answer {
+        Ok((took, observations)) => panic!(
+            "an EOF read only after the bound is not a close within it: read as one after \
+             {took:?} and {observations} reads, against {bound:?}"
+        ),
+        Err(held) => held,
+    };
+    assert!(
+        held.waited >= held.bound,
+        "reported at the bound's end, not before it: {held}"
+    );
+    let report = held.to_string();
+    assert!(
+        (held.eof_late && report.starts_with("the sentinel answered EOF only after the full 20ms"))
+            || (!held.eof_late && report.starts_with("a copy of the sentinel was still open")),
+        "the report says which it was, the EOF late or a copy open at the tick: {report}"
+    );
+}
+
+/// Both threaded cases can time out before the closer runs. Force EOF on
+/// the first read by shutting down writes after the reader's bound has passed
+/// and before the socket's read timeout starts.
+#[cfg(unix)]
+fn assert_late_eof_after_synchronous_close() {
+    let (sentinel, mut observer) = sentinel_pair();
+    let bound = Duration::from_millis(20);
+    let mut sender = Some(sentinel);
+    let mut reader = Answering(move |buffer: &mut [u8]| {
+        if let Some(sender) = sender.take() {
+            let deadline = Instant::now() + bound;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
+            }
+            // A sibling fork may still hold a copy when we drop the sender.
+            sender
+                .shutdown(std::net::Shutdown::Write)
+                .expect("close the sentinel's write half across all copies");
+        }
+        observer.read(buffer)
+    });
+
+    let held = sentinel_closed_within(&mut reader, bound, &mut |_| {})
+        .expect_err("the reader must refuse EOF observed after the bound");
+    assert!(held.eof_late, "the reader must report late EOF: {held}");
+    assert!(held.waited >= bound, "EOF was reported too soon: {held}");
+    assert_eq!(held.observations, 0, "the first read answered EOF: {held}");
+}
+
+/// Shutting down writes before observation gives EOF on the first read,
+/// even if a sibling fork inherited the sender. Holding a duplicate through
+/// the read exercises that case without relying on fork timing.
+#[cfg(unix)]
+pub(super) fn a_sentinel_eof_read_within_the_bound_on_a_real_socket_is_accepted() {
+    for keep_copy in [false, true] {
+        let (sentinel, mut observer) = sentinel_pair();
+        let copy = keep_copy.then(|| sentinel.try_clone().expect("duplicate the sentinel"));
+        sentinel
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close the sentinel's write half across all copies");
+        drop(sentinel);
+
+        let (_, observations) =
+            sentinel_closed_within(&mut observer, Duration::from_secs(5), &mut |_| {
+                panic!("the first read found a copy open (keep_copy={keep_copy})");
+            })
+            .expect("an EOF read within the bound is a close within it");
+        drop(copy);
+        assert_eq!(observations, 1, "the first read answered EOF");
+    }
+}
+
+/// A writer whose every write answers what `answer` says: the seam through
+/// which the release write is driven with the answers a socket gives -- the
+/// byte taken, nothing taken, an interruption -- and its attempts counted.
+#[cfg(unix)]
+struct Writing<F: FnMut(&[u8]) -> std::io::Result<usize>>(F);
+#[cfg(unix)]
+impl<F: FnMut(&[u8]) -> std::io::Result<usize>> std::io::Write for Writing<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A progressing write ends at the first answer that is not progress:
+/// `write_while_progressing` asks a writer that answers an interruption
+/// once and hands the interruption back, asks one that answers an error
+/// once, stops at a write that takes nothing, and writes on only while each
+/// write takes something -- so an interrupted or refused channel costs one
+/// write and is never asked again (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`).
+/// Each writer answers otherwise when asked a second time, so a retry shows
+/// as a second attempt, never as a hang.
+#[cfg(unix)]
+pub(super) fn a_progressing_write_ends_at_the_first_answer_that_is_not_progress() {
+    use crate::workspace_manager::fixture::write_while_progressing;
+
+    let line = b"[a line an owner's drop says]\n";
+    let mut attempts = 0_usize;
+    let mut interrupted = Writing(|bytes: &[u8]| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+        } else {
+            Ok(bytes.len())
+        }
+    });
+    assert_eq!(
+        write_while_progressing(&mut interrupted, line).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::Interrupted),
+        "the interruption is the answer"
+    );
+    assert_eq!(attempts, 1, "the interrupted write was not made again");
+
+    let mut attempts = 0_usize;
+    let mut failing = Writing(|bytes: &[u8]| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(bytes.len())
+        }
+    });
+    assert_eq!(
+        write_while_progressing(&mut failing, line).map_err(|error| error.raw_os_error()),
+        Err(Some(libc::EIO)),
+        "the error is the answer"
+    );
+    assert_eq!(attempts, 1, "the failed write was not made again");
+
+    let mut attempts = 0_usize;
+    let mut nothing = Writing(|bytes: &[u8]| {
+        attempts += 1;
+        if attempts == 1 {
+            Ok(0)
+        } else {
+            Ok(bytes.len())
+        }
+    });
+    assert_eq!(
+        write_while_progressing(&mut nothing, line).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::WriteZero),
+        "a write that took nothing is the end"
+    );
+    assert_eq!(attempts, 1, "and is not made again");
+
+    let mut attempts = 0_usize;
+    let mut taken = Vec::new();
+    let mut short = Writing(|bytes: &[u8]| {
+        attempts += 1;
+        let piece = bytes.get(..3).unwrap_or(bytes);
+        taken.extend_from_slice(piece);
+        Ok(piece.len())
+    });
+    write_while_progressing(&mut short, line).expect("every write took something");
+    assert_eq!(taken, line, "the whole line, in order");
+    assert_eq!(
+        attempts,
+        line.len().div_ceil(3),
+        "one write per piece of progress and no more"
+    );
+}
+
+/// The release is one write of its byte and never a second: a writer that
+/// answers `Interrupted` is asked once and the interruption is the answer,
+/// one that answers the byte written is asked once, and one that answers
+/// nothing written is a `WriteZero`. `write_all` would ask again on the
+/// interruption inside itself, outside the reap bound the owner keeps
+/// (`PR320-R4-REG-002`). The actual owner meets a refused send in processes
+/// of their own
+/// (`a_parked_forks_drop_whose_release_send_is_interrupted_says_the_child_was_killed_and_collected`,
+/// `a_parked_forks_release_whose_send_is_interrupted_panics_saying_the_child_was_killed_and_collected`);
+/// here the count of attempts is driven through the writer, the interrupted
+/// case on a thread of its own so that a writer asked forever fails this
+/// test rather than hangs it.
+#[cfg(unix)]
+pub(super) fn a_release_write_is_one_attempt_whatever_the_writer_answers() {
+    use crate::workspace_manager::fixture::write_release;
+
+    let (answered, writing) = on_a_thread_within(Duration::from_secs(10), || {
+        let mut attempts = 0_u32;
+        let mut interrupted = Writing(|_: &[u8]| {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+        });
+        let answer = write_release(&mut interrupted).map_err(|error| error.kind());
+        (answer, attempts)
+    });
+    let (answer, attempts) = answered.expect(
+        "the release write returned; one that asks an interrupted writer again forever is the \
+         defect this test holds",
+    );
+    writing.join().expect("the writing thread ends");
+    assert_eq!(answer, Err(std::io::ErrorKind::Interrupted));
+    assert_eq!(attempts, 1, "the interrupted write was not made again");
+    let mut attempts = 0_u32;
+    let mut written = Writing(|bytes: &[u8]| {
+        attempts += 1;
+        Ok(bytes.len())
+    });
+    write_release(&mut written).expect("the byte written is the release");
+    assert_eq!(attempts, 1, "one write");
+    let mut nothing = Writing(|_: &[u8]| Ok(0));
+    assert_eq!(
+        write_release(&mut nothing)
+            .expect_err("nothing written is not a release")
+            .kind(),
+        std::io::ErrorKind::WriteZero
     );
 }

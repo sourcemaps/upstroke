@@ -6,7 +6,7 @@
 //! paths.
 
 use super::residue_authority::{ResidueClass, ResidueElement};
-use super::vocab::{Adjacent, DurableEvent, FaultRow, ResourceRow, SiteScope, SubEffectPoint};
+use super::vocab::{Adjacent, DurableEvent, FaultRow, ResourceRow, SiteScope};
 
 // ---------------------------------------------------------------------------
 // Site enums, one per funnel group
@@ -158,23 +158,6 @@ impl WorktreeSite {
         }
     }
 
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::CreateExecutionRoot
-            | Self::RemoveExecutionRoot
-            | Self::WriteIntent
-            | Self::Add
-            | Self::Verify
-            | Self::Remove
-            | Self::RemoveIntent
-            | Self::WriteStagingIntent
-            | Self::AddStaging
-            | Self::RemoveStaging
-            | Self::RemoveStagingIntent => &[],
-        }
-    }
-
     /// The command-internal residue classes registered for this site.
     pub const fn residue_classes(self) -> &'static [ResidueClass] {
         match self {
@@ -277,13 +260,6 @@ impl SnapshotSite {
     pub const fn is_read_only(self) -> bool {
         match self {
             Self::WriteIntent | Self::Add | Self::Remove | Self::RemoveIntent => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::WriteIntent | Self::Add | Self::Remove | Self::RemoveIntent => &[],
         }
     }
 
@@ -418,20 +394,6 @@ impl RefSite {
         }
     }
 
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::CreateIntegration
-            | Self::CompareAndSwapIntegration
-            | Self::CreateCandidates
-            | Self::DeleteCandidatesRef
-            | Self::PinCandidatePrepared
-            | Self::DeleteCandidatePin
-            | Self::PinPrepared
-            | Self::DeletePreparedPin => &[],
-        }
-    }
-
     /// The command-internal residue classes registered for this site.
     pub const fn residue_classes(self) -> &'static [ResidueClass] {
         match self {
@@ -563,21 +525,6 @@ impl ObjectSite {
             | Self::CandidateCommitTree
             | Self::ProposalCherryPick
             | Self::RepairMaterialize => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    ///
-    /// Only the two commit-tree sites have one. Every other Object site's
-    /// post-child prefix is command-internal: the parent has no place to stand
-    /// between the object writes and the reference publication.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::SnapshotCommitTree | Self::CandidateCommitTree => &[SubEffectPoint::IdUnread],
-            Self::CandidateStage
-            | Self::CandidateWriteTree
-            | Self::ProposalCherryPick
-            | Self::RepairMaterialize => &[],
         }
     }
 
@@ -827,26 +774,6 @@ impl RunDirSite {
         }
     }
 
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::CreatePublicDir
-            | Self::StageMarker
-            | Self::PublishMarker
-            | Self::RemoveMarker
-            | Self::CreatePrivateDir
-            | Self::StageOwnerRecord
-            | Self::PublishOwnerRecord
-            | Self::StageCommitRecord
-            | Self::PublishCommitRecord
-            | Self::WritePlan
-            | Self::WriteReport
-            | Self::WriteQuestionPayload
-            | Self::RemovePrivateHusk
-            | Self::RemovePublicHusk => &[],
-        }
-    }
-
     /// The command-internal residue classes registered for this site.
     pub const fn residue_classes(self) -> &'static [ResidueClass] {
         match self {
@@ -1006,27 +933,6 @@ impl EventSite {
         }
     }
 
-    /// The parent-side sub-effect points this site exposes.
-    ///
-    /// The Legacy sites expose none: they are inventoried and row-mapped and
-    /// carry no fault-registry requirement, so declaring points for them would
-    /// manufacture a coverage obligation the design explicitly does not make.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::OpenLog => &[
-                SubEffectPoint::Create,
-                SubEffectPoint::TruncateTornTail,
-                SubEffectPoint::SyncPrefix,
-            ],
-            Self::AppendFirst | Self::Append | Self::AppendInformational => &[
-                SubEffectPoint::Written,
-                SubEffectPoint::WrittenFull,
-                SubEffectPoint::Synced,
-            ],
-            Self::ProvePrefixStable | Self::LegacyOpenLog | Self::LegacyAppend => &[],
-        }
-    }
-
     /// The command-internal residue classes registered for this site.
     pub const fn residue_classes(self) -> &'static [ResidueClass] {
         match self {
@@ -1118,13 +1024,6 @@ impl AnswerSite {
         match self {
             Self::Ingest => true,
             Self::StageWrite | Self::PublishRename => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::StageWrite | Self::PublishRename | Self::Ingest => &[],
         }
     }
 
@@ -1247,18 +1146,6 @@ impl LockSite {
         }
     }
 
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::AcquireRun
-            | Self::AcquireWorktree
-            | Self::ProbeCleanupExclusive
-            | Self::Release
-            | Self::CreateWorktreeLockFile
-            | Self::ObserveCleanupHold => &[],
-        }
-    }
-
     /// The command-internal residue classes registered for this site.
     pub const fn residue_classes(self) -> &'static [ResidueClass] {
         match self {
@@ -1291,8 +1178,8 @@ impl LockSite {
 /// and since PR10 both are reached: `rundir::write_report` in
 /// `src/rundir/report.rs` (re-exported by `src/rundir.rs`)
 /// consults `RunDir.WriteReport` and then this site around the one write, the
-/// two hook executions for one write that the owner's standing finding
-/// `PR3-REPORT-DOUBLE-NAME` (`findings/`, history in `48f2af7a:reviews/FINDINGS.md` §2)
+/// two hook executions for one write that the owner's finding
+/// `PR3-REPORT-DOUBLE-NAME` (`c1931863:findings/`, history in `48f2af7a:reviews/FINDINGS.md` §2)
 /// said ST-07 would demand; and `rundir::sync_report_dir` consults the same
 /// two, in the same order, around the directory barrier a finalization that
 /// finds the report current takes before it prunes, so that branch's one
@@ -1353,13 +1240,6 @@ impl ReportSite {
     pub const fn is_read_only(self) -> bool {
         match self {
             Self::Write => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::Write => &[],
         }
     }
 
@@ -1434,28 +1314,6 @@ impl ProcessSite {
     pub const fn is_read_only(self) -> bool {
         match self {
             Self::Spawn | Self::Terminate => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    ///
-    /// All eight containment steps, Windows and Unix. Which of them a given
-    /// suite has to observe is decided by [`Platform::required_on`](crate::topology::effects::Platform::required_on), not by
-    /// omitting the other platform's points from the inventory: a Windows CI
-    /// run and a Unix one have to be checkable against the same enum.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::Spawn => &[
-                SubEffectPoint::AmbientJobJoined,
-                SubEffectPoint::CreatedSuspended,
-                SubEffectPoint::PrivateJobAssigned,
-                SubEffectPoint::Resumed,
-                SubEffectPoint::ReaperStarted,
-                SubEffectPoint::PreExecPgidAndRegister,
-                SubEffectPoint::Exec,
-                SubEffectPoint::Registered,
-            ],
-            Self::Terminate => &[],
         }
     }
 
@@ -1587,20 +1445,6 @@ impl ContainerSite {
             | Self::Remove
             | Self::UnmountGitView
             | Self::RemoveIntent => false,
-        }
-    }
-
-    /// The parent-side sub-effect points this site exposes.
-    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
-        match self {
-            Self::WriteIntent
-            | Self::Create
-            | Self::Start
-            | Self::MountGitView
-            | Self::Stop
-            | Self::Remove
-            | Self::UnmountGitView
-            | Self::RemoveIntent => &[],
         }
     }
 

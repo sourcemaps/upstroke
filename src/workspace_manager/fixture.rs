@@ -57,14 +57,14 @@ use self::parked_protocol::{
 };
 use self::paths::relative_between;
 pub(crate) use self::paths::{
-    RegistrationConstruction, as_git_writes_it, canonical, fan_out_directory,
+    EQUAL_DEPTH_BASE, RegistrationConstruction, as_git_writes_it, canonical, fan_out_directory,
     manager_registration_found, refuse_git_dir_over_the_windows_budget, registration_of, scratch,
 };
 pub(crate) use self::replacement::{
     REPLACEMENT_CONTROL_PREFIXES, REPLACEMENT_CONTROLS_REMOVED, REPLACEMENT_DISABLED_EXIT,
-    ReplacementLiveness, ambient_replacement_controls, assert_replacement_controls_pinned,
-    environment_without_ambient_replacement_controls, pinned_replacement_controls,
-    replacement_liveness,
+    REPLACEMENT_WITNESS, ReplacementLiveness, ambient_replacement_controls,
+    assert_replacement_controls_pinned, environment_without_ambient_replacement_controls,
+    pinned_replacement_controls, replacement_liveness, run_replacement_witness_child,
 };
 pub(crate) use self::sampling::{KillBudget, died_by_abort, died_by_kill, time_git};
 
@@ -514,21 +514,6 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
 /// (`DESIGN.md` §15, "run-id = ULID"), spelt to be recognisable in a path.
 pub(crate) const RUN_ID: &str = "01KZSWEEP00000000000000001";
 
-/// Where a fixture's managed base sits below its root unless a layout says
-/// otherwise: `<root>/repo`, beside the private root `<root>/private`.
-const BASE: &str = "repo";
-
-/// Where the managed base sits in C5's layout, the proposal's "C5 equal
-/// depth" (PROP:2129): six directories below the root, as deep as every work
-/// tree the manager makes there, at
-/// `<root>/private/workspaces/<repo-key>/<run-id>/<tasks|merge|snapshots>/<component>`.
-/// One relative `GIT_COMMON_DIR` then names the same directory from the base
-/// and from each work tree, which Git's own checkout child of `git worktree
-/// add` needs before Git 2.55, since it reads the value from the new work
-/// tree. A test that uses it derives that relationship from the actual paths
-/// and asserts it, so a change to either depth fails there first.
-pub(crate) const EQUAL_DEPTH_BASE: &str = "checkouts/user/x/y/z/repo";
-
 pub(crate) struct Fixture {
     /// The guard over the root [`Fixture::with_layout`] acquired, kept for
     /// the fixture's whole life so the tree is reclaimed when it drops -- on
@@ -549,20 +534,6 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    /// A SHA-1 repository, whatever `GIT_DEFAULT_HASH` says in the
-    /// environment: the object format is part of what a test asserts about
-    /// (an object id's length, the null id's spelling), so the fixture pins
-    /// it rather than inheriting it (§12). [`Self::with_object_format`] is
-    /// the other format.
-    pub(crate) fn new(tag: &str) -> Self {
-        Self::with_object_format(tag, "sha1")
-    }
-
-    /// A repository of the given object format, `sha1` or `sha256`.
-    pub(crate) fn with_object_format(tag: &str, object_format: &str) -> Self {
-        Self::with_layout(tag, object_format, Path::new(BASE))
-    }
-
     /// [`Self::with_object_format`] with the managed base at `below` the root
     /// rather than at `<root>/repo`. The private root stays `<root>/private`,
     /// and every other step, the scratch tree's guard included, is the same.
@@ -634,98 +605,6 @@ impl Fixture {
             head,
             side,
         }
-    }
-
-    /// Re-open a fixture a **previous process** built.
-    ///
-    /// A kill child dies by `std::process::abort()`, so its `Drop` never
-    /// runs and its scratch tree survives it. The parent then has to speak
-    /// about that tree — which repository, which private root, which
-    /// commits — and re-deriving it is the only honest way: a value passed
-    /// through an environment variable would be the child's belief about
-    /// its own state, and the whole point of a kill test is that the
-    /// child's beliefs did not survive.
-    ///
-    /// The manager is derived with the **same** run id and incarnation as
-    /// [`Self::new`], because an intent records both and a reclaim that
-    /// derived a different pair would be reclaiming another run's residue.
-    pub(crate) fn adopt(root: PathBuf) -> Self {
-        Self::adopt_based(root, Path::new(BASE))
-    }
-
-    /// [`Self::adopt`] over a fixture whose managed base is `below` its root,
-    /// as [`Self::with_layout`] laid it out.
-    pub(crate) fn adopt_based(root: PathBuf, below: &Path) -> Self {
-        let base = root.join(below);
-        let private = root.join("private");
-        let head = git(&base, &["rev-parse", "main"]);
-        let seed = git(&base, &["rev-parse", "main~1"]);
-        let side = git(&base, &["rev-parse", "side"]);
-        let manager = WorkspaceManager::derive(&base, &private, RUN_ID, "inc-1")
-            .expect("derive the manager over an adopted fixture");
-        Self {
-            // The child aborted and handed no token over, so nothing this
-            // process holds authorises the root. `Drop` reclaims it the way
-            // it always did; see the note there.
-            _tree: None,
-            root,
-            base,
-            private,
-            manager,
-            seed,
-            head,
-            side,
-        }
-    }
-
-    pub(crate) fn created(tag: &str) -> Self {
-        let fixture = Self::new(tag);
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    /// [`Self::created`] with the managed base at `below` the root: C5's
-    /// layout, [`EQUAL_DEPTH_BASE`].
-    pub(crate) fn created_based(tag: &str, below: &Path) -> Self {
-        let fixture = Self::with_layout(tag, "sha1", below);
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    /// [`Self::created`] over a SHA-256 repository, for the tests that assert
-    /// something about both object formats.
-    pub(crate) fn created_sha256(tag: &str) -> Self {
-        let fixture = Self::with_object_format(tag, "sha256");
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    pub(crate) fn task(&self, key: &str, generation: u32) -> Slot {
-        Slot::Task {
-            key: key.to_owned(),
-            generation,
-        }
-    }
-
-    /// A task worktree at `head`, intent first.
-    pub(crate) fn add_task(&self, hooks: &mut dyn EffectHooks, key: &str, generation: u32) -> Slot {
-        let slot = self.task(key, generation);
-        self.manager
-            .write_intent(hooks, &slot)
-            .expect("write the intent");
-        self.manager
-            .add_worktree(hooks, &slot, &self.head)
-            .expect("add the worktree");
-        slot
     }
 }
 
@@ -1454,66 +1333,6 @@ impl ParkedFork {
         }
     }
 
-    /// The parked child's pid.
-    pub(crate) fn pid(&self) -> libc::pid_t {
-        self.pid
-    }
-
-    /// The two descriptors the child holds above stdio, by the numbers this
-    /// process opened them under, which the child's table shares: the one it
-    /// was forked to hold, then its socket end.
-    pub(crate) fn kept(&self) -> [libc::c_int; 2] {
-        [self.kept, self.socket]
-    }
-
-    /// This fork with `bound` in place of [`REAP_BOUND`] as the time a
-    /// release or a drop gives the child to exit before killing it: for a
-    /// test whose child is meant to be killed, so that it does not pay ten
-    /// seconds to see the kill.
-    pub(crate) fn reap_bound(mut self, bound: std::time::Duration) -> Self {
-        self.reap_bound = bound;
-        self
-    }
-
-    /// Whether the child has not ended, as the kernel answers it: `waitpid`
-    /// with `WNOHANG` on this child's pid reports nothing while the child
-    /// runs or is stopped, and collects it once it has ended. A child found
-    /// ended is collected here and its status kept for the release, so a
-    /// zombie never reads as alive and the pid is never waited for twice.
-    /// An observation a signal interrupted observed nothing and is made
-    /// again, after a rest of the observation tick ([`rest_within`]), within
-    /// the reap bound of this call; one that failed otherwise, or was
-    /// interrupted for the whole bound, answered neither alive nor ended,
-    /// and this panics saying so rather than answer either.
-    pub(crate) fn is_alive(&self) -> bool {
-        if self.ended.get().is_some() {
-            return false;
-        }
-        let started = std::time::Instant::now();
-        loop {
-            match self.observe() {
-                Ok(Observed::NotEnded) => return true,
-                Ok(Observed::Ended(status)) => {
-                    self.ended.set(Some(status));
-                    return false;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    assert!(
-                        started.elapsed() < self.reap_bound,
-                        "waitpid({}, WNOHANG) was interrupted at every observation for {:?}: {error}",
-                        self.pid,
-                        self.reap_bound
-                    );
-                }
-                Err(error) => panic!("waitpid({}, WNOHANG): {error}", self.pid),
-            }
-            rest_within(
-                OBSERVE_TICK,
-                self.reap_bound.saturating_sub(started.elapsed()),
-            );
-        }
-    }
-
     /// One observation of the child, `waitpid` with `WNOHANG`, as the
     /// kernel answers it: ended with its status, not ended -- running or
     /// stopped -- or the error the call answered, an interruption included.
@@ -1522,69 +1341,6 @@ impl ParkedFork {
     /// `PR320-R4-REG-002`).
     fn observe(&self) -> std::io::Result<Observed> {
         observe_child(self.pid)
-    }
-
-    /// Let the child go on to its exit, and reap it: its exit status, within
-    /// the reap bound of the release or after a kill.
-    ///
-    /// # Panics
-    ///
-    /// When the release could not be written and the child then had to be
-    /// killed -- the message says both, and the status the killed child was
-    /// collected with -- or when the child could not be observed, killed or
-    /// collected within the bounds: the message names the pid, the step and
-    /// the state the child is left in, and the release's own failure when
-    /// there was one too. Whatever the kernel allowed has been collected
-    /// before the panic.
-    pub(crate) fn release(mut self) -> std::process::ExitStatus {
-        let reaped = self.release_and_reap();
-        match (reaped.collected, reaped.released) {
-            (Ok((status, false)), _) | (Ok((status, true)), Ok(())) => status,
-            (Ok((status, true)), Err(write)) => panic!(
-                "release the parked child {}: its release could not be written: {write}; it was \
-                 killed at the end of {:?} and collected: {status}",
-                self.pid, self.reap_bound
-            ),
-            (Err(collect), Ok(())) => panic!("release the parked child {}: {collect}", self.pid),
-            (Err(collect), Err(write)) => panic!(
-                "release the parked child {}: {collect}; its release could not be written \
-                 either: {write}",
-                self.pid
-            ),
-        }
-    }
-
-    /// The release and the reap, shared by [`Self::release`] and `Drop`: the
-    /// release byte is written once ([`write_release`]) -- a write that
-    /// neither waits for the child to read it, so a stopped child does not
-    /// block it, nor is made again, so an interruption does not hold the
-    /// owner outside its bound -- this process's end of the socket is
-    /// dropped, so a child the byte did not reach reads EOF instead, and the
-    /// child is then collected within the reap bound, killed first if it is
-    /// still there at the end. Never panics, so `Drop` can run it while
-    /// unwinding. The answer keeps the collection and the write apart
-    /// ([`Reaped`]): a child killed and collected after a write that failed
-    /// is collected, and the write failed, and neither is read as the other
-    /// (`PR320-R5-MAIN-003`, `PR320-R5-REG-003`). A child that ended by
-    /// itself, before or despite a failed write, ended the way its status
-    /// says.
-    fn release_and_reap(&mut self) -> Reaped {
-        if let Some(status) = self.ended.get() {
-            return Reaped {
-                collected: Ok((status, false)),
-                released: Ok(()),
-            };
-        }
-        let released = match self.release.take() {
-            // The stream is dropped at the end of this arm: the EOF that
-            // releases a child the byte did not reach.
-            Some(mut release) => write_release(&mut release),
-            None => Ok(()),
-        };
-        Reaped {
-            collected: self.collect(self.reap_bound),
-            released,
-        }
     }
 
     /// Collect the child within `bound`, killing it first if it is still
@@ -1711,65 +1467,6 @@ impl ParkedFork {
             }
             rest_within(OBSERVE_TICK, bound.saturating_sub(started.elapsed()));
         }
-    }
-}
-
-/// What a release and reap came to ([`ParkedFork::release_and_reap`]): the
-/// collection and the release write, each as it answered. A write that
-/// failed and a child the kill then ended and the owner collected are both
-/// facts, and neither stands in for the other (`PR320-R5-MAIN-003`,
-/// `PR320-R5-REG-003`).
-#[cfg(unix)]
-struct Reaped {
-    /// The child's status and whether the kill was needed, or the error that
-    /// names the step and the state the child is left in
-    /// ([`ParkedFork::collect`]).
-    collected: std::io::Result<(std::process::ExitStatus, bool)>,
-    /// The release write's own answer: `Ok` when the byte was written or
-    /// there was nothing left to write.
-    released: std::io::Result<()>,
-}
-
-#[cfg(unix)]
-impl Drop for ParkedFork {
-    fn drop(&mut self) {
-        // Best effort by nature: a drop has no caller to answer to, the
-        // status is `release`'s to return, and a panic here would abort a
-        // test already unwinding through it. What a drop guarantees is what
-        // `release_and_reap` does before it returns anything at all: the
-        // child is released and collected, killed first past the reap bound,
-        // every step bounded. What it could not do is said on stderr, the
-        // one channel a drop has, each state as it is (`PR320-R4-MAIN-003`):
-        // a release that could not be written, with the child killed and
-        // collected after it and its status (`PR320-R5-MAIN-003`,
-        // `PR320-R5-REG-003`); or a child left uncollected -- alive after a
-        // kill the OS refused, killed and not collected, or not observed --
-        // with the error that names the step, and the release's failure too
-        // when there was one. Said through `say_on_stderr`, which writes the
-        // descriptor itself and makes nothing again: an interrupted or
-        // refused write ends the saying and never the drop's bound, and an
-        // error is never a panic (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`).
-        // This file forbids the print macros (`PR6-LANEF-004`, the header).
-        // A stderr that cannot be written leaves a drop no channel at all.
-        let reaped = self.release_and_reap();
-        let line = match (&reaped.collected, &reaped.released) {
-            (Ok((_, false)), _) | (Ok((_, true)), Ok(())) => return,
-            (Ok((status, true)), Err(write)) => format!(
-                "[the parked child {} could not be released by its owner's drop: {write}; it was \
-                 killed at the end of {:?} and collected: {status}]\n",
-                self.pid, self.reap_bound
-            ),
-            (Err(collect), Ok(())) => format!(
-                "[the parked child {} was left uncollected by its owner's drop: {collect}]\n",
-                self.pid
-            ),
-            (Err(collect), Err(write)) => format!(
-                "[the parked child {} was left uncollected by its owner's drop: {collect}; its \
-                 release could not be written either: {write}]\n",
-                self.pid
-            ),
-        };
-        say_on_stderr(&line);
     }
 }
 
@@ -2492,50 +2189,16 @@ pub(crate) fn write_include_path(file: &Path, included: &Path) {
     );
 }
 
-/// Where a replacement witness tells its helper to do the work.
-///
-/// Guarded by a variable because each helper is `#[ignore]`, and a run with
-/// `--include-ignored` would otherwise execute its body in a process that still
-/// carries whatever the machine exported -- which is the one environment a
-/// replacement witness must never be measured in.
-pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS";
-
-/// Run this test binary again at `test`, `--exact --ignored`, with **every**
-/// ambient control over `refs/replace/*` taken away from the child, and return
-/// its exit status.
-///
-/// [`run_kill_child`] sets variables; this one takes away the ones that would
-/// make a witness pass for the wrong reason. `Command` inherits the parent's
-/// environment, so a suite run under an exported `GIT_NO_REPLACE_OBJECTS=1` --
-/// which is what this pull request makes upstroke's own gates supply -- would
-/// hand the child the protection the child exists to prove the code installs.
-/// Round 2 removed that one variable and the reviewer reached the same silent
-/// pass through `core.useReplaceRefs=false` instead, so what is removed here is
-/// the enumeration [`without_ambient_replacement_controls`] carries, and the
-/// child measures what is left before it trusts it.
-///
-/// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
-/// extra challenge variables (called by replacement witnesses in
-/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
-/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
-/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
-/// each keeping its child helper in its own test module).
-pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
-    run_challenged_replacement_witness_child(test, &[])
-}
-
 /// The common child-launch door for replacement witnesses, with `challenge` set
 /// on the child **after** every ambient control is taken away.
 ///
 /// **Every replacement witness in the crate goes through here** (PR #271,
-/// round 4) — either via [`run_replacement_witness_child`]
-/// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`,
-/// `src/workspace.rs`, `src/engine/tests.rs`, `src/runner/host/tests.rs`) or
-/// directly (`src/workspace_manager/tests/staging_and_scrub/git_environment.rs`,
-/// `src/engine/tests.rs`), with workspace-manager child helpers retained in
-/// `src/workspace_manager/tests.rs`. Rounds 1, 2 and 3 each shipped one witness
-/// that could pass without its fix, and each repair reached only the witness a
-/// reviewer had named; there is now one door and no witness beside it.
+/// round 4). Rounds 1, 2 and 3 each shipped a witness that could pass without
+/// its fix, and each repair reached only the witness a reviewer had named.
+///
+/// Witnesses that supply extra environment variables call this launcher
+/// directly. See [`run_replacement_witness_child`] for the remaining callers
+/// and the locations of their ignored helpers.
 ///
 /// For witnesses that must beat a configured `core.useReplaceRefs = true`,
 /// setting `challenge` before neutralisation would let neutralisation strip it
@@ -2745,110 +2408,6 @@ impl KillableGitChild {
             panic!("the sampled git child's group outlived its leader: {outlived}")
         }));
         status
-    }
-
-    /// Leave the child running until `aim` after its spawn or until it
-    /// exits on its own, and say which the parent saw: `Some` with how long
-    /// it ran, as the parent saw it, if a poll found it gone before the
-    /// parent read the aim passed; `None` if none did — and then **the kill
-    /// has been attempted**, straight after the last poll, which did not
-    /// find the child gone, and [`Self::fired`] says when the attempt
-    /// returned. Not finding it gone is all that poll observed: its
-    /// `try_wait` answered either that the child was still running or with
-    /// an error — `ECHILD`, say, if another reaper had collected it — and
-    /// [`Self::exited`] answers `None` to both alike. That poll came before
-    /// the clock read that found the aim passed — by however long the
-    /// parent took between the two, descheduled or not — so it fell at a
-    /// time this does not claim is the aim: `None` says the last poll did
-    /// not find the child gone, not that the child was running then, at the
-    /// aim or at the kill.
-    ///
-    /// Polled, never slept through. `sleep(aim)` then `kill` reports nothing
-    /// about the child and wakes when the scheduler pleases, so on a loaded
-    /// host the kill is late by the wake-up and the sampler cannot tell a
-    /// child it missed from one it never aimed inside. Here [`Self::exited`]
-    /// is asked once a millisecond while the aim is far and continuously
-    /// once it is within [`Self::SPIN_WITHIN`], each poll that does not find
-    /// the child gone is followed by a read of the clock, and when that read
-    /// finds the aim passed the kill is attempted at once, with no return to
-    /// the caller between that poll and the kill. What remains is the
-    /// platform's: between that poll's `try_wait` and the kill's own system
-    /// call the parent can be descheduled, and a child that exits in that
-    /// window, whether before the aim or after it, is missed by the kill and
-    /// ends on its own terms — its status is a completion, not the kill's
-    /// signature, and the samplers feed it back like any completion, as
-    /// [`Self::reaped`], the clock once [`Self::wait`] has returned that
-    /// status.
-    pub(crate) fn run_until(&mut self, aim: std::time::Duration) -> Option<std::time::Duration> {
-        let deadline = self.origin + aim;
-        loop {
-            if let Some(ran) = self.exited() {
-                return Some(ran);
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                self.kill();
-                return None;
-            }
-            if deadline - now > Self::SPIN_WITHIN {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-
-    /// How close to its aim [`Self::run_until`] stops sleeping and polls
-    /// continuously: wider than a loaded host's wake-up from a
-    /// one-millisecond sleep.
-    const SPIN_WITHIN: std::time::Duration = std::time::Duration::from_millis(4);
-
-    /// The clock once `Command::spawn` had returned, from the origin read
-    /// before it: the spawn's own latency, which [`Self::fired`],
-    /// [`Self::exited`] and [`Self::reaped`] all include. The two samplers
-    /// of this fixture aim from the origin, feed back from it and subtract
-    /// nothing. The `T-ATTEMPT` sampler (`engine::topology::attempt::tests`)
-    /// sets each rung as a delay after the spawn's return and asserts that
-    /// its kill fired no sooner than the rung, so it subtracts this from
-    /// `fired`, and from the clock `exited` read, to bring both to the
-    /// reference its rungs and its retry budget have. Read from the origin,
-    /// its `fired` counted the spawn's latency toward the rung: the ultra
-    /// review of `ec87d6ed` (finding 1) paused the spawn one second after
-    /// the origin and removed that sampler's deadline loop, and every kill,
-    /// fired the instant the spawn returned, read 1.0002 s against rungs of
-    /// 0.66–7.5 ms and passed.
-    pub(crate) fn spawned(&self) -> std::time::Duration {
-        self.spawned
-    }
-
-    /// The clock once a kill attempt at this child had returned, if one was
-    /// ever made — whatever it returned. It orders the attempt against the
-    /// child's clock and says nothing else: not that the signal was sent
-    /// ([`Self::kill_error`]), not that the child had exited
-    /// ([`Self::reaped`]).
-    pub(crate) fn fired(&self) -> Option<std::time::Duration> {
-        self.fired
-    }
-
-    /// What the kill attempt returned when it was not `Ok`: nothing was
-    /// sent, and the child ran on to an end of its own.
-    pub(crate) fn kill_error(&self) -> Option<&std::io::Error> {
-        self.kill_error.as_ref()
-    }
-
-    /// The clock once [`Self::wait`] had returned the child's status, if it
-    /// has, from the origin read before its spawn — whichever way the child
-    /// ended: killed, missed by the kill, or never reached by a failed
-    /// attempt. For a child that ended with a completion's status this is
-    /// what the samplers feed back.
-    pub(crate) fn reaped(&self) -> Option<std::time::Duration> {
-        self.reaped
-    }
-
-    /// How long after the leader's reap its whole process group was gone
-    /// ([`await_group_end`]), once [`Self::wait`] has run.
-    pub(crate) fn group_ended(&self) -> Option<std::time::Duration> {
-        self.group_ended
     }
 }
 

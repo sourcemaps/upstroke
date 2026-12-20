@@ -2567,7 +2567,7 @@ fn nothing_outside_the_execution_root_is_ever_deleted() {
 /// Every public primitive **this scan can see** that turns a `&Slot` into a
 /// path refuses a hostile name.
 ///
-/// `a_slot_name_that_could_escape_the_root_refuses` exercises exactly one
+/// `a_slot_name_that_could_escape_the_root_refuses` exercised exactly one
 /// primitive, `write_intent`. That is the `bounded_grid` failure this
 /// project has recorded three times: the grid varies the hostile name and
 /// holds the primitive fixed, so it stays green while
@@ -2586,123 +2586,18 @@ fn nothing_outside_the_execution_root_is_ever_deleted() {
 /// `std::result::Result<…>`, is **invisible to it**: the derived set, this
 /// grid and the scan's own positive control all stay green while that
 /// primitive turns caller data into a path with nothing refusing for it. The
-/// `seen_fns > 30` check below is a floor that says the scan read something,
-/// not a boundary that says it read everything, and §12 asks for the second.
+/// `seen_fns > 30` check in `slot_taking_fallible_primitives` confirms the scan
+/// read some signatures. It cannot prove the full coverage §12 requires.
 ///
-/// So the claim is: *adding a primitive spelt the way the existing eleven are
-/// spelt, without an arm here, fails this test by name.* Adding one spelt
-/// otherwise does not, and no third census is being written to chase it — two
-/// text censuses in this file have now been walked around three times between
-/// them. The row records both invisible spellings.
+/// *This test names any primitive the scan finds that is missing from
+/// `discovery_and_substitution::slot_primitive_calls`.* Other spellings can
+/// pass undetected. The finding records both examples. Two text censuses
+/// have already missed three cases between them, so this test does not
+/// add a third census.
 #[test]
 fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     let fixture = Fixture::created("slot-grid");
-    let manager = &fixture.manager;
-    let head = fixture.head.clone();
-
-    type Call<'a> = Box<dyn Fn(&Slot) -> Result<(), UpstrokeError> + 'a>;
-    let primitives: Vec<(&str, Call<'_>)> = vec![
-        (
-            "write_intent",
-            Box::new(|slot| manager.write_intent(&mut NoHooks, slot)),
-        ),
-        (
-            "remove_intent",
-            Box::new(|slot| manager.remove_intent(&mut NoHooks, slot)),
-        ),
-        (
-            "add_worktree",
-            Box::new(|slot| manager.add_worktree(&mut NoHooks, slot, &head).map(drop)),
-        ),
-        (
-            "verify_worktree",
-            Box::new(|slot| {
-                manager
-                    .verify_worktree(&mut NoHooks, slot, &Quiescence::AtBase(head.clone()))
-                    .map(drop)
-            }),
-        ),
-        (
-            "remove_worktree",
-            Box::new(|slot| manager.remove_worktree(&mut NoHooks, slot)),
-        ),
-        (
-            "remove_worktree_proving",
-            Box::new(|slot| {
-                manager
-                    .remove_worktree_proving(&mut NoHooks, slot, WriterProof::NoWriterAlive)
-                    .map(drop)
-            }),
-        ),
-        (
-            "candidate_stage",
-            Box::new(|slot| manager.candidate_stage(&mut NoHooks, slot, &[])),
-        ),
-        (
-            "candidate_write_tree",
-            Box::new(|slot| manager.candidate_write_tree(&mut NoHooks, slot).map(drop)),
-        ),
-        (
-            "proposal_cherry_pick",
-            Box::new(|slot| {
-                manager
-                    .proposal_cherry_pick(&mut NoHooks, slot, &fixture.side)
-                    .map(drop)
-            }),
-        ),
-        (
-            "repair_materialize",
-            Box::new(|slot| {
-                manager
-                    .repair_materialize(&mut NoHooks, slot, &fixture.side)
-                    .map(drop)
-            }),
-        ),
-        (
-            "changed_paths",
-            Box::new(|slot| manager.changed_paths(slot, &head).map(drop)),
-        ),
-        (
-            "changed_paths_pausing",
-            Box::new(|slot| {
-                manager
-                    .changed_paths_pausing(&mut NoHooks, slot, &head)
-                    .map(drop)
-            }),
-        ),
-        (
-            "candidate_diff",
-            Box::new(|slot| manager.candidate_diff(slot, &head, &head).map(drop)),
-        ),
-        (
-            "proposal_state",
-            Box::new(|slot| manager.proposal_state(slot, &head).map(drop)),
-        ),
-        (
-            "proposal_state_pausing",
-            Box::new(|slot| {
-                manager
-                    .proposal_state_pausing(&mut NoHooks, slot, &head)
-                    .map(drop)
-            }),
-        ),
-        (
-            "unresolved_conflicts",
-            Box::new(|slot| manager.unresolved_conflicts(slot).map(drop)),
-        ),
-        (
-            "resolution_manifest",
-            Box::new(|slot| manager.resolution_manifest(slot).map(drop)),
-        ),
-        (
-            "resolved_conflicts",
-            Box::new(|slot| manager.resolved_conflicts(slot).map(drop)),
-        ),
-        (
-            "kept_instances",
-            Box::new(|slot| manager.kept_instances(&mut NoHooks, slot).map(drop)),
-        ),
-    ];
+    let primitives = discovery_and_substitution::slot_primitive_calls(&fixture);
 
     let covered: BTreeSet<String> = primitives
         .iter()
@@ -2716,8 +2611,8 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     assert_eq!(
         covered,
         slot_taking_fallible_primitives(),
-        "the grid must be this module's slot-taking fallible `pub fn`s, derived from its \
-             signatures — a primitive with no arm here is one nothing refuses for"
+        "the grid must match this module's slot-taking fallible `pub fn`s found by the \
+         signature scan. Add missing entries to `discovery_and_substitution::slot_primitive_calls`"
     );
 
     let mechanisms: BTreeSet<&str> = HOSTILE_SLOT_NAMES.iter().map(|(_, why)| *why).collect();
@@ -4233,6 +4128,9 @@ fn a_sibling_whose_checkout_is_a_link_to_nothing_refuses_the_add_at_once() {
     );
 }
 
+// Subprocesses select these Git environment tests by their exact libtest
+// paths. Keep the entry points and their activation checks in this module.
+
 /// Spawned by
 /// [`snapshots_and_diffs::a_snapshot_ignores_a_replacement_object_and_materialises_the_judged_tree`].
 #[test]
@@ -4280,39 +4178,7 @@ fn snapshot_replacement_helper() {
          resolve-once check cannot see the replacement"
     );
 
-    let snapshot = fixture
-        .manager
-        .add_snapshot(
-            &mut NoHooks,
-            &SnapshotName::gates(0, 1, 1),
-            &SnapshotInput::Tree {
-                tree: oid(&judged_tree),
-                parent: oid(&other_commit),
-            },
-        )
-        .expect("the judged tree is a tree of this repository");
-
-    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so the bytes
-    // checked out are the bytes committed on every platform and this
-    // comparison is about which blob, not about line endings.
-    assert_eq!(
-        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
-        "A\n",
-        "the snapshot materialises the judged tree, not the object replacing it"
-    );
-    let recorded = git(
-        &fixture.base,
-        &["cat-file", "commit", snapshot.head().as_str()],
-    );
-    assert!(
-        recorded.contains(&format!("tree {judged_tree}")),
-        "the ephemeral commit records the judged tree: {recorded}"
-    );
-
-    fixture
-        .manager
-        .remove_snapshot(&mut NoHooks, &snapshot)
-        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+    replacement_and_probes::assert_snapshot_uses_judged_tree(&fixture, &judged_tree, &other_commit);
 }
 
 /// Spawned by
@@ -4358,45 +4224,7 @@ fn role_process_replacement_helper() {
         "the replacement is in place, under the namespace a reader looks in"
     );
 
-    let snapshot = fixture
-        .manager
-        .add_snapshot(
-            &mut NoHooks,
-            &SnapshotName::gates(0, 1, 1),
-            &SnapshotInput::Tree {
-                tree: oid(&judged_tree),
-                parent: oid(&other_commit),
-            },
-        )
-        .expect("the judged tree is a tree of this repository");
-
-    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so what a role
-    // process reads back is the blob and not the platform's line endings.
-    assert_eq!(
-        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
-        "A\n",
-        "the manager's own commands already materialise the judged tree"
-    );
-
-    let runner = HostRunner::new().with_environment(base_without_replacement_isolation());
-    let shown = gate_in(&runner, snapshot.path(), &["show", "HEAD:replaced.txt"]);
-    assert_eq!(
-        shown.stdout, "A\n",
-        "a gate reading the snapshot through Git read the object `git replace` \
-         points at, not the tree the snapshot was taken of"
-    );
-    let status = gate_in(&runner, snapshot.path(), &["status", "--porcelain"]);
-    assert_eq!(
-        status.stdout.trim(),
-        "",
-        "a gate saw the untouched snapshot as dirty, because Git compared its \
-         index against the replacing tree"
-    );
-
-    fixture
-        .manager
-        .remove_snapshot(&mut NoHooks, &snapshot)
-        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+    replacement_and_probes::assert_role_reads_judged_tree(&fixture, &judged_tree, &other_commit);
 }
 
 /// Run [`replacement_control_probe_helper`] as one leg of `row`, and return its
@@ -4589,46 +4417,7 @@ fn quiescence_replacement_helper() {
     assert_replacement_controls_pinned("quiescence");
 
     let fixture = Fixture::created("replace-quiescence");
-    let slot = fixture.add_task(&mut NoHooks, "q", 1);
-    let path = fixture
-        .manager
-        .slot_target(&slot)
-        .expect("the worktree path");
-
-    let held = git(&path, &["rev-parse", "HEAD^{tree}"]);
-    let other = git(
-        &fixture.base,
-        &["rev-parse", &format!("{}^{{tree}}", fixture.seed)],
-    );
-    assert_ne!(held, other, "two distinct trees");
-
-    assert!(
-        matches!(
-            fixture
-                .manager
-                .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
-                .expect("verify"),
-            Ok(())
-        ),
-        "the worktree holds its own tree before anything is installed"
-    );
-
-    git(&fixture.base, &["replace", &held, &other]);
-    assert_eq!(
-        git(&fixture.base, &["replace", "-l"]),
-        held,
-        "the replacement is in place"
-    );
-
-    let verdict = fixture
-        .manager
-        .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
-        .expect("verify");
-    assert!(
-        matches!(verdict, Ok(())),
-        "a worktree nothing wrote to is quiescent; Git answered about \
-         `refs/replace/{held}` instead: {verdict:?}"
-    );
+    replacement_and_probes::assert_quiescence_over_replaced_tree(&fixture);
 }
 
 // -----------------------------------------------------------------------
@@ -6037,18 +5826,7 @@ fn after_each_object_primitive_the_object_is_referenced_by_the_row_row_names() {
     );
     checked.push(ObjectSite::RepairMaterialize);
 
-    // And the domain is the enum's, not the author's memory.
-    checked.sort();
-    checked.dedup();
-    assert_eq!(
-        checked.len(),
-        ObjectSite::ALL.len(),
-        "every Object site the frozen enum declares has a row observation; missing: {:?}",
-        ObjectSite::ALL
-            .iter()
-            .filter(|site| !checked.contains(site))
-            .collect::<Vec<_>>()
-    );
+    residue_and_locks::assert_object_row_coverage(checked);
 
     // The scrub releases what the worktree held — and `cleanup` states the
     // disjunction the release obeys: "objects released to R27 **or
@@ -6163,23 +5941,7 @@ fn a_kill_at_id_unread_aborts_before_the_id_is_recorded() {
     let repository = PathBuf::from(lines.next().expect("repository path"));
     let tree = lines.next().expect("tree").to_owned();
 
-    // The child died at `IdUnread`: the object is in the store and no id
-    // was ever recorded anywhere.
-    let unreachable = unreachable_objects(&repository).expect("fsck");
-    assert!(
-        !unreachable.is_empty(),
-        "the object the child wrote survives its death"
-    );
-    assert_eq!(
-        classify_object_residue(
-            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
-            &ResidueTarget::new(&repository)
-        )
-        .expect("classify"),
-        ObjectResidue::Internal,
-        "and the durable state classifies as the internal residue class"
-    );
-    assert!(!tree.is_empty());
+    residue_and_locks::assert_id_unread_residue(&repository, &tree);
     let _ = fs::remove_dir_all(repository.parent().unwrap_or(&repository));
 }
 
@@ -6678,55 +6440,7 @@ fn every_registered_residue_element_is_constructed_and_recovers() {
         }
     }
 
-    // Distinct-value counts rather than prose: the grid is 24 (site,
-    // element) pairs, and the two halves of the Verify boundary are 12 and
-    // 12. A site that grows an element, or an element that changes side,
-    // moves one of these.
-    assert_eq!(
-        records.len(),
-        residue_classified_sites()
-            .iter()
-            .map(|site| site.residue_elements().len())
-            .sum::<usize>(),
-        "one record per (site, element) the frozen enums register"
-    );
-    assert_eq!(records.len(), 24, "the frozen grid is 24 pairs");
-    assert_eq!(
-        quiescence_broken, 12,
-        "elements that make a worktree non-quiescent"
-    );
-    assert_eq!(object_store_only, 12, "elements that are R27 and Git's");
-    assert!(
-        records
-            .iter()
-            .all(|(_, record)| record.classified == ObjectResidue::Internal),
-        "every element of every registered class classifies into that class"
-    );
-
-    // The evidence record, in the packet's own type, per site.
-    for site in residue_classified_sites() {
-        let synthetic: Vec<SyntheticRecord> = records
-            .iter()
-            .filter(|(seen, _)| *seen == site)
-            .map(|(_, record)| *record)
-            .collect();
-        assert_eq!(synthetic.len(), site.residue_elements().len());
-        let evidence = Evidence::RecoveryProven {
-            synthetic,
-            sampling: SamplingRecord {
-                n: SAMPLING_N,
-                histogram: ClassHistogram::default(),
-                unclassified: 0,
-                recovered: true,
-            },
-        };
-        assert_eq!(
-            evidence.label(),
-            EvidenceLabel::RecoveryProven,
-            "a residue class never carries an executed-hook claim"
-        );
-        assert!(!evidence.claims_execution());
-    }
+    residue_and_locks::assert_synthetic_recovery(&records, quiescence_broken, object_store_only);
 
     // The synthetic half of the residue-class evidence, the tracked file the
     // sequential registry (`engine::topology::coverage`) embeds: one record
@@ -10995,90 +10709,7 @@ fn linked_registry_guarded_reads_child() {
     let Some(sequence) = std::env::var_os(F_LINKED_SEQUENCE) else {
         return;
     };
-    let sequence = sequence.to_string_lossy().into_owned();
-    let root = PathBuf::from(std::env::var_os(F_LINKED_ROOT).expect("the scratch root"));
-    let below = PathBuf::from(std::env::var_os(F_LINKED_BASE).expect("the base below the root"));
-    let base = root.join(&below);
-    let head = git(&base, &["rev-parse", "HEAD"]);
-    let manager = WorkspaceManager::derive(
-        &base,
-        &root.join("private"),
-        super::fixture::RUN_ID,
-        "inc-linked",
-    )
-    .unwrap_or_else(|error| panic!("{sequence}: derive: {error}"));
-    if sequence == "C4 with nothing inherited" {
-        super::fixture::link_directory(
-            &root.join("other").join(".git").join("worktrees"),
-            &base.join(".git").join("worktrees"),
-        );
-    }
-    assert_eq!(
-        manager.common_git_dir(),
-        fs::canonicalize(base.join(".git"))
-            .expect("the run's common directory")
-            .as_path(),
-        "{sequence}: the run's common directory is the base's own"
-    );
-    manager
-        .create_execution_root(&mut NoHooks)
-        .expect("the execution root");
-    let slot = Slot::Task {
-        key: "linked".to_owned(),
-        generation: 1,
-    };
-    manager
-        .write_intent(&mut NoHooks, &slot)
-        .expect("the slot's intent");
-    let path = manager
-        .add_worktree(&mut NoHooks, &slot, &head)
-        .unwrap_or_else(|error| panic!("{sequence}: the slot add: {error}"));
-    let pointer = fs::read_to_string(path.join(".git")).expect("the slot's .git");
-    let entry = fs::canonicalize(
-        pointer
-            .trim()
-            .strip_prefix("gitdir:")
-            .expect("a gitdir pointer")
-            .trim(),
-    )
-    .expect("the slot's registration entry");
-    assert!(
-        entry.starts_with(
-            fs::canonicalize(root.join("other").join(".git").join("worktrees"))
-                .expect("the other repository's store")
-        ),
-        "{sequence}: the slot's registration is in the linked store: {}",
-        entry.display()
-    );
-    write_file(&path.join("worker.txt"), b"a file the worker made\n");
-    let staged = manager.candidate_stage(&mut NoHooks, &slot, &[]);
-    if sequence == "C4 with nothing inherited" {
-        match staged {
-            Err(UpstrokeError::RegistryRefused { message })
-                if message.contains("which is not this repository's common git dir") => {}
-            other => panic!(
-                "{sequence}: with nothing inherited the guarded read refuses by the original \
-                 rule: {other:?}"
-            ),
-        }
-        return;
-    }
-    staged.unwrap_or_else(|error| panic!("{sequence}: the capture stages: {error}"));
-    let captured = manager
-        .candidate_write_tree(&mut NoHooks, &slot)
-        .unwrap_or_else(|error| panic!("{sequence}: the capture writes its tree: {error}"));
-    assert_eq!(
-        git(&base, &["ls-tree", "--name-only", &captured]),
-        "a.txt\nworker.txt",
-        "{sequence}: the capture holds the slot's work"
-    );
-    let kept = manager
-        .kept_instances(&mut NoHooks, &slot)
-        .unwrap_or_else(|error| panic!("{sequence}: the kept-instance read: {error}"));
-    assert!(
-        kept.is_empty(),
-        "{sequence}: the populated slot's registration reads whole: {kept:?}"
-    );
+    pinned_store_and_context::assert_linked_registry_reads(&sequence);
 }
 
 // ---------------------------------------------------------------------------
@@ -11362,51 +10993,7 @@ fn link_below_pinned_target_child() {
 fn pinned_target_exchanged_child() {
     let handed = PinChild::handed();
     handed.case_of([("pin-target-exchanged", ())]);
-    let manager = handed.derive("derive the manager over the linked store");
-    let slot = Slot::Task {
-        key: "alpha".to_owned(),
-        generation: 1,
-    };
-    let checkout = manager.slot_path(&slot);
-    let target = pinned_target(&handed.root.join("pinned"));
-    let name = checkout.file_name().expect("a checkout name").to_owned();
-    let victim = handed.root.join("victim");
-    copy_entry(&target.join(&name), &victim.join(&name));
-    let victim_before = snapshot(&victim.join(&name));
-    let original_before = snapshot(&target.join(&name));
-    let checkout_before = snapshot(&checkout);
-    let moved = target.with_extension("moved-away");
-    let mut hooks = SubstituteAtBefore {
-        site: slot.remove_site(),
-        target: target.clone(),
-        moved: moved.clone(),
-        victim: victim.clone(),
-        file_link: false,
-    };
-    let error = manager
-        .remove_worktree(&mut hooks, &slot)
-        .expect_err("an exchanged target refuses");
-    let message = refusal_of(&error);
-    assert!(
-        message.contains("when this run's manager was derived")
-            && message.contains("now resolves to"),
-        "the refusal names the store's new resolution: {message}"
-    );
-    assert_eq!(
-        snapshot(&victim.join(&name)),
-        victim_before,
-        "the victim is untouched"
-    );
-    assert_eq!(
-        snapshot(&moved.join(&name)),
-        original_before,
-        "the original entry, moved aside with its target, is untouched"
-    );
-    assert_eq!(
-        snapshot(&checkout),
-        checkout_before,
-        "the checkout is untouched"
-    );
+    pinned_store_and_context::assert_exchanged_target_refused(&handed);
 }
 
 /// T-PIN-5: a store that was not a link when the manager was derived is not
@@ -11861,150 +11448,7 @@ fn work_tree_context_sequence_helper() {
     let Some(sequence) = std::env::var_os(CONTEXT_SEQUENCE) else {
         return;
     };
-    let sequence = sequence.to_string_lossy().into_owned();
-    let root = PathBuf::from(std::env::var_os(CONTEXT_ROOT).expect("the scratch root"));
-    let private = root.join("private");
-    let base = match sequence.as_str() {
-        "D1" => root.join("A/work"),
-        "newline" => root.join("repo\nname"),
-        "C4" => root.join("base"),
-        "C5" => root.join("checkouts/user/x/y/z/base"),
-        _ => root.join("managed"),
-    };
-    let head = git(&base, &["rev-parse", "HEAD"]);
-    let manager = WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-context")
-        .unwrap_or_else(|error| panic!("{sequence}: derive: {error}"));
-    if matches!(sequence.as_str(), "D1" | "C4" | "C5") {
-        assert_eq!(
-            manager.common_git_dir(),
-            Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
-            "{sequence}: derive reads the common directory the inherited names select"
-        );
-    }
-    manager
-        .create_execution_root(&mut NoHooks)
-        .expect("the execution root");
-    let slot = Slot::Task {
-        key: "context".to_owned(),
-        generation: 1,
-    };
-    manager
-        .write_intent(&mut NoHooks, &slot)
-        .expect("the slot's intent");
-    let path = manager
-        .add_worktree(&mut NoHooks, &slot, &head)
-        .unwrap_or_else(|error| panic!("{sequence}: the slot add: {error}"));
-    match sequence.as_str() {
-        "FUB-D9-ENV" => {
-            assert!(
-                context_own_index_lists(&path).contains("tracked.txt"),
-                "{sequence}: the slot has an index of its own"
-            );
-        }
-        "CR-1" => {
-            let earlier =
-                WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-earlier")
-                    .expect("the earlier incarnation");
-            let early = Slot::Task {
-                key: "earlier".to_owned(),
-                generation: 1,
-            };
-            earlier
-                .write_intent(&mut NoHooks, &early)
-                .expect("the earlier slot's intent");
-            earlier
-                .add_worktree(&mut NoHooks, &early, &head)
-                .expect("the earlier slot");
-            write_file(&path.join("paid.txt"), b"paid output\n");
-            manager
-                .candidate_stage(&mut NoHooks, &slot, &[])
-                .expect("the successor stages its paid output");
-            let side = git(&base, &["rev-parse", "side"]);
-            earlier
-                .repair_materialize(&mut NoHooks, &early, &side)
-                .expect("the earlier incarnation's materialization");
-            let captured = manager
-                .candidate_write_tree(&mut NoHooks, &slot)
-                .expect("the successor's capture");
-            assert_eq!(
-                git(&base, &["ls-tree", "--name-only", &captured]),
-                "README.md\npaid.txt\ntracked.txt",
-                "{sequence}: the successor's capture holds its paid output"
-            );
-        }
-        "quiescence" => {
-            let tree = git(&base, &["rev-parse", "HEAD^{tree}"]);
-            write_file(&base.join("tracked.txt"), b"user staged after the add\n");
-            git(&base, &["add", "tracked.txt"]);
-            let verified = manager
-                .quiescence(&path, &Quiescence::HoldsTree(tree))
-                .expect("the quiescence read");
-            assert!(
-                verified.is_ok(),
-                "{sequence}: the slot's own index holds the tree it was made at: {verified:?}"
-            );
-        }
-        "newline" => {
-            write_file(&path.join("worker-new.txt"), b"a file the worker made\n");
-            let added = context_worker(
-                &crate::runner::host::HostRunner::new(),
-                &path,
-                &["add", "worker-new.txt"],
-            );
-            assert_eq!(added.code, Some(0), "{sequence}: {added:?}");
-            assert!(
-                context_own_index_lists(&path).contains("worker-new.txt"),
-                "{sequence}: the worker's add lands in the slot's own index"
-            );
-        }
-        _ => {
-            let include = private.join("git/recorded-objects.gitconfig");
-            write_file(&include, crate::runner::host::RECORDED_OBJECTS_INCLUDE);
-            let runner = crate::runner::host::HostRunner::new().with_environment(
-                crate::runner::host::HostEnvironment::from_process().reading(
-                    crate::runner::host::ObjectGraph::RecordedIn(
-                        crate::runner::host::ManagedRepository::new(
-                            manager.common_git_dir(),
-                            &include,
-                            crate::runner::host::GitdirRule::native(),
-                        )
-                        .expect("the run's repository"),
-                    ),
-                ),
-            );
-            write_file(&path.join("worker-new.txt"), b"a file the worker made\n");
-            let added = context_worker(&runner, &path, &["add", "worker-new.txt"]);
-            assert_eq!(added.code, Some(0), "{sequence}: {added:?}");
-            manager
-                .candidate_stage(&mut NoHooks, &slot, &[])
-                .expect("the capture stages");
-            let captured = manager
-                .candidate_write_tree(&mut NoHooks, &slot)
-                .expect("the capture writes its tree");
-            let verified = manager
-                .quiescence(&path, &Quiescence::HoldsTree(captured.clone()))
-                .expect("the verification");
-            assert!(
-                verified.is_ok(),
-                "{sequence}: the slot's verification reads the run's common directory: {verified:?}"
-            );
-            let commit = manager
-                .candidate_commit_tree(&mut NoHooks, &captured, &head, "candidate")
-                .unwrap_or_else(|error| panic!("{sequence}: the commit at the base: {error}"));
-            assert!(
-                manager
-                    .object_exists(&commit)
-                    .expect("the base reads its objects"),
-                "{sequence}: the candidate commit is in the run's repository"
-            );
-            assert!(
-                git(&base, &["ls-tree", "-r", "--name-only", &captured])
-                    .lines()
-                    .any(|line| line == "worker-new.txt"),
-                "{sequence}: the capture holds the worker's file"
-            );
-        }
-    }
+    pinned_store_and_context::run_work_tree_context_sequence(&sequence);
 }
 
 /// A relative `GIT_COMMON_DIR` inherited right at the base, `../common`, with
@@ -12052,66 +11496,7 @@ fn relative_common_dir_slot_helper() {
     let Some(root) = std::env::var_os(CONTEXT_ROOT).map(PathBuf::from) else {
         return;
     };
-    let base = root.join("managed");
-    let head = git(&base, &["rev-parse", "HEAD"]);
-    let manager = WorkspaceManager::derive(
-        &base,
-        &root.join("private"),
-        super::fixture::RUN_ID,
-        "inc-relative",
-    )
-    .expect("derive");
-    assert_eq!(
-        manager.common_git_dir(),
-        Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
-        "derive reads the common directory the relative value names at the base"
-    );
-    manager
-        .create_execution_root(&mut NoHooks)
-        .expect("the execution root");
-    let slot = Slot::Task {
-        key: "relative".to_owned(),
-        generation: 1,
-    };
-    let beside = manager
-        .slot_path(&slot)
-        .parent()
-        .expect("the slot's namespace")
-        .join("common");
-    context_copy_tree(&root.join("common"), &beside);
-    manager
-        .write_intent(&mut NoHooks, &slot)
-        .expect("the slot's intent");
-    let path = manager
-        .add_worktree(&mut NoHooks, &slot, &head)
-        .expect("the slot add");
-    let before = context_tree_bytes(&beside);
-    write_file(&path.join("staged.txt"), b"staged in the slot\n");
-    manager
-        .candidate_stage(&mut NoHooks, &slot, &[])
-        .expect("the capture stages");
-    let captured = manager
-        .candidate_write_tree(&mut NoHooks, &slot)
-        .expect("the capture writes its tree");
-    let verified = manager
-        .quiescence(&path, &Quiescence::HoldsTree(captured.clone()))
-        .expect("the verification");
-    assert!(
-        verified.is_ok(),
-        "the common directory the verification reads in the slot is the base's: {verified:?}"
-    );
-    let commit = manager
-        .candidate_commit_tree(&mut NoHooks, &captured, &head, "candidate")
-        .expect("the commit at the base");
-    assert_eq!(
-        git(&base, &["rev-parse", &format!("{commit}^{{tree}}")]),
-        captured,
-        "the commit at the base holds the captured tree"
-    );
-    assert!(
-        context_tree_bytes(&beside) == before,
-        "the common directory beside the slot was written"
-    );
+    pinned_store_and_context::assert_relative_common_dir_in_slot(&root);
 }
 
 // -----------------------------------------------------------------------
@@ -12389,110 +11774,7 @@ fn core_ignorecase_helper() {
     let scope = std::env::var(IGNORECASE_SCOPE).expect("the scope this child measures");
     let marker = PathBuf::from(std::env::var_os(IGNORECASE_MARKER).expect("the marker"));
     write_file(&marker, b"ran\n");
-    let read = |configure: &dyn Fn(&Fixture)| {
-        let fixture = Fixture::new("d7-ignorecase");
-        // The fixture-local unset baseline (root's
-        // PR12-D7-UNSET-FIXTURE-PRECONDITION). `git init` writes
-        // `core.ignorecase = true` into a repository it creates on a folding
-        // filesystem, and neither the neutral environment nor the pinned
-        // global file reaches that. So the key is taken out of this fixture's
-        // own file, and its absence there is checked, before the case applies
-        // its configuration. Only the new fixture's file is written, and the
-        // child's global or environment challenge is left as it was.
-        let unset = git_out(
-            &fixture.base,
-            &["config", "--local", "--unset-all", "core.ignorecase"],
-        );
-        assert!(
-            matches!(unset.status.code(), Some(0 | 5)),
-            "clearing the fixture's own core.ignorecase: {unset:?}"
-        );
-        let left = git_out(
-            &fixture.base,
-            &["config", "--local", "--get-all", "core.ignorecase"],
-        );
-        assert_eq!(
-            left.status.code(),
-            Some(1),
-            "the baseline: the fixture's own file sets no core.ignorecase: {left:?}"
-        );
-        configure(&fixture);
-        fixture.manager.core_ignorecase()
-    };
-    let local = |value: &'static str| {
-        move |fixture: &Fixture| {
-            git(&fixture.base, &["config", "core.ignorecase", value]);
-        }
-    };
-    let included = |value: Option<&'static str>| {
-        move |fixture: &Fixture| {
-            let file = fixture.root.join("included.gitconfig");
-            let text = value.map_or_else(String::new, |value| {
-                format!("[core]\n\tignorecase = {value}\n")
-            });
-            write_file(&file, text.as_bytes());
-            write_include_path(&fixture.base.join(".git").join("config"), &file);
-        }
-    };
-    match scope.as_str() {
-        "neutral" => {
-            assert_eq!(read(&|_| {}).expect("an unset key reads"), None);
-            assert_eq!(read(&local("true")).expect("reads"), Some(true));
-            assert_eq!(read(&local("false")).expect("reads"), Some(false));
-            assert_eq!(
-                read(&local("yes")).expect("reads"),
-                Some(true),
-                "Git's own boolean spellings"
-            );
-            assert_eq!(
-                read(&included(Some("true"))).expect("reads"),
-                Some(true),
-                "a file the repository's config includes"
-            );
-            assert_eq!(
-                read(&included(None)).expect("reads"),
-                None,
-                "the control: the same include, without the key"
-            );
-            let malformed = read(&local("sometimes")).expect_err("a value that is not a boolean");
-            assert!(
-                malformed.to_string().contains("core.ignorecase"),
-                "{malformed}"
-            );
-            let unparseable = read(&|fixture: &Fixture| {
-                let config = fixture.base.join(".git").join("config");
-                let mut text = fs::read_to_string(&config).expect("the repository's config");
-                text.push_str("[core\n");
-                write_file(&config, text.as_bytes());
-            })
-            .expect_err("a configuration file Git cannot parse");
-            assert!(
-                unparseable.to_string().contains("ended Some("),
-                "{unparseable}"
-            );
-        }
-        "global" => {
-            assert_eq!(
-                read(&|_| {}).expect("reads"),
-                Some(true),
-                "the fixture's global file sets it, and nothing outranks it"
-            );
-            assert_eq!(
-                read(&local("false")).expect("reads"),
-                Some(false),
-                "the repository's own file outranks the global one"
-            );
-        }
-        "environment" => {
-            assert_eq!(read(&|_| {}).expect("reads"), Some(true));
-            assert_eq!(
-                read(&local("false")).expect("reads"),
-                Some(true),
-                "the environment's pair outranks the repository's own file"
-            );
-        }
-        other => panic!("no scope `{other}`"),
-    }
+    pinned_store_and_context::assert_core_ignorecase(&scope);
 }
 
 use discovery_and_substitution::{
@@ -12527,7 +11809,7 @@ use incarnations_and_scrub_helpers::{
 #[cfg(unix)]
 use pinned_store_and_context::{
     CONTEXT_COMMON, CONTEXT_ROOT, CONTEXT_SEQUENCE, DERIVE_DERIVED, DERIVE_ERROR,
-    RelativeNameLayout, context_tree_bytes, context_worker, derive_in_a_child, entry_names,
+    RelativeNameLayout, context_tree_bytes, derive_in_a_child, entry_names,
     slot_run_writing_a_file,
 };
 use pinned_store_and_context::{
@@ -12545,8 +11827,7 @@ use registry_access_and_deadlines::{
 use registry_access_and_deadlines::{commit_of, tree_with_a_git_path};
 use replacement_and_probes::{
     ABORT_PROBE, EXIT_134_PROBE, EXIT_ONE_PROBE, HostileEnvironment, ID_UNREAD_RECORD, Leg,
-    REPLACEMENT_CONTROL_PROBE, assert_a_role_process_sees_replacements,
-    base_without_replacement_isolation, gate_in, same_end,
+    REPLACEMENT_CONTROL_PROBE, assert_a_role_process_sees_replacements, same_end,
 };
 use sampling_commands_and_budgets::{
     BudgetSpecError, LaunchEnd, MAX_REPLAY_BUDGET_US, SAMPLED_LAUNCHES, SAMPLED_SITES,

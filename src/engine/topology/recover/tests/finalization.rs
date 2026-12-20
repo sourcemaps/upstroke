@@ -19,27 +19,7 @@ mod slot_preservation;
 #[cfg(test)]
 mod torn_registrations;
 
-pub(super) fn tear(
-    manager: &crate::workspace_manager::WorkspaceManager,
-    checkout: &Path,
-) -> PathBuf {
-    let admin = crate::workspace_manager::fixture::tear_registration(manager, checkout);
-    let name = admin
-        .file_name()
-        .expect("an administrative directory has a name")
-        .to_string_lossy()
-        .into_owned();
-    let refused = message(
-        &manager
-            .worktree_records()
-            .expect_err("Git's enumeration dies on a zero-length commondir"),
-    );
-    assert!(
-        refused.contains(&name) && refused.contains("commondir"),
-        "the enumeration dies on {name}'s commondir: {refused}"
-    );
-    admin
-}
+pub(super) use self::torn_registrations::run_a_resume_over_a_torn_open_generation_recreates_its_worktree;
 
 #[test]
 fn a_kill_at_every_cell_of_a_complete_finalization_converges_on_the_next_resume_before_the_effect()

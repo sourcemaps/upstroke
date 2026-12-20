@@ -465,6 +465,65 @@ pub(super) fn attempt_finished_failing(
     TopologyEventBody::AttemptFinished { data }
 }
 
+/// The repair's dispatch as the creator would have appended it: at the head
+/// that rejected the candidate, inside its root's lineage lease, naming the
+/// rejected candidate as its source.
+pub(super) fn repair_dispatched(
+    rejection: &crate::topology::events::MergeRejected,
+    key: TaskKey,
+    generation: GenerationId,
+) -> TopologyEventBody {
+    repair_dispatched_in(rejection, key, generation, ALPHA)
+}
+
+pub(super) fn repair_dispatched_in(
+    rejection: &crate::topology::events::MergeRejected,
+    key: TaskKey,
+    generation: GenerationId,
+    root: TaskKey,
+) -> TopologyEventBody {
+    TopologyEventBody::TaskDispatched {
+        data: TaskDispatched {
+            key,
+            generation,
+            base_sha: rejection.rejecting_head.clone(),
+            worktree_path: format!("wt/repair-g{}", generation.0),
+            lease: LeaseGrant::InheritedLineage { root },
+            source_candidate: Some(rejection.candidate.clone()),
+        },
+    }
+}
+
+/// A repair's first attempt at generation 0: the root's one rung, and the
+/// observation a lineage member's attempt must record.
+pub(super) fn repair_attempt_started(key: TaskKey, attempt: u32) -> TopologyEventBody {
+    TopologyEventBody::AttemptStarted {
+        data: AttemptStarted4 {
+            key,
+            generation: GEN,
+            attempt: AttemptNumber(attempt),
+            rung: 0,
+            binding: RungBinding {
+                tier: Tier::Mid,
+                agent: AGENT.to_owned(),
+                model: "claude-opus-5".to_owned(),
+                pinned: false,
+                effort: Effort::High,
+            },
+            pool: None,
+            resume_session: None,
+            materialization_observed: Some(crate::topology::events::Materialization::Clean),
+        },
+    }
+}
+
+pub(super) fn retained_by_the_creator(session: &str) -> AttemptSettlement {
+    AttemptSettlement::Retained {
+        retained_session: SessionId(session.to_owned()),
+        retained_incarnation: Epoch(0),
+    }
+}
+
 pub(super) fn budget_exceeded(epoch: u32) -> TopologyEventBody {
     TopologyEventBody::BudgetExceeded {
         data: BudgetExceeded4 {

@@ -48,127 +48,23 @@ mod subprocesses;
 #[cfg(test)]
 mod verification_harness;
 
+use self::budget_halt::{
+    TIGHT, attempt_level, attempt_level_problems, canonical, dispatched_bases, final_tree, key_of,
+    planted_settlement, settled_but,
+};
 pub(super) use self::registry_tears::*;
+use self::reviews::CasFailing;
+pub(super) use self::reviews::FailingOnce;
+pub(super) use self::scheduling::Scheduler;
+use self::scheduling::{
+    BINDING, Script, Seeded, attempt_key, drive_watching, forged, gate_snapshot_names, holding,
+    released, role_of, scheduled_here, shutdown_at_first_point, snapshot_names, worker,
+};
 pub(super) use self::staging_harness::*;
 pub(super) use self::subprocesses::*;
 pub(super) use self::verification_harness::*;
 
 const BOUND: Duration = Duration::from_secs(120);
-
-struct Seeded(u64);
-
-impl Seeded {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        let bound = u64::try_from(bound.max(1)).expect("a small bound");
-        usize::try_from(self.next() % bound).expect("below a usize bound")
-    }
-}
-
-type Script<'r> = Box<dyn FnMut(&Quiescent<'_>) -> Option<Release> + 'r>;
-
-enum Order<'r> {
-    First,
-    Seeded(Seeded),
-    Script(Script<'r>),
-}
-
-pub(super) struct Scheduler<'r> {
-    runner: &'r RecordingRunner,
-    order: Order<'r>,
-    released: Vec<InvocationId>,
-    points: usize,
-    widest: usize,
-    widest_slotted: usize,
-}
-
-impl<'r> Scheduler<'r> {
-    fn first(runner: &'r RecordingRunner) -> Self {
-        Self::with(runner, Order::First)
-    }
-
-    fn seeded(runner: &'r RecordingRunner, seed: u64) -> Self {
-        Self::with(runner, Order::Seeded(Seeded(seed)))
-    }
-
-    fn scripted(runner: &'r RecordingRunner, script: Script<'r>) -> Self {
-        Self::with(runner, Order::Script(script))
-    }
-
-    fn with(runner: &'r RecordingRunner, order: Order<'r>) -> Self {
-        runner.enter_late();
-        Self {
-            runner,
-            order,
-            released: Vec::new(),
-            points: 0,
-            widest: 0,
-            widest_slotted: 0,
-        }
-    }
-}
-
-impl Quiescence for Scheduler<'_> {
-    fn granted(&mut self, invocation: &InvocationId) {
-        assert!(
-            self.runner.admit(invocation, BOUND),
-            "`{invocation}` was granted and did not reach the runner within {BOUND:?}"
-        );
-    }
-
-    fn quiescent(&mut self, view: &Quiescent<'_>) -> Release {
-        for invocation in &view.invoking {
-            assert!(
-                self.runner.inside(invocation),
-                "`{invocation}` is granted and not inside the runner at a quiescent point"
-            );
-        }
-        self.points += 1;
-        self.widest = self.widest.max(view.invoking.len());
-        self.widest_slotted = self.widest_slotted.max(
-            view.invoking
-                .iter()
-                .filter(|invocation| crate::engine::topology::identity::is_slotted(invocation))
-                .count(),
-        );
-        let mut invoking = view.invoking.clone();
-        invoking.sort();
-        let choice = match &mut self.order {
-            Order::First => invoking.first().cloned().map(Release::Invocation),
-            Order::Seeded(seeded) => {
-                let index = seeded.below(invoking.len());
-                invoking.get(index).cloned().map(Release::Invocation)
-            }
-            Order::Script(script) => {
-                script(view).or_else(|| invoking.first().cloned().map(Release::Invocation))
-            }
-        };
-        match choice {
-            Some(Release::Invocation(invocation)) => {
-                self.runner
-                    .release(&invocation, BOUND)
-                    .unwrap_or_else(|error| panic!("releasing `{invocation}`: {error}"));
-                self.released.push(invocation.clone());
-                Release::Invocation(invocation)
-            }
-            Some(other) => other,
-            None => Release::Nothing,
-        }
-    }
-}
-
-fn holding(tasks: &[WideTask], failing_gates: &[(u32, u32)]) -> RecordingRunner {
-    let runner = RecordingRunner::new().answering(wide_responder(tasks, failing_gates));
-    runner.hold();
-    runner
-}
 
 fn drive(
     wide: &mut Wide,
@@ -187,17 +83,6 @@ fn outcome_of(progress: &Progress) -> RunOutcome {
     }
 }
 
-fn worker(invocation: &InvocationId) -> Option<TaskKey> {
-    match invocation {
-        InvocationId::Attempt {
-            key,
-            role: AttemptRole::Worker,
-            ..
-        } => Some(*key),
-        _ => None,
-    }
-}
-
 fn position(kinds: &[&str], kind: &str, nth: usize) -> usize {
     kinds
         .iter()
@@ -206,129 +91,6 @@ fn position(kinds: &[&str], kind: &str, nth: usize) -> usize {
         .nth(nth)
         .map(|(index, _)| index)
         .unwrap_or_else(|| panic!("no `{kind}` number {nth} in {kinds:?}"))
-}
-
-fn key_of(value: &serde_json::Value) -> Option<u64> {
-    let data = value.get("data")?;
-    data.get("key")
-        .and_then(serde_json::Value::as_u64)
-        .or_else(|| {
-            data.get("candidate")
-                .and_then(|candidate| candidate.get("key"))
-                .and_then(serde_json::Value::as_u64)
-        })
-}
-
-fn dispatched_bases(events: &[TopologyEvent]) -> BTreeMap<u32, String> {
-    events
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::TaskDispatched { data } => {
-                Some((data.key.0, data.base_sha.0.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn merged(events: &[TopologyEvent]) -> Vec<(u32, String)> {
-    events
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::TaskMerged { data } => {
-                Some((data.sequence.0, data.merged_sha.0.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn canonical(events: &[TopologyEvent], run_id: &str) -> Vec<serde_json::Value> {
-    const DROPPED: [&str; 10] = [
-        "run_id",
-        "incarnation",
-        "integration_ref",
-        "execution_root",
-        "private_dir",
-        "upstroke_version",
-        "plan_path",
-        "config_path",
-        "worktree_path",
-        "runner",
-    ];
-    const COMMITS: [&str; 8] = [
-        "commit_sha",
-        "base_sha",
-        "parent_sha",
-        "expected_head",
-        "proposed_sha",
-        "candidate_sha",
-        "rejecting_head",
-        "merged_sha",
-    ];
-    fn scrub(value: &mut serde_json::Value, labels: &mut BTreeMap<String, String>, run_id: &str) {
-        match value {
-            serde_json::Value::Object(map) => {
-                for dropped in DROPPED {
-                    map.remove(dropped);
-                }
-                if let Some(serde_json::Value::Object(limits)) = map.get_mut("limits") {
-                    limits.remove("max_parallel");
-                }
-                map.retain(|_, inner| {
-                    !matches!(inner, serde_json::Value::String(text) if text.contains(run_id))
-                });
-                for (field, inner) in map.iter_mut() {
-                    match inner {
-                        serde_json::Value::String(sha) if COMMITS.contains(&field.as_str()) => {
-                            let next = format!("commit-{}", labels.len());
-                            *sha = labels.entry(sha.clone()).or_insert(next).clone();
-                        }
-                        _ => scrub(inner, labels, run_id),
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    scrub(item, labels, run_id);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut labels = BTreeMap::new();
-    events
-        .iter()
-        .map(|event| {
-            let mut value = serde_json::to_value(&event.body).expect("an event serializes");
-            scrub(&mut value, &mut labels, run_id);
-            value
-        })
-        .collect()
-}
-
-fn per_key(projection: &[serde_json::Value]) -> BTreeMap<u64, Vec<serde_json::Value>> {
-    let mut keyed: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
-    for value in projection {
-        if let Some(key) = key_of(value) {
-            keyed.entry(key).or_default().push(value.clone());
-        }
-    }
-    keyed
-}
-
-fn attempt_key(invocation: &InvocationId) -> Option<u32> {
-    match invocation {
-        InvocationId::Attempt { key, .. } => Some(key.0),
-        _ => None,
-    }
-}
-
-fn role_of(invocation: &InvocationId) -> Option<AttemptRole> {
-    match invocation {
-        InvocationId::Attempt { role, .. } => Some(*role),
-        _ => None,
-    }
 }
 
 fn kinds_of(events: &[TopologyEvent]) -> Vec<&'static str> {
@@ -340,15 +102,6 @@ fn count(events: &[TopologyEvent], kind: &str) -> usize {
         .iter()
         .filter(|event| event.body.kind() == kind)
         .count()
-}
-
-fn released(view: &Quiescent<'_>, wanted: impl Fn(&InvocationId) -> bool) -> Option<Release> {
-    let mut invoking = view.invoking.clone();
-    invoking.sort();
-    invoking
-        .into_iter()
-        .find(|invocation| wanted(invocation))
-        .map(Release::Invocation)
 }
 
 fn replay_equals_live(wide: &Wide) {
@@ -377,225 +130,12 @@ impl crate::interaction::AnswerSource for Declining {
     }
 }
 
-fn forged() -> Box<Judged> {
-    Box::new(Judged {
-        capture: crate::engine::topology::attempt::Capture {
-            tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
-            parent: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
-            unresolved: Vec::new(),
-        },
-        assessed: crate::engine::topology::attempt::Assessment {
-            outcome: crate::ir::Outcome {
-                status: crate::ir::OutcomeStatus::Completed,
-                diff: "diff --git a/forged b/forged\n".to_owned(),
-                detail: None,
-                session_id: None,
-                usage: None,
-                cost_usd: None,
-                transcript_path: std::path::PathBuf::new(),
-                duration: Duration::from_millis(1),
-            },
-            failure: None,
-        },
-        judgement: Judgement {
-            gates: Vec::new(),
-            reviews: Vec::new(),
-            failure: None,
-        },
-    })
-}
-
-struct Folding {
-    inner: crate::engine::topology::seams::HarnessTopologyHooks,
-    states: Vec<(usize, Option<RunState>)>,
-}
-
-impl TopologyHooks for Folding {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self.inner.effects()
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.inner.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
-    }
-
-    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
-        self.inner.folded(fold, events);
-        self.states.push((events.len(), fold.state().cloned()));
-    }
-}
-
 fn three() -> [WideTask; 3] {
     [
         WideTask::independent("alpha"),
         WideTask::independent("beta"),
         WideTask::independent("gamma"),
     ]
-}
-
-fn scheduled_here(every: std::ops::Range<u64>, on_windows: &[u64]) -> Vec<u64> {
-    assert!(
-        !on_windows.is_empty() && on_windows.iter().all(|seed| every.contains(seed)),
-        "the Windows schedules {on_windows:?} are a subset of {every:?}"
-    );
-    if cfg!(windows) {
-        on_windows.to_vec()
-    } else {
-        every.collect()
-    }
-}
-
-const ATTEMPT_LEVEL: [&str; 5] = [
-    "task_dispatched",
-    "attempt_started",
-    "attempt_finished",
-    "candidate_prepared",
-    "task_candidate_created",
-];
-
-const ONE_SUCCEEDING_ATTEMPT: [&str; 4] = [
-    "task_dispatched",
-    "attempt_started",
-    "candidate_prepared",
-    "task_candidate_created",
-];
-
-fn attempt_level(events: &[TopologyEvent], run_id: &str) -> BTreeMap<u64, Vec<String>> {
-    let mut traces: BTreeMap<u64, Vec<TopologyEvent>> = BTreeMap::new();
-    for event in events
-        .iter()
-        .filter(|event| ATTEMPT_LEVEL.contains(&event.body.kind()))
-    {
-        let key = event
-            .body
-            .key()
-            .expect("an attempt-level event names its task");
-        // §6: canonical() labels one slice of events and a key's trace is not contiguous in
-        // the log, so each selected event is copied into its own key's trace.
-        traces
-            .entry(u64::from(key.0))
-            .or_default()
-            .push(event.clone());
-    }
-    traces
-        .into_iter()
-        .map(|(key, trace)| {
-            let projected = canonical(&trace, run_id)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            (key, projected)
-        })
-        .collect()
-}
-
-fn projected_kinds(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(|value| {
-            serde_json::from_str::<serde_json::Value>(value)
-                .expect("a projected event is JSON")
-                .get("event")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .collect()
-}
-
-fn attempt_level_problems(
-    keyed: &BTreeMap<u64, Vec<String>>,
-    keys: &[u64],
-) -> BTreeMap<u64, String> {
-    let mut problems: BTreeMap<u64, String> = keyed
-        .keys()
-        .filter(|key| !keys.contains(key))
-        .map(|key| (*key, "projected, and not an expected key".to_owned()))
-        .collect();
-    for key in keys {
-        let kinds = projected_kinds(keyed.get(key).map(Vec::as_slice).unwrap_or_default());
-        if kinds != ONE_SUCCEEDING_ATTEMPT {
-            problems.insert(
-                *key,
-                format!("projects {kinds:?}, not {ONE_SUCCEEDING_ATTEMPT:?}"),
-            );
-        }
-    }
-    problems
-}
-
-fn final_tree(wide: &Wide) -> String {
-    let head = wide.env.head(&wide.run);
-    crate::workspace_manager::fixture::git(
-        &wide.env.fixture.base,
-        &["rev-parse", &format!("{head}^{{tree}}")],
-    )
-}
-
-struct Watching {
-    inner: crate::engine::topology::seams::HarnessTopologyHooks,
-    manager: crate::workspace_manager::WorkspaceManager,
-    seen: Vec<(&'static str, Vec<crate::workspace_manager::Slot>)>,
-}
-
-impl Watching {
-    fn over(wide: &Wide) -> Self {
-        Self {
-            inner: wide.env.hooks(),
-            manager: wide.env.fixture.manager.clone(),
-            seen: Vec::new(),
-        }
-    }
-
-    fn intents_when(&self, kind: &str) -> &[crate::workspace_manager::Slot] {
-        self.seen
-            .iter()
-            .find(|(seen, _)| *seen == kind)
-            .map(|(_, intents)| intents.as_slice())
-            .unwrap_or_else(|| panic!("no `{kind}` was appended"))
-    }
-}
-
-impl TopologyHooks for Watching {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self.inner.effects()
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.inner.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
-    }
-
-    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
-        self.inner.folded(fold, events);
-        if let Some(last) = events.last() {
-            let intents = self.manager.intents().expect("the intents are listable");
-            self.seen.push((last.body.kind(), intents));
-        }
-    }
 }
 
 fn halting_on_gamma(tag: &str) -> Wide {
@@ -610,66 +150,6 @@ fn halting_on_gamma(tag: &str) -> Wide {
     wide.env.answers = std::sync::Arc::new(Declining);
     wide.env.halts_run = true;
     wide
-}
-
-fn drive_watching(
-    wide: &mut Wide,
-    observer: &mut dyn Quiescence,
-) -> (Result<Progress, UpstrokeError>, Watching) {
-    let mut watching = Watching::over(wide);
-    let pipelines = wide.env.pipelines();
-    let progress =
-        wide.run
-            .run_concurrently(&wide.env.seams(), &pipelines, &mut watching, Some(observer));
-    (progress, watching)
-}
-
-fn gate_snapshot_names(
-    manager: &WorkspaceManager,
-    key: u32,
-    generation: u32,
-    attempts: &[u32],
-) -> Vec<String> {
-    attempts
-        .iter()
-        .map(|attempt| {
-            manager
-                .slot_path(&crate::workspace_manager::Slot::Snapshot {
-                    name: crate::workspace_manager::SnapshotName::gates(key, generation, *attempt),
-                })
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_owned)
-                .unwrap_or_default()
-        })
-        .collect()
-}
-
-fn snapshot_names(intents: &[crate::workspace_manager::Slot]) -> Vec<String> {
-    intents
-        .iter()
-        .filter_map(|slot| match slot {
-            crate::workspace_manager::Slot::Snapshot { name } => Some(name.as_str().to_owned()),
-            _ => None,
-        })
-        .collect()
-}
-
-const BINDING: &str = "whose identity is";
-
-fn shutdown_at_first_point(runner: &RecordingRunner) -> Scheduler<'_> {
-    let mut shut = false;
-    Scheduler::scripted(
-        runner,
-        Box::new(move |view: &Quiescent<'_>| {
-            if shut {
-                return None;
-            }
-            shut = true;
-            assert!(view.injector.inject(ToCoordinator::Shutdown));
-            Some(Release::Injected)
-        }),
-    )
 }
 
 fn kinds_of_log(wide: &Wide) -> Vec<&'static str> {
@@ -967,92 +447,6 @@ fn closure_kill_child_at_width_three() {
     panic!("the kill inside the closure must have taken this process");
 }
 
-pub(super) struct FailingOnce {
-    effects: crate::workspace_manager::HarnessEffects,
-    fail_at: Option<(crate::topology::effects::EffectSiteId, u32)>,
-}
-
-impl crate::workspace_manager::EffectHooks for FailingOnce {
-    fn phase(
-        &mut self,
-        site: crate::topology::effects::EffectSiteId,
-        phase: crate::topology::effects::HookPhase,
-    ) -> crate::topology::effects::Injection {
-        let answer = self.effects.phase(site, phase);
-        if phase != crate::topology::effects::HookPhase::Before {
-            return answer;
-        }
-        match self.fail_at {
-            Some((at, 0)) if at == site => {
-                self.fail_at = None;
-                crate::topology::effects::Injection::Error
-            }
-            Some((at, skip)) if at == site => {
-                self.fail_at = Some((at, skip - 1));
-                answer
-            }
-            _ => answer,
-        }
-    }
-
-    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
-        self.effects.durability_ledger()
-    }
-
-    fn refusal_cause(&self) -> Option<String> {
-        self.effects.refusal_cause()
-    }
-}
-
-struct CasFailing {
-    inner: crate::engine::topology::seams::HarnessTopologyHooks,
-    effects: FailingOnce,
-}
-
-impl CasFailing {
-    fn over(wide: &Wide) -> Self {
-        Self {
-            inner: wide.env.hooks(),
-            effects: FailingOnce {
-                effects: crate::workspace_manager::HarnessEffects::new(std::sync::Arc::clone(
-                    &wide.env.harness,
-                )),
-                fail_at: None,
-            },
-        }
-    }
-
-    fn fail_the_next(&mut self, site: crate::topology::effects::RefSite) {
-        self.fail_after(site, 0);
-    }
-
-    fn fail_after(&mut self, site: crate::topology::effects::RefSite, passing: u32) {
-        self.effects.fail_at = Some((crate::topology::effects::EffectSiteId::Ref(site), passing));
-    }
-}
-
-impl TopologyHooks for CasFailing {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        &mut self.effects
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.inner.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
-    }
-}
-
 fn steps_to(
     wide: &mut Wide,
     hooks: &mut CasFailing,
@@ -1103,61 +497,6 @@ impl crate::interaction::AnswerSource for DecliningOnceArmed {
     }
 }
 
-struct Recording {
-    inner: crate::engine::topology::seams::HarnessTopologyHooks,
-    folds: Vec<(&'static str, TopologyFold)>,
-}
-
-impl Recording {
-    fn over(wide: &Wide) -> Self {
-        Self {
-            inner: wide.env.hooks(),
-            folds: Vec::new(),
-        }
-    }
-}
-
-impl TopologyHooks for Recording {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self.inner.effects()
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.inner.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
-    }
-
-    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
-        self.inner.folded(fold, events);
-        if let Some(last) = events.last() {
-            self.folds.push((last.body.kind(), fold.clone()));
-        }
-    }
-}
-
-fn ending_as(fold: &TopologyFold, outcome: RunOutcome) -> Result<(), String> {
-    let event = TopologyEvent {
-        ts: "2026-09-30T00:00:00Z".to_owned(),
-        body: TopologyEventBody::RunFinished {
-            data: crate::engine::topology::closure::run_finished(fold, outcome),
-        },
-    };
-    fold.plan_transition(&event)
-        .map(drop)
-        .map_err(|refusal| refusal.to_string())
-}
-
 fn four() -> [WideTask; 4] {
     [
         WideTask::independent("alpha"),
@@ -1165,83 +504,6 @@ fn four() -> [WideTask; 4] {
         WideTask::independent("gamma"),
         WideTask::independent("delta"),
     ]
-}
-
-const TIGHT: crate::engine::topology::select::Ceiling = crate::engine::topology::select::Ceiling {
-    run_usd: Some(0.4),
-    task_usd: None,
-};
-
-fn planted_settlement(
-    key: TaskKey,
-    transition: crate::topology::events::SettlementTransition,
-) -> TopologyEventBody {
-    TopologyEventBody::AttemptFinished {
-        data: Box::new(crate::topology::events::AttemptFinished4 {
-            key,
-            generation: GenerationId(0),
-            attempt: AttemptNumber(1),
-            record: Box::new(crate::events::AttemptRecord {
-                attempt: 1,
-                tier: "mid".to_owned(),
-                model: "scaffold-model".to_owned(),
-                pool: None,
-                resumed: false,
-                duration: Duration::from_millis(5),
-                cost_usd: Some(0.5),
-                reviews: Vec::new(),
-                session_id: None,
-                usage: None,
-                failure: Some(crate::events::FailureRecord {
-                    kind: crate::ladder::FailureKind::GateFailed,
-                    origin: crate::ladder::FailureOrigin::Worker,
-                    reason: "the planted drained settlement".to_owned(),
-                    detail: None,
-                }),
-            }),
-            settlement: crate::topology::events::AttemptSettlement::Closed {
-                transition,
-                lease: crate::topology::events::LeaseDisposition::PredictedReleased,
-            },
-        }),
-    }
-}
-
-fn settled_but(run: &mut TopologyRun, held: &[InvocationId]) -> Result<(), String> {
-    let ledger = run.broker_mut().invocations();
-    let mut running: Vec<String> = ledger.running().into_iter().map(str::to_owned).collect();
-    running.sort();
-    let mut expected: Vec<String> = held.iter().map(InvocationId::render).collect();
-    expected.sort();
-    let mut holders: Vec<String> = ledger
-        .slots()
-        .holders()
-        .into_iter()
-        .map(InvocationId::render)
-        .collect();
-    holders.sort();
-    let slotted: Vec<String> = held
-        .iter()
-        .filter(|invocation| crate::engine::topology::identity::is_slotted(invocation))
-        .map(InvocationId::render)
-        .collect();
-    let settled = ledger.completed() + ledger.cancelled();
-    if running != expected
-        || holders != slotted
-        || !ledger.pending().is_empty()
-        || !ledger.slots().pending().is_empty()
-        || settled + held.len() != ledger.registered()
-        || ledger.duplicates() != 0
-    {
-        return Err(format!(
-            "running {running:?} (expected {expected:?}), pair holders {holders:?}, pending \
-             {:?}, registered {}, settled {settled}, duplicates {}",
-            ledger.pending(),
-            ledger.registered(),
-            ledger.duplicates()
-        ));
-    }
-    Ok(())
 }
 
 fn sibling_parked_on(
