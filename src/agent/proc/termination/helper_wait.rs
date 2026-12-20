@@ -167,7 +167,7 @@ impl EndingRetry {
 /// value `waitpid` returned, the errno it left, and the status it filled.
 /// Split from the call so the loop's two bounds can be driven with *not
 /// yet* and `EINTR` interleaved, a sequence the stateless seccomp policies
-/// this module's tests install cannot produce.
+/// installed by the Linux fixtures in `termination::tests` cannot produce.
 ///
 /// A collected pid returns at once. *Not yet* is asked again after
 /// `HELPER_END_POLL_SLICE` until `budget` has passed, and is never counted.
