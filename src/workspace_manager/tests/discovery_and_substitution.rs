@@ -793,6 +793,116 @@ pub(super) const HOSTILE_SLOT_NAMES: &[(&str, &str)] = &[
     ),
 ];
 
+type SlotCall<'a> = Box<dyn Fn(&Slot) -> Result<(), UpstrokeError> + 'a>;
+
+pub(super) fn slot_primitive_calls(fixture: &Fixture) -> Vec<(&'static str, SlotCall<'_>)> {
+    let manager = &fixture.manager;
+    // Only `Quiescence::AtBase` needs an owned copy of the fixture's HEAD.
+    let head = &fixture.head;
+    vec![
+        (
+            "write_intent",
+            Box::new(move |slot| manager.write_intent(&mut NoHooks, slot)),
+        ),
+        (
+            "remove_intent",
+            Box::new(move |slot| manager.remove_intent(&mut NoHooks, slot)),
+        ),
+        (
+            "add_worktree",
+            Box::new(move |slot| manager.add_worktree(&mut NoHooks, slot, head).map(drop)),
+        ),
+        (
+            "verify_worktree",
+            Box::new(move |slot| {
+                manager
+                    .verify_worktree(&mut NoHooks, slot, &Quiescence::AtBase(head.clone()))
+                    .map(drop)
+            }),
+        ),
+        (
+            "remove_worktree",
+            Box::new(move |slot| manager.remove_worktree(&mut NoHooks, slot)),
+        ),
+        (
+            "remove_worktree_proving",
+            Box::new(move |slot| {
+                manager
+                    .remove_worktree_proving(&mut NoHooks, slot, WriterProof::NoWriterAlive)
+                    .map(drop)
+            }),
+        ),
+        (
+            "candidate_stage",
+            Box::new(move |slot| manager.candidate_stage(&mut NoHooks, slot, &[])),
+        ),
+        (
+            "candidate_write_tree",
+            Box::new(move |slot| manager.candidate_write_tree(&mut NoHooks, slot).map(drop)),
+        ),
+        (
+            "proposal_cherry_pick",
+            Box::new(move |slot| {
+                manager
+                    .proposal_cherry_pick(&mut NoHooks, slot, &fixture.side)
+                    .map(drop)
+            }),
+        ),
+        (
+            "repair_materialize",
+            Box::new(move |slot| {
+                manager
+                    .repair_materialize(&mut NoHooks, slot, &fixture.side)
+                    .map(drop)
+            }),
+        ),
+        (
+            "changed_paths",
+            Box::new(move |slot| manager.changed_paths(slot, head).map(drop)),
+        ),
+        (
+            "changed_paths_pausing",
+            Box::new(move |slot| {
+                manager
+                    .changed_paths_pausing(&mut NoHooks, slot, head)
+                    .map(drop)
+            }),
+        ),
+        (
+            "candidate_diff",
+            Box::new(move |slot| manager.candidate_diff(slot, head, head).map(drop)),
+        ),
+        (
+            "proposal_state",
+            Box::new(move |slot| manager.proposal_state(slot, head).map(drop)),
+        ),
+        (
+            "proposal_state_pausing",
+            Box::new(move |slot| {
+                manager
+                    .proposal_state_pausing(&mut NoHooks, slot, head)
+                    .map(drop)
+            }),
+        ),
+        (
+            "unresolved_conflicts",
+            Box::new(move |slot| manager.unresolved_conflicts(slot).map(drop)),
+        ),
+        (
+            "resolution_manifest",
+            Box::new(move |slot| manager.resolution_manifest(slot).map(drop)),
+        ),
+        (
+            "resolved_conflicts",
+            Box::new(move |slot| manager.resolved_conflicts(slot).map(drop)),
+        ),
+        (
+            "kept_instances",
+            Box::new(move |slot| manager.kept_instances(&mut NoHooks, slot).map(drop)),
+        ),
+    ]
+}
+
 /// The names of this module's `pub fn`s **spelt** `&self`, `slot: &Slot`, and
 /// `-> Result<` — matched in the source rather than listed, and matched by
 /// spelling rather than derived, which is the limit
