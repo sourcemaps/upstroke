@@ -508,16 +508,21 @@ impl crate::interaction::AnswerSource for FunnelAnswers {
     }
 }
 
+fn answer_ingest_kill_paths() -> (PathBuf, PathBuf) {
+    let repo_root = PathBuf::from(
+        std::env::var_os("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+    );
+    let git_dir = PathBuf::from(
+        std::env::var_os("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+    );
+    (repo_root, git_dir)
+}
+
 pub(in super::super) fn run_answer_ingest_kill_child() {
     use crate::engine::topology::run::{RunSeams, TopologyRun};
     use crate::engine::topology::select::Ceiling;
 
-    let repo_root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
-    );
-    let git_dir = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
-    );
+    let (repo_root, git_dir) = answer_ingest_kill_paths();
     let at = match std::env::var("UPSTROKE_TEST_KILL_PHASE")
         .expect("the parent names the phase")
         .as_str()
@@ -841,4 +846,39 @@ pub(in super::super) fn a_kill_at_the_answer_ingestion_converges_on_the_next_inc
     let once = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
     let twice = TopologyFold::replay(fixture.inputs(), &events).expect("replays again");
     assert_eq!(once.state(), twice.state(), "{tag}: replay twice equal");
+}
+
+// On test-linux and test-macos a stale --exact selector exits 0. Require
+// a distinct exit code after both byte comparisons.
+#[cfg(unix)]
+const PATHS_VERIFIED: i32 = 42;
+
+#[cfg(unix)]
+#[test]
+#[ignore = "spawned by the non-UTF-8 answer-ingestion path test"]
+fn answer_ingest_paths_child() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (repo_root, git_dir) = answer_ingest_kill_paths();
+    assert_eq!(repo_root.as_os_str().as_bytes(), b"repo-\xff");
+    assert_eq!(git_dir.as_os_str().as_bytes(), b"git-\xfe");
+    std::process::exit(PATHS_VERIFIED);
+}
+
+#[cfg(unix)]
+#[test]
+fn answer_ingest_kill_paths_preserve_non_utf8_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let status = crate::workspace_manager::fixture::run_kill_child_within(
+        "engine::topology::recover::tests::verification::repair_admission_and_answers::answer_ingest_paths_child",
+        &[
+            ("UPSTROKE_TEST_KILL_REPO", OsStr::from_bytes(b"repo-\xff")),
+            ("UPSTROKE_TEST_KILL_GITDIR", OsStr::from_bytes(b"git-\xfe")),
+        ],
+        crate::engine::topology::scaffold::KILL_CHILD_BOUND,
+    )
+    .expect("the answer-ingestion path child finished within the bound");
+    assert_eq!(status.code(), Some(PATHS_VERIFIED), "{status:?}");
 }
