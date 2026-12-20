@@ -150,6 +150,60 @@ pub(super) fn run_a_test_candidate_whose_test_was_already_published_is_verified_
     );
 }
 
+// Count the removal even if the log is unreadable, malformed or empty.
+// The empty kind cannot match any of the expected terminals.
+struct SnapshotRemovalObserver {
+    log: PathBuf,
+    last_event_at_removal: Vec<String>,
+}
+
+impl crate::workspace_manager::EffectHooks for SnapshotRemovalObserver {
+    fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+        if site == EffectSiteId::Snapshot(crate::topology::effects::SnapshotSite::Remove)
+            && phase == HookPhase::Before
+        {
+            let last = std::fs::read(&self.log)
+                .ok()
+                .and_then(|bytes| TopologyFold::parse_log(&bytes).ok())
+                .and_then(|events| events.last().map(|event| event.body.kind().to_owned()))
+                .unwrap_or_default();
+            self.last_event_at_removal.push(last);
+        }
+        Injection::Proceed
+    }
+
+    fn refusal_cause(&self) -> Option<String> {
+        None
+    }
+}
+
+struct SnapshotOrderHooks {
+    rest: HarnessTopologyHooks,
+    effects: SnapshotRemovalObserver,
+}
+
+impl TopologyHooks for SnapshotOrderHooks {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        &mut self.effects
+    }
+
+    fn rundir(&mut self) -> &mut dyn rundir::RunDirHooks {
+        self.rest.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.rest.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.rest.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        self.rest.spawn()
+    }
+}
+
 pub(super) fn run_the_production_verifier_judges_the_recorded_proposal_and_removes_its_snapshots_after_the_terminal()
  {
     for (label, seams, terminal) in [

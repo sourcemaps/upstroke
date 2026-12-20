@@ -8,9 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    ComposedCommonDir, UpstrokeError, Whole, WorkspaceManager, WriterProof,
-    refuse_git_dir_over_budget, registration_whole, strip_verbatim,
+    ComposedCommonDir, EffectHooks, NoHooks, Slot, UpstrokeError, Whole, WorkspaceManager,
+    WriterProof, refuse_git_dir_over_budget, registration_whole, strip_verbatim,
 };
+use super::{Fixture, RUN_ID, git};
 use crate::rundir::scratch_tree::ScratchTree;
 
 /// A scratch tree for one fixture, guarded by the token that authorises its
@@ -36,6 +37,129 @@ pub(crate) fn scratch(tag: &str) -> ScratchTree {
             "a scratch tree for `{tag}` under {}: {refusal:?}",
             parent.display()
         ),
+    }
+}
+
+/// Where a fixture's managed base sits below its root unless a layout says
+/// otherwise: `<root>/repo`, beside the private root `<root>/private`.
+const BASE: &str = "repo";
+
+/// Where the managed base sits in C5's layout, the proposal's "C5 equal
+/// depth" (PROP:2129): six directories below the root, as deep as every work
+/// tree the manager makes there, at
+/// `<root>/private/workspaces/<repo-key>/<run-id>/<tasks|merge|snapshots>/<component>`.
+/// One relative `GIT_COMMON_DIR` then names the same directory from the base
+/// and from each work tree, which Git's own checkout child of `git worktree
+/// add` needs before Git 2.55, since it reads the value from the new work
+/// tree. A test that uses it derives that relationship from the actual paths
+/// and asserts it, so a change to either depth fails there first.
+pub(crate) const EQUAL_DEPTH_BASE: &str = "checkouts/user/x/y/z/repo";
+
+impl Fixture {
+    /// A SHA-1 repository, whatever `GIT_DEFAULT_HASH` says in the
+    /// environment: the object format is part of what a test asserts about
+    /// (an object id's length, the null id's spelling), so the fixture pins
+    /// it rather than inheriting it (§12). [`Self::with_object_format`] is
+    /// the other format.
+    pub(crate) fn new(tag: &str) -> Self {
+        Self::with_object_format(tag, "sha1")
+    }
+
+    /// A repository of the given object format, `sha1` or `sha256`.
+    pub(crate) fn with_object_format(tag: &str, object_format: &str) -> Self {
+        Self::with_layout(tag, object_format, Path::new(BASE))
+    }
+
+    /// Re-open a fixture a **previous process** built.
+    ///
+    /// A kill child dies by `std::process::abort()`, so its `Drop` never
+    /// runs and its scratch tree survives it. The parent then has to speak
+    /// about that tree — which repository, which private root, which
+    /// commits — and re-deriving it is the only honest way: a value passed
+    /// through an environment variable would be the child's belief about
+    /// its own state, and the whole point of a kill test is that the
+    /// child's beliefs did not survive.
+    ///
+    /// The manager is derived with the **same** run id and incarnation as
+    /// [`Self::new`], because an intent records both and a reclaim that
+    /// derived a different pair would be reclaiming another run's residue.
+    pub(crate) fn adopt(root: PathBuf) -> Self {
+        Self::adopt_based(root, Path::new(BASE))
+    }
+
+    /// [`Self::adopt`] over a fixture whose managed base is `below` its root,
+    /// as [`Self::with_layout`] laid it out.
+    pub(crate) fn adopt_based(root: PathBuf, below: &Path) -> Self {
+        let base = root.join(below);
+        let private = root.join("private");
+        let head = git(&base, &["rev-parse", "main"]);
+        let seed = git(&base, &["rev-parse", "main~1"]);
+        let side = git(&base, &["rev-parse", "side"]);
+        let manager = WorkspaceManager::derive(&base, &private, RUN_ID, "inc-1")
+            .expect("derive the manager over an adopted fixture");
+        Self {
+            // The child aborted and handed no token over, so nothing this
+            // process holds authorises the root. `Drop` reclaims it the way
+            // it always did; see the note there.
+            _tree: None,
+            root,
+            base,
+            private,
+            manager,
+            seed,
+            head,
+            side,
+        }
+    }
+
+    pub(crate) fn created(tag: &str) -> Self {
+        let fixture = Self::new(tag);
+        fixture
+            .manager
+            .create_execution_root(&mut NoHooks)
+            .expect("create the execution root");
+        fixture
+    }
+
+    /// [`Self::created`] with the managed base at `below` the root: C5's
+    /// layout, [`EQUAL_DEPTH_BASE`].
+    pub(crate) fn created_based(tag: &str, below: &Path) -> Self {
+        let fixture = Self::with_layout(tag, "sha1", below);
+        fixture
+            .manager
+            .create_execution_root(&mut NoHooks)
+            .expect("create the execution root");
+        fixture
+    }
+
+    /// [`Self::created`] over a SHA-256 repository, for the tests that assert
+    /// something about both object formats.
+    pub(crate) fn created_sha256(tag: &str) -> Self {
+        let fixture = Self::with_object_format(tag, "sha256");
+        fixture
+            .manager
+            .create_execution_root(&mut NoHooks)
+            .expect("create the execution root");
+        fixture
+    }
+
+    pub(crate) fn task(&self, key: &str, generation: u32) -> Slot {
+        Slot::Task {
+            key: key.to_owned(),
+            generation,
+        }
+    }
+
+    /// A task worktree at `head`, intent first.
+    pub(crate) fn add_task(&self, hooks: &mut dyn EffectHooks, key: &str, generation: u32) -> Slot {
+        let slot = self.task(key, generation);
+        self.manager
+            .write_intent(hooks, &slot)
+            .expect("write the intent");
+        self.manager
+            .add_worktree(hooks, &slot, &self.head)
+            .expect("add the worktree");
+        slot
     }
 }
 

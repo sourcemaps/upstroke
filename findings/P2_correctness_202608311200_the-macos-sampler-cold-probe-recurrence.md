@@ -176,11 +176,11 @@ Its log: `~/selfhost-findings-20261128/evidence/job-46020861627-140607672907.log
 Other open findings, as facts and not as causes:
 
 - `PR292-MACOS-ZOMBIE-ONLY-GROUP-EPERM-FAILS-KILL-TREE`
-  (`findings/P3_portability_202609150527_macos-eperm-on-a-zombie-only-group-fails-the-kill.md:16-18`)
+  (`c1931863:findings/P3_portability_202609150527_macos-eperm-on-a-zombie-only-group-fails-the-kill.md:16-18`)
   records that on macOS, when a process group holds only zombies, the kernel answers the group
   signal with `EPERM`.
 - `PR443-FIRING-TIMESTAMP-PRECEDES-SIGNAL`
-  (`findings/P3_correctness_202611280251_the-sampled-kills-firing-time-is-read-before-its-signal.md:26-30`)
+  (`c1931863:findings/P3_correctness_202611280251_the-sampled-kills-firing-time-is-read-before-its-signal.md:26-30`)
   records that `SampledChild::kill` reads `fired` before it sends the signal, so each reported
   firing is a lower bound on when the signal was sent.
 - `PR443-PROBE-AND-KILL-CLOCK-ORIGINS`
@@ -194,14 +194,14 @@ Other open findings, as facts and not as causes:
   (`findings/P2_correctness_202609090020_pr5s-census-sampler-kills-gits-launcher-on-windows.md:70-72`)
   records this test failing on a Windows guest, in its `Worktree.Add` sample.
 - `CI-FLAKE-WINDOWS-SAMPLER-FSCK-TORN-REFLOG`
-  (`findings/P3_correctness_202611212300_the-kill-sampler-refused-a-torn-reflog-on-hosted-windows.md:14-24`)
+  (`c1931863:findings/P3_correctness_202611212300_the-kill-sampler-refused-a-torn-reflog-on-hosted-windows.md:14-24`)
   records this test failing on a hosted Windows runner at its refusals assertion, after `fsck`
   reported an invalid reflog entry.
 - `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL`
   (`findings/P2_correctness_202609131201_the-recover-sampler-cold-probe-sibling.md:42-46`) records
   the recovery sampler, a different test in a different module, and names this test beside it.
 - `CI-FLAKE-CHERRY-PICK-SAMPLER-NO-PICK-UNDER-WAY`
-  (`findings/P3_correctness_202611120400_the-cherry-pick-sampler-interrupted-no-pick-under-way-on-macos.md:18-49`)
+  (`c1931863:findings/P3_correctness_202611120400_the-cherry-pick-sampler-interrupted-no-pick-under-way-on-macos.md:18-49`)
   records, for the recovery sampler, a different test, a `test (macos-latest)` job of 2026-11-11 in
   which one kill failed with "Operation not permitted (os error 1)".
 

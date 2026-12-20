@@ -375,9 +375,14 @@ pub(super) fn resume_with(
     (outcome, warnings)
 }
 
+// The test keeps the ordered record after individual hook families drop
+// their handles. The mutex serializes each observation and each read of it.
 pub(super) fn harness() -> Arc<Mutex<HookHarness>> {
     Arc::new(Mutex::new(HookHarness::new()))
 }
+
+pub(super) const REPAIR_MATERIALIZE: EffectSiteId =
+    EffectSiteId::Object(ObjectSite::RepairMaterialize);
 
 pub(super) fn first_observation(
     harness: &Arc<Mutex<HookHarness>>,
@@ -545,6 +550,42 @@ pub(super) fn resume_as_certified_by(
             preflight,
             refs: &manager,
             manager: &manager,
+            clock: &Frozen,
+        },
+        hooks,
+        &mut warnings,
+    )
+    .map_err(|error| refusal_after_an_expired_wait(error, past_bound))
+}
+
+pub(super) fn resume_holding_manager(
+    fixture: &Fixture,
+    manager: &crate::workspace_manager::WorkspaceManager,
+    hooks: &mut dyn TopologyHooks,
+) -> Result<(Recovered, RunHandle), UpstrokeError> {
+    let liveness = FakeOwnerLiveness::new();
+    let view = DisposableDirView::new(ContainerTrace::default());
+    let incarnation = IncarnationId(RESUMER.to_owned());
+    let runtime = runtime_holding_the_record();
+    let refs = RecordingRefs::absent(fixture);
+    let mut warnings = Vec::new();
+    let past_bound = await_previous_incarnations_release(fixture);
+    let root = fixture.derive(None)?;
+    run_recovery_order(
+        root,
+        &ResumeSeams {
+            repo_root: &fixture.repo_root,
+            worktree_git_dir: &fixture.git_dir,
+            repo_key: &fixture.repo_key,
+            incarnation: &incarnation,
+            inputs: fixture.inputs(),
+            today: &container_selection(),
+            runtime: &runtime,
+            liveness: &liveness,
+            view: &view,
+            preflight: &AlwaysCertifies,
+            refs: &refs,
+            manager,
             clock: &Frozen,
         },
         hooks,

@@ -469,6 +469,91 @@ fn append_sync_error_reopen_replay_and_end_without_stale_fold_mutation() {
     assert!(failed.resumable());
 }
 
+pub(super) fn run_append_error_with_failed_prefix_sync_reports_undetermined_without_effects() {
+    let mut fixture = Fixture::started("undetermined");
+    let before = fixture.log_bytes();
+
+    // Both faults at once: the append fails, and so does the barrier the
+    // protocol then tries to establish.
+    fixture.arm(
+        EventSite::Append,
+        SubEffectPoint::WrittenFull,
+        InjectionMode::ErrorReturn,
+    );
+    fixture.arm(
+        EventSite::OpenLog,
+        SubEffectPoint::SyncPrefix,
+        InjectionMode::ErrorReturn,
+    );
+    let error = fixture
+        .emit(budget_body())
+        .expect_err("the flush was made to fail");
+    let failed = append_error(&error);
+
+    match &failed.outcome {
+        AppendOutcome::Undetermined { step, detail } => {
+            assert_eq!(*step, BarrierStep::SyncPrefix);
+            assert!(!detail.is_empty(), "the refusal says what it found");
+        }
+        other => panic!("a barrier that did not hold asserted an outcome: {other:?}"),
+    }
+    // Asserting *neither* is the point, so both words are checked absent.
+    let rendered = failed.to_string();
+    assert!(rendered.contains("undetermined"), "{rendered}");
+    assert!(
+        !rendered.contains("committed and durable"),
+        "it asserted presence: {rendered}"
+    );
+    assert!(
+        !rendered.contains("the previous prefix stands"),
+        "it asserted absence: {rendered}"
+    );
+
+    // No retry: exactly one line was appended and nothing touched it after.
+    let after = read(&fixture.log_path());
+    assert!(after.starts_with(&before));
+    assert_eq!(
+        after.len() - before.len(),
+        after[before.len()..].len(),
+        "arithmetic sanity for the slice below"
+    );
+    let appended = &after[before.len()..];
+    assert!(appended.ends_with(b"\n"));
+    assert_eq!(
+        appended.iter().filter(|&&byte| byte == b'\n').count(),
+        1,
+        "expected exactly one appended line"
+    );
+    assert_eq!(
+        after
+            .windows(after.len() - before.len())
+            .filter(|w| *w == appended)
+            .count(),
+        1,
+        "the append was retried"
+    );
+
+    // No effects, and the fold is poisoned rather than mutated.
+    assert!(fixture.fold.is_poisoned());
+    assert_eq!(fixture.fold.budget_stop(), None);
+    assert!(
+        fixture.non_event_sites().is_empty(),
+        "a fold-derived effect ran: {:?}",
+        fixture.non_event_sites()
+    );
+    assert!(confirmed_absent(&fixture.paths.public.join("report.json")));
+    assert!(failed.resumable());
+
+    // The control: the scan can see a fold-derived effect when there is one.
+    fixture.drive_a_report();
+    assert!(
+        fixture
+            .non_event_sites()
+            .contains(&EffectSiteId::RunDir(RunDirSite::WriteReport)),
+        "the absence above was not measurable"
+    );
+}
+
 /// `append_error_protocol`: "no report, status, question payload, or cleanup is
 /// derived from the poisoned fold" — and the reason this is a test of its own
 /// is that the legacy engine does exactly that. `Run::drain_and_report` catches

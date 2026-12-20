@@ -77,6 +77,99 @@ fn the_serving_pool_is_the_first_in_file_order_no_signal_holds_exhausted() {
     );
 }
 
+fn on_two_claude_max_pools(
+    tag: &str,
+    tasks: &[crate::engine::topology::scaffold::WideTask],
+    limited: &[(TaskKey, GenerationId, &'static str)],
+    failing_gates: &[(u32, u32)],
+) -> crate::engine::topology::scaffold::Wide {
+    use crate::engine::topology::scaffold::{AGENT, Wide, WidePlans};
+
+    Wide::started_with(
+        tag,
+        tasks,
+        1,
+        WidePlans {
+            pools: vec![
+                (AGENT, Some("claude-max".to_owned())),
+                (AGENT, Some("claude-max-2".to_owned())),
+            ],
+            ..WidePlans::default()
+        },
+        limited_runner(tasks, limited, failing_gates),
+    )
+}
+
+fn served_steps_until_settled(
+    wide: &mut crate::engine::topology::scaffold::Wide,
+    key: TaskKey,
+    hooks: &mut dyn TopologyHooks,
+) -> Vec<Progress> {
+    use crate::engine::topology::scaffold::ScaffoldAdapters;
+
+    let mut steps = Vec::new();
+    while steps.len() < 64 {
+        let progress = step_answered_by(wide, ScaffoldAdapters::new(), hooks);
+        let settled = matches!(&progress, Progress::Settled { key: of, .. } if *of == key);
+        steps.push(progress);
+        if settled {
+            return steps;
+        }
+    }
+    panic!("task {key} settled no attempt in 64 steps: {steps:?}");
+}
+
+fn limited_once_on_two_pools(
+    tag: &str,
+    failing_gates: &[(u32, u32)],
+) -> crate::engine::topology::scaffold::Wide {
+    use crate::engine::topology::scaffold::{ScaffoldAdapters, WideTask};
+
+    let mut wide = on_two_claude_max_pools(
+        tag,
+        &[WideTask::independent("alpha")],
+        &[(TaskKey(0), GenerationId(0), FIVE_HOUR_LIMIT)],
+        failing_gates,
+    );
+    let mut hooks = wide.env.hooks();
+    let limited = step_answered_by(&mut wide, ScaffoldAdapters::rate_limiting(), &mut hooks);
+    assert!(
+        matches!(
+            limited,
+            Progress::Settled {
+                key: TaskKey(0),
+                accepted: false,
+                ..
+            }
+        ),
+        "{tag}: generation 0 is rate limited: {limited:?}"
+    );
+    assert_eq!(
+        pools_exhausted(&wide),
+        [signal("2026-11-11T05:30:00Z")],
+        "{tag}: the limit is signalled on `claude-max`, the first pool of the agent"
+    );
+    wide
+}
+
+fn last_settlement(
+    wide: &crate::engine::topology::scaffold::Wide,
+    key: TaskKey,
+) -> Option<AttemptSettlement> {
+    wide.env
+        .durable_events()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.body {
+            TopologyEventBody::AttemptFinished { data } if data.key == key => Some(data.settlement),
+            _ => None,
+        })
+}
+
+const LIMIT_RESET_A_MINUTE_AGO: &str = "You've hit your 5-hour limit · resets 2:59am (UTC)";
+
+const SEVEN_AM_LIMIT: &str = "You've hit your 5-hour limit · resets 7am (UTC)";
+
 #[test]
 fn a_task_dispatched_again_after_a_rate_limit_binds_the_next_pool_of_its_agent_in_a_fresh_session()
 {
@@ -1016,6 +1109,51 @@ fn a_reviewers_rate_limit_still_defers() {
     let sleeper = RecordingSleeper::default();
     let steps = stepped_until_waited(&mut wide, &RunClock, &sleeper, None, &mut hooks);
     assert_backs_off_as_before("reviewer", &steps, &sleeper);
+}
+
+fn escalated_log(interrupted_first: bool) -> (TopologyFold, Vec<TopologyEvent>) {
+    use crate::engine::topology::settle::tests::{
+        ALEPH, apply, attempt_started, dispatch, ev, finished, settle_into, started,
+    };
+    use crate::topology::events::{AttemptInterrupted4, LeaseDisposition};
+
+    let mut fold = started();
+    let mut events = Vec::new();
+    let mut generation = 0;
+    if interrupted_first {
+        for event in [
+            dispatch(ALEPH, 0),
+            attempt_started(&fold, ALEPH, 0, 1),
+            ev(TopologyEventBody::AttemptInterrupted {
+                data: AttemptInterrupted4 {
+                    key: ALEPH,
+                    generation: GenerationId(0),
+                    attempt: AttemptNumber(1),
+                    lease: LeaseDisposition::PredictedReleased,
+                    detail: "the coordinator that started this attempt did not survive it"
+                        .to_owned(),
+                },
+            }),
+        ] {
+            apply(&mut fold, &event);
+            events.push(event);
+        }
+        generation = 1;
+    }
+    let dispatched = dispatch(ALEPH, generation);
+    apply(&mut fold, &dispatched);
+    events.push(dispatched);
+    let start = attempt_started(&fold, ALEPH, generation, 1);
+    apply(&mut fold, &start);
+    events.push(start);
+    let settled = settle_into(
+        &mut fold,
+        &finished(ALEPH, generation, 1, crate::ladder::Next::Escalate),
+    );
+    events.push(ev(TopologyEventBody::AttemptFinished {
+        data: Box::new(settled),
+    }));
+    (fold, events)
 }
 
 #[test]

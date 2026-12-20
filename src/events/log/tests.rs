@@ -6,13 +6,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use super::premove::PremoveEventLog;
 use super::*;
 use crate::events::{DesignDefect, EventBody};
 use crate::ir::QuestionId;
-use crate::topology::events::{TopologyEvent, TopologyEventBody};
 use crate::util::DurableStep;
 
 #[cfg(test)]
@@ -27,9 +24,9 @@ mod fixtures;
 mod sites_and_legacy;
 
 use fixtures::{
-    FailAt, LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, LogFixture, Witness, appended_timestamps,
-    commit, duration_of, inputs, log_path, lossy_duration_attempt, open_grid, run_started_event,
-    scratch, topology_event, topology_line,
+    FailAt, LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, Witness, after_append_events,
+    appended_timestamps, assert_replays_twice_to, commit, digest_of, duration_of, inputs, log_path,
+    lossy_duration_attempt, open_grid, replayable_prefix, scratch, seeded_prefix, topology_line,
 };
 
 fn defect(question: &str) -> EventBody {
@@ -1010,235 +1007,24 @@ fn invalid_terminated_line_refused_not_repaired() {
     );
 }
 
-fn digest_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn seeded_prefix(tag: &str) -> (LogFixture, Vec<u8>, Vec<TopologyEvent>) {
-    let path = log_path(tag);
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::Append, &topology_line(7))
-        .expect("the before-append prefix");
-    drop(log);
-    let bytes = fs::read(&path).expect("the seeded log");
-    let events = TopologyFold::parse_log(&bytes).expect("the seed replays");
-    (path, bytes, events)
-}
-
-fn after_append_events(before: &[TopologyEvent]) -> Vec<TopologyEvent> {
-    let mut events = before.to_vec();
-    events.push(topology_event(1));
-    events
-}
-
-fn replayable_prefix(tag: &str) -> (LogFixture, Vec<u8>) {
-    let mut started = run_started_event();
-    let TopologyEventBody::RunStarted { data } = &mut started.body else {
-        panic!("`run_started_event` builds a `run_started`");
-    };
-    let digest = crate::topology::registry::TaskRegistry::originals_with_agents(
-        &inputs().plan,
-        &data.registry_record(),
-        &data.probed_agents,
-    )
-    .expect("the fixture record derives a registry")
-    .digest();
-    data.registry_digest = digest;
-    let line = TopologyLine::round_trip(&started)
-        .expect("a run_started survives its own wire format")
-        .0;
-    let path = log_path(tag);
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::AppendFirst, &line)
-        .expect("the replayable prefix");
-    drop(log);
-    let bytes = fs::read(&path).expect("the seeded log");
-    (path, bytes)
-}
-
-#[track_caller]
-fn assert_replays_twice_to(path: &Path, recovered: &TopologyFold) {
-    let bytes = fs::read(path).expect("the log after the next open");
-    let events = TopologyFold::parse_log(&bytes).expect("the surviving prefix parses");
-    let once = TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays");
-    let twice =
-        TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays again");
-    assert_eq!(once.state(), twice.state(), "two replays disagree");
-    assert_eq!(
-        recovered.state(),
-        once.state(),
-        "the next open's fold and a replay of the surviving prefix disagree"
-    );
-}
-
 #[test]
 fn torn_tail_truncated_on_open_and_recovery_matches_before_append_row() {
-    let (path, before, before_events) = seeded_prefix("torn-before-append-row");
-
-    let killed = kill_at("written-torn", SubEffectPoint::Written, &path);
-    assert!(
-        killed.len() > before.len(),
-        "the child died before it wrote anything, so there is no torn tail to truncate"
-    );
-    assert!(
-        !killed.ends_with(b"\n"),
-        "a torn tail has no commit marker: {}",
-        String::from_utf8_lossy(&killed[before.len()..])
-    );
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-
-    let survived = fs::read(&path).expect("the log after the open");
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&before),
-        "the surviving prefix is not the before-append one"
-    );
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        before_events,
-        "recovery would follow the after-append order for a line that was never committed"
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("never finished being written")),
-        "the truncation is reported: {warnings:?}"
-    );
-    assert_ne!(before_events, after_append_events(&before_events));
+    barrier::torn_tail_truncated_on_open_and_recovery_matches_before_append_row();
 }
 
 #[test]
 fn unsynced_line_recovery_matches_whichever_prefix_survived() {
-    let (path, _before, before_events) = seeded_prefix("unsynced-whichever");
-    let after_events = after_append_events(&before_events);
-    assert_ne!(before_events, after_events, "the two rows must differ");
-
-    let killed = kill_at("written-complete", SubEffectPoint::Written, &path);
-    assert!(
-        killed.ends_with(b"\n"),
-        "the complete-unsynced shape is the whole line, commit marker included"
-    );
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the open");
-    let recovered = TopologyFold::parse_log(&survived).expect("the surviving prefix replays");
-
-    assert!(
-        recovered == before_events || recovered == after_events,
-        "recovery followed neither row: {recovered:?}"
-    );
-    assert_eq!(
-        recovered, after_events,
-        "on this machine the line survived the kill, so recovery follows the after-append order"
-    );
-    assert!(
-        warnings.is_empty(),
-        "a complete line is not a torn tail and nothing was truncated: {warnings:?}"
-    );
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&killed),
-        "the open changed a prefix that was already at a commit marker"
-    );
+    barrier::unsynced_line_recovery_matches_whichever_prefix_survived();
 }
 
 #[test]
 fn synced_line_recovery_matches_after_append_row() {
-    let (path, before, before_events) = seeded_prefix("synced-after-append-row");
-    let after_events = after_append_events(&before_events);
-
-    let killed = kill_at("synced", SubEffectPoint::Synced, &path);
-    assert!(killed.ends_with(b"\n"));
-    assert!(killed.len() > before.len());
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the open");
-
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        after_events,
-        "a synced line is not 'either prefix'"
-    );
-    assert_ne!(
-        TopologyFold::parse_log(&survived).expect("replays"),
-        before_events,
-        "recovery followed the before-append row for a line that was made durable"
-    );
-    assert!(warnings.is_empty(), "{warnings:?}");
-
-    let (replayable, seeded) = replayable_prefix("synced-after-append-row-replayable");
-    let killed = kill_at("synced", SubEffectPoint::Synced, &replayable);
-    assert!(killed.ends_with(b"\n") && killed.len() > seeded.len());
-    let mut warnings = Vec::new();
-    let recovered = establish_stable_prefix(
-        &replayable,
-        inputs(),
-        None,
-        &mut warnings,
-        &mut NoEventHooks,
-    )
-    .expect("the next open proves the run's prefix with the synced line in it");
-    assert_eq!(
-        recovered.events(),
-        &after_append_events(&TopologyFold::parse_log(&seeded).expect("the seed parses"))[..],
-        "a synced line is part of the run's surviving prefix"
-    );
-    assert_replays_twice_to(&replayable, recovered.fold());
+    barrier::synced_line_recovery_matches_after_append_row();
 }
 
 #[test]
 fn unsynced_line_made_durable_by_barrier_survives_later_power_loss() {
-    let (path, _before, before_events) = seeded_prefix("barrier-durability");
-    let after_events = after_append_events(&before_events);
-
-    let unsynced = kill_at("written-complete", SubEffectPoint::Written, &path);
-    assert!(unsynced.ends_with(b"\n"));
-    let full = unsynced.len() as u64;
-
-    let mut witness = Witness::default().recording_durability();
-    let mut warnings = Vec::new();
-    let log = EventLog::open_hooked(EventSite::OpenLog, &path, &mut warnings, &mut witness)
-        .expect("open");
-    drop(log);
-    assert_eq!(
-        witness.file_syncs(),
-        vec![full],
-        "the open synced the surviving prefix at its full length"
-    );
-    assert!(witness.steps().contains(&DurableStep::SyncedFile));
-
-    let torn = kill_at("written-torn", SubEffectPoint::Written, &path);
-    assert!(
-        !torn.ends_with(b"\n"),
-        "the second crash left no commit marker"
-    );
-    assert!(torn.len() > unsynced.len());
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the second open");
-
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&unsynced),
-        "the barrier-synced prefix did not survive the second crash"
-    );
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        after_events,
-        "the line the barrier made durable was reverted by a later loss"
-    );
-    assert_ne!(before_events, after_events);
+    barrier::unsynced_line_made_durable_by_barrier_survives_later_power_loss();
 }
 
 #[test]

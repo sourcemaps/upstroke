@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::EffectSiteId;
-use super::vocab::{InjectionMode, SubEffectPoint};
+use super::sites::{
+    AnswerSite, ContainerSite, EventSite, LockSite, ObjectSite, ProcessSite, RefSite, ReportSite,
+    RunDirSite, SnapshotSite, WorktreeSite,
+};
+use super::vocab::{Host, InjectionMode, Platform, SubEffectPoint};
 
 // ---------------------------------------------------------------------------
 // The hook harness
@@ -425,6 +429,267 @@ impl HookHarness {
         self.observed
             .iter()
             .fold(0, |total, seen| total.saturating_add(seen.count))
+    }
+}
+
+impl WorktreeSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::CreateExecutionRoot
+            | Self::RemoveExecutionRoot
+            | Self::WriteIntent
+            | Self::Add
+            | Self::Verify
+            | Self::Remove
+            | Self::RemoveIntent
+            | Self::WriteStagingIntent
+            | Self::AddStaging
+            | Self::RemoveStaging
+            | Self::RemoveStagingIntent => &[],
+        }
+    }
+}
+
+impl SnapshotSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::WriteIntent | Self::Add | Self::Remove | Self::RemoveIntent => &[],
+        }
+    }
+}
+
+impl RefSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::CreateIntegration
+            | Self::CompareAndSwapIntegration
+            | Self::CreateCandidates
+            | Self::DeleteCandidatesRef
+            | Self::PinCandidatePrepared
+            | Self::DeleteCandidatePin
+            | Self::PinPrepared
+            | Self::DeletePreparedPin => &[],
+        }
+    }
+}
+
+impl ObjectSite {
+    /// The parent-side sub-effect points this site exposes.
+    ///
+    /// Only the two commit-tree sites have one. Every other Object site's
+    /// post-child prefix is command-internal: the parent has no place to stand
+    /// between the object writes and the reference publication.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::SnapshotCommitTree | Self::CandidateCommitTree => &[SubEffectPoint::IdUnread],
+            Self::CandidateStage
+            | Self::CandidateWriteTree
+            | Self::ProposalCherryPick
+            | Self::RepairMaterialize => &[],
+        }
+    }
+}
+
+impl RunDirSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::CreatePublicDir
+            | Self::StageMarker
+            | Self::PublishMarker
+            | Self::RemoveMarker
+            | Self::CreatePrivateDir
+            | Self::StageOwnerRecord
+            | Self::PublishOwnerRecord
+            | Self::StageCommitRecord
+            | Self::PublishCommitRecord
+            | Self::WritePlan
+            | Self::WriteReport
+            | Self::WriteQuestionPayload
+            | Self::RemovePrivateHusk
+            | Self::RemovePublicHusk => &[],
+        }
+    }
+}
+
+impl EventSite {
+    /// The parent-side sub-effect points this site exposes.
+    ///
+    /// The Legacy sites expose none: they are inventoried and row-mapped and
+    /// carry no fault-registry requirement, so declaring points for them would
+    /// manufacture a coverage obligation the design explicitly does not make.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::OpenLog => &[
+                SubEffectPoint::Create,
+                SubEffectPoint::TruncateTornTail,
+                SubEffectPoint::SyncPrefix,
+            ],
+            Self::AppendFirst | Self::Append | Self::AppendInformational => &[
+                SubEffectPoint::Written,
+                SubEffectPoint::WrittenFull,
+                SubEffectPoint::Synced,
+            ],
+            Self::ProvePrefixStable | Self::LegacyOpenLog | Self::LegacyAppend => &[],
+        }
+    }
+}
+
+impl AnswerSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::StageWrite | Self::PublishRename | Self::Ingest => &[],
+        }
+    }
+}
+
+impl LockSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::AcquireRun
+            | Self::AcquireWorktree
+            | Self::ProbeCleanupExclusive
+            | Self::Release
+            | Self::CreateWorktreeLockFile
+            | Self::ObserveCleanupHold => &[],
+        }
+    }
+}
+
+impl ReportSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::Write => &[],
+        }
+    }
+}
+
+impl ProcessSite {
+    /// The parent-side sub-effect points this site exposes.
+    ///
+    /// All eight containment steps, Windows and Unix. Which of them a given
+    /// suite has to observe is decided by [`Platform::required_on`](crate::topology::effects::Platform::required_on), not by
+    /// omitting the other platform's points from the inventory: a Windows CI
+    /// run and a Unix one have to be checkable against the same enum.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::Spawn => &[
+                SubEffectPoint::AmbientJobJoined,
+                SubEffectPoint::CreatedSuspended,
+                SubEffectPoint::PrivateJobAssigned,
+                SubEffectPoint::Resumed,
+                SubEffectPoint::ReaperStarted,
+                SubEffectPoint::PreExecPgidAndRegister,
+                SubEffectPoint::Exec,
+                SubEffectPoint::Registered,
+            ],
+            Self::Terminate => &[],
+        }
+    }
+}
+
+impl ContainerSite {
+    /// The parent-side sub-effect points this site exposes.
+    pub const fn sub_effects(self) -> &'static [SubEffectPoint] {
+        match self {
+            Self::WriteIntent
+            | Self::Create
+            | Self::Start
+            | Self::MountGitView
+            | Self::Stop
+            | Self::Remove
+            | Self::UnmountGitView
+            | Self::RemoveIntent => &[],
+        }
+    }
+}
+
+impl Platform {
+    /// Whether a point declared for `self` has to be observed on `host`.
+    ///
+    /// Every pair is written out. No wildcard stands in for the two negative
+    /// answers, so a host value added later fails to compile here instead of
+    /// quietly joining the `false` arm and excusing a platform's points from
+    /// the bijection.
+    pub const fn required_on(self, host: Host) -> bool {
+        match (self, host) {
+            (Self::Any, Host::Windows) | (Self::Any, Host::Unix) => true,
+            (Self::Windows, Host::Windows) | (Self::Unix, Host::Unix) => true,
+            (Self::Windows, Host::Unix) | (Self::Unix, Host::Windows) => false,
+        }
+    }
+}
+
+impl SubEffectPoint {
+    /// The injection modes this point supports.
+    ///
+    /// Kill is all but universal: a coordinator can die anywhere, and
+    /// [`Self::WrittenFull`] is the one point that does not declare it — for
+    /// the reason its own documentation gives, that a kill there leaves the
+    /// complete-unsynced prefix [`Self::Written`]'s kill entry already covers,
+    /// so declaring the mode would manufacture a coverage obligation
+    /// `structure` does not table. Error-return is
+    /// narrower — it exists where the design gives the funnel an error contract
+    /// to return *through*. The Event points all have one (the append-error
+    /// protocol, and `SyncPrefix`'s resumable refusal), and Windows'
+    /// `AmbientJobJoined` has one ("failure refuses the write command").
+    /// [`Self::IdUnread`] has none: the packet describes it only as a durable
+    /// prefix a kill leaves, and inventing an error contract for it would be
+    /// inventing a resume action nothing tables.
+    pub const fn modes(self) -> &'static [InjectionMode] {
+        match self {
+            Self::Written
+            | Self::Synced
+            | Self::Create
+            | Self::TruncateTornTail
+            | Self::SyncPrefix
+            | Self::AmbientJobJoined => InjectionMode::ALL,
+            Self::WrittenFull => &[InjectionMode::ErrorReturn],
+            Self::IdUnread
+            | Self::CreatedSuspended
+            | Self::PrivateJobAssigned
+            | Self::Resumed
+            | Self::ReaperStarted
+            | Self::PreExecPgidAndRegister
+            | Self::Exec
+            | Self::Registered => &[InjectionMode::Kill],
+        }
+    }
+
+    /// The platform this point exists on.
+    ///
+    /// A property of the point and not of a machine, which is why the answer is
+    /// a [`Platform`] and not a [`Host`]: [`Platform::Any`] is "exists wherever
+    /// the parent runs", and no host has that value. [`Platform::required_on`]
+    /// is what turns this into a requirement on a given host.
+    pub const fn platform(self) -> Platform {
+        match self {
+            Self::AmbientJobJoined
+            | Self::CreatedSuspended
+            | Self::PrivateJobAssigned
+            | Self::Resumed => Platform::Windows,
+            Self::ReaperStarted | Self::PreExecPgidAndRegister | Self::Exec | Self::Registered => {
+                Platform::Unix
+            }
+            Self::IdUnread
+            | Self::Written
+            | Self::WrittenFull
+            | Self::Synced
+            | Self::Create
+            | Self::TruncateTornTail
+            | Self::SyncPrefix => Platform::Any,
+        }
+    }
+
+    /// Whether this point supports `mode`.
+    pub fn supports(self, mode: InjectionMode) -> bool {
+        self.modes().contains(&mode)
     }
 }
 

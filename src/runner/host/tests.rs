@@ -44,9 +44,9 @@ use cancellation_and_concurrency::{
 use containment_points::group_leadership;
 use containment_points::{
     A_DIRECTORY_WITH_A_SPACE, AGENT_PROBE_TIMEOUT, FailAt, KillAtPoint, NO_SUCH_TEST, OrderedHooks,
-    REVIEW_STDIN, RoleWitness, STARTUP_POINTS, WORKER_STDIN, agent_cli_command,
-    agent_cli_command_at, containment_points, per_spawn_points, production_request, program_shapes,
-    run_in_role, shell_command, this_test_binary,
+    RoleWitness, STARTUP_POINTS, WORKER_STDIN, agent_cli_command, containment_points,
+    per_spawn_points, production_request, program_shapes, run_in_role, shell_command,
+    this_test_binary,
 };
 use credentials::handed_config_dirs;
 use environment_composition::{
@@ -54,18 +54,17 @@ use environment_composition::{
     received_common_dir, review_invocation, shell_probe_invocation, synthetic_base, value,
     worker_invocation,
 };
+#[cfg(unix)]
+use probes_and_resolution::ResolutionWitness;
 #[cfg(windows)]
 use probes_and_resolution::windows_program_search_dirs;
 use probes_and_resolution::{
-    PATH_ENTRY_TABLE, REAL_PATHEXT, ResolutionWitness, StubRunner, TRANSPARENT_STDERR,
-    TRANSPARENT_STDOUT, assert_transparent, build_args_for, composed, environment_on_path,
-    named_request, naming_grid, parity_fixtures, path_of, role_request_for, shim_file_name,
-    stub_output, transparency_run,
+    REAL_PATHEXT, StubRunner, TRANSPARENT_STDERR, TRANSPARENT_STDOUT, assert_transparent,
+    build_args_for, composed, environment_on_path, named_request, naming_grid, parity_fixtures,
+    path_of, role_request_for, shim_file_name, stub_output, transparency_run,
 };
-use recorded_graph_and_context::{
-    CommonDirForm, INHERITED_SELECTORS, KEPT_INHERITED, context_dump_request, dumped_or_refused,
-    dumped_value, keeps_the_inherited_context,
-};
+#[cfg(windows)]
+use recorded_graph_and_context::{context_dump_request, dumped_or_refused, dumped_value};
 #[cfg(unix)]
 use recorded_graph_and_context::{
     own_administrative_directory, printed_path, role_request, single_quoted_for_sh, slot_role,
@@ -1758,233 +1757,13 @@ fn the_role_grid_sends_the_shapes_production_sends() {
         })
         .collect();
     let _ = std::fs::remove_dir_all(&workspace);
-    assert_eq!(requests.len(), 5, "one request per role");
-
-    let labels: BTreeSet<String> = requests.iter().map(|r| r.role.label()).collect();
-    assert_eq!(labels.len(), 5, "five distinct roles: {labels:?}");
-    let bound = requests.iter().filter(|r| r.agent.is_some()).count();
-    assert_eq!(bound, 3, "the worker, the reviewer and the agent probe");
-    assert_eq!(requests.len() - bound, 2, "the gate and the shell probe");
-    for request in &requests {
-        assert_eq!(
-            request.agent.is_some(),
-            request.role.is_slotted(),
-            "{}: R3 — \"agent slot + pool slot pair (worker, review, re-ask, agent probe) … \
-             the shell probe and gates are non-slotted\"",
-            request.role
-        );
-    }
-    let ids: BTreeSet<String> = requests.iter().map(|r| r.invocation.render()).collect();
-    assert_eq!(ids.len(), 5, "five distinct identities: {ids:?}");
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.invocation.probe_target().is_some())
-            .count(),
-        2,
-        "both probes carry a probe identity"
-    );
-    let attempt_tokens: BTreeSet<&str> = ids
-        .iter()
-        .filter(|id| id.starts_with('k'))
-        .filter_map(|id| id.split('.').nth(3))
-        .collect();
-    assert_eq!(
-        attempt_tokens,
-        BTreeSet::from(["worker", "gate0", "review_pass0"]),
-        "the three in-attempt roles carry their own role token, not one shared identity"
-    );
-    let paired: BTreeSet<(String, bool, String)> = requests
-        .iter()
-        .map(|r| (r.role.label(), r.agent.is_some(), r.invocation.render()))
-        .collect();
-    assert_eq!(paired.len(), 5, "five distinct (role, binding, identity)");
-
-    let carrying_a_payload: BTreeSet<String> = requests
-        .iter()
-        .filter(|r| !r.command.stdin.is_empty())
-        .map(|r| r.role.label())
-        .collect();
-    assert_eq!(
-        carrying_a_payload,
-        BTreeSet::from(["implement".to_owned(), "review".to_owned()]),
-        "the roles whose adapter delivers a prompt on stdin"
-    );
-    let payloads: BTreeSet<&[u8]> = requests
-        .iter()
-        .map(|r| r.command.stdin.as_slice())
-        .collect();
-    assert_eq!(
-        payloads.len(),
-        3,
-        "empty, a worker prompt and a reviewer prompt — three distinct payloads, so a \
-         suppression keyed on the payload cannot be green in either direction"
-    );
-
-    let shell_program = native().spec(SHELL_PROBE_COMMAND).program;
-    let on_the_recorded_shell: BTreeSet<String> = requests
-        .iter()
-        .filter(|r| r.command.program == shell_program)
-        .map(|r| r.role.label())
-        .collect();
-    assert_eq!(
-        on_the_recorded_shell,
-        BTreeSet::from(["gate".to_owned(), "probe(shell)".to_owned()]),
-        "the two roles production runs on the recorded shell"
-    );
-    let programs: BTreeSet<&str> = requests
-        .iter()
-        .map(|r| r.command.program.as_str())
-        .collect();
-    assert_eq!(
-        programs.len(),
-        2,
-        "a shell and a CLI: {programs:?} — a grid whose every child was a shell proves \
-         nothing about the three roles that never run one"
-    );
-    let argv: BTreeSet<&[String]> = requests.iter().map(|r| r.command.args.as_slice()).collect();
-    assert_eq!(argv.len(), 2, "and two distinct argument vectors: {argv:?}");
-    for request in &requests {
-        assert_eq!(
-            request.command.program != shell_program,
-            request.agent.is_some(),
-            "{}: a request runs a CLI without a binding, or is bound and runs a shell",
-            request.role
-        );
-    }
-    assert_ne!(
-        carrying_a_payload,
-        requests
-            .iter()
-            .filter(|r| r.agent.is_some())
-            .map(|r| r.role.label())
-            .collect::<BTreeSet<String>>(),
-        "the stdin payload and the agent binding partition the grid identically, so a \
-         suppression keyed on either would be indistinguishable"
-    );
-
-    let timeouts: BTreeSet<(String, Duration)> = requests
-        .iter()
-        .map(|r| (r.role.label(), r.timeout))
-        .collect();
-    assert_eq!(
-        timeouts,
-        BTreeSet::from([
-            ("probe(shell)".to_owned(), SHELL_PROBE_TIMEOUT),
-            ("probe(claude-code)".to_owned(), AGENT_PROBE_TIMEOUT),
-            (
-                "implement".to_owned(),
-                crate::engine::DEFAULT_ATTEMPT_TIMEOUT
-            ),
-            ("gate".to_owned(), crate::config::DEFAULT_GATE_TIMEOUT),
-            (
-                "review".to_owned(),
-                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT
-            ),
-        ]),
-        "each role carries the timeout production gives it"
-    );
-    assert_eq!(
-        requests
-            .iter()
-            .map(|r| r.timeout)
-            .collect::<BTreeSet<Duration>>()
-            .len(),
-        5,
-        "five distinct timeouts, so a suppression keyed on one value cannot survive"
-    );
-
-    assert!(
-        requests.iter().all(|r| r.command.env.is_empty()),
-        "production composes an overlay now; the grid has to carry one too"
-    );
-
-    let workspaces: BTreeSet<&Path> = requests.iter().map(|r| r.workspace.as_path()).collect();
-    assert_eq!(
-        workspaces.len(),
-        2,
-        "the coordinator's directory and the worktree: {workspaces:?}"
-    );
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.workspace == crate::agent::probe_workspace())
-            .map(|r| r.role.label())
-            .collect::<BTreeSet<String>>(),
-        BTreeSet::from(["probe(claude-code)".to_owned()]),
-        "`probe_request` is the one builder that chooses its own workspace"
-    );
-    assert!(
-        requests.iter().all(|r| r.workspace.is_absolute()),
-        "every request's workspace is absolute — `HostRunner::run` clears the environment, \
-         so a drive-relative path would resolve against nothing"
-    );
+    containment_points::assert_role_grid(&requests);
 }
 
 #[test]
 fn every_production_invocation_identity_reaches_the_containment_points() {
     let workspace = scratch("identity-hooks");
-    let attempt = |role| InvocationId::legacy_attempt(TaskKey(0), AttemptNumber(1), role, 0);
-    let cases: Vec<(&str, RunnerRequest)> = vec![
-        (
-            "a review re-ask",
-            crate::runner::review_request(
-                agent_cli_command(REVIEW_STDIN.as_bytes()),
-                workspace.clone(),
-                fixture_agent(),
-                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
-                attempt(AttemptRole::ReviewReask(0)),
-            ),
-        ),
-        (
-            "the third review pass",
-            crate::runner::review_request(
-                agent_cli_command(REVIEW_STDIN.as_bytes()),
-                workspace.clone(),
-                fixture_agent(),
-                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
-                attempt(AttemptRole::ReviewPass(2)),
-            ),
-        ),
-        (
-            "the fourth gate of an attempt's gate list",
-            crate::runner::gate_request(
-                shell_command(),
-                workspace.clone(),
-                crate::config::DEFAULT_GATE_TIMEOUT,
-                attempt(AttemptRole::Gate(3)),
-            ),
-        ),
-        (
-            "an agent probe at the auth-status ordinal",
-            crate::agent::probe_request(
-                claude::ADAPTER_ID,
-                agent_cli_command(b""),
-                2,
-                AGENT_PROBE_TIMEOUT,
-            )
-            .expect("a shipped adapter id"),
-        ),
-    ];
-    let grid: BTreeSet<String> = ExecutionRole::all()
-        .iter()
-        .map(|role| {
-            production_request(role, &workspace)
-                .unwrap_or_else(|error| panic!("{role}: {error}"))
-                .invocation
-                .render()
-        })
-        .collect();
-    let here: BTreeSet<String> = cases
-        .iter()
-        .map(|(_, request)| request.invocation.render())
-        .collect();
-    assert_eq!(here.len(), 4, "four distinct identities: {here:?}");
-    assert!(
-        here.is_disjoint(&grid),
-        "an identity the role grid already sends: {here:?} vs {grid:?}"
-    );
-
+    let cases = containment_points::additional_invocation_cases(&workspace);
     let points = per_spawn_points();
     for (what, request) in &cases {
         let witness = RoleWitness::new();
@@ -2016,19 +1795,7 @@ fn every_production_invocation_identity_reaches_the_containment_points() {
 #[test]
 fn every_shipped_agent_binding_reaches_the_containment_points() {
     let points = per_spawn_points();
-    let roster: Vec<&str> = crate::agent::ADAPTERS
-        .iter()
-        .map(|adapter| adapter.id())
-        .collect();
-    assert_eq!(
-        roster.len(),
-        4,
-        "the shipped adapters, as the adapter registry lists them: {roster:?}"
-    );
-    assert!(
-        roster.contains(&claude::ADAPTER_ID),
-        "the grid's own id is in the roster, so this test is a superset of it"
-    );
+    let roster = containment_points::shipped_agent_bindings();
 
     for id in &roster {
         let workspace = scratch("agent-binding");
@@ -2071,49 +1838,7 @@ fn every_production_program_shape_reaches_the_containment_points() {
     let points = per_spawn_points();
     let root = scratch("program-shapes");
     let shapes = program_shapes(&root, WORKER_STDIN.as_bytes());
-
-    assert_eq!(
-        shapes.len(),
-        if cfg!(windows) { 5 } else { 4 },
-        "the program shapes this platform's production can produce"
-    );
-    let programs: BTreeSet<&str> = shapes
-        .iter()
-        .map(|shape| shape.command.program.as_str())
-        .collect();
-    assert_eq!(
-        programs.len(),
-        shapes.len(),
-        "two shapes share a program, so one of them proves nothing: {programs:?}"
-    );
-    assert_eq!(
-        shapes
-            .iter()
-            .filter(|shape| !Path::new(&shape.command.program).is_absolute())
-            .count(),
-        1,
-        "exactly one shape is a bare name the child's program search has to resolve"
-    );
-    assert_eq!(
-        shapes
-            .iter()
-            .filter(|shape| shape.command.program.contains(' '))
-            .count(),
-        1,
-        "exactly one shape's path needs quoting, so quoting and file kind are two \
-         fields and not one"
-    );
-    #[cfg(windows)]
-    {
-        let batch = |suffix: &str| {
-            shapes
-                .iter()
-                .filter(|shape| shape.command.program.to_ascii_lowercase().ends_with(suffix))
-                .count()
-        };
-        assert_eq!(batch(".cmd"), 2, "the npm shape, with and without a space");
-        assert_eq!(batch(".bat"), 1, "the other batch extension");
-    }
+    containment_points::assert_program_shapes(&shapes);
 
     for shape in &shapes {
         let workspace = scratch("program-shape");
@@ -2209,52 +1934,7 @@ fn the_cli_roles_of_the_grid_run_a_shim_shaped_program_through_the_funnel() {
         },
     );
     let workspace = scratch("shim-role-workspace");
-
-    let cases: Vec<(&str, RunnerRequest)> = vec![
-        (
-            "implement",
-            crate::runner::worker_request(
-                agent_cli_command_at(&shim, WORKER_STDIN.as_bytes()),
-                workspace.clone(),
-                fixture_agent(),
-                crate::engine::DEFAULT_ATTEMPT_TIMEOUT,
-                worker_invocation(),
-            ),
-        ),
-        (
-            "review",
-            crate::runner::review_request(
-                agent_cli_command_at(&shim, REVIEW_STDIN.as_bytes()),
-                workspace.clone(),
-                fixture_agent(),
-                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
-                review_invocation(),
-            ),
-        ),
-        (
-            "probe(claude-code)",
-            crate::agent::probe_request(
-                claude::ADAPTER_ID,
-                agent_cli_command_at(&shim, b""),
-                0,
-                AGENT_PROBE_TIMEOUT,
-            )
-            .expect("a shipped adapter id"),
-        ),
-    ];
-    assert_eq!(
-        cases.len(),
-        ExecutionRole::all()
-            .iter()
-            .filter(|role| {
-                !matches!(
-                    role,
-                    ExecutionRole::Gate | ExecutionRole::Probe(ProbeTarget::Shell)
-                )
-            })
-            .count(),
-        "every role production runs on an agent CLI, and only those"
-    );
+    let cases = containment_points::shim_role_cases(&shim, &workspace);
 
     for (what, request) in &cases {
         assert_eq!(request.command.program, shim, "{what}: not the shim");
@@ -3214,72 +2894,8 @@ pub(crate) mod inherited_writer {
 
 #[test]
 fn path_directory_order_decides_between_installations_and_pathext_only_within_one() {
-    let root = scratch("resolve-order");
-    let first = root.join("first");
-    let second = root.join("second");
-    let both = root.join("both");
-    let first_cmd = program_file(&first, "x.cmd");
-    let second_exe = program_file(&second, "x.exe");
-    let both_com = program_file(&both, "x.com");
-    let both_exe = program_file(&both, "x.exe");
-    let both_cmd = program_file(&both, "x.cmd");
-    program_file(&both, "x.bat");
-
-    let cases: Vec<(&str, Vec<&Path>, &str, &PathBuf)> = vec![
-        (
-            "an earlier directory's .cmd beats a later directory's .exe",
-            vec![&first, &second],
-            REAL_PATHEXT,
-            &first_cmd,
-        ),
-        (
-            "reversing PATH reverses the answer",
-            vec![&second, &first],
-            REAL_PATHEXT,
-            &second_exe,
-        ),
-        (
-            "within one directory PATHEXT decides, and .COM is first",
-            vec![&both],
-            REAL_PATHEXT,
-            &both_com,
-        ),
-        (
-            "reversing PATHEXT reverses the answer within that directory",
-            vec![&both],
-            ".CMD;.BAT;.EXE;.COM",
-            &both_cmd,
-        ),
-        (
-            "a directory holding four candidates still loses to an earlier one",
-            vec![&first, &both],
-            REAL_PATHEXT,
-            &first_cmd,
-        ),
-        (
-            "a PATHEXT that omits .CMD picks the .EXE beside it",
-            vec![&both, &first],
-            ".EXE;.COM",
-            &both_exe,
-        ),
-    ];
-
-    let mut resolved = BTreeSet::new();
-    for (what, dirs, pathext, expected) in cases {
-        let path = path_of(&dirs);
-        let env = composed(&[("PATH", &path), ("PATHEXT", OsStr::new(pathext))]);
-        let actual = resolve_program("x", &env, KeyCase::Insensitive, ProgramNaming::Windows)
-            .unwrap_or_else(|error| panic!("{what}: {error}"));
-        assert_eq!(&actual, expected, "{what}");
-        resolved.insert(actual);
-    }
-    assert_eq!(
-        resolved.len(),
-        5,
-        "the grid must reach five distinct files; fewer means an axis is not varying: \
-         {resolved:?}"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("resolve-order");
+    probes_and_resolution::assert_path_precedence(tree.path());
 }
 
 #[test]
@@ -3367,49 +2983,8 @@ fn a_windows_name_is_pathext_and_never_the_extensionless_file() {
 #[cfg(unix)]
 #[test]
 fn a_candidate_without_the_execute_bit_is_skipped_the_way_execvp_skips_it() {
-    let root = scratch("resolve-mode");
-    let first = root.join("first");
-    let second = root.join("second");
-    let blocked = unexecutable_file(&first, "x");
-    let usable = program_file(&second, "x");
-
-    let both = path_of(&[&first, &second]);
-    assert_eq!(
-        resolve_program(
-            "x",
-            &composed(&[("PATH", &both)]),
-            KeyCase::Sensitive,
-            ProgramNaming::Posix
-        )
-        .expect("the executable one further along PATH"),
-        usable
-    );
-    assert!(
-        blocked.is_file(),
-        "the premise: the skipped candidate must exist"
-    );
-
-    let only_blocked = path_of(&[&first]);
-    resolve_program(
-        "x",
-        &composed(&[("PATH", &only_blocked)]),
-        KeyCase::Sensitive,
-        ProgramNaming::Posix,
-    )
-    .expect_err("a file with no execute bit is not a program");
-
-    assert_eq!(
-        resolve_program(
-            "x",
-            &composed(&[("PATH", &only_blocked), ("PATHEXT", OsStr::new(".EXE"))]),
-            KeyCase::Insensitive,
-            ProgramNaming::Windows,
-        )
-        .ok(),
-        None,
-        "Windows names `x` only through PATHEXT, so this row must refuse for the other reason"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("resolve-mode");
+    probes_and_resolution::assert_execute_bit_required(tree.path());
 }
 
 #[test]
@@ -3565,173 +3140,26 @@ fn a_bare_name_that_only_pathext_resolves_runs_through_the_host_runner() {
 
 #[test]
 fn two_runners_in_one_process_resolve_one_name_against_their_own_environments() {
-    let root = scratch("resolve-two-runners");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-two-runners");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    let name = format!("upstroke-d1-{}", crate::ulid::ulid());
-    let file = shim_file_name(&name);
-
-    let left_dir = root.join("left");
-    let right_dir = root.join("right");
-    marker_shim(&left_dir, &file, "LEFT");
-    marker_shim(&right_dir, &file, "RIGHT");
-    let left =
-        HostRunner::new().with_environment(environment_on_path(&[&left_dir], Some(REAL_PATHEXT)));
-    let right =
-        HostRunner::new().with_environment(environment_on_path(&[&right_dir], Some(REAL_PATHEXT)));
-
-    let ran = |runner: &HostRunner, which: &str| -> String {
-        let output = runner
-            .run_blocking(&named_request(&name, "arg", &workspace))
-            .unwrap_or_else(|error| panic!("{which}: {error}"));
-        assert_eq!(output.code, Some(0), "{which}: {output:?}");
-        output.stdout.trim().to_owned()
-    };
-
-    let left_first = [ran(&left, "left"), ran(&right, "right")];
-    let right_first = [ran(&right, "right"), ran(&left, "left")];
-    assert_eq!(left_first, ["LEFT:arg", "RIGHT:arg"]);
-    assert_eq!(right_first, ["RIGHT:arg", "LEFT:arg"]);
-    let seen: BTreeSet<&String> = left_first.iter().chain(right_first.iter()).collect();
-    assert_eq!(
-        seen.len(),
-        2,
-        "one name reached two boundaries and got one answer: {seen:?}"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_independent_runner_paths(tree.path(), &workspace);
 }
 
 #[test]
 fn an_absolute_program_is_spawned_as_given_even_when_path_holds_that_name() {
-    let root = scratch("resolve-absolute");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-absolute");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    let name = format!("upstroke-d1-{}", crate::ulid::ulid());
-    let file = shim_file_name(&name);
-
-    let on_path = root.join("on-path");
-    marker_shim(&on_path, &file, "ONPATH");
-    let installed = root.join(A_DIRECTORY_WITH_A_SPACE);
-    let absolute = marker_shim(&installed, &file, "ABSOLUTE");
-    assert!(absolute.is_absolute() && absolute.to_string_lossy().contains(' '));
-
-    let runner =
-        HostRunner::new().with_environment(environment_on_path(&[&on_path], Some(REAL_PATHEXT)));
-    let program = absolute
-        .to_str()
-        .expect("a scratch path this crate can name")
-        .to_owned();
-
-    let by_path = runner
-        .run_blocking(&named_request(&program, "arg", &workspace))
-        .expect("an absolute shim spawns");
-    assert_eq!(by_path.code, Some(0), "{by_path:?}");
-    assert_eq!(
-        by_path.stdout.trim(),
-        "ABSOLUTE:arg",
-        "an absolute program was re-resolved against PATH"
-    );
-
-    let by_name = runner
-        .run_blocking(&named_request(&name, "arg", &workspace))
-        .expect("the bare name resolves on PATH");
-    assert_eq!(by_name.stdout.trim(), "ONPATH:arg");
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_absolute_program_precedence(tree.path(), &workspace);
 }
 
 #[test]
 fn a_program_is_resolved_once_per_spawn_before_any_of_it_and_never_before_compose_refuses() {
-    let root = scratch("resolve-once");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-once");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    let name = format!("upstroke-d1-{}", crate::ulid::ulid());
-    let bin = root.join("bin");
-    let shim = marker_shim(&bin, &shim_file_name(&name), "ONCE");
-    let absolute = shim
-        .to_str()
-        .expect("a scratch path this crate can name")
-        .to_owned();
-
-    for (what, program) in [
-        ("a bare name", name.clone()),
-        ("an absolute path", absolute),
-    ] {
-        let witness = ResolutionWitness::new();
-        let runner = HostRunner::new()
-            .with_environment(environment_on_path(&[&bin], Some(REAL_PATHEXT)))
-            .with_hooks(Box::new(witness.handle()));
-
-        let before = program_resolutions();
-        let output = runner
-            .run_blocking(&named_request(&program, "arg", &workspace))
-            .unwrap_or_else(|error| panic!("{what}: {error}"));
-        assert_eq!(output.stdout.trim(), "ONCE:arg", "{what}");
-        assert_eq!(
-            program_resolutions(),
-            before + 1,
-            "{what}: one spawn resolved its program more than once, or not at all"
-        );
-
-        let seen = witness.seen();
-        let points: Vec<SubEffectPoint> = seen.iter().map(|(point, _)| *point).collect();
-        assert_eq!(
-            points,
-            per_spawn_points(),
-            "{what}: a resolved program did not reach this platform's containment points \
-             in order"
-        );
-        for (point, count) in seen {
-            assert_eq!(
-                count,
-                before + 1,
-                "{what}: at {point:?} the program had been resolved {count} times, not once \
-                 — resolution must complete before any of the spawn"
-            );
-        }
-    }
-
-    let witness = ResolutionWitness::new();
-    let runner = HostRunner::new()
-        .with_environment(environment_on_path(&[&bin], Some(REAL_PATHEXT)))
-        .with_hooks(Box::new(witness.handle()));
-    let mut request = named_request(&name, "arg", &workspace);
-    request.command.env = vec![("PATH".to_owned(), "/somewhere/else".to_owned())];
-    let before = program_resolutions();
-    let error = runner
-        .run_blocking(&request)
-        .expect_err("an overlay naming a reserved key is refused pre-flight");
-    assert!(error.to_string().contains("reserved"), "{error}");
-    assert_eq!(
-        program_resolutions(),
-        before,
-        "a request refused by compose still resolved its program"
-    );
-    assert!(
-        witness.seen().is_empty(),
-        "a request refused by compose reached a containment point: {:?}",
-        witness.seen()
-    );
-
-    let witness = ResolutionWitness::new();
-    let runner = HostRunner::new()
-        .with_environment(environment_on_path(&[&root.join("nothing-here")], None))
-        .with_hooks(Box::new(witness.handle()));
-    let before = program_resolutions();
-    let error = runner
-        .run_blocking(&named_request(&name, "arg", &workspace))
-        .expect_err("a name that matches nothing is refused");
-    assert!(error.to_string().contains(&name), "{error}");
-    assert_eq!(
-        program_resolutions(),
-        before + 1,
-        "the refusal did not come from a resolution"
-    );
-    assert!(
-        witness.seen().is_empty(),
-        "a refused name still reached a containment point: {:?}",
-        witness.seen()
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_resolution_order(tree.path(), &workspace);
 }
 
 #[test]
@@ -3960,197 +3388,26 @@ fn one_boundary_executes_one_file_for_a_name_across_a_probe_and_the_attempt() {
 
 #[test]
 fn one_name_is_searched_once_for_a_boundary_and_asked_for_once_per_spawn() {
-    let root = scratch("searched-once");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("searched-once");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    let name = format!("upstroke-d2-{}", crate::ulid::ulid());
-    let bin = root.join("bin");
-    marker_shim(&bin, &shim_file_name(&name), "ONE");
-
-    let on_path = environment_on_path(&[&bin], Some(REAL_PATHEXT));
-    let case = on_path.case();
-    let mut base = on_path.base().to_vec();
-    base.retain(|(key, _)| !case.same_key(key, OsStr::new("CLAUDE_CONFIG_DIR")));
-    base.push((os("CLAUDE_CONFIG_DIR"), os("/home/upstroke/.claude")));
-    let environment = HostEnvironment::with_base(base, case);
-
-    let requests: Vec<(String, RunnerRequest)> = ExecutionRole::all()
-        .iter()
-        .filter_map(|role| {
-            role_request_for(role, &name, "arg", &workspace).map(|request| (role.label(), request))
-        })
-        .collect();
-    assert_eq!(
-        requests.len(),
-        4,
-        "four of the five roles carry a caller's program: {:?}",
-        requests.iter().map(|(role, _)| role).collect::<Vec<_>>()
-    );
-
-    let composed: BTreeSet<Vec<(OsString, OsString)>> = requests
-        .iter()
-        .map(|(_, request)| {
-            environment
-                .compose(
-                    &request.role,
-                    request.agent.as_ref(),
-                    request.credential_profile.as_deref(),
-                    &request.command.env,
-                )
-                .expect("compose each role's environment")
-        })
-        .collect();
-    assert_eq!(
-        composed.len(),
-        2,
-        "the four roles composed {} distinct environments; host-v1 scopes credential \
-         locations by role, so a gate's must differ from an agent's",
-        composed.len()
-    );
-
-    let runner = HostRunner::new().with_environment(environment);
-    let searches = program_searches();
-    let resolutions = program_resolutions();
-    let mut stdouts = BTreeSet::new();
-    for (role, request) in &requests {
-        let output = runner
-            .run_blocking(request)
-            .unwrap_or_else(|error| panic!("{role}: {error}"));
-        assert_eq!(output.code, Some(0), "{role}: {output:?}");
-        stdouts.insert(output.stdout.trim().to_owned());
-    }
-    assert_eq!(
-        stdouts,
-        BTreeSet::from(["ONE:arg".to_owned()]),
-        "the roles did not all reach one file"
-    );
-    assert_eq!(
-        program_resolutions(),
-        resolutions + 4,
-        "a program must be decided for every spawn, memo or no memo"
-    );
-    assert_eq!(
-        program_searches(),
-        searches + 1,
-        "one boundary asked the filesystem more than once for one name"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_search_counts_across_roles(tree.path(), &workspace);
 }
 
 #[test]
 fn a_resolution_question_is_the_program_and_the_environment_that_answers_it() {
-    let root = scratch("memo-key");
-    let name = format!("upstroke-d2-{}", crate::ulid::ulid());
-    let file = shim_file_name(&name);
-    let left_dir = root.join("left");
-    let right_dir = root.join("right");
-    let left = marker_shim(&left_dir, &file, "LEFT");
-    let right = marker_shim(&right_dir, &file, "RIGHT");
-
-    let runner = HostRunner::new();
-    let ask = |path: &Path| -> (PathBuf, u64) {
-        let composed = composed(&[
-            ("PATH", path_of(&[path]).as_os_str()),
-            ("PATHEXT", OsStr::new(REAL_PATHEXT)),
-        ]);
-        let before = program_searches();
-        let answer = runner
-            .program_for(&name, &composed)
-            .expect("the shim is on this PATH");
-        (answer, program_searches() - before)
-    };
-
-    let (first, searched_first) = ask(&left_dir);
-    let (second, searched_second) = ask(&right_dir);
-    let (again, searched_again) = ask(&left_dir);
-    assert_eq!(first, left, "the first environment's own file");
-    assert_eq!(
-        second, right,
-        "one runner replayed one environment's answer for another's question"
-    );
-    assert_eq!(again, left, "the first question stopped being answered");
-    assert_eq!(
-        (searched_first, searched_second, searched_again),
-        (1, 1, 0),
-        "a different question must search and the same question must not"
-    );
-    let files: BTreeSet<PathBuf> = [first, second, again].into_iter().collect();
-    assert_eq!(files.len(), 2, "two environments, one answer: {files:?}");
-
-    #[cfg(windows)]
-    {
-        let both = root.join("both");
-        let by_cmd = marker_shim(&both, &format!("{name}.cmd"), "CMDSHIM");
-        let by_bat = marker_shim(&both, &format!("{name}.bat"), "BATSHIM");
-        let path = path_of(&[&both]);
-        let ask_ext = |pathext: &str| -> (PathBuf, u64) {
-            let composed =
-                composed(&[("PATH", path.as_os_str()), ("PATHEXT", OsStr::new(pathext))]);
-            let before = program_searches();
-            let answer = runner
-                .program_for(&name, &composed)
-                .expect("a shim resolves under either PATHEXT");
-            (answer, program_searches() - before)
-        };
-        let (cmd_first, searched_cmd) = ask_ext(".CMD;.BAT");
-        let (bat_first, searched_bat) = ask_ext(".BAT;.CMD");
-        assert_eq!(cmd_first, by_cmd);
-        assert_eq!(
-            bat_first, by_bat,
-            "the memo replayed one PATHEXT's answer under another"
-        );
-        assert_eq!((searched_cmd, searched_bat), (1, 1));
-    }
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("memo-key");
+    probes_and_resolution::assert_resolution_cache_key(tree.path());
 }
 
 #[test]
 fn a_refused_name_is_refused_identically_without_asking_the_filesystem_again() {
-    let root = scratch("memo-refusal");
-    let workspace = root.join("ws");
-    let bin = root.join("bin");
+    let tree = scratch_tree("memo-refusal");
+    let workspace = tree.path().join("ws");
+    let bin = tree.path().join("bin");
     std::fs::create_dir_all(&workspace).expect("a workspace");
     std::fs::create_dir_all(&bin).expect("an empty installation directory");
-    let name = format!("upstroke-d2-{}", crate::ulid::ulid());
-    let environment = || environment_on_path(&[&bin], Some(REAL_PATHEXT));
-
-    let runner = HostRunner::new().with_environment(environment());
-    let searches = program_searches();
-    let resolutions = program_resolutions();
-    let first = runner
-        .run_blocking(&named_request(&name, "arg", &workspace))
-        .expect_err("nothing of that name is installed");
-    assert!(
-        matches!(*first.source, UpstrokeError::Refused { .. })
-            && first.fate == crate::error::ProcessFate::NeverStarted,
-        "an unresolvable name is a refusal before any process: {first:?}"
-    );
-    let first = first.to_string();
-    assert!(first.contains(&name), "{first}");
-
-    marker_shim(&bin, &shim_file_name(&name), "LATE");
-    let again = runner
-        .run_blocking(&named_request(&name, "arg", &workspace))
-        .expect_err("this boundary already answered for that name")
-        .to_string();
-    assert_eq!(again, first, "the replayed refusal is not the first one");
-    assert_eq!(
-        program_searches(),
-        searches + 1,
-        "the refusal was not remembered, so the filesystem decided twice"
-    );
-    assert_eq!(
-        program_resolutions(),
-        resolutions + 2,
-        "both spawns must have asked for a program"
-    );
-
-    let fresh = HostRunner::new().with_environment(environment());
-    let output = fresh
-        .run_blocking(&named_request(&name, "arg", &workspace))
-        .expect("a boundary that had not answered yet finds it");
-    assert_eq!(output.stdout.trim(), "LATE:arg");
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_cached_refusal(&bin, &workspace);
 }
 
 #[test]
@@ -4331,229 +3588,16 @@ fn production_control() {
 
 #[test]
 fn an_npm_style_installation_runs_by_bare_name_exactly_as_it_runs_by_path() {
-    const CLIS: [&str; 3] = ["claude", "codex", "copilot"];
-
-    let root = scratch("npm-style-equivalence");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("npm-style-equivalence");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    let bin = root.join("node_modules-bin");
-
-    let mut installed = Vec::new();
-    for cli in CLIS {
-        let file = shim_file_name(cli);
-        installed.push((
-            cli,
-            file.clone(),
-            marker_shim(&bin, &file, &cli.to_uppercase()),
-        ));
-    }
-
-    let mut contents: Vec<String> = std::fs::read_dir(&bin)
-        .expect("read the installation directory")
-        .map(|entry| {
-            entry
-                .expect("an installation entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    contents.sort();
-    let mut expected: Vec<String> = installed.iter().map(|(_, file, _)| file.clone()).collect();
-    expected.sort();
-    assert_eq!(contents, expected, "one file per CLI, and nothing else");
-    for (cli, file, _) in &installed {
-        assert_eq!(
-            Path::new(file).extension().map(OsStr::to_os_string),
-            if cfg!(windows) {
-                Some(OsString::from("cmd"))
-            } else {
-                None
-            },
-            "{cli}: this is not the shape npm installs an agent CLI in"
-        );
-    }
-
-    let runner =
-        HostRunner::new().with_environment(environment_on_path(&[&bin], Some(REAL_PATHEXT)));
-    let mut markers = BTreeSet::new();
-    for (cli, _, path) in &installed {
-        let located = path
-            .to_str()
-            .expect("a scratch path this crate can name")
-            .to_owned();
-        assert_ne!(*cli, located, "{cli}: the two program strings must differ");
-
-        let mut stdouts = BTreeSet::new();
-        for (what, program) in [
-            ("the bare name", (*cli).to_owned()),
-            ("the resolved path", located),
-        ] {
-            let output = runner
-                .run_blocking(&named_request(&program, "arg", &workspace))
-                .unwrap_or_else(|error| panic!("{cli}: {what}: {error}"));
-            assert_eq!(output.code, Some(0), "{cli}: {what}: {output:?}");
-            assert_eq!(
-                output.stdout.trim(),
-                format!("{}:arg", cli.to_uppercase()),
-                "{cli}: {what}: this did not run the installed shim"
-            );
-            stdouts.insert(output.stdout.trim().to_owned());
-        }
-        assert_eq!(
-            stdouts.len(),
-            1,
-            "{cli}: the bare name and the resolved path are different programs: {stdouts:?}"
-        );
-        markers.extend(stdouts);
-    }
-    assert_eq!(
-        markers.len(),
-        CLIS.len(),
-        "the three CLIs did not reach three files: {markers:?}"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_npm_shim_equivalence(tree.path(), &workspace);
 }
 
 #[test]
 fn every_path_entry_this_runner_searches_names_a_location_on_its_own() {
-    fn search_summary(message: &str) -> Option<&str> {
-        let (_, after) = message.split_once("this runner composes (")?;
-        after.split_once(')').map(|(summary, _)| summary)
-    }
-
-    let root = scratch("path-entry-rule");
-    let naming = ProgramNaming::current();
-    let program = "upstroke\u{0}no-such-program";
-    assert!(
-        naming.is_bare_name(program),
-        "the program must be a bare name for any entry to be searched: {program:?}"
-    );
-    let mut located = 0_usize;
-    let mut relative = 0_usize;
-    for (entry, on_unix, on_windows) in PATH_ENTRY_TABLE {
-        let expected = if cfg!(windows) { *on_windows } else { *on_unix };
-        assert_eq!(
-            Path::new(entry).is_absolute(),
-            expected,
-            "`{entry}`: this platform disagrees with the table"
-        );
-        let error = resolve_program(
-            program,
-            &composed(&[("PATH", path_of(&[Path::new(entry)]).as_os_str())]),
-            KeyCase::current(),
-            naming,
-        )
-        .expect_err("nothing of that name exists anywhere");
-        if expected {
-            located += 1;
-            let probe = std::fs::metadata(Path::new(entry).join(program))
-                .expect_err("a name with an interior NUL cannot be stat'ed");
-            assert_ne!(
-                probe.kind(),
-                std::io::ErrorKind::NotFound,
-                "`{entry}`: the fixture must fail with something other than not-found to decide \
-                 anything"
-            );
-            assert_eq!(
-                probe.raw_os_error(),
-                None,
-                "`{entry}`: the fixture must be refused before the platform is asked: {probe}"
-            );
-            match error {
-                UpstrokeError::Filesystem {
-                    operation,
-                    path,
-                    source,
-                } => {
-                    assert_eq!(operation, "stat");
-                    assert_eq!(
-                        path.parent(),
-                        Some(Path::new(entry)),
-                        "`{entry}` names a location and the search stopped somewhere else: {path:?}"
-                    );
-                    assert!(
-                        path.file_name()
-                            .and_then(OsStr::to_str)
-                            .is_some_and(|name| name.starts_with(program)),
-                        "`{entry}`: the candidate asked about is not this program's: {path:?}"
-                    );
-                    assert_eq!(
-                        (source.kind(), source.raw_os_error()),
-                        (probe.kind(), None),
-                        "`{entry}`: the source carried must be the refusal the probe met: {source}"
-                    );
-                }
-                other => panic!(
-                    "`{entry}` names a location and its search did not stop at its own candidate: \
-                     {other}"
-                ),
-            }
-        } else {
-            relative += 1;
-            let message = match error {
-                UpstrokeError::Refused { message } => message,
-                other => panic!(
-                    "`{entry}` does not name a location and was searched: expected \
-                     `UpstrokeError::Refused`, got {other:?}"
-                ),
-            };
-            assert!(
-                search_summary(&message).is_some_and(|summary| summary
-                    .contains("0 directories searched, 1 PATH entry skipped as not absolute")),
-                "`{entry}` does not name a location and was searched: {message}"
-            );
-        }
-    }
-    assert_eq!(
-        (located, relative),
-        (1, 8),
-        "the table lost its teeth: it must hold entries of both kinds on both platforms"
-    );
-
-    let bin = root.join("bin");
-    let probe = std::fs::symlink_metadata(&bin)
-        .expect_err("a directory nothing has created must not exist");
-    assert_eq!(
-        probe.kind(),
-        std::io::ErrorKind::NotFound,
-        "the fixture must be absent, not merely unreadable, to count a finished search"
-    );
-    let error = resolve_program(
-        "x",
-        &composed(&[("PATH", path_of(&[&bin]).as_os_str())]),
-        KeyCase::current(),
-        naming,
-    )
-    .expect_err("nothing of that name is installed there");
-    let message = match error {
-        UpstrokeError::Refused { message } => message,
-        other => panic!(
-            "an absent entry names a location and its search did not finish: expected \
-             `UpstrokeError::Refused`, got {other:?}"
-        ),
-    };
-    assert!(
-        search_summary(&message).is_some_and(|summary| summary.contains("1 directory searched,")),
-        "an absent entry names a location and was not searched to its end: {message}"
-    );
-    assert!(
-        search_summary(&message).is_some_and(|summary| !summary.contains("skipped")),
-        "an absent entry names a location and was skipped: {message}"
-    );
-
-    let found = program_file(&bin, &shim_file_name("x"));
-    assert_eq!(
-        resolve_program(
-            "x",
-            &composed(&[("PATH", path_of(&[&bin]).as_os_str())]),
-            KeyCase::current(),
-            naming,
-        )
-        .expect("an absolute entry is searched"),
-        found
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("path-entry-rule");
+    probes_and_resolution::assert_path_entry_search(tree.path());
 }
 
 #[cfg(unix)]
@@ -5055,299 +4099,22 @@ fn a_call_carrying_the_runs_cleanup_leases_is_reaped_by_a_reaper_that_holds_them
     drop(lock);
 }
 
-#[test]
-fn a_role_in_a_work_tree_the_engine_made_sheds_only_the_work_tree_context() {
-    #[cfg(unix)]
-    let (absolute, relative): (Vec<OsString>, Vec<OsString>) = {
-        use std::os::unix::ffi::OsStringExt;
-        (
-            vec![
-                os("/abs/common"),
-                OsString::from_vec(b"/abs/common-\xff".to_vec()),
-            ],
-            vec![os("../common"), os("common"), os("")],
-        )
-    };
-    #[cfg(windows)]
-    let (absolute, relative): (Vec<OsString>, Vec<OsString>) = (
-        vec![os(r"C:\abs\common"), os(r"\\server\share\common")],
-        vec![
-            os(r"\abs\common"),
-            os(r"C:abs\common"),
-            os(r"..\common"),
-            os("../common"),
-            os("common"),
-            os(""),
-        ],
-    );
-    let mut failures: Vec<String> = Vec::new();
-    for value in &absolute {
-        if !keeps_common_dir(value) {
-            failures.push(format!(
-                "keeps_common_dir({value:?}): an absolute path on this platform is kept as it is"
-            ));
-        }
-    }
-    for value in &relative {
-        if keeps_common_dir(value) {
-            failures.push(format!(
-                "keeps_common_dir({value:?}): a value that is not an absolute path here is not \
-                 kept as it is"
-            ));
-        }
-    }
-
+fn work_tree_fixture() -> (
+    crate::rundir::scratch_tree::ScratchTree,
+    ManagedRepository,
+    PathBuf,
+) {
     let (tree, repository) = managed_repository();
     std::fs::write(repository.include(), RECORDED_OBJECTS_INCLUDE)
         .expect("the include, without which a v0.1 role never starts");
     let workspace = tree.path().join("work");
     std::fs::create_dir(&workspace).expect("the roles' working directory");
-    let run_common_dir = repository.common_dir().to_string_lossy().into_owned();
-    let runner_for = |legacy: bool, base: Vec<(OsString, OsString)>, case: KeyCase| {
-        if legacy {
-            HostRunner::for_legacy_workspace(repository.clone()).with_environment(
-                HostEnvironment::with_base(base, case)
-                    .reading(ObjectGraph::RecordedIn(repository.clone())),
-            )
-        } else {
-            HostRunner::new().with_environment(HostEnvironment::with_base(base, case))
-        }
-    };
-    let constructor = |legacy: bool| {
-        if legacy {
-            "for_legacy_workspace"
-        } else {
-            "new"
-        }
-    };
-    let inherited = || {
-        let mut base = synthetic_base();
-        base.extend(
-            INHERITED_SELECTORS
-                .iter()
-                .map(|(name, value)| (os(name), os(value))),
-        );
-        base.extend(
-            KEPT_INHERITED
-                .iter()
-                .map(|(name, value)| (os(name), os(value))),
-        );
-        base.push((os(NO_REPLACEMENT_OBJECTS.0), os("the-operators-own")));
-        base
-    };
-    let mut rows: Vec<(Option<OsString>, CommonDirForm)> = vec![(None, CommonDirForm::Absent)];
-    rows.extend(
-        absolute
-            .iter()
-            .filter(|value| value.to_str().is_some())
-            .map(|value| (Some(value.clone()), CommonDirForm::Absolute)),
-    );
-    rows.extend(
-        relative
-            .iter()
-            .map(|value| (Some(value.clone()), CommonDirForm::Relative)),
-    );
-    let mismatch = |label: &str, environment: &[String], name: &str, expected: Option<&str>| {
-        let found = dumped_value(environment, name);
-        (found != expected).then(|| format!("{label}: {name} is {found:?}, expected {expected:?}"))
-    };
+    (tree, repository, workspace)
+}
 
-    let mut rows_run = 0_usize;
-    let mut refused = 0_usize;
-    for case in KeyCase::ALL {
-        for legacy in [true, false] {
-            for role in ExecutionRole::all() {
-                let keeps = keeps_the_inherited_context(legacy, &role);
-                for (common, form) in &rows {
-                    rows_run += 1;
-                    let mut base = inherited();
-                    if let Some(value) = common {
-                        base.push((os(COMMON_DIR), value.clone()));
-                    }
-                    let runner = runner_for(legacy, base, *case);
-                    let request = context_dump_request(&role, &workspace, &[]);
-                    let label = format!(
-                        "{role} ({case:?}, {}, inherited {COMMON_DIR} {common:?})",
-                        constructor(legacy)
-                    );
-                    let outcome = dumped_or_refused(&runner, &request);
-                    if !keeps && !legacy && *form == CommonDirForm::Relative {
-                        match outcome {
-                            Err(refusal)
-                                if refusal.fate == ProcessFate::NeverStarted
-                                    && refusal.source.to_string().contains(COMMON_DIR) =>
-                            {
-                                refused += 1;
-                            }
-                            Err(refusal) => failures.push(format!(
-                                "{label}: refused, but not as never started for the common \
-                                 directory: {refusal}"
-                            )),
-                            Ok(_) => failures.push(format!(
-                                "{label}: started, where a runner that holds no managed \
-                                 repository has no common directory to give and must refuse"
-                            )),
-                        }
-                        continue;
-                    }
-                    let environment = match outcome {
-                        Ok(environment) => environment,
-                        Err(error) => {
-                            failures.push(format!("{label}: refused: {error}"));
-                            continue;
-                        }
-                    };
-                    let given = common
-                        .as_ref()
-                        .map(|value| value.to_string_lossy().into_owned());
-                    let expected_common = match form {
-                        CommonDirForm::Absent => None,
-                        CommonDirForm::Absolute => given,
-                        CommonDirForm::Relative if keeps => given,
-                        CommonDirForm::Relative => Some(run_common_dir.clone()),
-                    };
-                    let no_replacement = if legacy {
-                        "the-operators-own"
-                    } else {
-                        NO_REPLACEMENT_OBJECTS.1
-                    };
-                    failures.extend(
-                        INHERITED_SELECTORS
-                            .iter()
-                            .map(|(name, value)| (*name, keeps.then_some(*value)))
-                            .chain([(COMMON_DIR, expected_common.as_deref())])
-                            .chain(
-                                KEPT_INHERITED
-                                    .iter()
-                                    .map(|(name, value)| (*name, Some(*value))),
-                            )
-                            .chain([(NO_REPLACEMENT_OBJECTS.0, Some(no_replacement))])
-                            .chain([
-                                ("LANG", Some("C.UTF-8")),
-                                ("UPSTROKE_RUN", Some("01ABCDEF")),
-                            ])
-                            .filter_map(|(name, expected)| {
-                                mismatch(&label, &environment, name, expected)
-                            }),
-                    );
-                }
-            }
-        }
-    }
-
-    let overlay: Vec<(String, String)> = [
-        ("GIT_DIR", "/overlay/selected.git"),
-        ("GIT_WORK_TREE", "/overlay/work"),
-        ("GIT_IMPLICIT_WORK_TREE", "0"),
-        ("GIT_INDEX_FILE", "/overlay/index"),
-        (COMMON_DIR, "../overlay-common"),
-    ]
-    .into_iter()
-    .map(|(name, value)| (name.to_owned(), value.to_owned()))
-    .collect();
-    for case in KeyCase::ALL {
-        for legacy in [true, false] {
-            for role in ExecutionRole::all() {
-                rows_run += 1;
-                let mut base = inherited();
-                base.push((os(COMMON_DIR), os("../common")));
-                let runner = runner_for(legacy, base, *case);
-                let label = format!("{role} ({case:?}, {}, overlaid)", constructor(legacy));
-                match dumped_or_refused(&runner, &context_dump_request(&role, &workspace, &overlay))
-                {
-                    Ok(environment) => {
-                        failures.extend(overlay.iter().filter_map(|(name, value)| {
-                            mismatch(&label, &environment, name, Some(value))
-                        }))
-                    }
-                    Err(error) => failures.push(format!(
-                        "{label}: refused, where the overlay's own values are kept: {error}"
-                    )),
-                }
-            }
-        }
-    }
-
-    let absolute_spelling = absolute
-        .iter()
-        .find_map(|value| value.to_str())
-        .expect("an absolute value a dump can carry")
-        .to_owned();
-    for case in KeyCase::ALL {
-        for legacy in [true, false] {
-            for role in ExecutionRole::all() {
-                for (common, form) in [
-                    ("../lower-common", CommonDirForm::Relative),
-                    (absolute_spelling.as_str(), CommonDirForm::Absolute),
-                ] {
-                    rows_run += 1;
-                    let mut base = synthetic_base();
-                    base.push((os("git_dir"), os("/inherited/lower.git")));
-                    base.push((os("git_common_dir"), os(common)));
-                    let runner = runner_for(legacy, base, *case);
-                    let request = context_dump_request(&role, &workspace, &[]);
-                    let label = format!(
-                        "{role} ({case:?}, {}, git_dir and git_common_dir {common:?})",
-                        constructor(legacy)
-                    );
-                    let matched = *case == KeyCase::Insensitive;
-                    let keeps = keeps_the_inherited_context(legacy, &role) || !matched;
-                    let outcome = dumped_or_refused(&runner, &request);
-                    if !keeps && !legacy && form == CommonDirForm::Relative {
-                        match outcome {
-                            Err(refusal) if refusal.fate == ProcessFate::NeverStarted => {
-                                refused += 1;
-                            }
-                            Err(refusal) => failures.push(format!(
-                                "{label}: refused, but not as never started: {refusal}"
-                            )),
-                            Ok(_) => failures.push(format!(
-                                "{label}: started, where it must be refused before it starts"
-                            )),
-                        }
-                        continue;
-                    }
-                    let environment = match outcome {
-                        Ok(environment) => environment,
-                        Err(error) => {
-                            failures.push(format!("{label}: refused: {error}"));
-                            continue;
-                        }
-                    };
-                    let expected_common = if keeps || form == CommonDirForm::Absolute {
-                        common.to_owned()
-                    } else {
-                        run_common_dir.clone()
-                    };
-                    failures.extend(
-                        [
-                            ("git_dir", keeps.then_some("/inherited/lower.git")),
-                            ("git_common_dir", Some(expected_common.as_str())),
-                        ]
-                        .into_iter()
-                        .filter_map(|(name, expected)| {
-                            mismatch(&label, &environment, name, expected)
-                        }),
-                    );
-                }
-            }
-        }
-    }
-    assert_eq!(
-        rows_run,
-        KeyCase::ALL.len() * 2 * 5 * (rows.len() + 1 + 2),
-        "every row ran"
-    );
-    assert!(
-        failures.is_empty(),
-        "{} mismatch(es) over {rows_run} rows ({refused} refused as expected):\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-    assert!(
-        refused >= KeyCase::ALL.len() * 3 * relative.len(),
-        "the refusal rows ran: {refused}"
-    );
+#[test]
+fn a_role_in_a_work_tree_the_engine_made_sheds_only_the_work_tree_context() {
+    recorded_graph_and_context::assert_work_tree_context();
 }
 
 #[cfg(windows)]
