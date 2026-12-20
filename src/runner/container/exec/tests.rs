@@ -982,13 +982,13 @@ fn the_container_runner_refuses_a_request_carrying_a_credential_profile_before_s
 #[cfg(unix)]
 #[test]
 fn every_container_is_created_as_the_coordinators_user() {
-    confinement_and_env::every_container_is_created_as_the_coordinators_user();
+    pure_builders::every_container_is_created_as_the_coordinators_user();
 }
 
 #[cfg(not(unix))]
 #[test]
 fn every_container_keeps_the_images_user_off_unix() {
-    confinement_and_env::every_container_keeps_the_images_user_off_unix();
+    pure_builders::every_container_keeps_the_images_user_off_unix();
 }
 
 #[test]
@@ -1302,7 +1302,7 @@ fn a_mount_the_runtimes_option_cannot_carry_exactly_refuses_the_plan_before_any_
 
 #[test]
 fn the_credential_volume_is_mounted_exactly_when_its_location_is_supplied() {
-    confinement_and_env::the_credential_volume_is_mounted_exactly_when_its_location_is_supplied();
+    pure_builders::the_credential_volume_is_mounted_exactly_when_its_location_is_supplied();
 }
 
 #[test]
@@ -1653,7 +1653,7 @@ fn probe_and_execution_compose_through_one_code_path() {
 
 #[test]
 fn host_and_container_compose_the_same_environment_for_every_role() {
-    confinement_and_env::host_and_container_compose_the_same_environment_for_every_role();
+    pure_builders::host_and_container_compose_the_same_environment_for_every_role();
 }
 
 #[test]
@@ -2764,12 +2764,12 @@ fn a_launch_that_fails_at_any_step_releases_everything_it_reached() {
 
 #[test]
 fn the_working_directory_is_the_runners_own_for_every_role() {
-    confinement_and_env::the_working_directory_is_the_runners_own_for_every_role();
+    pure_builders::the_working_directory_is_the_runners_own_for_every_role();
 }
 
 #[test]
 fn a_cwd_relative_or_absent_path_refuses_every_role_before_any_effect() {
-    confinement_and_env::a_cwd_relative_or_absent_path_refuses_every_role_before_any_effect();
+    pure_builders::a_cwd_relative_or_absent_path_refuses_every_role_before_any_effect();
 }
 
 #[test]
