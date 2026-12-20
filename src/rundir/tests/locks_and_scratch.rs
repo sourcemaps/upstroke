@@ -652,19 +652,16 @@ pub(super) unsafe fn identity_answered_by(
     // what the caller promised of it.
     Ok(Some(unsafe { identity.assume_init() }))
 }
-/// What [`sentinel_closed_within`] reports when a copy of the sentinel end
-/// was still open at the end of its bound: the bound, the time actually
-/// waited and how many reads found a copy open, which is what tells a copy
-/// that never closed from one observed at a single instant, and whether a
-/// read begun within the bound answered EOF only after it (`eof_late`).
+/// When [`sentinel_closed_within`] observes no EOF within its bound, it
+/// reports the bound, the time waited, the number of read timeouts and
+/// whether the last read returned EOF late (`eof_late`).
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SentinelHeldPastBound {
     pub(super) bound: Duration,
     pub(super) waited: Duration,
     pub(super) observations: u32,
-    /// The last read answered EOF, but only once the bound had passed: a
-    /// close observed late, never accepted as one within the bound
+    /// The last read answered EOF only after the bound had passed
     /// (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`).
     pub(super) eof_late: bool,
 }
@@ -689,12 +686,15 @@ impl std::fmt::Display for SentinelHeldPastBound {
 }
 /// Read `observer`, this process's end of a [`sentinel_pair`], every 50 ms --
 /// its read timeout, set when the pair was made -- until it answers EOF or
-/// `bound` runs out: how long that took and how many reads it was, or the
-/// report of a copy that outlasted the bound. EOF is the
-/// kernel's answer that no copy of the other end is open in any process, so
-/// it proves that the fork under test closed its inherited one only once
-/// every other copy is accounted for: a sibling's fork made while that end
-/// was open carries a copy into its own window exactly as it does the lease,
+/// `bound` runs out. On timely EOF, return the elapsed time and read count.
+/// Otherwise return [`SentinelHeldPastBound`].
+///
+/// The lock protocol controls both ends of the pair. Holders drop their
+/// sender descriptors without shutting down writes, so EOF proves that
+/// every sender copy has closed. Test controls that call
+/// `shutdown(Shutdown::Write)` force EOF even while a duplicate remains open.
+///
+/// A sibling fork can inherit a copy of the sender just as it does the lease,
 /// which is why the read is observed within the bound the lease observations
 /// use and never at one instant. `on_held` runs after each read that found a
 /// copy open, with that read's number and before the bound is checked: how a
@@ -704,12 +704,10 @@ impl std::fmt::Display for SentinelHeldPastBound {
 /// timeout (`Interrupted`) observed nothing -- neither a copy open nor EOF --
 /// so it is neither counted nor acknowledged; the bound, absolute from the
 /// start, decides whether the read is made again, and no interruption
-/// restarts it (`PR320-R3-MAIN-005`). An EOF is a close within the bound
-/// only when the clock, read once the read has returned, is still inside
-/// it: a read begun in time can return after the bound, its timeout being
-/// the socket's and not the bound, and an EOF it answered then is reported
-/// as the bound's end with the EOF late (`eof_late`), never as a close within
-/// it; before, EOF was returned at once and the bound looked at only after a
+/// restarts it (`PR320-R3-MAIN-005`). EOF counts as timely only if the clock
+/// is still within the bound when the read returns. A read can outlast the
+/// bound because it uses the socket's timeout. The reader reports such an
+/// EOF as late (`eof_late`). Previously the bound was checked only after a
 /// read that found a copy open (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`,
 /// `a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused`). On
 /// Linux a report is paired by the caller with the fork under test's own
@@ -835,8 +833,8 @@ pub(super) fn sentinel_attribution(
 /// On Linux, the fork under test's own descriptor table, read from `/proc`:
 /// exactly stdio, its lease copy and its socket end, the lease entry naming
 /// `cleanup.lock`. The child-specific proof of what the fork holds, which no
-/// read of a sentinel from this process can be: EOF is a fact about every
-/// copy of an end at once.
+/// read of a sentinel from this process can be. In the lock protocol, EOF
+/// reflects the last sender copy closing across all processes.
 #[cfg(target_os = "linux")]
 pub(super) fn assert_the_forks_table_is_stdio_the_lease_and_its_socket(
     holder: libc::pid_t,
@@ -1248,7 +1246,7 @@ fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
 }
 
 /// Both threaded cases can time out before the closer runs. Force EOF on
-/// the first read by closing the sender after the reader's bound has passed
+/// the first read by shutting down writes after the reader's bound has passed
 /// and before the socket's read timeout starts.
 #[cfg(unix)]
 fn assert_late_eof_after_synchronous_close() {
@@ -1276,7 +1274,7 @@ fn assert_late_eof_after_synchronous_close() {
     assert_eq!(held.observations, 0, "the first read answered EOF: {held}");
 }
 
-/// Shutting down the sender before observation gives EOF on the first read,
+/// Shutting down writes before observation gives EOF on the first read,
 /// even if a sibling fork inherited the sender. Holding a duplicate through
 /// the read exercises that case without relying on fork timing.
 #[cfg(unix)]
