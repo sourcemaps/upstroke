@@ -18,7 +18,8 @@ mod root_and_lineages;
 mod staging_recovery;
 
 pub(super) use self::candidate_kills::{
-    a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume,
+    AttemptResidue, a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume,
+    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left,
     kill_the_candidate_sequence,
     run_a_kill_before_the_candidate_commit_is_written_is_settled_interrupted_and_the_next_generation_writes_it,
     run_candidate_sequence_kill_child,
