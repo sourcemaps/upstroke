@@ -395,23 +395,11 @@ pub(crate) fn read<R: Runner>(
         .into_iter()
         .filter(|(name, _)| !stripped_name(case, name))
         .collect();
-    let mut keys = Vec::new();
-    let mut slots = Vec::new();
-    let mut readings = Vec::new();
-    for pool in pools {
-        let (account, key) = placed(pool, runner, &snapshot);
-        let slot = key.and_then(|key| slot_of(&mut keys, pool.agent.as_str(), key, &pool.name));
-        readings.push(PoolReading {
-            pool: pool.name.clone(),
-            agent: pool.agent.clone(),
-            account,
-            state: match slot {
-                Ok(_) => PoolState::Unavailable(Reason::CliNotStarted),
-                Err(reason) => PoolState::NotAsked(reason),
-            },
-        });
-        slots.push(slot.ok());
-    }
+    let Placement {
+        mut readings,
+        slots,
+        keys,
+    } = place_pools(pools, runner, &snapshot);
     if !keys.is_empty() {
         let runner = start(stripped);
         let claude = |agent: &str| agent == crate::agent::claude::ADAPTER_ID;
@@ -426,6 +414,7 @@ pub(crate) fn read<R: Runner>(
             let state = ask(&runner, agent, ordinal, directory.as_ref(), name, now)?;
             for (reading, slot) in readings.iter_mut().zip(&slots) {
                 if *slot == Some(position) {
+                    // Each alias owns the result of the account's single request.
                     reading.state = state.clone();
                 }
             }
@@ -435,6 +424,39 @@ pub(crate) fn read<R: Runner>(
         asked_at,
         pools: readings,
     })
+}
+
+struct Placement<'a> {
+    readings: Vec<PoolReading>,
+    // One entry per reading. Only this read's keys give the indices meaning.
+    slots: Vec<Option<usize>>,
+    keys: Vec<(&'a str, Option<PathBuf>, &'a str)>,
+}
+
+fn place_pools<'a>(pools: &'a [Pool], runner: RunnerKind, snapshot: &Snapshot) -> Placement<'a> {
+    let mut keys = Vec::new();
+    let mut slots = Vec::new();
+    let mut readings = Vec::new();
+    for pool in pools {
+        let (account, key) = placed(pool, runner, snapshot);
+        let slot = key.and_then(|key| slot_of(&mut keys, pool.agent.as_str(), key, &pool.name));
+        // The returned document owns its labels independently of the pool configuration.
+        readings.push(PoolReading {
+            pool: pool.name.clone(),
+            agent: pool.agent.clone(),
+            account,
+            state: match slot {
+                Ok(_) => PoolState::Unavailable(Reason::CliNotStarted),
+                Err(reason) => PoolState::NotAsked(reason),
+            },
+        });
+        slots.push(slot.ok());
+    }
+    Placement {
+        readings,
+        slots,
+        keys,
+    }
 }
 
 struct Snapshot {
