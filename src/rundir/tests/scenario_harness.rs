@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 use super::*;
+#[cfg(unix)]
+use crate::workspace_manager::fixture::say_on_stderr;
 
 /// How long [`run_parked_fork_scenario`] gives the scenario process before
 /// it kills it: a bound on a scenario that wedges, never a measure of one
@@ -164,6 +166,72 @@ pub(super) fn cut_answered(
         Err(error) => Err(error.to_string()),
     }
 }
+
+#[cfg(unix)]
+impl Lifeline {
+    /// Account for a scenario the wrapper has returned from, before anything
+    /// about it is asserted: observe whether every process of the scenario
+    /// has exited ([`LEFTOVER_BOUND`]), then cut, then observe the same
+    /// within [`LEASE_RELEASE_BOUND`], then observe each of `groups` -- the
+    /// scenario's own and any it named as a leader of its own -- to have no
+    /// process running, without signalling it
+    /// ([`group_observed_empty_within`]). Every observation is bounded and
+    /// made one attempt at a time. The first finding is the state the
+    /// wrapper left, kept for the test's own assertions; the rest are this
+    /// test's cleanup of it, which ran whatever the wrapper did.
+    ///
+    /// The presence end's EOF says every holder has closed it, not that a
+    /// group is empty: a process that closed or replaced its stdin, or left
+    /// its group, escapes it, and the group observations cover the first.
+    /// None of the scenarios here does either: every process they make keeps
+    /// the stdin it inherits -- the children they spawn inherit it, a parked
+    /// fork keeps stdio, and a scenario owner inside a scenario passes the
+    /// lifeline on -- and none leaves its group but a scenario leader, which
+    /// leads a group of its own with a warden of its own; a warden holds the
+    /// cut end, never the presence end.
+    pub(super) fn account(&mut self, groups: &[libc::pid_t]) -> Leftovers {
+        let when_the_wrapper_returned =
+            sentinel_closed_within(&mut self.presence, LEFTOVER_BOUND, &mut |_| {});
+        let shutdown_answer = self.cut.shutdown(std::net::Shutdown::Write);
+        Self::account_after_cut(
+            when_the_wrapper_returned,
+            shutdown_answer,
+            &mut self.presence,
+            groups,
+        )
+    }
+
+    pub(super) fn account_after_cut(
+        when_the_wrapper_returned: Result<(Duration, u32), SentinelHeldPastBound>,
+        shutdown_answer: std::io::Result<()>,
+        presence: &mut impl std::io::Read,
+        groups: &[libc::pid_t],
+    ) -> Leftovers {
+        // Even a late EOF proves the presence peer had closed before shutdown.
+        let presence_closed = match when_the_wrapper_returned {
+            Ok(_) => true,
+            Err(held) => held.eof_late,
+        };
+        let cut = cut_answered(shutdown_answer, presence_closed);
+        let after_the_cut = sentinel_closed_within(presence, LEASE_RELEASE_BOUND, &mut |_| {});
+        let groups = groups
+            .iter()
+            .map(|&group| {
+                (
+                    group,
+                    group_observed_empty_within(group, SCENARIO_GROUP_BOUND),
+                )
+            })
+            .collect();
+        Leftovers {
+            when_the_wrapper_returned,
+            cut,
+            after_the_cut,
+            groups,
+        }
+    }
+}
+
 /// Observe the process group `pgid` until no process of it is running or
 /// `bound` runs out, without signalling it: [`group_observed_empty_within_by`]
 /// with the wall clock.
@@ -324,6 +392,313 @@ pub(super) fn run_parked_fork_scenario_within(
     let status = owned.end(ended);
     (status, owned.text())
 }
+
+#[cfg(unix)]
+impl ScenarioChild {
+    /// The scenario process's pid, which is also its group's id.
+    pub(super) fn pid(&self) -> libc::pid_t {
+        libc::pid_t::try_from(self.child.id()).expect("a pid fits its type")
+    }
+
+    /// One turn of the stderr drain ([`drain_turn`]), the text kept and a
+    /// failed read noted: `true` once the pipe has answered EOF or failed.
+    /// Never retries: the caller's loop, and its deadline, decide whether
+    /// another turn is made.
+    pub(super) fn drain(&mut self) -> bool {
+        if self.eof {
+            return true;
+        }
+        match drain_turn(&mut self.stderr, &mut self.text) {
+            DrainTurn::Eof => self.eof = true,
+            DrainTurn::Failed(error) => {
+                self.note(&format!("the scenario's stderr could not be read: {error}"));
+                self.eof = true;
+            }
+            DrainTurn::Drained | DrainTurn::Interrupted | DrainTurn::Budget => {}
+        }
+        self.eof
+    }
+
+    /// Drain until the pipe answers EOF or `bound` runs out: whether it did.
+    fn drain_until_eof(&mut self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        loop {
+            if self.drain() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            rest_within(
+                Duration::from_millis(10),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
+    /// [`Self::drain_until_eof`], noting a pipe still open at the end of the
+    /// bound: every process of the group is dead by then, so a copy still
+    /// open is held outside it, which nothing here owns.
+    fn drain_until_eof_or_note(&mut self, bound: Duration) {
+        if !self.drain_until_eof(bound) {
+            self.note(&format!(
+                "the scenario's stderr did not answer EOF within {bound:?} of the group's kill: a \
+                 process outside the group holds a copy"
+            ));
+        }
+    }
+
+    /// `SIGKILL` to the group, before any collection: `true` when the group
+    /// is now dead or was already empty (`ESRCH`); a refusal by the OS is
+    /// noted and answered `false`, and nothing here reads it as a kill.
+    pub(super) fn kill_group(&mut self) -> bool {
+        match crate::workspace_manager::fixture::kill_process_group(&mut self.child) {
+            Ok(()) => {
+                self.note("the scenario's process group was killed");
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                self.note("the scenario's process group was already empty");
+                true
+            }
+            Err(error) => {
+                self.note(&format!(
+                    "the scenario's process group could not be killed: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Collect the scenario process within `bound`, `try_wait` every 5 ms:
+    /// its status, or `None` for a process still there at the end of the
+    /// bound or one that could not be polled, either noted with the pid.
+    /// Never `Child::wait`, which would hold the owner for as long as the
+    /// process lives, a kill the OS refused included (`PR320-R3-MAIN-002`).
+    pub(super) fn collect_within(&mut self, bound: Duration) -> Option<std::process::ExitStatus> {
+        if let Some(status) = self.collected {
+            return Some(status);
+        }
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.collected = Some(status);
+                    return Some(status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.note(&format!(
+                        "the scenario process {} could not be polled: {error}",
+                        self.pid()
+                    ));
+                    return None;
+                }
+            }
+            if Instant::now() >= deadline {
+                self.note(&format!(
+                    "the scenario process {} was not collected within {bound:?}",
+                    self.pid()
+                ));
+                return None;
+            }
+            rest_within(
+                Duration::from_millis(5),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
+    /// End the scenario's group and account for it, the process having ended
+    /// (`ended`) or run past its bound: the group is killed while the
+    /// leader's id is still its own, the leader is collected, the group is
+    /// observed until no member of it is left ([`group_ended`]) and the
+    /// stderr is drained to EOF, each within [`SCENARIO_GROUP_BOUND`], and
+    /// whatever a step could not do is noted. The status is the scenario's
+    /// own, for a process that ended; a process killed at its bound has
+    /// none, whatever its collection read. A kill the OS refused leaves a
+    /// leader that has not ended uncollected and the pipe undrained, and
+    /// says so, rather than waiting on either: the status is then `None` and
+    /// the notes name the refusal and the pid. The pipe's EOF is never what
+    /// says the group is empty: it says every copy of the pipe is closed,
+    /// which a member that redirected or closed its stderr leaves true while
+    /// it lives (`PR320-R3-MAIN-001`).
+    fn end(&mut self, ended: bool) -> Option<std::process::ExitStatus> {
+        let killed = self.kill_group();
+        let status = if killed || ended {
+            self.collect_within(SCENARIO_GROUP_BOUND).filter(|_| ended)
+        } else {
+            self.note(&format!(
+                "the scenario process {} is left uncollected: alive, in a group that could not \
+                 be killed",
+                self.pid()
+            ));
+            None
+        };
+        if killed {
+            self.await_group_end_or_note(SCENARIO_GROUP_BOUND);
+            self.drain_until_eof_or_note(SCENARIO_GROUP_BOUND);
+        } else {
+            self.drain();
+            if !self.eof {
+                self.note("the scenario's stderr is left open: its holders could not be killed");
+            }
+        }
+        status
+    }
+
+    /// Observe the scenario's group, killed a moment ago, every 10 ms until
+    /// no member of it is left or `bound` runs out, and note which: whether
+    /// it was found empty. A group that could not be observed is noted as
+    /// not accounted for, never as empty. [`Self::await_group_end_or_note_by`]
+    /// with the wall clock.
+    pub(super) fn await_group_end_or_note(&mut self, bound: Duration) -> bool {
+        self.await_group_end_or_note_by(bound, &mut || Instant::now())
+    }
+
+    /// [`Self::await_group_end_or_note`] with `now` as the clock: one
+    /// absolute deadline, `bound` from the first reading, that every pass
+    /// over the group answers to as well as this loop ([`group_seen_by`]).
+    /// Only a pass that completed before the deadline can say the group is
+    /// empty: a pass whose steps all succeed but together outlast it answers
+    /// that it was not finished, which is noted as the group not accounted
+    /// for and never read as empty, and the loop ends there -- the deadline
+    /// having passed, there is no second pass to make. A pass cut short after
+    /// one that found a member running notes that member as still running at
+    /// the last pass that finished, not only the unfinished pass: the rest
+    /// before it, capped at the deadline, may leave it no step to take
+    /// (`a_scenario_owners_group_observation_that_found_a_member_running_says_so_when_a_later_pass_meets_its_deadline`).
+    /// Before
+    /// `PR320-R6-MAIN-001` the pass took no deadline and an empty answer
+    /// returned before the loop looked at its own, so a pass of successful
+    /// steps held the owner 646 ms against a 100 ms bound and its drop 3.2 s
+    /// against 2 s. The clock is a parameter so that the permanent regression
+    /// drives it over the real `/proc`
+    /// (`a_scenario_owners_group_observation_whose_steps_all_succeed_but_outlast_its_deadline_is_not_read_as_empty`).
+    pub(super) fn await_group_end_or_note_by(
+        &mut self,
+        bound: Duration,
+        now: &mut dyn FnMut() -> Instant,
+    ) -> bool {
+        let started = now();
+        let deadline = started + bound;
+        let mut found_running = false;
+        loop {
+            match group_seen_by(self.pid(), deadline, now) {
+                Ok(GroupSeen::Ended) => {
+                    self.note(&format!(
+                        "the scenario's group was empty {:?} after the kill",
+                        now().saturating_duration_since(started)
+                    ));
+                    return true;
+                }
+                Ok(GroupSeen::MemberRunning) => found_running = true,
+                Ok(GroupSeen::Unfinished { listed }) => {
+                    let seen = if found_running {
+                        "a member of it was still running at the last pass that finished, and the \
+                         next met the deadline"
+                    } else {
+                        "the observation met its deadline"
+                    };
+                    self.note(&format!(
+                        "the scenario's group was not observed to its end within {bound:?}: \
+                         {seen} after {listed} entries; its members are not accounted for"
+                    ));
+                    return false;
+                }
+                Err(error) => {
+                    self.note(&format!(
+                        "the scenario's group could not be observed: {error}; its members are \
+                         not accounted for"
+                    ));
+                    return false;
+                }
+            }
+            let reading = now();
+            if reading >= deadline {
+                self.note(&format!(
+                    "a member of the scenario's group was still running {bound:?} after the kill"
+                ));
+                return false;
+            }
+            rest_within(
+                Duration::from_millis(10),
+                deadline.saturating_duration_since(reading),
+            );
+        }
+    }
+
+    fn note(&mut self, note: &str) {
+        self.notes.push_str("\n[");
+        self.notes.push_str(note);
+        self.notes.push(']');
+    }
+
+    /// The stderr read so far and the notes, as text.
+    pub(super) fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.text).into_owned();
+        text.push_str(&self.notes);
+        text
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScenarioChild {
+    fn drop(&mut self) {
+        // Best effort by nature, as `ParkedFork`'s drop is: a caller that is
+        // unwinding has nothing to answer to, and a panic here would abort
+        // it. A process already collected has had its group killed, or the
+        // kill refused and noted, before the collection (`end`); one not yet
+        // collected is killed with its group, before the collection,
+        // collected within the bound and its group observed until no member
+        // is left -- or, after a kill the OS refused, polled once and left.
+        // Whichever of those steps could not be done is said on stderr, the
+        // one channel a drop has, each state as it is: a refused kill is a
+        // refusal whether or not the leader could be collected, and a
+        // collected leader is not the group ended (`PR320-R4-MAIN-003`,
+        // `PR320-R4-REG-003`). Said through `say_on_stderr`, not a print
+        // macro: the macro retries an interrupted write forever and panics on
+        // a failed one, and a panic here while the caller unwinds is an abort
+        // (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`, `PR320-R5-REG-002`).
+        if self.collected.is_some() {
+            return;
+        }
+        let killed = self.kill_group();
+        let bound = if killed {
+            SCENARIO_GROUP_BOUND
+        } else {
+            Duration::ZERO
+        };
+        let status = self.collect_within(bound);
+        let group_ended = killed && self.await_group_end_or_note(SCENARIO_GROUP_BOUND);
+        if killed && status.is_some() && group_ended {
+            return;
+        }
+        say_on_stderr(&format!(
+            "[the scenario process {} was dropped by its owner with its cleanup incomplete: the \
+             group {}; the process {}; the group {}:{}]\n",
+            self.pid(),
+            if killed {
+                "was killed"
+            } else {
+                "could not be killed"
+            },
+            match status {
+                Some(status) => format!("was collected ({status})"),
+                None => String::from("is left uncollected"),
+            },
+            if !killed {
+                "is not accounted for"
+            } else if group_ended {
+                "was empty"
+            } else {
+                "was not observed empty within the bound"
+            },
+            self.notes
+        ));
+    }
+}
+
 /// What ended one turn of a drain ([`drain_turn`]).
 #[cfg(unix)]
 #[derive(Debug)]
