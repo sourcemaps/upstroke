@@ -5403,7 +5403,9 @@ mod termination {
             seccomp_refuse_with, seccomp_succeed_without_acting,
         };
         use crate::agent::proc::tests::termination_unit::{
-            ReportedEnding, logged, reported_ending, the_identity_path_is_on,
+            ReportedEnding, assert_reaper_settled_all_rounds,
+            assert_reaper_settled_multiple_listings, assert_reaper_stopped_on_repeated_listing,
+            reported_ending, the_identity_path_is_on,
         };
         #[cfg(target_os = "linux")]
         use crate::agent::proc::tests::termination_unit::{
@@ -6076,28 +6078,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            let expected: std::collections::BTreeSet<String> =
-                (1..=ROUNDS).map(|n| format!("{n:064}")).collect();
-            assert_eq!(
-                killed,
-                expected,
-                "the reaper stopped early: it killed {} of {ROUNDS}",
-                killed.len()
-            );
-            assert_eq!(removed, expected, "kill and rm did not settle the same set");
-            assert!(
-                logged(dir, "ps").len() > ROUNDS,
-                "{} listings for {ROUNDS} rounds plus the empty one that ends the loop",
-                logged(dir, "ps").len()
-            );
+            assert_reaper_settled_all_rounds(dir, ROUNDS);
         }
 
         #[test]
@@ -6130,33 +6111,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            assert_eq!(
-                killed,
-                expected,
-                "{} of {CONTAINERS} containers were killed; the ids past the end of the first \
-                 listing were dropped rather than settled by a later round",
-                killed.len()
-            );
-            assert_eq!(removed, expected);
-            assert_eq!(
-                std::fs::read_dir(dir.join("ids"))
-                    .expect("the id set")
-                    .count(),
-                0,
-                "the stub still holds containers the reaper never removed"
-            );
-            assert!(
-                logged(dir, "ps").len() >= 3,
-                "one listing cannot hold 130 ids"
-            );
+            assert_reaper_settled_multiple_listings(dir, CONTAINERS, &expected);
         }
 
         #[test]
@@ -6177,14 +6132,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            assert_eq!(
-                logged(dir, "ps").len(),
-                2,
-                "a repeated listing was acted on again: {:?}",
-                logged(dir, "ps")
-            );
-            assert_eq!(logged(dir, "kill").len(), 2, "{:?}", logged(dir, "kill"));
-            assert_eq!(logged(dir, "rm").len(), 2, "{:?}", logged(dir, "rm"));
+            assert_reaper_stopped_on_repeated_listing(dir);
         }
 
         #[test]

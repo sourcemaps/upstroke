@@ -95,7 +95,7 @@ Graded by ruling r114:
   a value an adapter adds in its overlay, over the profile. This file is the base, which
   needs no overlay.
 - `PR4-DESIGN-ROLE-SCOPED-ENV`
-  (`findings/P3_docs-contract_202608310816_design-is-ambiguous-on-role-scoped-home-and-path.md:16`,
+  (`c1931863:findings/P3_docs-contract_202608310816_design-is-ambiguous-on-role-scoped-home-and-path.md:16`,
   `:22`): an ambiguity in the design's sentence that the runner "supplies role-scoped `HOME`,
   `PATH`, and credential locations", which PR4 resolved by scoping the credential locations by role.
 - The tracker's `curl` in billing refresh, which received the same composition, no longer inherits

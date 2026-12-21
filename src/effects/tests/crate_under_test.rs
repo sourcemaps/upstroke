@@ -524,3 +524,244 @@ pub(super) fn crate_under_test_rustc_args_handles_host_and_explicit_per_unit_lay
         extern_upstroke_arg(&target_rlib)
     ));
 }
+
+// Each layout gives `CrateUnderTest` owned copies so the checks can derive
+// the expected `-L` and `--extern` arguments independently from the original paths.
+pub(super) fn assert_classic_target_and_host_deps(
+    classic_target_deps: PathBuf,
+    classic_host_deps: &Path,
+) {
+    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
+    let classic_args = CrateUnderTest {
+        rlib: classic_rlib.clone(),
+        dependency_dirs: vec![classic_target_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
+        "classic explicit target must emit --target: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
+        "classic explicit target must keep target deps: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(classic_host_deps)),
+        "classic explicit target must emit host deps for proc-macros: {classic_args:?}"
+    );
+    assert!(has_arg_pair(
+        &classic_args,
+        "--extern",
+        extern_upstroke_arg(&classic_rlib)
+    ));
+
+    // A host dir already listed in `dependency_dirs` is not emitted twice.
+    let dedup_args = CrateUnderTest {
+        rlib: classic_rlib,
+        dependency_dirs: vec![classic_target_deps, classic_host_deps.to_path_buf()],
+    }
+    .rustc_args();
+    let host_dep_value = dependency_arg(classic_host_deps);
+    assert_eq!(
+        dedup_args
+            .iter()
+            .filter(|arg| arg.as_os_str() == host_dep_value.as_os_str())
+            .count(),
+        1,
+        "host deps already in dependency_dirs must not be duplicated: {dedup_args:?}"
+    );
+}
+
+pub(super) fn assert_per_unit_target_and_host_dirs(target_unit_out: &Path, host_unit_out: &Path) {
+    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
+    let per_unit_args = CrateUnderTest {
+        rlib: per_unit_rlib.clone(),
+        dependency_dirs: vec![target_unit_out.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
+        "per-unit explicit target must emit --target: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(target_unit_out)),
+        "per-unit explicit target must keep target unit out: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(host_unit_out)),
+        "per-unit explicit target must emit host unit out for proc-macros: {per_unit_args:?}"
+    );
+    assert!(has_arg_pair(
+        &per_unit_args,
+        "--extern",
+        extern_upstroke_arg(&per_unit_rlib)
+    ));
+}
+
+pub(super) fn assert_triple_named_cargo_root_args(triple_root_deps: &Path) {
+    let triple_root_rlib = triple_root_deps.join("libupstroke-abc.rlib");
+    let triple_root_args = CrateUnderTest {
+        rlib: triple_root_rlib.clone(),
+        dependency_dirs: vec![triple_root_deps.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        !triple_root_args.iter().any(|arg| arg == "--target"),
+        "host root named like a target triple with Cargo marker must omit --target: \
+         {triple_root_args:?}"
+    );
+    assert!(has_arg_pair(
+        &triple_root_args,
+        "-L",
+        dependency_arg(triple_root_deps)
+    ));
+    assert!(has_arg_pair(
+        &triple_root_args,
+        "--extern",
+        extern_upstroke_arg(&triple_root_rlib)
+    ));
+}
+
+pub(super) fn assert_classic_cross_args_with_nested_tag(
+    classic_target_deps: &Path,
+    classic_host_deps: &Path,
+) {
+    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
+    let classic_args = CrateUnderTest {
+        rlib: classic_rlib.clone(),
+        dependency_dirs: vec![classic_target_deps.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
+        "classic cross layout with CACHEDIR.TAG in triple dir must emit --target: \
+         {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(classic_target_deps)),
+        "classic cross layout must keep target deps: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(classic_host_deps)),
+        "classic cross layout must emit host deps for proc-macros: {classic_args:?}"
+    );
+    assert!(has_arg_pair(
+        &classic_args,
+        "--extern",
+        extern_upstroke_arg(&classic_rlib)
+    ));
+}
+
+pub(super) fn assert_per_unit_cross_args_with_nested_tag(
+    target_unit_out: &Path,
+    host_unit_out: &Path,
+) {
+    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
+    let per_unit_args = CrateUnderTest {
+        rlib: per_unit_rlib.clone(),
+        dependency_dirs: vec![target_unit_out.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
+        "per-unit cross layout with CACHEDIR.TAG in triple dir must emit --target: \
+         {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(target_unit_out)),
+        "per-unit cross layout must keep target unit out: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(host_unit_out)),
+        "per-unit cross layout must emit host unit out for proc-macros: {per_unit_args:?}"
+    );
+    assert!(has_arg_pair(
+        &per_unit_args,
+        "--extern",
+        extern_upstroke_arg(&per_unit_rlib)
+    ));
+}
+
+pub(super) fn assert_classic_cross_args_with_untagged_root(
+    classic_target_deps: &Path,
+    classic_host_deps: &Path,
+) {
+    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
+    let classic_args = CrateUnderTest {
+        rlib: classic_rlib.clone(),
+        dependency_dirs: vec![classic_target_deps.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
+        "classic cross layout under rustc_info-only root must emit --target: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(classic_target_deps)),
+        "classic cross layout under rustc_info-only root must keep target deps: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(classic_host_deps)),
+        "classic cross layout under rustc_info-only root must emit host deps for proc-macros: \
+         {classic_args:?}"
+    );
+    assert!(has_arg_pair(
+        &classic_args,
+        "--extern",
+        extern_upstroke_arg(&classic_rlib)
+    ));
+}
+
+pub(super) fn assert_per_unit_cross_args_with_untagged_root(
+    target_unit_out: &Path,
+    host_unit_out: &Path,
+) {
+    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
+    let per_unit_args = CrateUnderTest {
+        rlib: per_unit_rlib.clone(),
+        dependency_dirs: vec![target_unit_out.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
+        "per-unit cross layout under rustc_info-only root must emit --target: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(target_unit_out)),
+        "per-unit cross layout under rustc_info-only root must keep target unit out: \
+         {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(host_unit_out)),
+        "per-unit cross layout under rustc_info-only root must emit host unit out for \
+         proc-macros: {per_unit_args:?}"
+    );
+    assert!(has_arg_pair(
+        &per_unit_args,
+        "--extern",
+        extern_upstroke_arg(&per_unit_rlib)
+    ));
+}
+
+pub(super) fn assert_untagged_host_root_args(host_triple_deps: &Path) {
+    let host_triple_rlib = host_triple_deps.join("libupstroke-abc.rlib");
+    let host_triple_args = CrateUnderTest {
+        rlib: host_triple_rlib.clone(),
+        dependency_dirs: vec![host_triple_deps.to_path_buf()],
+    }
+    .rustc_args();
+    assert!(
+        !host_triple_args.iter().any(|arg| arg == "--target"),
+        "triple-named host root holding only .rustc_info.json must omit --target: \
+         {host_triple_args:?}"
+    );
+    assert!(
+        has_arg_pair(&host_triple_args, "-L", dependency_arg(host_triple_deps)),
+        "triple-named host root must keep host deps: {host_triple_args:?}"
+    );
+    assert!(has_arg_pair(
+        &host_triple_args,
+        "--extern",
+        extern_upstroke_arg(&host_triple_rlib)
+    ));
+}

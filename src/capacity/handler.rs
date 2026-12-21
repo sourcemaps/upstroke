@@ -418,8 +418,11 @@ impl Ledger {
     }
 
     /// Decides one protocol line without mutating the ledger. Standings correspond
-    /// to `pools` by index. Missing standings give the pool its own slot and no
-    /// reading. Open-work and session placement take precedence over ranking.
+    /// to `pools` by index. Omitting a standing gives the pool its own slot and
+    /// no policy or reading. A supplier must preserve every budget's position,
+    /// slot and `Budgeted` policy and supply `Unavailable` if it cannot establish
+    /// current spend (§13 and §27). Open-work and session placement take
+    /// precedence over ranking.
     pub fn decide_with_standings(
         &self,
         line: &[u8],
@@ -515,14 +518,20 @@ impl Ledger {
                 }) {
                     continue;
                 }
-                match pool.as_of() {
-                    Some(date) => as_of = Some(earlier_time(as_of, date)),
-                    None => all_dated = false,
-                }
                 let hold = slot_holds.get(pool.slot).copied();
-                let applicable = pool.applicable_buckets(&candidate.model);
-                let (rank, reset) = match route_fit(&pool, &applicable, &activity, need, now, hold)
-                {
+                let fit = if pool.budget_spend_unknown() {
+                    // Only the slot hold can supply a retry for an unmeasured budget.
+                    all_dated = false;
+                    RouteFit::Blocked(hold)
+                } else {
+                    match pool.as_of() {
+                        Some(date) => as_of = Some(earlier_time(as_of, date)),
+                        None => all_dated = false,
+                    }
+                    let applicable = pool.applicable_buckets(&candidate.model);
+                    route_fit(&pool, &applicable, &activity, need, now, hold)
+                };
+                let (rank, reset) = match fit {
                     RouteFit::Eligible { rank, reset } => (rank, reset),
                     RouteFit::Blocked(Some(until)) => {
                         earliest_wait = Some(earlier_time(earliest_wait, until));
@@ -584,6 +593,9 @@ impl Ledger {
         };
         if let Some(&until) = slot_holds.get(pool.slot) {
             return wait_request(request, "session-pool-busy", until, now, None);
+        }
+        if pool.budget_spend_unknown() {
+            return deny_request(request, "session-pool-exhausted", now, None);
         }
         let as_of = pool.as_of();
         if let Some(StandingReading::Fresh {
@@ -984,6 +996,27 @@ struct RoutePool<'a> {
 }
 
 impl RoutePool<'_> {
+    fn budget_spend_unknown(&self) -> bool {
+        let Some(PoolStanding {
+            policy: PoolRoutePolicy::Budgeted,
+            reading,
+            ..
+        }) = self.standing
+        else {
+            return false;
+        };
+        let StandingReading::Fresh { buckets, .. } = reading else {
+            return true;
+        };
+        // Require an exact amount on every applicable bucket. A percentage alone
+        // cannot establish spend, even if a partial reading also carries a reset.
+        let mut monthly = buckets
+            .iter()
+            .filter(|bucket| bucket.key() == MONTHLY_BUDGET_BUCKET)
+            .peekable();
+        monthly.peek().is_none() || monthly.any(|bucket| bucket.monthly_spent_micros.is_none())
+    }
+
     fn applicable_buckets(&self, model: &Name) -> Vec<BucketId> {
         match self.standing.map(|standing| standing.policy) {
             Some(PoolRoutePolicy::Budgeted) => vec![MONTHLY_BUDGET_BUCKET],

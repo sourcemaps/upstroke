@@ -2567,7 +2567,7 @@ fn nothing_outside_the_execution_root_is_ever_deleted() {
 /// Every public primitive **this scan can see** that turns a `&Slot` into a
 /// path refuses a hostile name.
 ///
-/// `a_slot_name_that_could_escape_the_root_refuses` exercises exactly one
+/// `a_slot_name_that_could_escape_the_root_refuses` exercised exactly one
 /// primitive, `write_intent`. That is the `bounded_grid` failure this
 /// project has recorded three times: the grid varies the hostile name and
 /// holds the primitive fixed, so it stays green while
@@ -2586,123 +2586,18 @@ fn nothing_outside_the_execution_root_is_ever_deleted() {
 /// `std::result::Result<…>`, is **invisible to it**: the derived set, this
 /// grid and the scan's own positive control all stay green while that
 /// primitive turns caller data into a path with nothing refusing for it. The
-/// `seen_fns > 30` check below is a floor that says the scan read something,
-/// not a boundary that says it read everything, and §12 asks for the second.
+/// `seen_fns > 30` check in `slot_taking_fallible_primitives` confirms the scan
+/// read some signatures. It cannot prove the full coverage §12 requires.
 ///
-/// So the claim is: *adding a primitive spelt the way the existing eleven are
-/// spelt, without an arm here, fails this test by name.* Adding one spelt
-/// otherwise does not, and no third census is being written to chase it — two
-/// text censuses in this file have now been walked around three times between
-/// them. The row records both invisible spellings.
+/// *This test names any primitive the scan finds that is missing from
+/// `discovery_and_substitution::slot_primitive_calls`.* Other spellings can
+/// pass undetected. The finding records both examples. Two text censuses
+/// have already missed three cases between them, so this test does not
+/// add a third census.
 #[test]
 fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     let fixture = Fixture::created("slot-grid");
-    let manager = &fixture.manager;
-    let head = fixture.head.clone();
-
-    type Call<'a> = Box<dyn Fn(&Slot) -> Result<(), UpstrokeError> + 'a>;
-    let primitives: Vec<(&str, Call<'_>)> = vec![
-        (
-            "write_intent",
-            Box::new(|slot| manager.write_intent(&mut NoHooks, slot)),
-        ),
-        (
-            "remove_intent",
-            Box::new(|slot| manager.remove_intent(&mut NoHooks, slot)),
-        ),
-        (
-            "add_worktree",
-            Box::new(|slot| manager.add_worktree(&mut NoHooks, slot, &head).map(drop)),
-        ),
-        (
-            "verify_worktree",
-            Box::new(|slot| {
-                manager
-                    .verify_worktree(&mut NoHooks, slot, &Quiescence::AtBase(head.clone()))
-                    .map(drop)
-            }),
-        ),
-        (
-            "remove_worktree",
-            Box::new(|slot| manager.remove_worktree(&mut NoHooks, slot)),
-        ),
-        (
-            "remove_worktree_proving",
-            Box::new(|slot| {
-                manager
-                    .remove_worktree_proving(&mut NoHooks, slot, WriterProof::NoWriterAlive)
-                    .map(drop)
-            }),
-        ),
-        (
-            "candidate_stage",
-            Box::new(|slot| manager.candidate_stage(&mut NoHooks, slot, &[])),
-        ),
-        (
-            "candidate_write_tree",
-            Box::new(|slot| manager.candidate_write_tree(&mut NoHooks, slot).map(drop)),
-        ),
-        (
-            "proposal_cherry_pick",
-            Box::new(|slot| {
-                manager
-                    .proposal_cherry_pick(&mut NoHooks, slot, &fixture.side)
-                    .map(drop)
-            }),
-        ),
-        (
-            "repair_materialize",
-            Box::new(|slot| {
-                manager
-                    .repair_materialize(&mut NoHooks, slot, &fixture.side)
-                    .map(drop)
-            }),
-        ),
-        (
-            "changed_paths",
-            Box::new(|slot| manager.changed_paths(slot, &head).map(drop)),
-        ),
-        (
-            "changed_paths_pausing",
-            Box::new(|slot| {
-                manager
-                    .changed_paths_pausing(&mut NoHooks, slot, &head)
-                    .map(drop)
-            }),
-        ),
-        (
-            "candidate_diff",
-            Box::new(|slot| manager.candidate_diff(slot, &head, &head).map(drop)),
-        ),
-        (
-            "proposal_state",
-            Box::new(|slot| manager.proposal_state(slot, &head).map(drop)),
-        ),
-        (
-            "proposal_state_pausing",
-            Box::new(|slot| {
-                manager
-                    .proposal_state_pausing(&mut NoHooks, slot, &head)
-                    .map(drop)
-            }),
-        ),
-        (
-            "unresolved_conflicts",
-            Box::new(|slot| manager.unresolved_conflicts(slot).map(drop)),
-        ),
-        (
-            "resolution_manifest",
-            Box::new(|slot| manager.resolution_manifest(slot).map(drop)),
-        ),
-        (
-            "resolved_conflicts",
-            Box::new(|slot| manager.resolved_conflicts(slot).map(drop)),
-        ),
-        (
-            "kept_instances",
-            Box::new(|slot| manager.kept_instances(&mut NoHooks, slot).map(drop)),
-        ),
-    ];
+    let primitives = discovery_and_substitution::slot_primitive_calls(&fixture);
 
     let covered: BTreeSet<String> = primitives
         .iter()
@@ -2716,8 +2611,8 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     assert_eq!(
         covered,
         slot_taking_fallible_primitives(),
-        "the grid must be this module's slot-taking fallible `pub fn`s, derived from its \
-             signatures — a primitive with no arm here is one nothing refuses for"
+        "the grid must match this module's slot-taking fallible `pub fn`s found by the \
+         signature scan. Add missing entries to `discovery_and_substitution::slot_primitive_calls`"
     );
 
     let mechanisms: BTreeSet<&str> = HOSTILE_SLOT_NAMES.iter().map(|(_, why)| *why).collect();

@@ -605,6 +605,350 @@ fn an_empty_inventory_still_checks_fast_traces_without_claiming_they_ended() {
     );
 }
 
+pub(super) fn no_execution_evidence_holds_inside_an_exercised_fast_sequence_or_it_holds_nothing() {
+    // ST-07: "the fast-path no-execution record shows that no staging,
+    // cherry-pick, or prepared-pin site executed **for any fast
+    // sequence**". A fresh harness has touched nothing, so `!touched(site)`
+    // is true of it — and of a process that never ran an integration, or
+    // ran one and forgot to hook it. The record has to hold *within* a
+    // sequence that demonstrably happened, so every direction below is a
+    // way it can fail to.
+    let host = Host::current();
+    let inventory = self_test_inventory();
+    let entries = self_test_registry(host);
+    let skipped = fast_path_skipped();
+    assert_eq!(skipped.len(), 3, "the three sites a fast sequence skips");
+
+    // The shape that passes, for contrast.
+    assert!(check_bijection(&inventory, &self_test_harness(host), &entries, host).is_empty());
+
+    // (a) An empty harness. This is the withheld mutation exactly: "treat
+    // an empty harness as sufficient no-execution evidence without an
+    // explicit entry bound to an exercised trace."
+    let empty = HookHarness::new();
+    assert!(empty.fast_sequences().is_empty());
+    let failures = check_bijection(&inventory, &empty, &entries, host);
+    for site in &skipped {
+        assert!(
+            failures.iter().any(|failure| matches!(
+                failure,
+                BijectionFailure::NoFastSequenceExercised { site: named } if named == site
+            )),
+            "{site}'s absence was substantiated by a harness that ran nothing: {failures:#?}"
+        );
+    }
+
+    // (b) A harness that ran the fast sites but recorded no sequence: the
+    // executions happened and nothing says they were a fast integration,
+    // so there is still no trace the absence is measured inside.
+    let mut unrecorded = HookHarness::new();
+    for site in self_test_inventory() {
+        if site.skipped_on_fast_path() || !site.scope().is_claimed() {
+            continue;
+        }
+        drive(&mut unrecorded, site, host);
+    }
+    assert!(unrecorded.executions() > 0);
+    assert!(unrecorded.fast_sequences().is_empty());
+    assert!(
+        check_bijection(&inventory, &unrecorded, &entries, host)
+            .iter()
+            .any(|failure| matches!(failure, BijectionFailure::NoFastSequenceExercised { .. }))
+    );
+
+    // (c) A second fast sequence the record says nothing about. One
+    // sequence cannot witness another, so a record naming only the first
+    // is silent about whether the second cherry-picked anything.
+    let mut extra = self_test_harness(host);
+    extra.begin_fast_sequence("fast/seq-2");
+    drive(
+        &mut extra,
+        EffectSiteId::Event(EventSite::AppendFirst),
+        host,
+    );
+    extra.end_fast_sequence();
+    let failures = check_bijection(&inventory, &extra, &entries, host);
+    for site in &skipped {
+        assert!(
+            failures.iter().any(|failure| matches!(
+                failure,
+                BijectionFailure::UnwitnessedFastSequence { site: named, sequence, observed: false }
+                    if named == site && sequence == "fast/seq-2"
+            )),
+            "{site} said nothing about a fast sequence the suite ran: {failures:#?}"
+        );
+    }
+
+    // (d) A record naming a sequence the harness never exercised — the
+    // forgery direction, where the evidence is invented rather than
+    // missing.
+    let mut invented = entries.clone();
+    for entry in &mut invented {
+        if let Evidence::NotExecuted { sequences, .. } = &mut entry.evidence {
+            sequences.push("fast/seq-that-never-ran".to_owned());
+        }
+    }
+    let failures = check_bijection(&inventory, &self_test_harness(host), &invented, host);
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::UnknownFastSequence { sequence, .. }
+                if sequence == "fast/seq-that-never-ran"
+        )),
+        "{failures:#?}"
+    );
+
+    // (e) A site that actually ran inside a recorded fast sequence. The
+    // exact-base decision is made before any staging effect, so a
+    // cherry-pick inside a fast sequence is INV-09 broken, and the record
+    // that says it did not happen is the thing that must fail.
+    let mut cherry_picked = HookHarness::new();
+    for sequence in FAST_SEQUENCES {
+        cherry_picked.begin_fast_sequence(sequence);
+        for site in self_test_inventory() {
+            if !site.scope().is_claimed() {
+                continue;
+            }
+            if site.skipped_on_fast_path()
+                && site != EffectSiteId::Object(ObjectSite::ProposalCherryPick)
+            {
+                continue;
+            }
+            drive(&mut cherry_picked, site, host);
+        }
+        cherry_picked.end_fast_sequence();
+    }
+    let failures = check_bijection(&inventory, &cherry_picked, &entries, host);
+    let cherry = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::ExecutedInFastSequence { site: named, .. }
+                if *named == cherry
+        )),
+        "a cherry-pick inside a fast sequence passed its own no-execution record: \
+             {failures:#?}"
+    );
+    // And the other two, which did not run, are still clean of that
+    // particular failure — so the report names what happened rather than
+    // failing everything at once.
+    for site in &skipped {
+        if *site == cherry {
+            continue;
+        }
+        assert!(
+            !failures.iter().any(|failure| matches!(
+                failure,
+                BijectionFailure::ExecutedInFastSequence { site: named, .. }
+                    if named == site
+            )),
+            "{site} was reported as executing and it did not"
+        );
+    }
+
+    // (f) A site whose hook the harness recorded inside an exercised fast
+    // sequence the record does not name. Two observations, both from the
+    // inputs: the record says nothing about `fast/seq-2`, and the harness
+    // recorded the site's hook in it. The report carries both in one failure,
+    // so a reader learns of the observation now rather than a round later by
+    // adding the sequence to the record and reading `ExecutedInFastSequence`
+    // then. Until `ffe26ca` the `else` placement reported the gap with the
+    // observation withheld; between `ffe26ca` and `c2b6b6c` the observation
+    // was reported as a failure of its own asserting a rule `DESIGN.md` did
+    // not then contain (pass 3 on `c2b6b6c`); at `4fb81b3` the field was
+    // called `executed`, which claims more than a harness that sees only its
+    // own hook can know (pass 4 on `4fb81b3`).
+    let mut ran_unnamed = self_test_harness(host);
+    ran_unnamed.begin_fast_sequence("fast/seq-2");
+    drive(&mut ran_unnamed, cherry, host);
+    ran_unnamed.end_fast_sequence();
+    let failures = check_bijection(&inventory, &ran_unnamed, &entries, host);
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::UnwitnessedFastSequence { site: named, sequence, observed: true }
+                if *named == cherry && sequence == "fast/seq-2"
+        )),
+        "a cherry-pick hook inside an unnamed fast sequence was reported as a gap with the \
+             observation withheld: {failures:#?}"
+    );
+    // And no contradiction is reported, because the record made no claim
+    // about `fast/seq-2` to contradict.
+    assert!(
+        !failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::ExecutedInFastSequence { site: named, sequence }
+                if *named == cherry && sequence == "fast/seq-2"
+        )),
+        "an unnamed sequence was reported as a contradiction of the record: {failures:#?}"
+    );
+
+    // (g) The format refuses a record that names no sequence at all,
+    // before the bijection is reached.
+    let first_skipped = *skipped
+        .first()
+        .expect("the three sites a fast sequence skips");
+    let mut unwitnessed = no_execution_entry(first_skipped);
+    if let Evidence::NotExecuted { sequences, .. } = &mut unwitnessed.evidence {
+        sequences.clear();
+    }
+    assert!(matches!(
+        validate_entry(&unwitnessed),
+        Err(RegistryError::UnwitnessedNoExecution { .. })
+    ));
+    if let Evidence::NotExecuted { sequences, .. } = &mut unwitnessed.evidence {
+        *sequences = vec!["   ".to_owned()];
+    }
+    assert!(matches!(
+        validate_entry(&unwitnessed),
+        Err(RegistryError::UnwitnessedNoExecution { .. })
+    ));
+}
+
+pub(super) fn a_fast_path_record_that_is_simply_absent_fails_like_any_other_missing_entry() {
+    // PR3-ST07-012, the omission direction — the one the malformed-record
+    // cases above cannot reach.
+    //
+    // The predecessor of this branch opened with
+    //
+    //     let no_execution = entries.iter().any(|e| e.site == site
+    //         && e.phase == EntryPhase::NoExecution);
+    //     if no_execution { ... }
+    //
+    // so *whether* the fast-path requirement existed was read off the
+    // entries being checked. Delete all three records and every check of
+    // them is skipped: `check_bijection` returns no failure for a registry
+    // that contains no fast-path absence proof at all. A completeness
+    // oracle that asks the artifact whether it is required is not a
+    // completeness oracle. `completeness_rule` — "any missing link fails";
+    // ST-07 — "the fast-path no-execution record shows that no staging,
+    // cherry-pick, or prepared-pin site executed for any fast sequence".
+    //
+    // The requirement now comes from `skipped_on_fast_path()`, a property
+    // of the site, and this test is that mutation.
+    for host in Host::ALL.iter().copied() {
+        let inventory = self_test_inventory();
+        let harness = self_test_harness(host);
+        let entries = self_test_registry(host);
+        let skipped = fast_path_skipped();
+        assert!(check_bijection(&inventory, &harness, &entries, host).is_empty());
+
+        // Delete all three, leaving every ordinary entry and every
+        // observation exactly as it was.
+        let stripped: Vec<RegistryEntry> = entries
+            .iter()
+            .filter(|entry| entry.phase != EntryPhase::NoExecution)
+            .cloned()
+            .collect();
+        assert_eq!(
+            entries.len() - stripped.len(),
+            3,
+            "the fixture did not carry three records to delete"
+        );
+        let failures = check_bijection(&inventory, &harness, &stripped, host);
+        for site in &skipped {
+            assert!(
+                failures.iter().any(|failure| matches!(
+                    failure,
+                    BijectionFailure::MissingEntry { site: named, phase, .. }
+                        if named == site && *phase == EntryPhase::NoExecution
+                )),
+                "{host}: {site} has no fast-path record and the bijection did not say so: \
+                     {failures:#?}"
+            );
+        }
+        // Every ordinary requirement still holds, so the report is about
+        // the three missing records and not about a fixture that fell
+        // apart around them.
+        assert!(
+            !failures
+                .iter()
+                .any(|failure| matches!(failure, BijectionFailure::Unobserved { .. })),
+            "{host}: {failures:#?}"
+        );
+
+        // And deleting one of the three is caught too, so the check is per
+        // site rather than "at least one record exists somewhere".
+        for site in &skipped {
+            let one_gone: Vec<RegistryEntry> = entries
+                .iter()
+                .filter(|entry| !(entry.site == *site && entry.phase == EntryPhase::NoExecution))
+                .cloned()
+                .collect();
+            assert_eq!(one_gone.len(), entries.len() - 1);
+            let failures = check_bijection(&inventory, &harness, &one_gone, host);
+            assert!(
+                failures.iter().any(|failure| matches!(
+                    failure,
+                    BijectionFailure::MissingEntry { site: named, phase, .. }
+                        if named == site && *phase == EntryPhase::NoExecution
+                )),
+                "{host}: {site}'s record could be dropped alone: {failures:#?}"
+            );
+            // Precisely that site, and precisely that claim. A record that
+            // is absent also says nothing about each sequence the harness
+            // ran, which is a true report and the only other one: one
+            // `MissingEntry` plus one `UnwitnessedFastSequence` per
+            // exercised sequence, and nothing about the other two sites or
+            // about any ordinary coverage.
+            assert_eq!(
+                failures.len(),
+                1 + harness.fast_sequences().len(),
+                "{host}: dropping {site}'s record reported more than its absence: \
+                     {failures:#?}"
+            );
+            for failure in &failures {
+                let named = match failure {
+                    BijectionFailure::MissingEntry { site, .. }
+                    | BijectionFailure::UnwitnessedFastSequence { site, .. } => *site,
+                    other => panic!("{host}: unexpected failure {other:?}"),
+                };
+                assert_eq!(named, *site, "{host}: {failures:#?}");
+            }
+        }
+    }
+}
+
+pub(super) fn exactly_one_fast_path_record_is_required_and_a_second_is_refused() {
+    // "Exactly one valid record", from both sides. The missing direction is
+    // above; this is the duplicate direction, which matters because a
+    // checker that accepted two would read whichever it reached first and
+    // report one of two disagreeing claims.
+    let host = Host::current();
+    let inventory = self_test_inventory();
+    let harness = self_test_harness(host);
+    let entries = self_test_registry(host);
+    let site = EffectSiteId::Worktree(WorktreeSite::AddStaging);
+
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.site == site && entry.phase == EntryPhase::NoExecution)
+            .count(),
+        1
+    );
+    // The constructor refuses the second at the same key...
+    let mut registry = FaultRegistry::new();
+    for entry in &entries {
+        registry
+            .insert(entry.clone())
+            .expect("the fixture is sound");
+    }
+    assert!(registry.insert(no_execution_entry(site)).is_err());
+    // ...and so does the bare-slice path a hand-edited registry.json takes.
+    let mut doubled = entries.clone();
+    doubled.push(no_execution_entry(site));
+    let failures = check_bijection(&inventory, &harness, &doubled, host);
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::DuplicateEntry { site: named, phase, .. }
+                if *named == site && *phase == EntryPhase::NoExecution
+        )),
+        "{failures:#?}"
+    );
+}
+
 #[test]
 fn every_failing_residue_element_is_reported_with_its_own_element_and_predicate() {
     // Pass 2 on `2421651`, finding 2: the three element Directions above each

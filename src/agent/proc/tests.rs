@@ -19,6 +19,9 @@ use super::test_support::run_with_timeout;
 use super::*;
 
 use self::readiness_protocol::{at_the_uncommitted_instant, handshake, staging_residue};
+#[cfg(not(target_os = "macos"))]
+use self::supervision::SpawnAfterThenTerminateAfterFault;
+use self::supervision::TerminateFaultAt;
 
 fn shell(script: &str) -> Command {
     if cfg!(windows) {
@@ -364,38 +367,6 @@ fn terminate_fault_helper() {
     thread::sleep(Duration::from_secs(60));
 }
 
-struct TerminateFaultAt {
-    inner: crate::runner::HarnessHooks,
-    at: HookPhase,
-}
-
-impl SpawnHooks for TerminateFaultAt {
-    fn point(&mut self, point: SubEffectPoint) -> Injection {
-        self.inner.point(point)
-    }
-
-    fn point_mode(
-        &mut self,
-        point: SubEffectPoint,
-        mode: crate::topology::effects::InjectionMode,
-    ) -> Injection {
-        self.inner.point_mode(point, mode)
-    }
-
-    fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
-        let answered = self.inner.phase(site, phase);
-        if site == ProcessSite::Terminate && phase == self.at {
-            Injection::Error
-        } else {
-            answered
-        }
-    }
-
-    fn child_created(&mut self, pid: u32) {
-        self.inner.child_created(pid);
-    }
-}
-
 fn terminate_fault_helper_gone(pid: u32, created: u64) -> bool {
     #[cfg(unix)]
     {
@@ -536,46 +507,6 @@ fn a_fault_at_the_terminate_funnel_settles_the_child_and_reports_its_fate(
          terminated"
     );
     drop(seen);
-}
-
-#[cfg(not(target_os = "macos"))]
-struct SpawnAfterThenTerminateAfterFault {
-    inner: crate::runner::HarnessHooks,
-    created: Vec<(u32, u64)>,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl SpawnHooks for SpawnAfterThenTerminateAfterFault {
-    fn point(&mut self, point: SubEffectPoint) -> Injection {
-        self.inner.point(point)
-    }
-
-    fn point_mode(
-        &mut self,
-        point: SubEffectPoint,
-        mode: crate::topology::effects::InjectionMode,
-    ) -> Injection {
-        self.inner.point_mode(point, mode)
-    }
-
-    fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
-        let answered = self.inner.phase(site, phase);
-        if phase == HookPhase::After {
-            Injection::Error
-        } else {
-            answered
-        }
-    }
-
-    fn child_created(&mut self, pid: u32) {
-        #[cfg(windows)]
-        let created =
-            super::ambient::process_creation_time(pid).expect("the created child's creation time");
-        #[cfg(not(windows))]
-        let created = 0_u64;
-        self.created.push((pid, created));
-        self.inner.child_created(pid);
-    }
 }
 
 #[cfg(not(target_os = "macos"))]

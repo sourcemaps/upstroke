@@ -12,11 +12,12 @@ use crate::events::{self, AttemptRecord, Event, EventBody};
 use crate::ir::{Plan, Task};
 use crate::ladder::{FailureKind, FailureOrigin};
 
+pub(super) use super::format::review;
 use super::format::{
     duration_ms, effort, export_usage, failure_kind, failure_origin, failure_projection, invalid,
     key_text, selection_origin, task_kind, tier, validate_cost,
 };
-use super::{AttemptKey, Chain, EXPORT_SCHEMA_VERSION, Review, Row, TaskFeatures, review_outcome};
+use super::{AttemptKey, Chain, EXPORT_SCHEMA_VERSION, Row, TaskFeatures};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettlementKind {
@@ -277,17 +278,4 @@ pub(super) fn build_row(
             .map(|r| r.reviews.iter().map(review).collect())
             .unwrap_or_default(),
     })
-}
-
-pub(super) fn review(value: &events::ReviewRecord) -> Review {
-    Review {
-        pass: value.pass.clone(),
-        adapter_id: value.adapter.clone().unwrap_or_else(|| value.agent.clone()),
-        adapter_cli_version: value.preflight_cli_version.clone(),
-        model: value.model.clone(),
-        effort: value.effort.map(effort),
-        pool: value.pool.clone(),
-        cost_usd: value.cost_usd,
-        outcome: review_outcome(value.outcome),
-    }
 }

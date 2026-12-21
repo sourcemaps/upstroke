@@ -109,8 +109,8 @@ while `WorkspaceManager::add_worktree` has a `git worktree add` in flight. Nothi
 `DirectoryNotEmpty` and does not converge. That is the **liveness** face. This file adds the
 **corruption** face of the same precondition: the removal succeeds and the orphan writes afterwards.
 PR136 named the missing capability as telling the in-flight window from the residue, which "needs
-liveness of the writer". On master that id is cited only from
-`findings/P3_docs-contract_202609050648_unbindable-task-registration-has-no-design-sentence.md`.
+liveness of the writer". At `c1931863` that id was cited in
+`c1931863:findings/P3_docs-contract_202609050648_unbindable-task-registration-has-no-design-sentence.md`.
 This file tracks both faces.
 
 ## What the change that takes this up should do

@@ -1664,3 +1664,371 @@ fn equally_affordable_monthly_pools_still_rank_by_model_breadth() {
     let standings = monthly_test_standings(&ledger, &specs, T1);
     assert_bound(&route(&ledger, &ask, T2, &pools, &standings), "narrower");
 }
+
+#[test]
+fn monthly_projection_keeps_the_budget_policy_and_distinguishes_unknown_from_zero() {
+    let ledger = Ledger::new();
+    let cap = SUB_DOLLAR_ALLOWANCE_MICROS;
+    for kind in [PoolKind::Credits, PoolKind::ApiKey] {
+        let mut spec = monthly_test_pool("codex", "budget", kind, Some("profile"));
+        for (allowance, spent, projected) in [
+            (cap, None, None),
+            (cap, Some(0), Some(0)),
+            (cap, Some(1), Some(1)),
+            (0, Some(0), Some(0)),
+            // A clamped bucket cannot carry the exact spend for a larger allowance.
+            (u64::MAX, Some(0), None),
+        ] {
+            spec.monthly_allowance_micros = Some(allowance);
+            spec.monthly_spent_micros = spent;
+            let standings = monthly_test_standings(&ledger, std::slice::from_ref(&spec), T1);
+            let [standing] = standings.as_slice() else {
+                panic!("expected one budget standing");
+            };
+            assert_eq!(standing.policy, PoolRoutePolicy::Budgeted);
+            assert_eq!(standing.slot.agent, tok("codex"));
+            assert_eq!(
+                standing.slot.account_key_sha256,
+                spec.account_slot().account_key_sha256
+            );
+            match &standing.reading {
+                StandingReading::Unavailable => assert_eq!(spent, None),
+                StandingReading::Fresh {
+                    as_of,
+                    received_at,
+                    buckets,
+                } => {
+                    assert!(spent.is_some());
+                    assert_eq!((*as_of, *received_at), (None, ts(T1)));
+                    let [bucket] = buckets.as_slice() else {
+                        panic!("expected one monthly bucket");
+                    };
+                    assert_eq!(bucket.key(), (BucketPeriod::Month, BucketScope::Budget));
+                    assert_eq!(bucket.monthly_spent_micros, projected);
+                    assert_eq!(bucket.resets_at, None);
+                }
+            }
+        }
+    }
+}
+
+fn apply_and_replay_budget(
+    ledger: &mut Ledger,
+    history: &mut Vec<Record>,
+    record: Record,
+    expected: Record,
+) {
+    assert_eq!(record, expected);
+    ledger.apply(&record).expect("the budget decision applies");
+    history.push(record);
+    assert_eq!(
+        Ledger::replay(history).expect("budget decisions replay"),
+        *ledger
+    );
+}
+
+fn budget_grant(pool: &Listed, request: &Request, id: &str, now: u64) -> Record {
+    // The expected record owns its binding independently of the live listing.
+    let grant = grant_of(
+        request.work().as_str(),
+        id,
+        pool.agent.as_str(),
+        Some(pool.binding.clone()),
+        now,
+    );
+    grant_record(request, grant)
+}
+
+fn budget_denial(request: Request, reason: &str, at: u64) -> Record {
+    let answer = Answer::Deny(Deny {
+        work: Some(tok(request.work().as_str())),
+        reason: tok(reason),
+        at: ts(at),
+        as_of: None,
+    });
+    Record::Asked { request, answer }
+}
+
+fn seed_budget_session(pool: &Listed, spec: &PoolSpec, seed: &Request) -> (Ledger, Vec<Record>) {
+    let mut ledger = Ledger::new();
+    let mut history = Vec::new();
+    let readings = monthly_test_standings(&ledger, std::slice::from_ref(spec), T1);
+    let initial = route(&ledger, seed, T1, std::slice::from_ref(pool), &readings);
+    let expected = budget_grant(pool, seed, "g-0001", T1);
+    apply_and_replay_budget(&mut ledger, &mut history, initial, expected);
+    (ledger, history)
+}
+
+fn exercise_unknown_budget(session: Option<&str>, reason: &str) {
+    for (agent, model) in [
+        ("codex", "gpt-6-astra"),
+        ("claude-code", "claude-opus-5-5"),
+        ("copilot", "gpt-5-mini"),
+    ] {
+        for kind in [PoolKind::Credits, PoolKind::ApiKey] {
+            let pools = [listed(agent, "budget", Some("profile"))];
+            let [pool] = &pools;
+            let mut spec = monthly_test_pool(agent, "budget", kind, Some("profile"));
+            let ask = |work, forecast| {
+                request_with(work, "build", agent, model, forecast, session.map(Name::of))
+            };
+            let seed = ask("seed", UsdMicros::new(0));
+            let (mut ledger, mut history) = if session.is_some() {
+                seed_budget_session(pool, &spec, &seed)
+            } else {
+                (Ledger::new(), Vec::new())
+            };
+
+            // Missing from the outset or withdrawn by the supplier when no longer trusted.
+            spec.monthly_spent_micros = None;
+            let unknown = monthly_test_standings(&ledger, std::slice::from_ref(&spec), T2);
+            if session.is_some() {
+                let repeat = route(&ledger, &seed, T2, &pools, &unknown);
+                let expected = budget_grant(pool, &seed, "g-0001", T1);
+                apply_and_replay_budget(&mut ledger, &mut history, repeat, expected);
+            }
+            for (work, forecast) in [
+                ("zero", UsdMicros::new(0)),
+                ("default", None),
+                ("tiny", UsdMicros::new(1)),
+                ("large", UsdMicros::new(2_000_000)),
+            ] {
+                let request = ask(work, forecast);
+                let actual = route(&ledger, &request, T2, &pools, &unknown);
+                let expected = budget_denial(request, reason, T2);
+                apply_and_replay_budget(&mut ledger, &mut history, actual, expected);
+            }
+
+            // Measured zero restores positive headroom, even for an oversized forecast.
+            spec.monthly_spent_micros = Some(0);
+            let known = monthly_test_standings(&ledger, std::slice::from_ref(&spec), T3);
+            let request = ask("restored", UsdMicros::new(2_000_000));
+            let actual = route(&ledger, &request, T3, &pools, &known);
+            let next = if session.is_some() {
+                "g-0002"
+            } else {
+                "g-0001"
+            };
+            apply_and_replay_budget(
+                &mut ledger,
+                &mut history,
+                actual,
+                budget_grant(pool, &request, next, T3),
+            );
+            let request = ask("pending", UsdMicros::new(1));
+            let actual = route(&ledger, &request, T3, &pools, &known);
+            let expected = budget_denial(request, reason, T3);
+            apply_and_replay_budget(&mut ledger, &mut history, actual, expected);
+        }
+    }
+}
+
+#[test]
+fn ordinary_budget_requires_actual_spend_even_for_a_zero_forecast() {
+    exercise_unknown_budget(None, "pools-exhausted");
+}
+
+#[test]
+fn a_bound_session_requires_actual_spend_after_the_supplier_withdraws_it() {
+    exercise_unknown_budget(Some("budget-session"), "session-pool-exhausted");
+}
+
+fn codex_budget_request(work: &str, session: Option<&str>) -> Request {
+    request_with(
+        work,
+        "build",
+        "codex",
+        "gpt-6-astra",
+        UsdMicros::new(0),
+        session.map(Name::of),
+    )
+}
+
+#[test]
+fn a_partial_budget_cannot_supply_spend_a_reset_or_a_reading_time() {
+    let pools = [
+        listed("codex", "budget", Some("a")),
+        listed("codex", "alternative", Some("b")),
+    ];
+    let [pool, other] = &pools;
+    let spec = monthly_test_pool("codex", "budget", PoolKind::Credits, Some("a"));
+    let seed = codex_budget_request("seed", Some("bound"));
+    let (ledger, _) = seed_budget_session(pool, &spec, &seed);
+    let ordinary = codex_budget_request("next", None);
+    let resume = codex_budget_request("resume", Some("bound"));
+    let partial = meter(
+        BucketPeriod::Month,
+        BucketScope::Budget,
+        0,
+        SUB_DOLLAR_ALLOWANCE_MICROS,
+        Some(T3),
+    );
+    let exact = BucketStanding {
+        monthly_spent_micros: Some(0),
+        ..partial
+    };
+    let wrong_scope = BucketStanding {
+        scope: BucketScope::All,
+        ..exact
+    };
+    let wrong_period = BucketStanding {
+        period: BucketPeriod::Week,
+        ..exact
+    };
+    let healthy = meter(BucketPeriod::Week, BucketScope::All, 0, 3_000_000, Some(T3));
+    for buckets in [
+        vec![],
+        vec![wrong_scope, wrong_period],
+        vec![partial],
+        vec![wrong_scope, partial],
+        vec![exact, partial],
+        vec![BucketStanding {
+            used_bp: BP_SCALE,
+            ..partial
+        }],
+    ] {
+        let mut budget = monthly_test_standings(&ledger, std::slice::from_ref(&spec), T1)
+            .pop()
+            .expect("a budget projection");
+        budget.reading = fresh_standing(pool, buckets, Some(T1), T1).reading;
+        budget.reserve_bp = 100;
+        let mut standings = [budget, fresh_standing(other, vec![healthy], Some(T1), T1)];
+        let [first, _] = &standings;
+        let lone = route(
+            &ledger,
+            &ordinary,
+            T2,
+            std::slice::from_ref(pool),
+            std::slice::from_ref(first),
+        );
+        assert_denied(&lone, "pools-exhausted", None);
+        let resumed = route(&ledger, &resume, T2, &pools, &standings);
+        assert_denied(&resumed, "session-pool-exhausted", None);
+        let selected = route(&ledger, &ordinary, T2, &pools, &standings);
+        assert_eq!(assert_bound(&selected, "alternative").as_of, None);
+
+        // Only the independent subscription can contribute a reset or enter rank 2.
+        let [_, alternative] = &mut standings;
+        alternative.reading = fresh_standing(
+            other,
+            vec![BucketStanding {
+                used_bp: BP_SCALE,
+                resets_at: Some(ts(T3 + 30)),
+                ..healthy
+            }],
+            Some(T1),
+            T1,
+        )
+        .reading;
+        assert_wait(
+            &route(&ledger, &ordinary, T2, &pools, &standings),
+            "pools-busy",
+            T3 + 30,
+            None,
+        );
+        let [_, alternative] = &mut standings;
+        alternative.reading = StandingReading::Unavailable;
+        assert_bound(
+            &route(&ledger, &ordinary, T2, &pools, &standings),
+            "alternative",
+        );
+    }
+}
+
+#[test]
+fn unknown_budget_obeys_slot_hold_until_expiry_and_cannot_borrow_alias_spend() {
+    let pools = ["budget", "alias"].map(|name| listed("codex", name, Some("a")));
+    let [pool, alias] = &pools;
+    let mut budget = monthly_test_pool("codex", "budget", PoolKind::Credits, Some("a"));
+    let mut sibling = monthly_test_pool("codex", "alias", PoolKind::ApiKey, Some("a"));
+    let seed = codex_budget_request("seed", Some("bound"));
+    let (mut ledger, mut history) = seed_budget_session(pool, &budget, &seed);
+    let until = T3 + 21;
+    let close = close_of("g-0001", limited(Some(until)), UsdMicros::new(0));
+    let actual = ledger.decide(close.render().as_bytes(), ts(T2), &pools);
+    apply_and_replay_budget(
+        &mut ledger,
+        &mut history,
+        actual,
+        closed_record(close, "g-0001", T2),
+    );
+    let ordinary = codex_budget_request("next", None);
+    let resume = codex_budget_request("resume", Some("bound"));
+
+    // An exhausted known budget has its own indefinite blocker in ordinary placement.
+    budget.monthly_spent_micros = budget.monthly_allowance_micros;
+    let exhausted = monthly_test_standings(&ledger, std::slice::from_ref(&budget), T3);
+    let single = std::slice::from_ref(pool);
+    assert_denied(
+        &route(&ledger, &ordinary, T3, single, &exhausted),
+        "pools-exhausted",
+        None,
+    );
+    assert_wait(
+        &route(&ledger, &resume, T3, single, &exhausted),
+        "session-pool-busy",
+        until,
+        None,
+    );
+
+    budget.monthly_spent_micros = None;
+    sibling.monthly_spent_micros = None;
+    let mut specs = [budget, sibling];
+    let unknown = monthly_test_standings(&ledger, &specs, until - 1);
+    let [first, second] = unknown.as_slice() else {
+        panic!("both budget standings are present");
+    };
+    assert_eq!(first.slot, second.slot);
+    for (request, busy, exhausted) in [
+        (ordinary, "pools-busy", "pools-exhausted"),
+        (resume, "session-pool-busy", "session-pool-exhausted"),
+    ] {
+        let held = route(&ledger, &request, until - 1, &pools, &unknown);
+        let expected = Answer::Wait(Wait {
+            work: tok(request.work().as_str()),
+            reason: tok(busy),
+            until: ts(until),
+            at: ts(until - 1),
+            as_of: None,
+        });
+        assert_eq!(route_answer(&held), &expected);
+        ledger.apply(&held).expect("held budget waits");
+        history.push(held);
+        let restarted = Ledger::replay(&history).expect("the hold replays");
+        assert_eq!(restarted, ledger);
+        let expired = route(&restarted, &request, until, &pools, &unknown);
+        apply_and_replay_budget(
+            &mut ledger,
+            &mut history,
+            expired,
+            budget_denial(request, exhausted, until),
+        );
+    }
+
+    // One measured alias cannot lift the hold or authorize a different binding.
+    let [_, second] = &mut specs;
+    second.monthly_spent_micros = Some(0);
+    let measured = monthly_test_standings(&ledger, &specs, until - 1);
+    let next = codex_budget_request("other", None);
+    assert_wait(
+        &route(&ledger, &next, until - 1, &pools, &measured),
+        "pools-busy",
+        until,
+        None,
+    );
+    let resume = codex_budget_request("again", Some("bound"));
+    let denied = route(&ledger, &resume, until, &pools, &measured);
+    apply_and_replay_budget(
+        &mut ledger,
+        &mut history,
+        denied,
+        budget_denial(resume, "session-pool-exhausted", until),
+    );
+    let selected = route(&ledger, &next, until, &pools, &measured);
+    apply_and_replay_budget(
+        &mut ledger,
+        &mut history,
+        selected,
+        budget_grant(alias, &next, "g-0002", until),
+    );
+}

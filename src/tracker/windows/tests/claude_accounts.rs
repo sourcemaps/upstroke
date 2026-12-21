@@ -5,11 +5,11 @@
 )]
 
 use std::collections::BTreeSet;
-use std::path::MAIN_SEPARATOR;
+use std::path::{MAIN_SEPARATOR, Path};
 
 use super::harness::{
-    accounts, answered, ask_under, ask_with, claude_pool, credential_profiles, directory,
-    environment, pool, profiled, received, received_at, states, under,
+    accounts, answer, answered, ask_under, ask_with, claude_pool, credential_profiles, directory,
+    environment, output, percent, pool, profiled, received, received_at, states, under,
 };
 use super::*;
 use crate::agent::claude::ADAPTER_ID;
@@ -56,6 +56,249 @@ pub(super) fn each_account_is_asked_once_and_pools_on_one_directory_share_the_re
     ];
     assert_eq!(accounts(&document), expected);
     assert_eq!(document.asked_at, ASKED_AT);
+}
+
+pub(super) fn alias_order_survives_an_unasked_profile() {
+    let src = directory(&["src"]);
+    let docs = directory(&["docs"]);
+    let a = ("A", src.as_str());
+    let a2 = ("A2", src.as_str());
+    let b = ("B", docs.as_str());
+    let x = ("X", "src");
+
+    let read = |inputs: [(&str, &str); 4], requested: [&str; 2]| {
+        let pools = inputs.map(|(name, profile)| claude_pool(name, Some(profile)));
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("the reader lists all four pools");
+        assert_eq!(document.asked_at, ASKED_AT);
+        assert_eq!(credential_profiles(&asked.requests), under(&requested));
+
+        let rows: [PoolReading; 4] = document.pools.try_into().expect("one row per pool");
+        for (row, (name, _)) in rows.iter().zip(inputs) {
+            assert_eq!(row.pool, name);
+            assert_eq!(row.agent, ADAPTER_ID);
+            assert_eq!(row.account, Some(Account::Profile));
+        }
+        let [first, skipped, third, fourth] = rows;
+        assert_eq!(
+            skipped.state,
+            PoolState::NotAsked(Reason::ProfileNotAbsolute)
+        );
+        [first, third, fourth]
+    };
+
+    let [a_row, b_row, a2_row] = read([a, x, b, a2], ["src", "docs"]);
+    assert_eq!(a_row.state, a2_row.state);
+    assert_eq!(received_at(&a_row), ASKED_AT + 1);
+    assert_eq!(received_at(&b_row), ASKED_AT + 2);
+    assert_eq!(received_at(&a2_row), ASKED_AT + 1);
+
+    let [b_row, a2_row, a_row] = read([b, x, a2, a], ["docs", "src"]);
+    assert_eq!(a2_row.state, a_row.state);
+    assert_eq!(received_at(&b_row), ASKED_AT + 1);
+    assert_eq!(received_at(&a2_row), ASKED_AT + 2);
+    assert_eq!(received_at(&a_row), ASKED_AT + 2);
+}
+
+pub(super) fn placement_preserves_pool_slots_and_first_names() {
+    fn check(
+        pools: &[Pool],
+        variables: &[(&str, &str)],
+        readings: &[PoolReading],
+        slots: &[Option<usize>],
+        keys: &[(&str, Option<&OsStr>, &str)],
+    ) {
+        let empty = || Ambient {
+            overridden: false,
+            inherited: None,
+        };
+        let snapshot = Snapshot {
+            claude: Ambient::of(
+                &environment(variables),
+                KeyCase::Sensitive,
+                &[],
+                Some("CLAUDE_CONFIG_DIR"),
+            ),
+            codex: empty(),
+            antigravity: empty(),
+        };
+        let placed = place_pools(pools, RunnerKind::Host, &snapshot);
+        assert_eq!(placed.readings, readings);
+        assert_eq!(placed.slots, slots);
+        let actual: Vec<_> = placed
+            .keys
+            .iter()
+            .map(|(agent, path, name)| (*agent, path.as_deref().map(Path::as_os_str), *name))
+            .collect();
+        assert_eq!(actual, keys);
+    }
+
+    let src = directory(&["src"]);
+    let docs = directory(&["docs"]);
+    let a = || claude_pool("A", Some(&src));
+    let a2 = || claude_pool("A2", Some(&src));
+    let b = || claude_pool("B", Some(&docs));
+    let x = || claude_pool("X", Some("src"));
+    let pending = |name, account| {
+        let state = PoolState::Unavailable(Reason::CliNotStarted);
+        pool(name, ADAPTER_ID, Some(account), state)
+    };
+    let profile = |name| pending(name, Account::Profile);
+    let refused = || {
+        let state = PoolState::NotAsked(Reason::ProfileNotAbsolute);
+        pool("X", ADAPTER_ID, Some(Account::Profile), state)
+    };
+    let src_key = |name| (ADAPTER_ID, Some(OsStr::new(&src)), name);
+    let docs_key = (ADAPTER_ID, Some(OsStr::new(&docs)), "B");
+    check(
+        &[a(), x(), b(), a2()],
+        &[],
+        &[profile("A"), refused(), profile("B"), profile("A2")],
+        &[Some(0), None, Some(1), Some(0)],
+        &[src_key("A"), docs_key],
+    );
+    check(
+        &[b(), x(), a2(), a()],
+        &[],
+        &[profile("B"), refused(), profile("A2"), profile("A")],
+        &[Some(0), None, Some(1), Some(1)],
+        &[docs_key, src_key("A2")],
+    );
+
+    let pools = [a(), x(), claude_pool("D", None)];
+    let rows = [profile("A"), refused(), pending("D", Account::Default)];
+    check(
+        &pools,
+        &[("CLAUDE_CONFIG_DIR", &src)],
+        &rows,
+        &[Some(0), None, Some(0)],
+        &[src_key("A")],
+    );
+    check(
+        &pools,
+        &[],
+        &rows,
+        &[Some(0), None, Some(1)],
+        &[src_key("A"), (ADAPTER_ID, None, "D")],
+    );
+}
+
+pub(super) fn placement_keeps_schema_one_output_for_unavailable_aliases() {
+    let src = directory(&["src"]);
+    let docs = directory(&["docs"]);
+    let pools = [
+        claude_pool("A", Some(&src)),
+        claude_pool("X", Some("src")),
+        claude_pool("B", Some(&docs)),
+        claude_pool("A2", Some(&src)),
+    ];
+    let outcomes = vec![
+        Ok(output(Some(1), "")),
+        Ok(output(Some(0), &answer(ASKED_AT))),
+    ];
+    let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+    let requested: Vec<_> = asked
+        .requests
+        .iter()
+        .map(|request| request.credential_profile.as_deref().map(Path::as_os_str))
+        .collect();
+    assert_eq!(requested, [Some(OsStr::new(&src)), Some(OsStr::new(&docs))]);
+
+    let read = PoolState::Read(Reading {
+        received_at: ASKED_AT + 2,
+        as_of: Some(ASKED_AT),
+        windows: Windows {
+            five_hour: percent(70.into(), Some(ASKED_AT + 3_600)),
+            week: percent(74.into(), Some(ASKED_AT + 604_800)),
+        },
+        model_windows: ModelWindows::Absent,
+    });
+    let row = |name, state| pool(name, ADAPTER_ID, Some(Account::Profile), state);
+    let expected = Document {
+        asked_at: ASKED_AT,
+        pools: vec![
+            row("A", PoolState::Unavailable(Reason::CliFailed)),
+            row("X", PoolState::NotAsked(Reason::ProfileNotAbsolute)),
+            row("B", read),
+            row("A2", PoolState::Unavailable(Reason::CliFailed)),
+        ],
+    };
+    let document = asked.result.expect("a failed exit leaves a document");
+    assert_eq!(document, expected);
+    let actual = document.render_json().expect("the reader output prints");
+    assert_eq!(parse(&actual)["schema"], 1);
+    assert!(actual.ends_with("}\n"));
+    let expected = r#"{
+  "schema": 1,
+  "asked_at": "2026-12-02T12:21:00Z",
+  "pools": [
+    {
+      "pool": "A",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "unavailable",
+      "reason": "cli-failed",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    },
+    {
+      "pool": "X",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "not-asked",
+      "reason": "profile-not-absolute",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    },
+    {
+      "pool": "B",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "read",
+      "reason": null,
+      "received_at": "2026-12-02T12:21:02Z",
+      "as_of": "2026-12-02T12:21:00Z",
+      "age_seconds": 2,
+      "model_windows": "absent",
+      "windows": [
+        {
+          "window": "five_hour",
+          "model": null,
+          "state": "read",
+          "used_percent": 70,
+          "resets_at": "2026-12-02T13:21:00Z"
+        },
+        {
+          "window": "week",
+          "model": null,
+          "state": "read",
+          "used_percent": 74,
+          "resets_at": "2026-12-09T12:21:00Z"
+        }
+      ]
+    },
+    {
+      "pool": "A2",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "unavailable",
+      "reason": "cli-failed",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    }
+  ]
+}
+"#;
+    assert_eq!(actual, expected);
 }
 
 pub(super) fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none()
