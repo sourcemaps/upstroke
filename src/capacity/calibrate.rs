@@ -180,8 +180,8 @@ pub const MODEL_RATES: [ModelRates; 19] = [
     rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000),
     rates("claude-opus-5", 5_000, 10_000, 500, 25_000),
     rates("claude-opus-4-8", 5_000, 10_000, 500, 25_000),
-    rates("claude-sonnet-5-5", 3_000, 6_000, 300, 15_000),
-    rates("claude-sonnet-5", 3_000, 6_000, 300, 15_000),
+    rates("claude-sonnet-5-5", 2_000, 4_000, 100, 10_000),
+    rates("claude-sonnet-5", 2_000, 4_000, 200, 10_000),
     rates("claude-sonnet-4-5", 3_000, 6_000, 300, 15_000),
     rates("claude-haiku-4-5", 1_000, 2_000, 100, 5_000),
     // OpenAI family
@@ -7368,6 +7368,58 @@ mod tests {
             lookup_model_rates("claude-code", &Name::of("claude-opus-5-6")),
             Some(rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000))
         );
+    }
+
+    #[test]
+    fn every_claude_model_is_priced_at_its_list_rates() {
+        let priced: Vec<_> = MODEL_RATES
+            .iter()
+            .filter(|row| row.model.starts_with("claude-"))
+            .map(|row| {
+                (
+                    row.model,
+                    row.input_nano,
+                    row.cache_write_nano,
+                    row.cache_read_nano,
+                    row.output_nano,
+                )
+            })
+            .collect();
+        // Input, one-hour cache write, cache read and output.
+        assert_eq!(
+            priced,
+            [
+                ("claude-opus-5-5", 4_000, 8_000, 200, 20_000),
+                ("claude-fable-5-2", 8_000, 16_000, 200, 40_000),
+                ("claude-opus-5-6", 4_000, 8_000, 200, 20_000),
+                ("claude-opus-5", 5_000, 10_000, 500, 25_000),
+                ("claude-opus-4-8", 5_000, 10_000, 500, 25_000),
+                ("claude-sonnet-5-5", 2_000, 4_000, 100, 10_000),
+                ("claude-sonnet-5", 2_000, 4_000, 200, 10_000),
+                ("claude-sonnet-4-5", 3_000, 6_000, 300, 15_000),
+                ("claude-haiku-4-5", 1_000, 2_000, 100, 5_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sonnet_close_is_checked_against_the_list_price_of_its_input() {
+        // Worth $0.20 at $2 per million tokens.
+        let input =
+            TokenUsage::new(tc(100_000), None, None, None, None).expect("valid input tokens");
+        for model in ["claude-sonnet-5-5", "claude-sonnet-5"] {
+            for (cost, expected) in [
+                (None, BurnEvidence::LowerBound(200_000)),
+                (Some(250_000), BurnEvidence::Complete(250_000)),
+            ] {
+                let close = close_msg(Outcome::Held, cost, Some(input));
+                assert_eq!(
+                    burn_evidence("claude-code", &Name::of(model), &close),
+                    expected,
+                    "{model} with cost {cost:?}"
+                );
+            }
+        }
     }
 
     #[test]
