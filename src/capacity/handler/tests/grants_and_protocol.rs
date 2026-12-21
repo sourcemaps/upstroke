@@ -1949,11 +1949,17 @@ fn an_unsettled_close_of_unknown_burn_draws_its_largest_known_amount() {
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, Some(399_999), 100_001)]);
     assert_eq!(evidence, [BurnEvidence::Unknown]);
     assert_budget_placements(&ledger, agent, model, (1_010, 999, 0), false);
+
+    // The forecast is the whole allowance, over the cost and the input's 100,000 micros.
+    let case = "forecast over token price and cost";
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, Some(1), 25_000)]);
+    assert_eq!(evidence, [BurnEvidence::Unknown], "{case}");
+    assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 0), false);
 }
 
 #[test]
 fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
-    // Each close must draw exactly half of the allowance. The last one's tokens
+    // Each close must draw exactly half of the allowance. The third one's tokens
     // are worth that much, which its evidence does not show.
     for (case, agent, model, close, expected) in [
         (
@@ -1977,12 +1983,60 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
             (100_000, Some(150_000), 50_000),
             BurnEvidence::Unknown,
         ),
+        (
+            "forecast over token price and cost",
+            "claude-code",
+            "claude-opus-5-5",
+            (200_000, Some(1), 25_000),
+            BurnEvidence::Unknown,
+        ),
     ] {
         let (ledger, evidence) = replay_budget_closes(agent, model, &[close]);
         assert_eq!(evidence, [expected], "{case}");
         assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 199_999), true);
         assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 200_000), false);
     }
+
+    // An ordinary placement draws the forecast; the retained session resumes on `used_bp`.
+    let (case, agent, model) = ("subscription forecast", "codex", "gpt-6.2-astra");
+    let pools = [listed(agent, "sub", None)];
+    let [pool] = &pools;
+    let week = meter(BucketPeriod::Week, BucketScope::All, 0, 1_000_000, None);
+    let readings = [fresh_standing(pool, vec![week], Some(999), 999)];
+    let ask = |work, micros, session| request_with(work, "build", agent, model, micros, session);
+    let granted_on = |request: &Request, id: &str, at| {
+        let binding = Some(pool.binding.clone());
+        let mut grant = grant_of(request.work().as_str(), id, agent, binding, at);
+        grant.as_of = Some(ts(999));
+        grant_record(request, grant)
+    };
+    let session = Some(Name::of("sub-retained"));
+    let mut ledger = Ledger::new();
+    let prior = ask("prior", UsdMicros::new(1_000_000), None);
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    assert_eq!(granted, granted_on(&prior, "g-0001", 1_000), "{case}");
+    ledger.apply(&granted).expect(case);
+    let input = TokenUsage::new(TokenCount::new(40_000), None, None, None, None).expect(case);
+    let close = close_full("g-0001", Outcome::Held, None, Some(input), session.clone());
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(100_000), "{case}");
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    assert_eq!(closed, closed_record(close, "g-0001", 1_001), "{case}");
+    ledger.apply(&closed).expect(case);
+    let replayed = Ledger::replay(&[granted, closed]).expect(case);
+    assert_eq!(replayed, ledger, "{case}");
+    let ordinary = ask("ordinary", UsdMicros::new(1), None);
+    let denied = route(&ledger, &ordinary, 1_010, &pools, &readings);
+    let deny = Deny {
+        work: Some(tok("ordinary")),
+        reason: tok("pools-exhausted"),
+        at: ts(1_010),
+        as_of: Some(ts(999)),
+    };
+    assert_eq!(route_answer(&denied), &Answer::Deny(deny), "{case}");
+    let resume = ask("resume", UsdMicros::new(1), session);
+    let resumed = route(&ledger, &resume, 1_010, &pools, &readings);
+    assert_eq!(resumed, granted_on(&resume, "g-0002", 1_010), "{case}");
 }
 
 #[test]
