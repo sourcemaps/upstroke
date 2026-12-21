@@ -1097,6 +1097,81 @@ fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
             "{case}, early capacity {capacity}"
         );
     }
+
+    let week = |used_bp, size, reset| {
+        let (period, scope) = (BucketPeriod::Week, BucketScope::All);
+        meter(period, scope, used_bp, size, reset)
+    };
+    let bound_pools = ["prior", "early", "large"].map(|name| listed(agent, name, None));
+    let [bound_pool, ..] = &bound_pools;
+    let case = "lower bound on a listed pool";
+    let mut bound = Ledger::new();
+    let granted = route(&bound, &prior, T1, std::slice::from_ref(bound_pool), &[]);
+    let expected = budget_grant(bound_pool, &prior, "g-0001", T1);
+    assert_eq!(granted, expected, "{case}");
+    bound.apply(&granted).expect(case);
+    let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(1_500_000), "{case}");
+    let closed = closed_record(close, "g-0001", T2);
+    bound.apply(&closed).expect(case);
+    let replayed = Ledger::replay(&[granted, closed]).expect(case);
+    assert_eq!(replayed, bound, "{case}");
+    let used_up = vec![week(BP_SCALE, 5_000_000, None)];
+    let bound_reading = fresh_standing(bound_pool, used_up, Some(T2), T2);
+
+    let (agent, model) = ("claude-code", "claude-opus-5-5");
+    let unknown_pools = ["budget", "early", "large"].map(|name| listed(agent, name, None));
+    let [budget, ..] = &unknown_pools;
+    let unknown_reading = budget_reading(budget, 999, SUB_DOLLAR_ALLOWANCE_MICROS);
+    let unknown_ask = request_with("fit", "build", agent, model, None, None);
+
+    // Here each close also draws on its own listed pool, which is used up. The choice
+    // between the other two shows the need, and what the close draws must not enter it.
+    for (case, ledger, request, pools, reading, (now, read_at), need) in [
+        (
+            case,
+            &bound,
+            &ask,
+            &bound_pools,
+            bound_reading,
+            (T3, T2),
+            1_500_000,
+        ),
+        (
+            "unknown burn on a listed pool",
+            &unknown,
+            &unknown_ask,
+            &unknown_pools,
+            unknown_reading,
+            (1_010, 999),
+            2_000_000,
+        ),
+    ] {
+        let [_, early, large] = pools;
+        let weekly = |pool, capacity, reset| {
+            let window = week(0, capacity, Some(reset));
+            fresh_standing(pool, vec![window], Some(read_at), read_at)
+        };
+        let mut standings = [
+            reading,
+            weekly(early, need, now + 60),
+            weekly(large, 5_000_000, now + 120),
+        ];
+        for (capacity, winner) in [(need, early), (need - 1, large)] {
+            let [_, early_reading, _] = &mut standings;
+            *early_reading = weekly(early, capacity, now + 60);
+            let record = route(ledger, request, now, pools, &standings);
+            let Answer::Grant(grant) = route_answer(&record) else {
+                panic!("{case}, early capacity {capacity}: expected a grant, got {record:?}");
+            };
+            assert_eq!(
+                grant.binding.as_ref(),
+                Some(&winner.binding),
+                "{case}, early capacity {capacity}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2077,6 +2152,32 @@ fn a_token_price_past_the_burn_cap_still_draws() {
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, None, 250_000_000_001)]);
     assert_eq!(evidence, [BurnEvidence::Unknown]);
     assert_budget_placements(&ledger, agent, model, (1_010, 999, 0), false);
+
+    // The input is worth four micros over the cap. Clamping that price would leave
+    // room at the first allowance; adding the forecast would leave none at the second.
+    let case = "token price over the cap";
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    for (over_cap, admitted) in [(4, false), (5, true)] {
+        let allowance = calibrate::MAX_GRANT_BURN_MICROS + over_cap;
+        let bucket = BucketStanding {
+            monthly_spent_micros: Some(0),
+            ..meter(BucketPeriod::Month, BucketScope::Budget, 0, allowance, None)
+        };
+        let readings = [PoolStanding {
+            policy: PoolRoutePolicy::Budgeted,
+            ..fresh_standing(pool, vec![bucket], None, 999)
+        }];
+        // The expected records do not depend on the allowance the helper reads.
+        let (_, expected) = budget_placements(&ledger, agent, model, (1_010, 999, 0), admitted);
+        let actual = expected.each_ref().map(|record| {
+            let Record::Asked { request, .. } = record else {
+                panic!("{case}: expected a placement, got {record:?}");
+            };
+            route(&ledger, request, 1_010, &pools, &readings)
+        });
+        assert_eq!(actual, expected, "{case}: allowance {allowance}");
+    }
 }
 
 fn exercise_unknown_budget(session: Option<&str>, reason: &str) {
