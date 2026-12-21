@@ -1730,6 +1730,12 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "workspace_manager/tests/sampling_rungs_and_reports.rs",
         "workspace_manager/tests/snapshots_and_diffs.rs",
         "workspace_manager/tests/staging_and_scrub.rs",
+        "workspace_manager/tests/staging_and_scrub/git_environment.rs",
+        "workspace_manager/tests/staging_and_scrub/incarnation_recovery.rs",
+        "workspace_manager/tests/staging_and_scrub/registry_guards.rs",
+        "workspace_manager/tests/staging_and_scrub/repository_paths.rs",
+        "workspace_manager/tests/staging_and_scrub/slot_scrub.rs",
+        "workspace_manager/tests/staging_and_scrub/staging_and_materialization.rs",
     ];
     let out_of_order = written.windows(2).find(|pair| pair[0] >= pair[1]);
     assert!(
