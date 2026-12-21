@@ -385,3 +385,22 @@ fn derive_accepts_each_absolute_repository_wide_name() {
 fn core_ignorecase_is_gits_effective_answer_at_every_scope() {
     git_environment::run_core_ignorecase_is_gits_effective_answer_at_every_scope();
 }
+
+/// PR271-R4-FIXTURE-TRUNCATES-THROUGH-A-SYMLINK. `neutral_git_config` once
+/// wrote its empty file at `upstroke-neutral-gitconfig-<pid>`, directly in the
+/// temporary directory, and that write followed a link planted at the name and
+/// emptied the link's target. The function caches its file for the life of the
+/// process and other tests here call it first, so the link is planted in an
+/// isolated child whose temporary directory is a scratch tree of this test's.
+#[cfg(unix)]
+#[test]
+fn the_neutral_git_config_preserves_the_target_of_a_planted_link() {
+    git_environment::run_the_neutral_git_config_preserves_the_target_of_a_planted_link();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn neutral_git_config_planted_link_helper() {
+    git_environment::run_neutral_git_config_planted_link_helper();
+}
