@@ -227,6 +227,9 @@ pub const MODEL_RATES: [ModelRates; 19] = [
 /// Resolves exact [`ModelRates`] for `(agent, model)`, matching both plaintext
 /// names and SHA-256 digests (`Name::from_sha256`), including Antigravity
 /// effort-suffixed slugs (stripped via [`crate::catalog::canonical_model`]).
+///
+/// An Antigravity digest resolves only to a model that Antigravity lists. A plaintext
+/// name is not checked against the catalog.
 #[must_use]
 pub fn lookup_model_rates(agent: &str, model: &Name) -> Option<ModelRates> {
     if let Some(text) = model.text() {
@@ -236,9 +239,12 @@ pub fn lookup_model_rates(agent: &str, model: &Name) -> Option<ModelRates> {
             .copied()
             .find(|entry| entry.model == canonical);
     }
+    // Antigravity's buckets and breadth depend on the model resolved here, so its digest
+    // must name a model it lists. Other adapters may run models not listed for them.
     if let Some(found) = MODEL_RATES
         .iter()
         .copied()
+        .filter(|entry| agent != "antigravity" || lookup(agent, entry.model).is_some())
         .find(|entry| model.names(entry.model))
     {
         return Some(found);
@@ -7152,6 +7158,10 @@ mod tests {
         Some(TokenCount::new(n).expect("valid token count"))
     }
 
+    fn digest_of(model: &str) -> Name {
+        Name::from_sha256(&Name::of(model).sha256()).expect("valid sha256 digest")
+    }
+
     fn close_msg(outcome: Outcome, cost: Option<u64>, tokens: Option<TokenUsage>) -> Close {
         Close::new(
             tok("g-0001"),
@@ -7516,6 +7526,45 @@ mod tests {
                     "{model} with cost {cost:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_antigravity_digest_resolves_only_to_a_model_antigravity_lists() {
+        for entry in MODEL_RATES {
+            let listed = CATALOG
+                .iter()
+                .any(|row| row.agent == "antigravity" && row.model == entry.model);
+            assert_eq!(
+                lookup_model_rates("antigravity", &digest_of(entry.model)),
+                listed.then_some(entry),
+                "{}",
+                entry.model
+            );
+        }
+    }
+
+    #[test]
+    fn an_antigravity_digest_of_an_unlisted_model_has_unknown_breadth() {
+        let breadth = |model| capability_breadth("antigravity", &digest_of(model));
+        assert_eq!(breadth("claude-opus-5-6"), u32::MAX);
+        assert_eq!(breadth("claude-opus-5-5"), 6);
+    }
+
+    #[test]
+    fn a_claude_code_digest_of_an_unlisted_model_draws_the_same_buckets_as_its_text() {
+        let model = "claude-sonnet-5-5";
+        assert_eq!(lookup("claude-code", model), None);
+        for name in [Name::of(model), digest_of(model)] {
+            assert_eq!(
+                buckets_for_model("claude-code", &name),
+                [
+                    (BucketPeriod::FiveHour, BucketScope::All),
+                    (BucketPeriod::Week, BucketScope::All),
+                    (BucketPeriod::Week, BucketScope::Model(ModelScope::Sonnet)),
+                ],
+                "{name:?}"
+            );
         }
     }
 
