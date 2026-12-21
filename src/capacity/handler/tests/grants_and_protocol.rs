@@ -1808,13 +1808,15 @@ fn replay_budget_closes(
     (replayed, evidence)
 }
 
-fn assert_budget_placements(
+// Returns the complete records of an ordinary and a retained-session placement,
+// then the records expected.
+fn budget_placements(
     ledger: &Ledger,
     agent: &str,
     model: &str,
     (now, receipt, spend): (u64, u64, u64),
     admitted: bool,
-) {
+) -> ([Record; 2], [Record; 2]) {
     let pools = [listed(agent, "budget", None)];
     let [pool] = &pools;
     let readings = [budget_reading(pool, receipt, spend)];
@@ -1831,9 +1833,38 @@ fn assert_budget_placements(
             budget_denial(resume, "session-pool-exhausted", now),
         ]
     };
+    (actual, expected)
+}
+
+fn assert_budget_placements(
+    ledger: &Ledger,
+    agent: &str,
+    model: &str,
+    (now, receipt, spend): (u64, u64, u64),
+    admitted: bool,
+) {
+    let (actual, expected) =
+        budget_placements(ledger, agent, model, (now, receipt, spend), admitted);
     assert_eq!(
         actual, expected,
         "now {now}, receipt {receipt}, spend {spend}"
+    );
+}
+
+// As `assert_budget_placements`, with the case in the failure message.
+fn assert_budget_placements_case(
+    case: &str,
+    ledger: &Ledger,
+    agent: &str,
+    model: &str,
+    (now, receipt, spend): (u64, u64, u64),
+    admitted: bool,
+) {
+    let (actual, expected) =
+        budget_placements(ledger, agent, model, (now, receipt, spend), admitted);
+    assert_eq!(
+        actual, expected,
+        "{case}: now {now}, receipt {receipt}, spend {spend}"
     );
 }
 
@@ -1857,6 +1888,55 @@ fn an_unsettled_close_of_unknown_burn_draws_its_largest_known_amount() {
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, Some(399_999), 100_001)]);
     assert_eq!(evidence, [BurnEvidence::Unknown]);
     assert_budget_placements(&ledger, agent, model, (1_010, 999, 0), false);
+}
+
+#[test]
+fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
+    // Each close must draw exactly half of the allowance. The last one's tokens
+    // are worth that much, which its evidence does not show.
+    for (case, agent, model, close, expected) in [
+        (
+            "forecast over lower bound",
+            "codex",
+            "gpt-6.2-astra",
+            (200_000, None, 40_000),
+            BurnEvidence::LowerBound(100_000),
+        ),
+        (
+            "lower bound over forecast",
+            "codex",
+            "gpt-6.2-astra",
+            (100_000, None, 80_000),
+            BurnEvidence::LowerBound(200_000),
+        ),
+        (
+            "token price over cost and forecast",
+            "claude-code",
+            "claude-opus-5-5",
+            (100_000, Some(150_000), 50_000),
+            BurnEvidence::Unknown,
+        ),
+    ] {
+        let (ledger, evidence) = replay_budget_closes(agent, model, &[close]);
+        assert_eq!(evidence, [expected], "{case}");
+        assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 199_999), true);
+        assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 200_000), false);
+    }
+}
+
+#[test]
+fn a_partial_close_draws_nothing_once_its_spend_settles() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    // The forecast is the whole allowance, and the close at 1,001 settles at 1,301.
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, None, 1)]);
+    assert_eq!(evidence, [BurnEvidence::LowerBound(2)], "partial close");
+    for (case, instant, admitted) in [
+        ("unsettled partial close", (1_300, 1_300, 0), false),
+        ("settled partial close", (1_301, 1_301, 399_999), true),
+        ("spend alone", (1_301, 1_301, 400_000), false),
+    ] {
+        assert_budget_placements_case(case, &ledger, agent, model, instant, admitted);
+    }
 }
 
 #[test]
