@@ -1273,7 +1273,7 @@ fn retained_draw(
             // Each amount bounds the same grant from below, so take the largest.
             let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
             let subtotal = match closed.close.tokens().zip(rates) {
-                Some((tokens, rates)) => calibrate::price_tokens_u128(&tokens, rates)?,
+                Some((tokens, rates)) => calibrate::min_price_tokens_u128(&tokens, rates)?,
                 None => 0,
             };
             Some(forecast.max(cost).max(subtotal))

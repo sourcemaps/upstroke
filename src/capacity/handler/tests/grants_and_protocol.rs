@@ -2147,6 +2147,30 @@ fn a_partial_close_draws_nothing_once_its_spend_settles() {
 }
 
 #[test]
+fn a_retained_close_draws_its_cache_writes_at_the_lowest_listed_rate() {
+    let (agent, model) = ("claude-code", "claude-opus-5-6");
+    // The writes are worth at least 250,000 micros, one more than the reported cost.
+    let cost = UsdMicros::new(249_999);
+    let writes = TokenUsage::new(None, None, TokenCount::new(50_000), None, None);
+    let session = Some(Name::of("retained"));
+    let close = close_full("g-0001", Outcome::Held, cost, writes, session);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::Unknown);
+
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, 999, 0)];
+    let prior = request_with("prior", "build", agent, model, UsdMicros::new(1), None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    ledger.apply(&granted).expect("the budget grant applies");
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    ledger.apply(&closed).expect("the budget close applies");
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 149_999), true);
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 150_000), false);
+}
+
+#[test]
 fn a_token_price_past_the_burn_cap_still_draws() {
     let (agent, model) = ("claude-code", "claude-opus-5-5");
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, None, 250_000_000_001)]);

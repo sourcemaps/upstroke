@@ -123,7 +123,8 @@ const RATIO_MILLIS_SCALE: u128 = 1_000;
 pub enum BurnEvidence {
     /// Complete grant-local burn in micro-dollars.
     Complete(u64),
-    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens).
+    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens, or
+    /// cache writes kept for an unknown time).
     LowerBound(u64),
     /// Burn could not be established reliably.
     Unknown,
@@ -148,8 +149,12 @@ pub struct ModelRates {
     pub model: &'static str,
     /// Uncached input token rate in nano-dollars per token.
     pub input_nano: u64,
-    /// Prompt cache-creation input token rate in nano-dollars per token.
+    /// Prompt cache-creation input token rate in nano-dollars per token: the one-hour
+    /// rate where writes are priced by how long they are kept.
     pub cache_write_nano: u64,
+    /// Lowest listed cache-creation rate in nano-dollars per token: the five-minute
+    /// rate where writes are priced by how long they are kept, else `cache_write_nano`.
+    pub cache_write_min_nano: u64,
     /// Prompt cache-read input token rate in nano-dollars per token.
     pub cache_read_nano: u64,
     /// Output token rate in nano-dollars per token (covers any reasoning subset).
@@ -167,23 +172,44 @@ const fn rates(
         model,
         input_nano,
         cache_write_nano,
+        cache_write_min_nano: cache_write_nano,
         cache_read_nano,
         output_nano,
     }
 }
 
+const fn anthropic_rates(
+    model: &'static str,
+    input_nano: u64,
+    cache_write_5m_nano: u64,
+    cache_write_1h_nano: u64,
+    cache_read_nano: u64,
+    output_nano: u64,
+) -> ModelRates {
+    ModelRates {
+        cache_write_min_nano: cache_write_5m_nano,
+        ..rates(
+            model,
+            input_nano,
+            cache_write_1h_nano,
+            cache_read_nano,
+            output_nano,
+        )
+    }
+}
+
 /// Static nano-dollar/token pricing table covering all 19 catalogued models.
 pub const MODEL_RATES: [ModelRates; 19] = [
-    // Anthropic family
-    rates("claude-opus-5-5", 4_000, 8_000, 200, 20_000),
-    rates("claude-fable-5-2", 8_000, 16_000, 200, 40_000),
-    rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000),
-    rates("claude-opus-5", 5_000, 10_000, 500, 25_000),
-    rates("claude-opus-4-8", 5_000, 10_000, 500, 25_000),
-    rates("claude-sonnet-5-5", 2_000, 4_000, 100, 10_000),
-    rates("claude-sonnet-5", 2_000, 4_000, 200, 10_000),
-    rates("claude-sonnet-4-5", 3_000, 6_000, 300, 15_000),
-    rates("claude-haiku-4-5", 1_000, 2_000, 100, 5_000),
+    // Anthropic family: input, five-minute write, one-hour write, cache read, output
+    anthropic_rates("claude-opus-5-5", 4_000, 5_000, 8_000, 200, 20_000),
+    anthropic_rates("claude-fable-5-2", 8_000, 10_000, 16_000, 200, 40_000),
+    anthropic_rates("claude-opus-5-6", 4_000, 5_000, 8_000, 200, 20_000),
+    anthropic_rates("claude-opus-5", 5_000, 6_250, 10_000, 500, 25_000),
+    anthropic_rates("claude-opus-4-8", 5_000, 6_250, 10_000, 500, 25_000),
+    anthropic_rates("claude-sonnet-5-5", 2_000, 2_500, 4_000, 100, 10_000),
+    anthropic_rates("claude-sonnet-5", 2_000, 2_500, 4_000, 200, 10_000),
+    anthropic_rates("claude-sonnet-4-5", 3_000, 3_750, 6_000, 300, 15_000),
+    anthropic_rates("claude-haiku-4-5", 1_000, 1_250, 2_000, 100, 5_000),
     // OpenAI family
     rates("gpt-5-mini", 250, 250, 25, 2_000),
     rates("gpt-5.3-codex", 1_750, 1_750, 175, 14_000),
@@ -304,18 +330,34 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
     narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS)
 }
 
+/// Prices `tokens` as `price_tokens_u128` does, but with every cache write at the
+/// model's lowest listed rate.
+///
+/// Protocol version 1 does not report how long a write was kept, so the counts alone
+/// prove no more than this price.
+pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    let lowest = ModelRates {
+        cache_write_nano: rates.cache_write_min_nano,
+        ..rates
+    };
+    price_tokens_u128(tokens, lowest)
+}
+
 /// Derives grant-local [`BurnEvidence`] for a protocol [`Close`].
+///
+/// With exact-model rates, `p` is the [`price_tokens`] price and `min` the same price
+/// with cache writes at [`ModelRates::cache_write_min_nano`], because a close does not
+/// say how long a write was kept.
 ///
 /// - [`Outcome::NotStarted`] always returns [`BurnEvidence::NotStarted`].
 /// - `claude-code` with both `cost` and `tokens` and [`RateQuality::ExactModel`]
-///   cross-checks the reported cost against [`price_tokens`]: complete tokens
-///   yield `Complete(cost.min(p))`; partial tokens yield `Complete(cost)` only
-///   when `cost >= p`, else `Unknown`.
+///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(p))`;
+///   partial tokens yield `Complete(cost)` only when `cost >= min`, else `Unknown`.
 /// - Any adapter with `Some(cost)` and `tokens == None` (or without exact-model
 ///   cross-check) yields `Complete(cost)`.
 /// - Any adapter with `cost == None` and `Some(tokens)` yields `Unknown` under
 ///   [`RateQuality::TierFallback`] or overflow, `Complete(p)` when
-///   [`tokens_complete`], and `LowerBound(p)` when partial.
+///   [`tokens_complete`] and `p == min`, and `LowerBound(min)` otherwise.
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
@@ -348,31 +390,32 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
 
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
-            Some(model_rates) => {
-                let Some(p) = price_tokens(&t, model_rates) else {
-                    return BurnEvidence::Unknown;
-                };
-                if tokens_complete(agent, &t) {
-                    BurnEvidence::Complete(c.min(p))
-                } else if c >= p {
-                    BurnEvidence::Complete(c)
-                } else {
-                    BurnEvidence::Unknown
+            Some(model_rates) if tokens_complete(agent, &t) => {
+                match price_tokens(&t, model_rates) {
+                    Some(p) => BurnEvidence::Complete(c.min(p)),
+                    None => BurnEvidence::Unknown,
                 }
             }
+            Some(model_rates) => match min_price_tokens_u128(&t, model_rates) {
+                Some(min) if u128::from(c) >= min => BurnEvidence::Complete(c),
+                _ => BurnEvidence::Unknown,
+            },
             None => BurnEvidence::Complete(c),
         },
         (Some(c), _) => BurnEvidence::Complete(c),
         (None, Some(t)) => match exact_rates {
             None => BurnEvidence::Unknown,
             Some(model_rates) => {
-                let Some(p) = price_tokens(&t, model_rates) else {
+                let Some(min) = min_price_tokens_u128(&t, model_rates)
+                    .and_then(|micros| narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS))
+                else {
                     return BurnEvidence::Unknown;
                 };
-                if tokens_complete(agent, &t) {
-                    BurnEvidence::Complete(p)
+                // Equal prices mean that no write's retention could change the amount.
+                if tokens_complete(agent, &t) && price_tokens(&t, model_rates) == Some(min) {
+                    BurnEvidence::Complete(min)
                 } else {
-                    BurnEvidence::LowerBound(p)
+                    BurnEvidence::LowerBound(min)
                 }
             }
         },
@@ -7366,7 +7409,14 @@ mod tests {
     fn opus_5_6_is_priced_at_its_exact_list_rates() {
         assert_eq!(
             lookup_model_rates("claude-code", &Name::of("claude-opus-5-6")),
-            Some(rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000))
+            Some(anthropic_rates(
+                "claude-opus-5-6",
+                4_000,
+                5_000,
+                8_000,
+                200,
+                20_000
+            ))
         );
     }
 
@@ -7379,27 +7429,74 @@ mod tests {
                 (
                     row.model,
                     row.input_nano,
+                    row.cache_write_min_nano,
                     row.cache_write_nano,
                     row.cache_read_nano,
                     row.output_nano,
                 )
             })
             .collect();
-        // Input, one-hour cache write, cache read and output.
+        // Input, five-minute cache write, one-hour cache write, cache read and output.
         assert_eq!(
             priced,
             [
-                ("claude-opus-5-5", 4_000, 8_000, 200, 20_000),
-                ("claude-fable-5-2", 8_000, 16_000, 200, 40_000),
-                ("claude-opus-5-6", 4_000, 8_000, 200, 20_000),
-                ("claude-opus-5", 5_000, 10_000, 500, 25_000),
-                ("claude-opus-4-8", 5_000, 10_000, 500, 25_000),
-                ("claude-sonnet-5-5", 2_000, 4_000, 100, 10_000),
-                ("claude-sonnet-5", 2_000, 4_000, 200, 10_000),
-                ("claude-sonnet-4-5", 3_000, 6_000, 300, 15_000),
-                ("claude-haiku-4-5", 1_000, 2_000, 100, 5_000),
+                ("claude-opus-5-5", 4_000, 5_000, 8_000, 200, 20_000),
+                ("claude-fable-5-2", 8_000, 10_000, 16_000, 200, 40_000),
+                ("claude-opus-5-6", 4_000, 5_000, 8_000, 200, 20_000),
+                ("claude-opus-5", 5_000, 6_250, 10_000, 500, 25_000),
+                ("claude-opus-4-8", 5_000, 6_250, 10_000, 500, 25_000),
+                ("claude-sonnet-5-5", 2_000, 2_500, 4_000, 100, 10_000),
+                ("claude-sonnet-5", 2_000, 2_500, 4_000, 200, 10_000),
+                ("claude-sonnet-4-5", 3_000, 3_750, 6_000, 300, 15_000),
+                ("claude-haiku-4-5", 1_000, 1_250, 2_000, 100, 5_000),
             ]
         );
+    }
+
+    #[test]
+    fn only_claude_models_have_two_cache_write_rates() {
+        for row in MODEL_RATES {
+            assert_eq!(
+                row.cache_write_min_nano != row.cache_write_nano,
+                row.model.starts_with("claude-"),
+                "{}",
+                row.model
+            );
+        }
+    }
+
+    #[test]
+    fn cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price() {
+        use BurnEvidence::{Complete, LowerBound, Unknown};
+
+        let usage = |input, output, cache_write, cache_read| {
+            TokenUsage::new(input, output, cache_write, cache_read, None)
+                .expect("valid token usage")
+        };
+        // The writes are worth $0.50 if kept for five minutes and $0.80 for an hour.
+        let complete = usage(tc(1_000), tc(1_000), tc(100_000), tc(0));
+        let writes = |count| usage(None, None, tc(count), None);
+        let no_writes = usage(tc(1_000), tc(1_000), tc(0), tc(0));
+        for (cost, tokens, expected) in [
+            (None, complete, LowerBound(524_000)),
+            (None, writes(100_000), LowerBound(500_000)),
+            (None, no_writes, Complete(24_000)),
+            (Some(524_000), complete, Complete(524_000)),
+            (Some(824_000), complete, Complete(824_000)),
+            (Some(524_000), writes(100_000), Complete(524_000)),
+            (Some(500_000), writes(100_000), Complete(500_000)),
+            (Some(499_999), writes(100_000), Unknown),
+            // Only the one-hour price is over the cap, then both prices are.
+            (None, writes(150_000_000_000), LowerBound(750_000_000_000)),
+            (None, writes(1_000_000_000_000), Unknown),
+        ] {
+            let close = close_msg(Outcome::Held, cost, Some(tokens));
+            assert_eq!(
+                burn_evidence("claude-code", &Name::of("claude-opus-5-6"), &close),
+                expected,
+                "cost {cost:?}, {tokens:?}"
+            );
+        }
     }
 
     #[test]
