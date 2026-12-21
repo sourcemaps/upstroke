@@ -114,7 +114,7 @@ const NANO_PER_MICRO: u128 = 1_000;
 const RATIO_MILLIS_SCALE: u128 = 1_000;
 
 // ---------------------------------------------------------------------------
-// Grant-local BurnEvidence & 18-model nano-dollar pricing table
+// Grant-local BurnEvidence & 19-model nano-dollar pricing table
 // ---------------------------------------------------------------------------
 
 /// Grant-local API-equivalent burn evidence derived from a protocol [`Close`].
@@ -172,11 +172,12 @@ const fn rates(
     }
 }
 
-/// Static nano-dollar/token pricing table covering all 18 catalogued models.
-pub const MODEL_RATES: [ModelRates; 18] = [
+/// Static nano-dollar/token pricing table covering all 19 catalogued models.
+pub const MODEL_RATES: [ModelRates; 19] = [
     // Anthropic family
     rates("claude-opus-5-5", 4_000, 8_000, 200, 20_000),
     rates("claude-fable-5-2", 8_000, 16_000, 200, 40_000),
+    rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000),
     rates("claude-opus-5", 5_000, 10_000, 500, 25_000),
     rates("claude-opus-4-8", 5_000, 10_000, 500, 25_000),
     rates("claude-sonnet-5-5", 3_000, 6_000, 300, 15_000),
@@ -663,7 +664,7 @@ fn supported_effort_count(agent: &str, model: &str) -> u32 {
 ///
 /// Narrower buckets rank lower so tie-breaking spends narrower capacity before
 /// broader capacity: `6` (Antigravity 3P) < `11` (Antigravity Gemini) < `20`
-/// (Codex) < `25` (Copilot) < `35` (Claude Code) < `u32::MAX` (unknown).
+/// (Codex) < `25` (Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
 #[must_use]
 pub fn capability_breadth(agent: &str, model: &Name) -> u32 {
     let target_buckets = buckets_for_model(agent, model);
@@ -6393,7 +6394,7 @@ mod tests {
         let allowance = 300_000;
         let now = 2_000;
         for (agent, model, breadth) in [
-            ("claude-code", "claude-opus-5-5", 35),
+            ("claude-code", "claude-opus-5-5", 40),
             ("codex", "gpt-6-astra", 20),
             ("copilot", "claude-opus-5", 25),
             ("antigravity", "gemini-4-neon", 11),
@@ -7273,7 +7274,7 @@ mod tests {
 
     #[test]
     fn pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
-        assert_eq!(MODEL_RATES.len(), 18);
+        assert_eq!(MODEL_RATES.len(), 19);
         let mut seen = BTreeSet::new();
         for entry in MODEL_RATES {
             assert!(seen.insert(entry.model), "duplicate model {}", entry.model);
@@ -7332,6 +7333,14 @@ mod tests {
         assert_eq!(
             rate_quality("claude-code", &non_agy_suffixed),
             RateQuality::TierFallback
+        );
+    }
+
+    #[test]
+    fn opus_5_6_is_priced_at_its_exact_list_rates() {
+        assert_eq!(
+            lookup_model_rates("claude-code", &Name::of("claude-opus-5-6")),
+            Some(rates("claude-opus-5-6", 4_000, 8_000, 200, 20_000))
         );
     }
 
@@ -9158,7 +9167,7 @@ mod tests {
         assert_eq!(agy_gem_xhigh, 11);
         assert_eq!(codex, 20);
         assert_eq!(copilot, 25);
-        assert_eq!(claude, 35);
+        assert_eq!(claude, 40);
         assert_eq!(unknown_agent, u32::MAX);
         assert_eq!(unknown_agy, u32::MAX);
 
