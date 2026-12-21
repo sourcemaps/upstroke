@@ -946,25 +946,36 @@ fn checked_pending_draw_overflow_blocks_the_bucket() {
     )];
     let tested = RoutePools::new(&pools, &standings);
     let cutoff = T1 - SETTLE_LAG_SECS;
-    for mut draw in [
-        BucketDraw {
-            open: add_draw(Some(u128::MAX), Some(1)),
-            closed: Vec::new(),
-        },
-        BucketDraw {
-            open: Some(u128::MAX),
-            closed: vec![(T1, Some(1))],
-        },
-        BucketDraw {
-            open: Some(0),
-            closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
-        },
+    for (case, mut draw) in [
+        (
+            "open sum",
+            BucketDraw {
+                open: add_draw(Some(u128::MAX), Some(1)),
+                closed: Vec::new(),
+            },
+        ),
+        (
+            "open plus closed",
+            BucketDraw {
+                open: Some(u128::MAX),
+                closed: vec![(T1, Some(1))],
+            },
+        ),
+        (
+            "closed sum",
+            BucketDraw {
+                open: Some(0),
+                closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+            },
+        ),
     ] {
         draw.sum_closed();
         assert_eq!(draw.unsettled_draw(cutoff), None);
         let (_, pool) = tested.iter().next().expect("one listed pool");
         let mut activity = RoutingActivity::default();
         activity.draws.insert((pool.slot, key), draw);
+        let open = activity.effective_open(pool.slot, key, u128::from(u64::MAX), cutoff);
+        assert_eq!(open, 0, "{case} overflow");
         assert!(matches!(
             route_fit(&pool, &[key], &activity, 1, ts(T1), None),
             RouteFit::Blocked(None)
@@ -1035,6 +1046,56 @@ fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
             })
             .collect();
         assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
+fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    let forecast = UsdMicros::new(5_000_000);
+    let prior = request_with("prior", "build", agent, model, forecast, None);
+    let mut partial = Ledger::new();
+    let granted = route(&partial, &prior, T1, &[], &[]);
+    partial.apply(&granted).expect("lower-bound grant applies");
+    let tokens = TokenUsage::new(TokenCount::new(600_000), None, None, None, None)
+        .expect("lower-bound input count");
+    let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(1_500_000), "lower bound");
+    let closed = closed_record(close, "g-0001", T1);
+    partial.apply(&closed).expect("lower-bound close applies");
+    let replayed = Ledger::replay(&[granted, closed]).expect("lower-bound history replays");
+    assert_eq!(replayed, partial, "lower bound");
+
+    let closes = [(1, Some(400_000), 100_001)];
+    let (unknown, evidence) = replay_budget_closes("claude-code", "claude-opus-5-5", &closes);
+    assert_eq!(evidence, [BurnEvidence::Unknown], "unknown burn");
+
+    let pools = [listed(agent, "early", None), listed(agent, "large", None)];
+    let [early, large] = &pools;
+    let ask = request_with("fit", "build", agent, model, None, None);
+    // `early` resets first, so it wins if it covers the need and loses to `large` one
+    // micro below it. Unknown burn gives no median, so that need is the $2 default.
+    for (case, ledger, capacity, winner) in [
+        ("lower bound", &partial, 1_500_000, early),
+        ("lower bound", &partial, 1_499_999, large),
+        ("unknown burn", &unknown, 2_000_000, early),
+        ("unknown burn", &unknown, 1_999_999, large),
+    ] {
+        let windows = [(early, capacity, T3 + 60), (large, 5_000_000, T3 + 120)];
+        let standings = windows.map(|(pool, size, reset)| {
+            let week = meter(BucketPeriod::Week, BucketScope::All, 0, size, Some(reset));
+            fresh_standing(pool, vec![week], Some(T2), T2)
+        });
+        let record = route(ledger, &ask, T3, &pools, &standings);
+        let Answer::Grant(grant) = route_answer(&record) else {
+            panic!("{case}, early capacity {capacity}: expected a grant, got {record:?}");
+        };
+        assert_eq!(
+            grant.binding.as_ref(),
+            Some(&winner.binding),
+            "{case}, early capacity {capacity}"
+        );
     }
 }
 
@@ -1922,6 +1983,23 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
         assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 199_999), true);
         assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 200_000), false);
     }
+}
+
+#[test]
+fn two_partial_closes_on_one_budget_each_draw_their_own_largest_amount() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    let case = "two partial closes";
+    // The first close draws its forecast and the second its lower bound, 200,000
+    // each. Taking the larger of the summed forecasts and the summed lower bounds
+    // instead would draw 300,000 and leave room.
+    let closes = [(200_000, None, 1), (100_000, None, 80_000)];
+    let (ledger, evidence) = replay_budget_closes(agent, model, &closes);
+    let expected = [
+        BurnEvidence::LowerBound(2),
+        BurnEvidence::LowerBound(200_000),
+    ];
+    assert_eq!(evidence, expected, "{case}");
+    assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 0), false);
 }
 
 #[test]
