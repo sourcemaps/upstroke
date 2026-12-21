@@ -83,10 +83,8 @@ Graded by ruling r114:
   (`design/21_design_versioned_scope.md:21`), a host test holds that the base reaches a role
   (`src/runner/host/tests.rs:1396-1399`), and the failure reaches none of the serious-P1 classes
   (`MAINTAINING.md:305-314`).
-- `PR271-R4-CONFIG-KEY-CARRIES-A-CREDENTIAL`
-  (`findings/P2_security-trust_202609120316_an-indexed-config-key-can-carry-a-credential-the-redaction-misses.md`),
-  a fixture's diagnostic that prints a credential carried in a Git configuration key, is filed
-  P2 `security-trust`.
+- `PR271-R4-CONFIG-KEY-CARRIES-A-CREDENTIAL`, a fixture's diagnostic that printed a credential
+  carried in a Git configuration key, was filed P2 `security-trust` and has since been fixed.
 
 ## Related, not the same
 
