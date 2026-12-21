@@ -228,7 +228,77 @@ pub(super) fn placement_keeps_schema_one_output_for_unavailable_aliases() {
     let actual = document.render_json().expect("the reader output prints");
     assert_eq!(parse(&actual)["schema"], 1);
     assert!(actual.ends_with("}\n"));
-    assert_eq!(actual, expected.render_json().expect("the fixture prints"));
+    let expected = r#"{
+  "schema": 1,
+  "asked_at": "2026-12-02T12:21:00Z",
+  "pools": [
+    {
+      "pool": "A",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "unavailable",
+      "reason": "cli-failed",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    },
+    {
+      "pool": "X",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "not-asked",
+      "reason": "profile-not-absolute",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    },
+    {
+      "pool": "B",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "read",
+      "reason": null,
+      "received_at": "2026-12-02T12:21:02Z",
+      "as_of": "2026-12-02T12:21:00Z",
+      "age_seconds": 2,
+      "model_windows": "absent",
+      "windows": [
+        {
+          "window": "five_hour",
+          "model": null,
+          "state": "read",
+          "used_percent": 70,
+          "resets_at": "2026-12-02T13:21:00Z"
+        },
+        {
+          "window": "week",
+          "model": null,
+          "state": "read",
+          "used_percent": 74,
+          "resets_at": "2026-12-09T12:21:00Z"
+        }
+      ]
+    },
+    {
+      "pool": "A2",
+      "agent": "claude-code",
+      "account": "profile",
+      "state": "unavailable",
+      "reason": "cli-failed",
+      "received_at": null,
+      "as_of": null,
+      "age_seconds": null,
+      "model_windows": null,
+      "windows": []
+    }
+  ]
+}
+"#;
+    assert_eq!(actual, expected);
 }
 
 pub(super) fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none()
