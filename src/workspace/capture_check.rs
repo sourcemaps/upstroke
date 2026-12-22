@@ -123,8 +123,12 @@ impl Workspace {
                 continue;
             }
             previous = Some(path);
-            for (at, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-                let lead = &path[..at];
+            for lead in path
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'/')
+                .filter_map(|(at, _)| path.get(..at))
+            {
                 if real.contains(lead) {
                     continue;
                 }
@@ -205,19 +209,15 @@ fn recorded_entries(listing: &[u8]) -> Result<Vec<Recorded<'_>>, UpstrokeError> 
                 shown(record)
             ),
         };
-        let tab = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .ok_or_else(malformed)?;
-        let (metadata, path) = (&record[..tab], &record[tab + 1..]);
-        let space = metadata
-            .iter()
-            .position(|byte| *byte == b' ')
-            .ok_or_else(malformed)?;
-        entries.push(Recorded {
-            mode: &metadata[..space],
-            path,
-        });
+        let mut at_tab = record.splitn(2, |byte| *byte == b'\t');
+        let (Some(metadata), Some(path)) = (at_tab.next(), at_tab.next()) else {
+            return Err(malformed());
+        };
+        let mut at_space = metadata.splitn(2, |byte| *byte == b' ');
+        let (Some(mode), Some(_)) = (at_space.next(), at_space.next()) else {
+            return Err(malformed());
+        };
+        entries.push(Recorded { mode, path });
     }
     Ok(entries)
 }
