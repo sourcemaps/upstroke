@@ -328,6 +328,48 @@ fn a_git_pointer_with_no_git_dir_behind_it_is_an_unpopulated_worktree() {
     assert_unpopulated("a git dir whose HEAD is empty");
 }
 
+/// Git opens a git dir through a link, and through a relative pointer, which
+/// it reads against the checkout that holds it. Neither is residue.
+#[cfg(unix)]
+#[test]
+fn a_git_dir_behind_a_link_or_a_relative_pointer_is_a_populated_worktree() {
+    let fixture = Fixture::created("residue-git-dir-spellings");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let path = fixture.manager.slot_path(&slot);
+    let site = EffectSiteId::Worktree(WorktreeSite::Add);
+    let target = ResidueTarget::new(&fixture.base).at(&path);
+    let admin = git_dir_of(&path)
+        .expect("git dir")
+        .expect("linked worktree");
+    let link = path.with_file_name("admin-link");
+    super::fixture::link_directory(&admin, &link);
+    for content in [
+        format!("gitdir: {}\n", link.display()),
+        "gitdir: ../admin-link\n".to_owned(),
+    ] {
+        write_file(&path.join(".git"), content.as_bytes());
+        assert_eq!(
+            head_commit(&fixture.base, &path).expect("git runs"),
+            Some(fixture.head.clone()),
+            "the control: Git opens the git dir behind {content:?}"
+        );
+        assert_eq!(
+            classify(site, &target),
+            ObjectResidue::After,
+            "a git dir is behind {content:?}"
+        );
+    }
+
+    // The relative pointer is still in place: the names in the git dir are
+    // read behind it too.
+    write_file(&admin.join("index.lock"), b"");
+    assert_eq!(
+        classify(EffectSiteId::Object(ObjectSite::CandidateStage), &target),
+        ObjectResidue::Internal,
+        "the index lock behind a relative pointer"
+    );
+}
+
 /// Only an actual not-found is absence (§7): a git dir this process cannot
 /// search is an error naming what it could not inspect, for the adds as for
 /// the object sites. Evaluated on the Unix legs, where a mode bit binds a
@@ -362,6 +404,37 @@ fn a_git_dir_the_adds_cannot_search_is_an_error_and_not_a_class() {
     assert!(
         matches!(&error, UpstrokeError::Io { path, .. } if path == &head),
         "the error names the HEAD it could not inspect: {error}"
+    );
+}
+
+/// The classifier's `Io` also names a path of the shared object store: what it
+/// reads there is no residue name of the worktree's git dir
+/// (`PR128-REVIEW2-ERROR-CONTRACTS-FALSE`). Evaluated on the Unix legs, where
+/// a mode bit binds a non-root user.
+#[cfg(unix)]
+#[test]
+fn an_object_store_the_classifier_cannot_read_is_an_error_naming_the_store_path() {
+    let fixture = Fixture::created("residue-sealed-store");
+    let objects = object_directory(&fixture.base).expect("object directory");
+    let _restored = super::fixture::ModeRestored::of(&objects);
+    // Searchable and not listable: `git fsck` opens the store's directories by
+    // name and passes, and the scan for temporary object files lists them.
+    super::fixture::set_mode(&objects, 0o300);
+    assert!(
+        fs::read_dir(&objects)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied),
+        "prerequisite not met: the mode bit did not bind (running as root or with \
+         CAP_DAC_READ_SEARCH); this test needs an unprivileged user"
+    );
+
+    let error = classify_object_residue(
+        EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+        &ResidueTarget::new(&fixture.base),
+    )
+    .expect_err("the classifier does not answer for a store it could not read");
+    assert!(
+        matches!(&error, UpstrokeError::Io { path, .. } if path == &objects),
+        "the error names the store it could not list: {error}"
     );
 }
 
