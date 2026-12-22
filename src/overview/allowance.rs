@@ -714,6 +714,10 @@ mod tests {
         "usage_token_env = \"UPSTROKE_TEST_KEY\"\n",
     );
 
+    const EXHAUSTED: &str = "Exhaustion recorded. Current allowance unknown.";
+
+    const NEW_YEAR: u64 = DEC_22 + 10 * 86_400;
+
     #[test]
     fn a_pools_file_with_no_pools_is_read_as_none_and_the_text_says_none_are_set_up() {
         let tree = scratch("overview-no-pools");
@@ -1598,6 +1602,273 @@ mod tests {
         assert_eq!(snapshot, expected(read, 0, false));
     }
 
+    #[test]
+    fn each_recorded_limit_that_no_longer_holds_leaves_the_pool_unknown_with_its_own_reason() {
+        let cases = [
+            (
+                Some("2026-12-22T09:00:00Z"),
+                UnknownReason::LimitResetPassed,
+                Some(DEC_22 + 9 * 3_600),
+                "Its recorded reset was 2026-12-22 09:00:00 UTC.",
+            ),
+            (
+                Some("2026-12-22T14:03:11Z"),
+                UnknownReason::LimitResetPassed,
+                Some(NOW),
+                "Its recorded reset was 2026-12-22 14:03:11 UTC.",
+            ),
+            (
+                None,
+                UnknownReason::LimitWithoutReset,
+                None,
+                "No usable reset time was recorded.",
+            ),
+            (
+                Some("soon"),
+                UnknownReason::LimitWithoutReset,
+                None,
+                "No usable reset time was recorded.",
+            ),
+        ];
+        for (index, (recorded, reason, reset, sentence)) in cases.into_iter().enumerate() {
+            let tree = scratch(&format!("overview-limit-case-{index}"));
+            let root = tree.path();
+            run_log(root, vec![limit_with("spare", "codex", recorded)]);
+            let snapshot = taken(&options_with(root, &table("spare", "codex", WINDOW, "")));
+            let spare = Pool {
+                left: unknown(reason),
+                resets_at: reset.map(Timestamp::from_unix),
+                source: Some(Source::RunLog),
+                ..windowed("codex", 1)
+            };
+            let wanted = expected(read_of(vec![spare]), 0, false);
+            assert_eq!(snapshot, wanted, "{recorded:?}");
+            let text = snapshot.to_text();
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("  codex pool 1: "))
+                .expect("the pool has a line");
+            for words in [EXHAUSTED, sentence] {
+                assert!(line.contains(words), "{words} in {line}");
+            }
+            assert!(!line.contains('%'), "{line}");
+        }
+    }
+
+    #[test]
+    fn nothing_overrides_a_passed_recorded_reset_not_unmetered_own_spend_or_a_provider_report() {
+        let tree = scratch("overview-limit-overrides");
+        let root = tree.path();
+        let monthly = format!("{REPORTED}monthly_allowance = 100\n");
+        let pools = [
+            table("local", "claude-code", "unmetered", ""),
+            table("api", "codex", "api-key", "monthly_allowance = 40\n"),
+            table("spare", "claude-code", WINDOW, &monthly),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let passed = "2026-12-22T09:00:00Z";
+        let recorded = vec![
+            spent("api", 10.0),
+            limit("local", "claude-code", passed),
+            limit("api", "codex", passed),
+            limit("spare", "claude-code", passed),
+        ];
+        run_log(root, recorded);
+        // Without the limit, this report would leave the pool at most 14%.
+        store_report(&options, "spare", NOW - 3 * 3_600, 60.0, NEW_YEAR);
+        let snapshot = taken(&options);
+        let held = |pool: Pool| Pool {
+            left: unknown(UnknownReason::LimitResetPassed),
+            resets_at: Some(Timestamp::from_unix(DEC_22 + 9 * 3_600)),
+            source: Some(Source::RunLog),
+            ..pool
+        };
+        let claude = Some("claude-code");
+        let read = read_of(vec![
+            held(unmeasured(claude, 1, PoolKind::Unmetered)),
+            held(unmeasured(Some("codex"), 1, PoolKind::ApiKey)),
+            held(windowed("claude-code", 2)),
+        ]);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        let starts = [
+            "  claude-code pool 1: ",
+            "  codex pool 1: ",
+            "  claude-code pool 2: ",
+        ];
+        for start in starts {
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(start))
+                .expect("the pool has a line");
+            assert!(line.contains(EXHAUSTED), "{line}");
+            assert!(!line.contains('%'), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_limit_recorded_under_one_pool_of_an_account_holds_the_other_in_either_order() {
+        let orders = [["home", "home-alias"], ["home-alias", "home"]];
+        for (index, names) in orders.into_iter().enumerate() {
+            let tree = scratch(&format!("overview-limit-order-{index}"));
+            let root = tree.path();
+            let recorded = limit("home", "claude-code", "2026-12-22T17:00:00Z");
+            run_log(root, vec![recorded]);
+            let pools = names
+                .map(|name| table(name, "claude-code", WINDOW, ""))
+                .concat();
+            let snapshot = taken(&options_with(root, &pools));
+            let used_up = |pool: Pool| Pool {
+                left: Left::UsedUp,
+                resets_at: Some(Timestamp::from_unix(DEC_22 + 17 * 3_600)),
+                source: Some(Source::RunLog),
+                ..pool
+            };
+            let read = read_of(vec![
+                used_up(windowed("claude-code", 1)),
+                used_up(alias(1, windowed("claude-code", 2))),
+            ]);
+            assert_eq!(snapshot, expected(read, 0, false), "{names:?}");
+        }
+    }
+
+    #[test]
+    fn two_limits_on_one_account_with_resets_ahead_show_the_later_reset_on_both_pools() {
+        let (sooner, later) = ("2026-12-22T17:00:00Z", "2026-12-22T20:00:00Z");
+        let cases = [(sooner, later), (later, sooner)];
+        for (index, (home, other)) in cases.into_iter().enumerate() {
+            let tree = scratch(&format!("overview-limit-later-{index}"));
+            let root = tree.path();
+            let recorded = vec![
+                limit("home", "claude-code", home),
+                limit("home-alias", "claude-code", other),
+            ];
+            run_log(root, recorded);
+            let pools = [
+                table("home", "claude-code", WINDOW, ""),
+                table("home-alias", "claude-code", WINDOW, ""),
+            ]
+            .concat();
+            let snapshot = taken(&options_with(root, &pools));
+            let used_up = |pool: Pool| Pool {
+                left: Left::UsedUp,
+                resets_at: Some(Timestamp::from_unix(DEC_22 + 20 * 3_600)),
+                source: Some(Source::RunLog),
+                ..pool
+            };
+            let read = read_of(vec![
+                used_up(windowed("claude-code", 1)),
+                used_up(alias(1, windowed("claude-code", 2))),
+            ]);
+            assert_eq!(snapshot, expected(read, 0, false), "{home}, {other}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_pools_file_that_is_missing_refuses_the_settings() {
+        let tree = scratch("overview-pools-missing");
+        let root = tree.path();
+        let options = Options {
+            pools_path: Some(root.join("machine").join("absent.toml")),
+            ..options_with(root, "")
+        };
+        let snapshot = taken(&options);
+        let refused = Allowance::NotAvailable {
+            reason: AllowanceGap::SettingsRefused,
+        };
+        assert_eq!(snapshot.allowance, refused);
+        let text = snapshot.to_text();
+        let gap = "\n  Not shown: the settings can't be used.";
+        assert!(text.contains(gap), "{text}");
+    }
+
+    #[test]
+    fn settings_a_run_would_refuse_for_another_reason_still_give_the_pools_and_hide_a_warning() {
+        let tree = scratch("overview-run-refuses");
+        let root = tree.path();
+        let settings = root.join("upstroke.toml");
+        write_file(&settings, b"[budgets]\nwombatmarker = 1.0\n");
+        let pools = table("home", "claude-code", WINDOW, "");
+        let snapshot = taken(&options_with(root, &pools));
+        let home = windowed("claude-code", 1);
+        assert_eq!(snapshot.allowance, read_of(vec![home]));
+        assert!(snapshot.hidden_warnings > 0, "{snapshot:?}");
+        let (json, text) = forms(&snapshot);
+        for form in [json, text] {
+            assert!(!form.contains("wombatmarker"), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_report_that_is_missing_unreadable_or_reset_leaves_the_pool_with_no_usable_report() {
+        let tree = scratch("overview-no-usable-report");
+        let root = tree.path();
+        let usage = concat!(
+            "usage_provider = \"anthropic-cost\"\n",
+            "usage_token_env = \"UPSTROKE_TEST_KEY\"\n",
+            "monthly_allowance = 100\n",
+        );
+        let pools = [
+            table("absent", "claude-code", WINDOW, &format!("{LAB}{usage}")),
+            table("garbled", "claude-code", WINDOW, &format!("{WORK}{usage}")),
+            table("reset", "claude-code", WINDOW, &format!("{SOLO}{usage}")),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let garbled = format!("{MARKER} is not JSON");
+        write_file(&report_path_of(&options, "garbled"), garbled.as_bytes());
+        store_report(&options, "reset", NOW - 3 * 3_600, 60.0, NOW - 60);
+        let snapshot = taken(&options);
+        let no_report = |number: usize| Pool {
+            left: unknown(UnknownReason::NoUsableReport),
+            ..windowed("claude-code", number)
+        };
+        let read = read_of(vec![no_report(1), no_report(2), no_report(3)]);
+        assert_eq!(snapshot.allowance, read);
+        assert!(snapshot.hidden_warnings > 0, "{snapshot:?}");
+        let sentences = library_sentences(&options);
+        assert!(!sentences.is_empty());
+        let (json, text) = forms(&snapshot);
+        let line = "\n  claude-code pool 3: unknown: no usable provider report.";
+        assert!(text.contains(line), "{text}");
+        for form in [json, text] {
+            assert!(!form.contains(MARKER), "{form}");
+            for sentence in &sentences {
+                assert!(!form.contains(sentence.as_str()), "{sentence} in {form}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_report_that_still_counts_gives_a_provider_figure_dated_when_it_was_fetched() {
+        let tree = scratch("overview-provider-report");
+        let root = tree.path();
+        let monthly = format!("{REPORTED}monthly_allowance = 100\n");
+        let options = options_with(root, &table("spare", "claude-code", WINDOW, &monthly));
+        let fetched = NOW - 3 * 3_600;
+        store_report(&options, "spare", fetched, 60.0, NEW_YEAR);
+        let snapshot = taken(&options);
+        // 60 of 100 used leaves 0.40, 0.34 after the 15% margin and 0.14 after the reserve.
+        let spare = Pool {
+            left: Left::AtMost {
+                percent: Percent::rounded_down(1_400),
+            },
+            resets_at: Some(Timestamp::from_unix(NEW_YEAR)),
+            source: Some(Source::ProviderReport),
+            measured_at: Some(Timestamp::from_unix(fetched)),
+            received_at: Some(Timestamp::from_unix(fetched)),
+            ..windowed("claude-code", 1)
+        };
+        assert_eq!(snapshot, expected(read_of(vec![spare]), 0, false));
+        let text = snapshot.to_text();
+        let line = concat!(
+            "\n  claude-code pool 1: at most 14% left, reported 3 h ago, ",
+            "resets 2027-01-01 00:00:00 UTC\n",
+        );
+        assert!(text.contains(line), "{text}");
+    }
+
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
         format!("[pools.{name}]\nkind = \"{kind}\"\nagent = \"{agent}\"\n{more}")
     }
@@ -1761,12 +2032,16 @@ mod tests {
     }
 
     fn limit(pool: &str, agent: &str, reset_at: &str) -> EventBody {
+        limit_with(pool, agent, Some(reset_at))
+    }
+
+    fn limit_with(pool: &str, agent: &str, reset_at: Option<&str>) -> EventBody {
         EventBody::PoolExhausted {
             task: "t-limit".to_owned(),
             data: PoolExhausted {
                 pool: pool.to_owned(),
                 agent: agent.to_owned(),
-                reset_at: Some(reset_at.to_owned()),
+                reset_at: reset_at.map(str::to_owned),
                 detail: "You've hit your limit".to_owned(),
             },
         }
@@ -2079,5 +2354,56 @@ mod tests {
             left_out: vec![left_out_window(FIVE_HOUR, ACCOUNT, why)],
             ..windowed("claude-code", 1)
         }
+    }
+
+    /// Stores a provider report for `pool` in the machine folder of `options`, fetched at
+    /// `fetched`, with one window that has `used` of the pool's allowance and resets at `resets`.
+    fn store_report(options: &Options, pool: &str, fetched: u64, used: f64, resets: u64) {
+        let report = serde_json::json!({
+            "schema": 1,
+            "pool": pool,
+            "provider": "anthropic-cost",
+            "token_env": "UPSTROKE_TEST_KEY",
+            "fetched_at": rfc3339_utc(fetched),
+            "windows": [{
+                "label": "month",
+                "used_amount": used,
+                "resets_at": rfc3339_utc(resets)
+            }]
+        });
+        let path = report_path_of(options, pool);
+        write_file(&path, report.to_string().as_bytes());
+    }
+
+    fn report_path_of(options: &Options, pool: &str) -> std::path::PathBuf {
+        let pools_path = options.pools_path.as_deref();
+        let machine = pools_path
+            .and_then(Path::parent)
+            .expect("the pools file is in a folder");
+        let store = crate::capacity::usage::store_dir(machine);
+        crate::capacity::usage::report_path(&store, pool)
+    }
+
+    /// Every warning and note the capacity library writes about the pools of `options` at `NOW`.
+    fn library_sentences(options: &Options) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let root = &options.repo_root;
+        let pools_path = options.pools_path.as_deref();
+        let loaded = crate::config::load_for_report(None, root, pools_path, &mut warnings);
+        let config = loaded.expect("the settings load");
+        let gathered = crate::capacity::machine::gather(
+            &GatherOptions {
+                scope: config.capacity_scope,
+                repo_root: root,
+                machine_dir: config.machine_dir.as_deref(),
+                pools: &config.pools,
+                now_unix: NOW,
+            },
+            &mut warnings,
+        );
+        let estimates = crate::capacity::estimate_gathered(&config.pools, &gathered);
+        warnings.extend(gathered.report_notes.into_values().flatten());
+        warnings.extend(estimates.into_iter().flat_map(|estimate| estimate.notes));
+        warnings
     }
 }
