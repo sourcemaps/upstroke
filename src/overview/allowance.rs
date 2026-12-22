@@ -26,8 +26,8 @@ use crate::capacity::{Confidence, Gathered, PoolEstimate, PoolKind, Remaining, R
 
 /// A share this close to a whole basis point counts as that point, because 0.57 times 10,000 comes
 /// out as 5,699.999999999999. One operation on a share is off by at most about 1.1e-16, so this
-/// covers thousands of them. It is a hundred-millionth of a basis point, so a share that is really
-/// lower keeps its lower figure.
+/// covers thousands of them. It is a hundred-millionth of a basis point, so a share that really
+/// misses a point by less than that counts as the point too.
 const SHARE_TOLERANCE: f64 = 1e-12;
 
 /// Why a saved windows file can't be used. No message names the file, quotes it or carries a

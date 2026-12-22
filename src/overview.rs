@@ -32,7 +32,7 @@ const RUN_ID_LENGTH: usize = 26;
 
 const CROCKFORD: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// A moment in whole seconds since the Unix epoch, shown and serialized as RFC 3339 UTC text.
+/// Whole seconds since the Unix epoch, written as UTC text that is RFC 3339 up to the year 9999.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Timestamp(u64);
 
@@ -568,9 +568,9 @@ pub struct Pool {
     /// What `left` was drawn from, when anything was.
     pub source: Option<Source>,
     /// When the figure was measured, or `None` when that isn't known. A provider's stored report
-    /// doesn't say, so for `ProviderReport` this is the time the report was received.
+    /// doesn't say, so for `ProviderReport` this is when the refresh that stored it started.
     pub measured_at: Option<Timestamp>,
-    /// When the figure reached this machine, when that is known.
+    /// When the figure reached this machine, if known: for `ProviderReport`, not before this time.
     pub received_at: Option<Timestamp>,
     /// The readings of the saved windows document that count for this pool.
     pub windows: Vec<Window>,
