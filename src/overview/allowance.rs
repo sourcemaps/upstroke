@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 
 use super::{
-    Allowance, AllowanceGap, Left, Login, Options, Percent, Pool, Pools, Source, Timestamp,
-    UnknownReason, WindowsFile,
+    Allowance, AllowanceGap, Covers, Left, Login, Options, Percent, Pool, Pools, Source, Timestamp,
+    UnknownReason, Window, WindowPeriod, WindowsFile,
 };
 use crate::capacity::calibrate::{
-    AccountSlot, BP_SCALE, MAX_SNAPSHOT_BYTES, PoolSpec, PoolWindows, PoolWindowsState,
-    SnapshotDefect, WindowsSnapshot, decode_cli_windows_json,
+    AccountSlot, BP_SCALE, BucketPeriod, BucketScope, BucketStandingSpec, CLOCK_AHEAD_MAX_SECS,
+    Calibrator, LedgerView, MAX_SNAPSHOT_BYTES, ModelScope, PollCapture, PoolSpec, PoolWindows,
+    PoolWindowsState, SnapshotDefect, WindowsSnapshot, decode_cli_windows_json,
 };
 use crate::capacity::machine::GatherOptions;
 use crate::capacity::usage::unix_from_rfc3339;
@@ -66,6 +67,13 @@ impl Figure {
     }
 }
 
+/// A reading of the saved windows document that the capacity engine accepted, with the share it
+/// says is used in basis points.
+struct Reading {
+    window: Window,
+    used_bp: u32,
+}
+
 /// The saved windows document `path` names, read once and within the bound, or `None` when no
 /// file is named.
 pub(super) fn read_windows_file(
@@ -110,7 +118,7 @@ pub(super) fn read(
         &mut warnings,
     );
     let pools = Pools {
-        pools: shown(&config.pools, &gathered, options.names, now),
+        pools: shown(&config.pools, &gathered, document, options.names, now),
         windows_file: document.map(|saved| saved_file(saved, &config.pools)),
     };
     (Allowance::Read(pools), warnings.len())
@@ -202,6 +210,7 @@ fn belongs(entry: &PoolWindows, spec: &PoolSpec) -> bool {
 fn shown(
     configured: &[crate::capacity::Pool],
     gathered: &Gathered,
+    document: Option<&WindowsSnapshot>,
     names: bool,
     now: u64,
 ) -> Vec<Pool> {
@@ -211,9 +220,11 @@ fn shown(
     for spec in &mut specs {
         spec.held = limits.contains_key(&spec.account_slot());
     }
+    let accepted = accepted_readings(document, &specs, now);
     let mut pools: Vec<Pool> = Vec::with_capacity(configured.len());
     let mut accounts: Vec<AccountSlot> = Vec::with_capacity(configured.len());
-    for ((pool, estimate), spec) in configured.iter().zip(&estimates).zip(&specs) {
+    let listed = configured.iter().zip(&estimates).zip(&specs).zip(accepted);
+    for (((pool, estimate), spec), readings) in listed {
         let agent = crate::agent::by_id(&pool.agent).map(|adapter| adapter.id());
         let account = spec.account_slot();
         let number = 1 + pools.iter().filter(|other| other.agent == agent).count();
@@ -224,8 +235,9 @@ fn shown(
             .map(|(first, _)| first.number);
         let figure = match limits.get(&account) {
             Some(resets) => recorded_limit(resets, now),
-            None => estimated(pool, estimate, gathered, now),
+            None => estimated(pool, estimate, gathered, &readings, spec.reserve_bp, now),
         };
+        let windows = readings.into_iter().map(|each| each.window).collect();
         pools.push(Pool {
             agent,
             number,
@@ -239,12 +251,93 @@ fn shown(
             source: figure.source,
             measured_at: figure.measured_at,
             received_at: figure.received_at,
-            windows: Vec::new(),
+            windows,
             left_out: Vec::new(),
         });
         accounts.push(account);
     }
     pools
+}
+
+/// The readings of the saved document that the capacity engine accepts at `now`, one list for
+/// each of `specs` in its order. Which reading counts is the engine's decision alone.
+fn accepted_readings(
+    document: Option<&WindowsSnapshot>,
+    specs: &[PoolSpec],
+    now: u64,
+) -> Vec<Vec<Reading>> {
+    let capture = PollCapture {
+        windows: document.map(|saved| received_in_time(saved, now)),
+    };
+    // A new calibrator with an empty ledger has no history, so only this document counts.
+    let mut calibrator = Calibrator::new();
+    let ledger = LedgerView::default();
+    let outcome = calibrator.ingest_poll(&capture, &ledger, specs, now);
+    outcome
+        .standings
+        .iter()
+        .map(|standing| readings_of(standing.pool.kind, &standing.buckets))
+        .collect()
+}
+
+/// The document without its entries received more than `CLOCK_AHEAD_MAX_SECS` ahead of `now`.
+fn received_in_time(document: &WindowsSnapshot, now: u64) -> WindowsSnapshot {
+    // The engine holds a measurement time to the clock but not a time of receipt, so an entry
+    // received too far ahead would count whenever its measurement time is in time.
+    let latest = now.saturating_add(CLOCK_AHEAD_MAX_SECS);
+    let mut kept = document.clone();
+    kept.pools.retain(|entry| received_by(entry, latest));
+    kept
+}
+
+fn received_by(entry: &PoolWindows, latest: u64) -> bool {
+    entry.received_at.is_none_or(|at| at <= latest)
+}
+
+/// The windows the engine accepted for a pool metered by windows. Any other pool gets none: the
+/// engine makes its budget standing from the pool's own settings, not from the document.
+fn readings_of(kind: PoolKind, buckets: &[BucketStandingSpec]) -> Vec<Reading> {
+    if kind == PoolKind::SubscriptionWindow {
+        buckets.iter().filter_map(reading_of).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// The bucket's accepted reading as a window, `None` without one and for a month or a budget,
+/// which are no windows of the document.
+fn reading_of(bucket: &BucketStandingSpec) -> Option<Reading> {
+    let reading = bucket.reading?;
+    let window = match bucket.period {
+        BucketPeriod::FiveHour => WindowPeriod::FiveHour,
+        BucketPeriod::Week => WindowPeriod::Week,
+        BucketPeriod::Month => return None,
+    };
+    let covers = match bucket.scope {
+        BucketScope::All => Covers::Account,
+        BucketScope::Gemini => Covers::GeminiModels,
+        BucketScope::Model(ModelScope::Opus) => Covers::OpusModels,
+        BucketScope::Model(ModelScope::Sonnet) => Covers::SonnetModels,
+        BucketScope::Model(ModelScope::Haiku) => Covers::HaikuModels,
+        BucketScope::Model(ModelScope::Fable) => Covers::FableModels,
+        BucketScope::Model(ModelScope::ThirdParty) => Covers::ThirdPartyModels,
+        BucketScope::Budget => return None,
+    };
+    // The engine observes at the time of receipt when the document gave no measurement time, and
+    // that time isn't a measurement.
+    let observed = Timestamp::from_unix(reading.obs_time);
+    let measured_at = reading.as_of_present.then_some(observed);
+    Some(Reading {
+        window: Window {
+            window,
+            covers,
+            used_percent: Percent::rounded_up(reading.used_bp),
+            resets_at: reading.resets_at.map(Timestamp::from_unix),
+            measured_at,
+            received_at: Timestamp::from_unix(reading.received_at),
+        },
+        used_bp: reading.used_bp,
+    })
 }
 
 /// The resets recorded for each account that a recorded limit holds, whichever of the account's
@@ -287,26 +380,64 @@ fn recorded_limit(resets: &[Option<&str>], now: u64) -> Figure {
     }
 }
 
-/// What the estimate gives a pool that no recorded limit holds.
+/// What a pool that no recorded limit holds shows: the lower of the estimate and what the readings
+/// for the whole account leave, compared in basis points, and the readings' figure on a tie.
 fn estimated(
     pool: &crate::capacity::Pool,
     estimate: &PoolEstimate,
     gathered: &Gathered,
+    readings: &[Reading],
+    reserve_bp: u32,
     now: u64,
 ) -> Figure {
     if !pool.usable {
         return agent_not_known();
     }
+    let measured = account_reading(readings, reserve_bp);
     match estimate.remaining {
-        Remaining::Unmetered => no_limit(),
         Remaining::AtMost(share) => {
+            let basis_points = left_basis_points(share);
+            if let Some((_, figure)) = measured.filter(|(left, _)| *left <= basis_points) {
+                return figure;
+            }
             let reported = gathered.reported.get(&pool.name);
             let reported = reported.filter(|_| estimate.confidence == Confidence::Reported);
-            at_most(share, reported, now)
+            at_most(basis_points, reported, now)
         }
+        // A reading is a limit, and so it is lower than no limit.
+        Remaining::Unmetered => measured.map_or_else(no_limit, |(_, figure)| figure),
         // A limit the estimate sees is a recorded one, and that holds the pool before this.
-        Remaining::Exhausted | Remaining::Unknown => unmeasured(pool),
+        Remaining::Exhausted | Remaining::Unknown => match measured {
+            Some((_, figure)) => figure,
+            None => unmeasured(pool, readings),
+        },
     }
+}
+
+/// What the readings for the whole account leave after the pool's reserve, in basis points, with
+/// the figure of the reading that leaves the least. The safety margin isn't taken off, because a
+/// fresh reading is a measurement and not an estimate.
+fn account_reading(readings: &[Reading], reserve_bp: u32) -> Option<(u32, Figure)> {
+    let (basis_points, reading) = readings
+        .iter()
+        .filter(|each| each.window.covers == Covers::Account)
+        .map(|each| (left_after(each.used_bp, reserve_bp), each))
+        .min_by_key(|(basis_points, _)| *basis_points)?;
+    let window = &reading.window;
+    let figure = Figure {
+        left: Left::AtMost {
+            percent: Percent::rounded_down(basis_points),
+        },
+        resets_at: window.resets_at,
+        source: Some(Source::WindowsFile),
+        measured_at: window.measured_at,
+        received_at: Some(window.received_at),
+    };
+    Some((basis_points, figure))
+}
+
+fn left_after(used_bp: u32, reserve_bp: u32) -> u32 {
+    BP_SCALE.saturating_sub(used_bp).saturating_sub(reserve_bp)
 }
 
 /// A pool whose agent this version can't use.
@@ -321,9 +452,9 @@ fn no_limit() -> Figure {
 
 /// An upper bound on what is left: from the provider's report when the estimate took it, else
 /// from this machine's own recorded spend, which is measured as the snapshot is taken.
-fn at_most(share: f64, reported: Option<&Reported>, now: u64) -> Figure {
+fn at_most(basis_points: u32, reported: Option<&Reported>, now: u64) -> Figure {
     let left = Left::AtMost {
-        percent: Percent::rounded_down(left_basis_points(share)),
+        percent: Percent::rounded_down(basis_points),
     };
     let Some(report) = reported else {
         return Figure {
@@ -342,9 +473,12 @@ fn at_most(share: f64, reported: Option<&Reported>, now: u64) -> Figure {
     }
 }
 
-/// A pool that nothing gives a figure for.
-fn unmeasured(pool: &crate::capacity::Pool) -> Figure {
-    let reason = if pool.usage.is_some() {
+/// A pool that nothing gives a figure for. Accepted readings without a figure are for some of its
+/// models only, because a reading for the whole account always gives one.
+fn unmeasured(pool: &crate::capacity::Pool, readings: &[Reading]) -> Figure {
+    let reason = if !readings.is_empty() {
+        UnknownReason::OnlyModelsMeasured
+    } else if pool.usage.is_some() {
         UnknownReason::NoUsableReport
     } else {
         UnknownReason::NotMeasured
@@ -400,6 +534,7 @@ mod tests {
     use super::*;
     use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, RunStarted};
     use crate::overview::{Grants, GrantsGap, Queue, QueueGap, Snapshot, take_at};
+    use crate::util::rfc3339_utc;
     use crate::workspace_manager::fixture::{create_dir, scratch, write_file};
 
     const NOW: u64 = 1_797_948_191;
@@ -453,6 +588,22 @@ mod tests {
             "the saved windows file is in a format this version doesn't read",
         ),
     ];
+
+    const MEASURED: u64 = NOW - 120;
+
+    const RECEIVED: u64 = NOW - 60;
+
+    const FRESH: (Option<u64>, u64) = (Some(MEASURED), RECEIVED);
+
+    const SOON: u64 = NOW + 3 * 3_600;
+
+    const LATER: u64 = NOW + 3 * 86_400;
+
+    const FIVE_HOUR: WindowPeriod = WindowPeriod::FiveHour;
+
+    const WEEK: WindowPeriod = WindowPeriod::Week;
+
+    const ACCOUNT: Covers = Covers::Account;
 
     #[test]
     fn a_pools_file_with_no_pools_is_read_as_none_and_the_text_says_none_are_set_up() {
@@ -573,7 +724,7 @@ mod tests {
             pool.reserve = share;
             pool.safety_margin = share;
         }
-        let kept = shown(&configured, &Gathered::default(), false, NOW);
+        let kept = shown(&configured, &Gathered::default(), None, false, NOW);
         let whole: Vec<(u8, u8)> = kept.iter().map(shares_of).collect();
         assert_eq!(whole, [(100, 100); 4]);
     }
@@ -721,7 +872,25 @@ mod tests {
             ("utf-16le", utf16_with_mark(&text, u16::to_le_bytes)),
             ("utf-16be", utf16_with_mark(&text, u16::to_be_bytes)),
         ];
-        let home = unmeasured(Some("claude-code"), 1, PoolKind::SubscriptionWindow);
+        let asked = Timestamp::from_unix(DEC_22 + 14 * 3_600);
+        let reading = Window {
+            window: WindowPeriod::FiveHour,
+            covers: Covers::Account,
+            used_percent: Percent::rounded_up(1_200),
+            resets_at: None,
+            measured_at: None,
+            received_at: asked,
+        };
+        // 12% used and the reserve of 20% leave 68%.
+        let home = Pool {
+            left: Left::AtMost {
+                percent: Percent::rounded_down(6_800),
+            },
+            source: Some(Source::WindowsFile),
+            received_at: Some(asked),
+            windows: vec![reading],
+            ..unmeasured(Some("claude-code"), 1, PoolKind::SubscriptionWindow)
+        };
         let pools = Pools {
             pools: vec![home],
             windows_file: Some(WindowsFile {
@@ -838,6 +1007,270 @@ mod tests {
         for (error, message) in MESSAGES {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn the_lower_of_two_account_windows_is_shown_after_the_reserve_alone() {
+        let tree = scratch("overview-readings-lower");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let windows = vec![
+            json_window("five_hour", None, 60.0, SOON),
+            json_window("week", None, 30.0, LATER),
+        ];
+        let entry = entry_at("home", "claude-code", "default", FRESH, windows);
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+        let five_hour = window_at(FIVE_HOUR, ACCOUNT, 6_000, FRESH, SOON);
+        let week = window_at(WEEK, ACCOUNT, 3_000, FRESH, LATER);
+        // 60% used leaves 40%, and the reserve of 20% leaves 20%: the 15% margin isn't taken off.
+        let home = Pool {
+            windows: vec![five_hour.clone(), week],
+            ..from_file(2_000, &five_hour, windowed("claude-code", 1))
+        };
+        let read = read_with_file(vec![home], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        let line = concat!(
+            "\n  claude-code pool 1: at most 20% left, measured 2 min ago, ",
+            "resets 2026-12-22 17:03:11 UTC\n",
+        );
+        assert!(text.contains(line), "{text}");
+    }
+
+    #[test]
+    fn the_estimate_is_shown_when_it_is_lower_and_the_reading_on_a_tie() {
+        let tree = scratch("overview-readings-tie");
+        let root = tree.path();
+        run_log(root, vec![spent("home", 10.0)]);
+        let pools = table("home", "claude-code", WINDOW, "monthly_allowance = 40\n");
+        let options = options_with(root, &pools);
+        // $10 of $40 leaves 0.75, 0.6375 after the 15% margin and 0.4375 after the reserve.
+        let estimate = Pool {
+            left: Left::AtMost {
+                percent: Percent::rounded_down(4_375),
+            },
+            source: Some(Source::OwnSpend),
+            measured_at: Some(Timestamp::from_unix(NOW)),
+            ..windowed("claude-code", 1)
+        };
+        let cases = [
+            (30.0, 3_000, false),
+            (36.24, 3_624, false),
+            (36.25, 3_625, true),
+            (36.26, 3_626, true),
+        ];
+        for (used, used_bp, from_the_file) in cases {
+            let windows = vec![json_window("five_hour", None, used, SOON)];
+            let entry = entry_at("home", "claude-code", "default", FRESH, windows);
+            let path = root.join(format!("windows-{used_bp}.json"));
+            let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+            let reading = window_at(FIVE_HOUR, ACCOUNT, used_bp, FRESH, SOON);
+            // The reading leaves what the reserve of 20% leaves of the share not used.
+            let figure = if from_the_file {
+                from_file(8_000 - used_bp, &reading, windowed("claude-code", 1))
+            } else {
+                estimate.clone()
+            };
+            let home = Pool {
+                windows: vec![reading],
+                ..figure
+            };
+            let read = read_with_file(vec![home], 0);
+            assert_eq!(snapshot, expected(read, 0, false), "{used}% used");
+        }
+    }
+
+    #[test]
+    fn a_reading_with_no_measurement_time_has_none_and_its_age_reads_as_unknown() {
+        let tree = scratch("overview-readings-no-as-of");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let received = (None, RECEIVED);
+        let windows = vec![json_window("five_hour", None, 40.0, SOON)];
+        let entry = entry_at("home", "claude-code", "default", received, windows);
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+        let reading = window_at(FIVE_HOUR, ACCOUNT, 4_000, received, SOON);
+        let home = Pool {
+            windows: vec![reading.clone()],
+            ..from_file(4_000, &reading, windowed("claude-code", 1))
+        };
+        let read = read_with_file(vec![home], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let listed = pools_of(&snapshot);
+        let no_time = listed.iter().all(|pool| pool.measured_at.is_none());
+        assert!(no_time, "{listed:?}");
+        let text = snapshot.to_text();
+        let lines = [
+            concat!(
+                "  claude-code pool 1: at most 40% left, received 1 min ago, ",
+                "measurement age unknown, resets 2026-12-22 17:03:11 UTC",
+            ),
+            concat!(
+                "    five-hour window (whole account): 40% used, received 1 min ago, ",
+                "measurement age unknown, resets 2026-12-22 17:03:11 UTC",
+            ),
+        ];
+        for line in lines {
+            assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn an_entry_received_301_seconds_ahead_is_left_out_and_one_300_seconds_ahead_is_used() {
+        let tree = scratch("overview-readings-received-ahead");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        for (ahead, used) in [(300, true), (301, false)] {
+            // The measurement time is the clock's own, which the engine accepts.
+            let times = (Some(NOW), NOW + ahead);
+            let windows = vec![json_window("five_hour", None, 30.0, SOON)];
+            let entry = entry_at("home", "claude-code", "default", times, windows);
+            let path = root.join(format!("windows-{ahead}.json"));
+            let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+            let reading = window_at(FIVE_HOUR, ACCOUNT, 3_000, times, SOON);
+            let home = if used {
+                Pool {
+                    windows: vec![reading.clone()],
+                    ..from_file(5_000, &reading, windowed("claude-code", 1))
+                }
+            } else {
+                windowed("claude-code", 1)
+            };
+            let read = read_with_file(vec![home], 0);
+            assert_eq!(snapshot, expected(read, 0, false), "{ahead} ahead");
+        }
+    }
+
+    #[test]
+    fn a_window_for_one_model_family_never_lowers_the_pool() {
+        let tree = scratch("overview-readings-models");
+        let root = tree.path();
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("office", "claude-code", WINDOW, WORK),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let home_windows = vec![
+            json_window("five_hour", None, 20.0, SOON),
+            json_window("week", Some("opus"), 95.0, LATER),
+        ];
+        let office_windows = vec![json_window("week", Some("opus"), 95.0, LATER)];
+        let entries = vec![
+            entry_at("home", "claude-code", "default", FRESH, home_windows),
+            entry_at("office", "claude-code", "profile", FRESH, office_windows),
+        ];
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, entries));
+        let five_hour = window_at(FIVE_HOUR, ACCOUNT, 2_000, FRESH, SOON);
+        let opus = window_at(WEEK, Covers::OpusModels, 9_500, FRESH, LATER);
+        // 20% used and the reserve of 20% leave 60%, though the Opus window is 95% used.
+        let home = Pool {
+            windows: vec![five_hour.clone(), opus.clone()],
+            ..from_file(6_000, &five_hour, windowed("claude-code", 1))
+        };
+        let office = Pool {
+            left: unknown(UnknownReason::OnlyModelsMeasured),
+            windows: vec![opus],
+            ..windowed("claude-code", 2)
+        };
+        let read = read_with_file(vec![home, office], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        let line = "\n  claude-code pool 2: unknown: only some of its models were measured\n";
+        assert!(text.contains(line), "{text}");
+    }
+
+    #[test]
+    fn an_antigravity_pools_windows_are_gemini_models_and_its_figure_stays_unknown() {
+        let tree = scratch("overview-readings-gemini");
+        let root = tree.path();
+        let options = options_with(root, &table("gem", "antigravity", WINDOW, ""));
+        let windows = vec![
+            json_window("five_hour", None, 25.0, SOON),
+            json_window("week", None, 50.0, LATER),
+        ];
+        let entry = entry_at("gem", "antigravity", "default", FRESH, windows);
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+        let gemini = Covers::GeminiModels;
+        let gem = Pool {
+            left: unknown(UnknownReason::OnlyModelsMeasured),
+            windows: vec![
+                window_at(FIVE_HOUR, gemini, 2_500, FRESH, SOON),
+                window_at(WEEK, gemini, 5_000, FRESH, LATER),
+            ],
+            ..windowed("antigravity", 1)
+        };
+        let read = read_with_file(vec![gem], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        let lines = [
+            "  antigravity pool 1: unknown: only some of its models were measured",
+            concat!(
+                "    five-hour window (Gemini models): 25% used, measured 2 min ago, ",
+                "resets 2026-12-22 17:03:11 UTC",
+            ),
+        ];
+        for line in lines {
+            assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_passed_recorded_reset_stays_unknown_though_a_fresh_reading_says_10_percent_used() {
+        let tree = scratch("overview-readings-limit");
+        let root = tree.path();
+        run_log(root, vec![limit("spare", "codex", "2026-12-22T09:00:00Z")]);
+        let options = options_with(root, &table("spare", "codex", WINDOW, ""));
+        let windows = vec![json_window("five_hour", None, 10.0, SOON)];
+        let entry = entry_at("spare", "codex", "default", FRESH, windows);
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+        let spare = Pool {
+            left: unknown(UnknownReason::LimitResetPassed),
+            resets_at: Some(Timestamp::from_unix(DEC_22 + 9 * 3_600)),
+            source: Some(Source::RunLog),
+            windows: vec![window_at(FIVE_HOUR, ACCOUNT, 1_000, FRESH, SOON)],
+            ..windowed("codex", 1)
+        };
+        let read = read_with_file(vec![spare], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("  codex pool 1: "))
+            .expect("the pool has a line");
+        let exhausted = "Exhaustion recorded. Current allowance unknown.";
+        assert!(line.contains(exhausted), "{line}");
+        assert!(!line.contains('%'), "{line}");
+    }
+
+    #[test]
+    fn two_pools_on_one_account_both_show_the_reading() {
+        let tree = scratch("overview-readings-alias");
+        let root = tree.path();
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("home-alias", "claude-code", WINDOW, ""),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let windows = vec![json_window("five_hour", None, 30.0, SOON)];
+        let entry = entry_at("home", "claude-code", "default", FRESH, windows);
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![entry]));
+        let reading = window_at(FIVE_HOUR, ACCOUNT, 3_000, FRESH, SOON);
+        let measured = |pool: Pool| Pool {
+            windows: vec![reading.clone()],
+            ..from_file(5_000, &reading, pool)
+        };
+        let home = measured(windowed("claude-code", 1));
+        let home_alias = measured(alias(1, windowed("claude-code", 2)));
+        let read = read_with_file(vec![home, home_alias], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
     }
 
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
@@ -1118,5 +1551,86 @@ mod tests {
 
     fn clock_that_fails() -> u64 {
         panic!("the clock was read before the saved file")
+    }
+
+    fn saved_to(options: &Options, path: &Path, entries: Vec<serde_json::Value>) -> Options {
+        write_file(path, document(1, entries).as_bytes());
+        with_windows(options, path)
+    }
+
+    fn entry_at(
+        pool: &str,
+        agent: &str,
+        account: &str,
+        (as_of, received): (Option<u64>, u64),
+        windows: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        let age_seconds = as_of.map(|measured| received.saturating_sub(measured));
+        serde_json::json!({
+            "pool": pool,
+            "agent": agent,
+            "account": account,
+            "state": "read",
+            "reason": null,
+            "received_at": rfc3339_utc(received),
+            "as_of": as_of.map(rfc3339_utc),
+            "age_seconds": age_seconds,
+            "model_windows": "read",
+            "windows": windows
+        })
+    }
+
+    fn json_window(period: &str, model: Option<&str>, used: f64, at: u64) -> serde_json::Value {
+        serde_json::json!({
+            "window": period,
+            "model": model,
+            "state": "read",
+            "used_percent": used,
+            "resets_at": rfc3339_utc(at)
+        })
+    }
+
+    fn window_at(
+        window: WindowPeriod,
+        covers: Covers,
+        used_bp: u32,
+        (as_of, received): (Option<u64>, u64),
+        resets: u64,
+    ) -> Window {
+        Window {
+            window,
+            covers,
+            used_percent: Percent::rounded_up(used_bp),
+            resets_at: Some(Timestamp::from_unix(resets)),
+            measured_at: as_of.map(Timestamp::from_unix),
+            received_at: Timestamp::from_unix(received),
+        }
+    }
+
+    fn windowed(agent: &'static str, number: usize) -> Pool {
+        unmeasured(Some(agent), number, PoolKind::SubscriptionWindow)
+    }
+
+    fn from_file(left_bp: u32, reading: &Window, pool: Pool) -> Pool {
+        Pool {
+            left: Left::AtMost {
+                percent: Percent::rounded_down(left_bp),
+            },
+            resets_at: reading.resets_at,
+            source: Some(Source::WindowsFile),
+            measured_at: reading.measured_at,
+            received_at: Some(reading.received_at),
+            ..pool
+        }
+    }
+
+    fn read_with_file(pools: Vec<Pool>, unmatched_pools: usize) -> Allowance {
+        Allowance::Read(Pools {
+            pools,
+            windows_file: Some(WindowsFile {
+                login: Login::AssumedSame,
+                unmatched_pools,
+            }),
+        })
     }
 }
