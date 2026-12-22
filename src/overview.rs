@@ -191,6 +191,8 @@ pub enum Allowance {
         /// Why the allowance isn't shown.
         reason: AllowanceGap,
     },
+    /// What is left in each of the machine's pools.
+    Read(Pools),
 }
 
 /// Why the machine's usage allowance isn't shown.
@@ -681,6 +683,17 @@ mod tests {
             ]
         });
         let json = serde_json::to_value(&pool).expect("a pool serializes");
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn an_allowance_that_was_read_is_tagged_read_beside_its_pools_and_windows_file() {
+        let allowance = Allowance::Read(Pools {
+            pools: Vec::new(),
+            windows_file: None,
+        });
+        let json = serde_json::to_value(&allowance).expect("an allowance serializes");
+        let expected = serde_json::json!({"state": "read", "pools": [], "windows_file": null});
         assert_eq!(json, expected);
     }
 }
