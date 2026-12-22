@@ -13,9 +13,10 @@
 //! **The seal moved out of line unchanged.** Every item keeps the visibility it
 //! had inside the inline `mod ownership { … }`: the two names the parent
 //! re-exports are the two it re-exported before, `commit_record_proves_absence`
-//! is still `pub(super)`, and the three helpers below it are still private. A
-//! sibling module of `rundir` can no more name [`PrivateHalfProof`]'s fields
-//! than it could yesterday.
+//! is still `pub(super)`, and the four helpers below it are private: the three
+//! the move carried still are, and `canonical_public_text`, which came after
+//! it, is too. A sibling module of `rundir` can no more name
+//! [`PrivateHalfProof`]'s fields than it could yesterday.
 
 // **This child states its own lint level and inherits nothing.** A Rust lint
 // level is scoped by the module tree and not by the file, and this module is
@@ -110,11 +111,12 @@ impl PrivateHalfProof {
 /// finally `<target>/committed.json` absent.
 ///
 /// The `public_dir` conjunct needs that canonical path to exist and to be
-/// text. A public directory that does not resolve, or whose canonical path is
-/// not Unicode, is retained as that field's disagreement, because there is
-/// nothing to compare the record with (`canonical_public_text`); this is
-/// answered once the record has been read and before any field of it is
-/// compared.
+/// text. A public directory that does not resolve, whose canonical path is not
+/// Unicode, or whose canonical path holds U+FFFD, as a record does in place of
+/// bytes that are not Unicode, is retained as that field's disagreement,
+/// because there is nothing to compare the record with
+/// (`canonical_public_text`); this is answered once the record has been read
+/// and before any field of it is compared.
 ///
 /// Every conjunct refuses with its own [`RetainReason`], because each is
 /// separately droppable and a suite that tested the happy path and one
@@ -341,15 +343,28 @@ pub(super) fn commit_record_proves_absence(stat: &io::Result<fs::Metadata>) -> b
 ///   directories whose names differ only in such bytes rendered to one string
 ///   and a record written for either proved the other.
 ///
+/// **Nor is a canonical path that holds U+FFFD, although it is text**
+/// (`PR787-AMBIGUOUS-OWNER-PATH`). Run creation renders the path it records
+/// with `to_string_lossy()`, so the record written for a directory whose name
+/// holds bytes that are not Unicode holds U+FFFD in their place, and that is
+/// exactly the text of the canonical path of a different directory, one whose
+/// name holds the real character. Refusing only a canonical path that is not
+/// text left that second directory provable on the first one's record. The
+/// comparison is an equality, so refusing the live side refuses every record
+/// that holds the character, records written before this refusal included.
+/// The cost falls on a repository whose own path really holds U+FFFD: its
+/// husks are retained and reported, never reclaimed.
+///
 /// So the canonical path is accepted only when it converts to a `String`
-/// without loss, and anything else is a reason: the I/O error's own text for
-/// a resolution that failed, and the path as `display()` shows it for one
-/// that is not valid Unicode.
+/// without loss and holds no U+FFFD, and anything else is a reason: the I/O
+/// error's own text for a resolution that failed, the path as `display()`
+/// shows it for one that is not valid Unicode, and the path itself for one
+/// that holds U+FFFD.
 fn canonical_public_text(public: &Path) -> Result<String, String> {
     let canonical = fs::canonicalize(public).map_err(|unresolved| {
         format!("its canonical path, which cannot be resolved ({unresolved})")
     })?;
-    canonical
+    let text = canonical
         .into_os_string()
         .into_string()
         .map_err(|not_text| {
@@ -357,7 +372,14 @@ fn canonical_public_text(public: &Path) -> Result<String, String> {
                 "{}, its canonical path, which is not valid Unicode",
                 Path::new(&not_text).display()
             )
-        })
+        })?;
+    if text.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(format!(
+            "{text}, its canonical path, which holds U+FFFD, the character a record also holds \
+             in place of bytes that are not Unicode"
+        ));
+    }
+    Ok(text)
 }
 
 /// The marker's private target, asked of the link itself and never followed:

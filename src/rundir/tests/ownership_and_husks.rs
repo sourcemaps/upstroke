@@ -881,10 +881,6 @@ fn an_entry_that_fails_mid_listing_fails_the_whole_listing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof() {
-    // Linux's number for a name that is too long, `ENAMETOOLONG`, on x86 and
-    // Arm alike.
-    const NAME_TOO_LONG: i32 = 36;
-
     // Each directory of the two chains is made on its own, through the P0
     // funnel, whose body is `fs::create_dir_all`: this file forbids the raw
     // primitive, and on a path whose parent exists that is one `mkdir`. Every
@@ -897,19 +893,23 @@ fn a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof() 
     let name = "d".repeat(200);
 
     let mut husk = BoundHusk::new("public-unresolved");
-    let mut deepest = husk.root.clone();
+    // The links lead to absolute paths. A relative TMPDIR makes the scratch
+    // root relative, and a relative link target is read from the link's own
+    // directory, so every target is built from the root resolved once here.
+    let root = fs::canonicalize(&husk.root).expect("the scratch root resolves");
+    let mut deepest = root.clone();
     for _ in 0..12 {
         deepest.push(&name);
         make(&deepest);
     }
-    let hop = husk.root.join("hop");
+    let hop = root.join("hop");
     link_dir(&hop, &deepest);
     let mut deeper = hop.clone();
     for _ in 0..12 {
         deeper.push(&name);
         make(&deeper);
     }
-    let hop2 = husk.root.join("hop2");
+    let hop2 = root.join("hop2");
     link_dir(&hop2, &deeper);
 
     let repo = husk.root.join("long-repo");
@@ -929,11 +929,25 @@ fn a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof() 
         "the public directory canonicalizes, so this fixture cannot show what the proof does \
          with one that does not",
     );
+    // This system's number for a name that is too long, which differs between
+    // processors, asked of it with one name of 300 letters: every Linux file
+    // system refuses a name longer than 255 bytes.
+    let too_long = fs::canonicalize(husk.root.join("l".repeat(300))).expect_err(
+        "a name of 300 letters resolves, so this system's answer for a name that is too long \
+         cannot be learned from it and the fixture has nothing to compare its failure with",
+    );
+    let name_too_long = too_long.raw_os_error();
+    assert!(
+        name_too_long.is_some(),
+        "a name of 300 letters failed without an OS error number ({too_long}), so a canonical \
+         path that also has none would agree with it without failing for its length"
+    );
     assert_eq!(
         unresolved.raw_os_error(),
-        Some(NAME_TOO_LONG),
-        "the canonical path failed for a reason other than its length ({unresolved}), so this \
-         fixture is not the shape it claims to be"
+        name_too_long,
+        "the canonical path failed for a reason other than its length ({unresolved}, where a \
+         name that is too long fails with {too_long}), so this fixture is not the shape it \
+         claims to be"
     );
     let marker = fs::read_to_string(public.join(MARKER));
     assert!(
@@ -973,7 +987,12 @@ fn a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof() 
     // link alone is not what is refused.
     let mut linked = BoundHusk::new("public-linked");
     let link = linked.root.join("linked-repo");
-    link_dir(&link, &linked.repo);
+    let linked_root = fs::canonicalize(&linked.root).expect("the second scratch root resolves");
+    let repo_in_root = linked
+        .repo
+        .strip_prefix(&linked.root)
+        .expect("the second husk's repository is in its scratch root");
+    link_dir(&link, &linked_root.join(repo_in_root));
     linked.repo = link;
     linked.owner.public_dir = fs::canonicalize(linked.public())
         .expect("the linked public directory resolves")
@@ -1073,4 +1092,87 @@ fn two_public_directories_whose_paths_differ_only_in_bytes_that_are_not_text_sha
             "{case}: the proof changed the private half it refused, so it is not read-only"
         );
     }
+}
+/// A record of a path that is not text proves nothing for the directory its
+/// text spells (`PR787-AMBIGUOUS-OWNER-PATH`).
+///
+/// Run creation records the public path with `to_string_lossy()`, which puts
+/// U+FFFD in place of bytes that are not Unicode. So the record written for a
+/// directory named `repo` and the byte 0xFF holds exactly the text of the
+/// canonical path of another directory, one named `repo` and the real character
+/// U+FFFD. That second path is text, so refusing only canonical paths that are
+/// not text left it provable on the first one's record. A record that holds
+/// U+FFFD cannot say which of the two it was written for, so a canonical path
+/// that holds it proves nothing.
+///
+/// **Linux only, because only there can both directories be made.** A Linux
+/// name is bytes, any byte but `/` and NUL, so the name holding 0xFF exists
+/// beside the one holding U+FFFD; macOS's filesystems refuse a name that is not
+/// UTF-8, and a Windows name is UTF-16, whose own lossy shape is a different
+/// one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_record_of_a_path_that_is_not_text_proves_nothing_for_the_directory_its_text_spells() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut husk = BoundHusk::new("public-lossy-twin");
+    let bytes_repo = husk.root.join(OsStr::from_bytes(b"repo\xFF"));
+    let text_repo = husk
+        .root
+        .join(format!("repo{}", char::REPLACEMENT_CHARACTER));
+    for repo in [&bytes_repo, &text_repo] {
+        let public = public_dir(repo, BOUND_RUN);
+        create_public_dir(&public, &mut NoHooks)
+            .unwrap_or_else(|error| panic!("the fixture makes {}: {error}", public.display()));
+    }
+    husk.repo = text_repo;
+    let recorded_for = fs::canonicalize(public_dir(&bytes_repo, BOUND_RUN))
+        .expect("the public directory whose name holds 0xFF resolves");
+    let proved = fs::canonicalize(husk.public())
+        .expect("the public directory whose name holds U+FFFD resolves");
+    // What run creation records for the first directory: its canonical path,
+    // rendered lossily.
+    husk.owner.public_dir = recorded_for.to_string_lossy().into_owned();
+
+    // The fixture's own control: two directories, and the record written for
+    // the first spells the second.
+    assert_ne!(
+        recorded_for, proved,
+        "the two public directories are one directory, so this fixture cannot show one being \
+         proved by the other's record"
+    );
+    assert_eq!(
+        proved.to_str(),
+        Some(husk.owner.public_dir.as_str()),
+        "the canonical path of the directory named with U+FFFD is not the text the record holds, \
+         so the proof would refuse it for a reason this test is not about"
+    );
+    husk.publish();
+
+    let before = snapshot_tree(&husk.private);
+    match husk.prove() {
+        PrivateHalfOwnership::Retained(reason) => {
+            assert_eq!(
+                reason.kind(),
+                "owner-record-disagrees",
+                "a public directory whose canonical path holds U+FFFD was retained for some other \
+                 reason, so the public-path conjunct is not what refused it: {reason}"
+            );
+            assert_eq!(
+                reason.owner_field(),
+                Some(OwnerField::PublicDir),
+                "the refusal names a field other than the public path: {reason}"
+            );
+        }
+        other => panic!(
+            "the record of one directory proved another: a record written for the directory \
+             named with 0xFF proved ownership of a private half for the directory named with \
+             U+FFFD, whose canonical path is that record's text: {other:?}"
+        ),
+    }
+    assert_eq!(
+        snapshot_tree(&husk.private),
+        before,
+        "the proof changed the private half it refused, so it is not read-only"
+    );
 }
