@@ -361,6 +361,15 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
             continue;
         }
         let item = entry.path.rsplit("::").next().expect("a path has an item");
+        // Denied functions this tree never calls. The ones before the named-pipe
+        // calls are primitives the packet's sentence requires regardless. The
+        // named-pipe calls are denied so that no module starts to make them:
+        // `CreateNamedPipeA`, `WaitNamedPipeA` and `CallNamedPipeA` take their
+        // name in the ANSI code page, another encoding than the UTF-16 the
+        // transport names its pipe in; `DisconnectNamedPipe` throws away the
+        // bytes the peer has not read yet; and `CallNamedPipeW`,
+        // `TransactNamedPipe` and `ImpersonateNamedPipeClient` are not part of
+        // this transport.
         const PACKET_ONLY: &[&str] = &[
             "setsid",
             "execv",
@@ -378,6 +387,13 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
             "OpenJobObjectW",
             "TerminateJobObject",
             "UnlockFileEx",
+            "CreateNamedPipeA",
+            "WaitNamedPipeA",
+            "CallNamedPipeA",
+            "DisconnectNamedPipe",
+            "CallNamedPipeW",
+            "TransactNamedPipe",
+            "ImpersonateNamedPipeClient",
         ];
         checked += 1;
         assert!(
@@ -390,7 +406,7 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
         );
     }
     assert!(
-        checked >= 33,
+        checked >= 45,
         "only {checked} platform-conditional denials were checked"
     );
 
@@ -594,6 +610,68 @@ const UNIX_SOCKET_REFUSALS: &[SocketRefusal] = &[
     },
 ];
 
+#[cfg(windows)]
+struct Win32Refusal {
+    tag: &'static str,
+    denied_path: &'static str,
+}
+
+#[cfg(windows)]
+const WIN32_FIXTURE_HEADER: &str =
+    "#![forbid(clippy::disallowed_methods, clippy::disallowed_types)]\n";
+
+#[cfg(windows)]
+const WIN32_PIPE_REFUSALS: &[Win32Refusal] = &[
+    Win32Refusal {
+        tag: "create_named_pipe_w",
+        denied_path: "windows_sys::Win32::System::Pipes::CreateNamedPipeW",
+    },
+    Win32Refusal {
+        tag: "create_named_pipe_a",
+        denied_path: "windows_sys::Win32::System::Pipes::CreateNamedPipeA",
+    },
+    Win32Refusal {
+        tag: "connect_named_pipe",
+        denied_path: "windows_sys::Win32::System::Pipes::ConnectNamedPipe",
+    },
+    Win32Refusal {
+        tag: "disconnect_named_pipe",
+        denied_path: "windows_sys::Win32::System::Pipes::DisconnectNamedPipe",
+    },
+    Win32Refusal {
+        tag: "wait_named_pipe_w",
+        denied_path: "windows_sys::Win32::System::Pipes::WaitNamedPipeW",
+    },
+    Win32Refusal {
+        tag: "wait_named_pipe_a",
+        denied_path: "windows_sys::Win32::System::Pipes::WaitNamedPipeA",
+    },
+    Win32Refusal {
+        tag: "call_named_pipe_w",
+        denied_path: "windows_sys::Win32::System::Pipes::CallNamedPipeW",
+    },
+    Win32Refusal {
+        tag: "call_named_pipe_a",
+        denied_path: "windows_sys::Win32::System::Pipes::CallNamedPipeA",
+    },
+    Win32Refusal {
+        tag: "transact_named_pipe",
+        denied_path: "windows_sys::Win32::System::Pipes::TransactNamedPipe",
+    },
+    Win32Refusal {
+        tag: "impersonate_named_pipe_client",
+        denied_path: "windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient",
+    },
+    Win32Refusal {
+        tag: "set_console_ctrl_handler",
+        denied_path: "windows_sys::Win32::System::Console::SetConsoleCtrlHandler",
+    },
+    Win32Refusal {
+        tag: "create_directory_w",
+        denied_path: "windows_sys::Win32::Storage::FileSystem::CreateDirectoryW",
+    },
+];
+
 pub(super) fn socket_denials_refuse_types_and_constructors() {
     let tree = scratch_dir("socket_denials");
     let scratch = tree.path();
@@ -649,6 +727,64 @@ pub(super) fn socket_denials_refuse_types_and_constructors() {
     {
         assert_eq!(UNIX_SOCKET_REFUSALS.len(), 12);
         check(UNIX_SOCKET_REFUSALS);
+    }
+
+    #[cfg(windows)]
+    win32_pipe_denials_refuse_their_paths(scratch);
+}
+
+/// The named-pipe transport's raw Win32 calls, each refused by its path. Run
+/// from `socket_denials_refuse_types_and_constructors`, whose `#[test]` is in
+/// `src/effects/tests.rs`.
+#[cfg(windows)]
+fn win32_pipe_denials_refuse_their_paths(scratch: &Path) {
+    let control = format!(
+        "{WIN32_FIXTURE_HEADER}\
+         use windows_sys::Win32::System::Pipes::{{CreatePipe, PIPE_TYPE_BYTE}};\n\
+         pub fn go() -> u32 {{\n\
+         \x20   let _ = CreatePipe;\n\
+         \x20   PIPE_TYPE_BYTE\n\
+         }}\n"
+    );
+    let (ok, diagnostics) = lint_fixture(scratch, "win32_pipe_control", &control);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the `CreatePipe` and `PIPE_TYPE_BYTE` control did not compile clean, so one of them is \
+         denied or no refusal below is evidence of anything:\n{diagnostics:#?}"
+    );
+
+    assert_eq!(WIN32_PIPE_REFUSALS.len(), 12);
+    for case in WIN32_PIPE_REFUSALS {
+        let source = format!(
+            "{WIN32_FIXTURE_HEADER}\
+             pub fn go() {{\n\
+             \x20   let _ = {};\n\
+             }}\n",
+            case.denied_path
+        );
+        let (ok, diagnostics) = lint_fixture(scratch, case.tag, &source);
+        assert!(
+            !ok,
+            "the `{}` fixture compiled instead of failing under forbid: {diagnostics:#?}",
+            case.tag
+        );
+        let emitted: BTreeSet<&str> = diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+        assert_eq!(
+            emitted,
+            BTreeSet::from(["clippy::disallowed_methods"]),
+            "the `{}` fixture emitted {emitted:?}, not exactly \
+             {{\"clippy::disallowed_methods\"}}: {diagnostics:#?}",
+            case.tag
+        );
+        let expected = format!("`{}`", case.denied_path);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|(_, message)| message.contains(&expected)),
+            "the `{}` fixture was denied, but no diagnostic message named {expected}: \
+             {diagnostics:#?}",
+            case.tag
+        );
     }
 }
 
