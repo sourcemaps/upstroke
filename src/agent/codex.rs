@@ -425,11 +425,22 @@ mod tests {
             Full,
             Earlier,
             AddedEffortMissing,
+            Astra63Missing,
+            Astra63EffortMissing,
             EarlierModelMissing,
             EarlierEffortMissing,
             UnrelatedFailure,
             Malformed,
             Absent,
+        }
+
+        impl Roster {
+            pub(crate) const UPGRADES: [Self; 4] = [
+                Self::Earlier,
+                Self::AddedEffortMissing,
+                Self::Astra63Missing,
+                Self::Astra63EffortMissing,
+            ];
         }
 
         pub(crate) struct ConfiguredCodex {
@@ -501,6 +512,7 @@ esac
                     .into_iter()
                     .filter(|slug| match roster {
                         Roster::Earlier => ["gpt-6-astra", "gpt-5.6-sol"].contains(slug),
+                        Roster::Astra63Missing => *slug != "gpt-6.3-astra",
                         Roster::EarlierModelMissing => *slug != "gpt-5.6-sol",
                         _ => true,
                     })
@@ -511,6 +523,7 @@ esac
                                 !(*effort == Effort::Max
                                     && match roster {
                                         Roster::AddedEffortMissing => slug == "gpt-6.2-astra",
+                                        Roster::Astra63EffortMissing => slug == "gpt-6.3-astra",
                                         Roster::EarlierEffortMissing => slug == "gpt-5.6-sol",
                                         _ => false,
                                     })
@@ -943,7 +956,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     #[test]
     fn model_catalog_requires_every_effort_for_each_known_codex_model() {
         let known = catalog::known_models(ADAPTER_ID);
-        for slug in ["gpt-6-astra", "gpt-5.6-sol", "gpt-6.2-sol", "gpt-6.2-astra"] {
+        for slug in [
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+        ] {
             assert!(known.contains(&slug), "`{slug}` is checked: {known:?}");
         }
         let required: Vec<String> = Effort::ALL.into_iter().map(|e| e.to_string()).collect();
@@ -954,6 +973,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         validate_model_efforts("0.147.0", &parsed).expect("all Upstroke levels are present");
 
         for slug in &known {
+            let upgrade = !["gpt-6-astra", "gpt-5.6-sol"].contains(slug);
             for missing in &every {
                 let models: Vec<Value> = known
                     .iter()
@@ -968,8 +988,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .collect();
                 let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
                 let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("a missing shared level must refuse")
-                    .to_string();
+                    .expect_err("a missing shared level must refuse");
+                assert_eq!(
+                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
+                    upgrade,
+                    "`{slug}` without level {missing}: {error}"
+                );
+                let error = error.to_string();
                 assert!(
                     error.contains(&format!("model `{slug}` does not advertise")),
                     "{error}"
@@ -990,8 +1015,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .collect();
                 let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
                 let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("each catalogued model must be listed under its exact slug")
-                    .to_string();
+                    .expect_err("each catalogued model must be listed under its exact slug");
+                assert_eq!(
+                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
+                    upgrade,
+                    "`{slug}` with stand-in {stand_in:?}: {error}"
+                );
+                let error = error.to_string();
                 assert!(
                     error.contains(&format!("known model `{slug}`")),
                     "{stand_in:?}: {error}"
@@ -1184,6 +1214,35 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .to_string();
                 assert!(error.contains("not valid UTF-8"), "{resume:?}: {error}");
             }
+        }
+    }
+
+    #[test]
+    fn astra_6_3_keeps_the_exact_model_and_effort_when_resuming() {
+        for resume in [None, Some("019ff122-4d61")] {
+            let mut task = run(PermissionMode::Edit, resume);
+            task.profile.model = "gpt-6.3-astra".to_owned();
+            task.profile.effort = Some(Effort::XHigh);
+            let mut expected = vec!["exec", "--sandbox", "workspace-write"];
+            if let Some(session) = resume {
+                expected.extend(["resume", session]);
+            }
+            expected.extend([
+                "--json",
+                "--model",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                "-c",
+                r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
+                "-c",
+                r#"approval_policy="never""#,
+                "-c",
+                "skills.include_instructions=false",
+                "-",
+            ]);
+            let args = build_args(&task).expect("valid fixture");
+            assert_eq!(args, expected, "{resume:?}");
         }
     }
 
