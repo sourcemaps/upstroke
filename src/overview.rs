@@ -179,7 +179,7 @@ pub fn take(options: &Options) -> Snapshot {
 
 fn take_at(options: &Options, clock: impl FnOnce() -> u64) -> Snapshot {
     let taken_at = Timestamp::from_unix(clock());
-    let (allowance, hidden_warnings) = allowance::read(options);
+    let (allowance, hidden_warnings) = allowance::read(options, taken_at.unix());
     Snapshot {
         schema: SCHEMA,
         upstroke_version: env!("CARGO_PKG_VERSION"),

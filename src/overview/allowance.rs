@@ -6,11 +6,43 @@
     clippy::disallowed_macros
 )]
 
-use super::{Allowance, AllowanceGap, Left, Options, Percent, Pool, Pools, UnknownReason};
-use crate::capacity::calibrate::{AccountSlot, BP_SCALE, PoolSpec};
+use std::collections::BTreeMap;
 
-/// The allowance half of the snapshot, and how many warnings it leaves out.
-pub(super) fn read(options: &Options) -> (Allowance, usize) {
+use super::{
+    Allowance, AllowanceGap, Left, Options, Percent, Pool, Pools, Source, Timestamp, UnknownReason,
+};
+use crate::capacity::calibrate::{AccountSlot, BP_SCALE, PoolSpec};
+use crate::capacity::machine::GatherOptions;
+use crate::capacity::usage::unix_from_rfc3339;
+use crate::capacity::{Confidence, Gathered, PoolEstimate, Remaining, Reported};
+
+/// A share this close under a whole basis point counts as that point, so that a share worked out
+/// as 0.62 and stored as 0.6199999 is still 62%.
+const SHARE_TOLERANCE: f64 = 1e-6;
+
+/// What is left in one pool, where that figure comes from and when it was taken.
+struct Figure {
+    left: Left,
+    resets_at: Option<Timestamp>,
+    source: Option<Source>,
+    measured_at: Option<Timestamp>,
+    received_at: Option<Timestamp>,
+}
+
+impl Figure {
+    fn bare(left: Left) -> Self {
+        Self {
+            left,
+            resets_at: None,
+            source: None,
+            measured_at: None,
+            received_at: None,
+        }
+    }
+}
+
+/// The allowance half of the snapshot at `now`, and how many warnings it leaves out.
+pub(super) fn read(options: &Options, now: u64) -> (Allowance, usize) {
     let mut warnings = Vec::new();
     let loaded = crate::config::load_for_report(
         None,
@@ -19,25 +51,44 @@ pub(super) fn read(options: &Options) -> (Allowance, usize) {
         &mut warnings,
     );
     // Only the count is kept, because a refusal's text and a warning's can name paths and pools.
-    let hidden = warnings.len();
     let Ok(config) = loaded else {
         let refused = Allowance::NotAvailable {
             reason: AllowanceGap::SettingsRefused,
         };
-        return (refused, hidden);
+        return (refused, warnings.len());
     };
+    let gathered = crate::capacity::machine::gather(
+        &GatherOptions {
+            scope: config.capacity_scope,
+            repo_root: &options.repo_root,
+            machine_dir: config.machine_dir.as_deref(),
+            pools: &config.pools,
+            now_unix: now,
+        },
+        &mut warnings,
+    );
     let pools = Pools {
-        pools: shown(&config.pools, options.names),
+        pools: shown(&config.pools, &gathered, options.names, now),
         windows_file: None,
     };
-    (Allowance::Read(pools), hidden)
+    (Allowance::Read(pools), warnings.len())
 }
 
-fn shown(configured: &[crate::capacity::Pool], names: bool) -> Vec<Pool> {
+fn shown(
+    configured: &[crate::capacity::Pool],
+    gathered: &Gathered,
+    names: bool,
+    now: u64,
+) -> Vec<Pool> {
+    let estimates = crate::capacity::estimate_gathered(configured, gathered);
+    let mut specs: Vec<PoolSpec> = configured.iter().map(pool_spec).collect();
+    let limits = recorded_limits(&specs, &gathered.observations.exhausted);
+    for spec in &mut specs {
+        spec.held = limits.contains_key(&spec.account_slot());
+    }
     let mut pools: Vec<Pool> = Vec::with_capacity(configured.len());
     let mut accounts: Vec<AccountSlot> = Vec::with_capacity(configured.len());
-    for pool in configured {
-        let spec = pool_spec(pool);
+    for ((pool, estimate), spec) in configured.iter().zip(&estimates).zip(&specs) {
         let agent = crate::agent::by_id(&pool.agent).map(|adapter| adapter.id());
         let account = spec.account_slot();
         let number = 1 + pools.iter().filter(|other| other.agent == agent).count();
@@ -46,6 +97,10 @@ fn shown(configured: &[crate::capacity::Pool], names: bool) -> Vec<Pool> {
             .zip(&accounts)
             .find(|(other, slot)| other.agent == agent && **slot == account)
             .map(|(first, _)| first.number);
+        let figure = match limits.get(&account) {
+            Some(resets) => recorded_limit(resets, now),
+            None => estimated(pool, estimate, gathered, now),
+        };
         pools.push(Pool {
             agent,
             number,
@@ -54,19 +109,130 @@ fn shown(configured: &[crate::capacity::Pool], names: bool) -> Vec<Pool> {
             same_account_as,
             reserve_percent: Percent::rounded_up(spec.reserve_bp),
             safety_margin_percent: Percent::rounded_up(basis_points(pool.safety_margin)),
-            left: Left::Unknown {
-                reason: UnknownReason::NotMeasured,
-            },
-            resets_at: None,
-            source: None,
-            measured_at: None,
-            received_at: None,
+            left: figure.left,
+            resets_at: figure.resets_at,
+            source: figure.source,
+            measured_at: figure.measured_at,
+            received_at: figure.received_at,
             windows: Vec::new(),
             left_out: Vec::new(),
         });
         accounts.push(account);
     }
     pools
+}
+
+/// The resets recorded for each account that a recorded limit holds, whichever of the account's
+/// pools the limit names.
+fn recorded_limits<'a>(
+    specs: &[PoolSpec],
+    exhausted: &'a BTreeMap<String, Option<String>>,
+) -> BTreeMap<AccountSlot, Vec<Option<&'a str>>> {
+    let mut limits: BTreeMap<AccountSlot, Vec<Option<&'a str>>> = BTreeMap::new();
+    for spec in specs {
+        if let Some(reset) = exhausted.get(&spec.name) {
+            limits
+                .entry(spec.account_slot())
+                .or_default()
+                .push(reset.as_deref());
+        }
+    }
+    limits
+}
+
+/// A limit recorded on the pool's account, which nothing overrides: used up while the latest of
+/// its resets that can be read is ahead, unknown once that has passed or when none can be read.
+fn recorded_limit(resets: &[Option<&str>], now: u64) -> Figure {
+    let latest = resets
+        .iter()
+        .copied()
+        .flatten()
+        .filter_map(unix_from_rfc3339)
+        .max();
+    let left = match latest {
+        Some(reset) if reset > now => Left::UsedUp,
+        Some(_) => unknown(UnknownReason::LimitResetPassed),
+        None => unknown(UnknownReason::LimitWithoutReset),
+    };
+    // The record doesn't keep when the limit was recorded, so neither time is given.
+    Figure {
+        resets_at: latest.map(Timestamp::from_unix),
+        source: Some(Source::RunLog),
+        ..Figure::bare(left)
+    }
+}
+
+/// What the estimate gives a pool that no recorded limit holds.
+fn estimated(
+    pool: &crate::capacity::Pool,
+    estimate: &PoolEstimate,
+    gathered: &Gathered,
+    now: u64,
+) -> Figure {
+    if !pool.usable {
+        return agent_not_known();
+    }
+    match estimate.remaining {
+        Remaining::Unmetered => no_limit(),
+        Remaining::AtMost(share) => {
+            let reported = gathered.reported.get(&pool.name);
+            let reported = reported.filter(|_| estimate.confidence == Confidence::Reported);
+            at_most(share, reported, now)
+        }
+        // A limit the estimate sees is a recorded one, and that holds the pool before this.
+        Remaining::Exhausted | Remaining::Unknown => unmeasured(pool),
+    }
+}
+
+/// A pool whose agent this version can't use.
+fn agent_not_known() -> Figure {
+    Figure::bare(unknown(UnknownReason::AgentNotKnown))
+}
+
+/// A pool with no limit.
+fn no_limit() -> Figure {
+    Figure::bare(Left::NoLimit)
+}
+
+/// An upper bound on what is left: from the provider's report when the estimate took it, else
+/// from this machine's own recorded spend, which is measured as the snapshot is taken.
+fn at_most(share: f64, reported: Option<&Reported>, now: u64) -> Figure {
+    let left = Left::AtMost {
+        percent: Percent::rounded_down(left_basis_points(share)),
+    };
+    let Some(report) = reported else {
+        return Figure {
+            source: Some(Source::OwnSpend),
+            measured_at: Some(Timestamp::from_unix(now)),
+            ..Figure::bare(left)
+        };
+    };
+    let fetched_at = timestamp(&report.fetched_at);
+    Figure {
+        resets_at: report.resets_at.as_deref().and_then(timestamp),
+        source: Some(Source::ProviderReport),
+        measured_at: fetched_at,
+        received_at: fetched_at,
+        ..Figure::bare(left)
+    }
+}
+
+/// A pool that nothing gives a figure for.
+fn unmeasured(pool: &crate::capacity::Pool) -> Figure {
+    let reason = if pool.usage.is_some() {
+        UnknownReason::NoUsableReport
+    } else {
+        UnknownReason::NotMeasured
+    };
+    Figure::bare(unknown(reason))
+}
+
+fn unknown(reason: UnknownReason) -> Left {
+    Left::Unknown { reason }
+}
+
+fn timestamp(text: &str) -> Option<Timestamp> {
+    unix_from_rfc3339(text).map(Timestamp::from_unix)
 }
 
 fn pool_spec(pool: &crate::capacity::Pool) -> PoolSpec {
@@ -92,16 +258,33 @@ fn basis_points(share: f64) -> u32 {
     }
 }
 
+fn left_basis_points(share: f64) -> u32 {
+    if share.is_finite() {
+        // Clamping before scaling bounds the value by BP_SCALE, so the cast loses nothing.
+        ((share + SHARE_TOLERANCE).clamp(0.0, 1.0) * f64::from(BP_SCALE)).floor() as u32
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
 
     use super::*;
     use crate::capacity::PoolKind;
-    use crate::overview::{Grants, GrantsGap, Queue, QueueGap, Snapshot, Timestamp, take_at};
+    use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, RunStarted};
+    use crate::overview::{Grants, GrantsGap, Queue, QueueGap, Snapshot, take_at};
     use crate::workspace_manager::fixture::{scratch, write_file};
 
     const NOW: u64 = 1_797_948_191;
+
+    const DEC_22: u64 = 1_797_897_600;
+
+    const STAMPED: &str = "2026-12-22T06:00:00Z";
+
+    const RUN: &str = "01KXB3M9Q2T7V5W8Y1Z4C6D0EF";
 
     const WINDOW: &str = "subscription-window";
 
@@ -196,10 +379,10 @@ mod tests {
         let snapshot = taken(&options);
         let (unmetered, claude) = (PoolKind::Unmetered, Some("claude-code"));
         let read = read_of(vec![
-            unmeasured(None, 1, unmetered),
+            unusable(1, unmetered),
             unmeasured(claude, 1, PoolKind::SubscriptionWindow),
-            unmeasured(None, 2, PoolKind::Credits),
-            alias(1, unmeasured(None, 3, unmetered)),
+            unusable(2, PoolKind::Credits),
+            alias(1, unusable(3, unmetered)),
         ]);
         assert_eq!(snapshot, expected(read, 3, false));
         let names_shown = Options {
@@ -207,7 +390,7 @@ mod tests {
             ..options
         };
         let (json, text) = forms(&snapshot);
-        let line = "\n  another agent, pool 2: unknown: nothing has measured it\n";
+        let line = "\n  another agent, pool 2: unknown: this version can't use its agent\n";
         assert!(text.contains(line), "{text}");
         let (named_json, named_text) = forms(&taken(&names_shown));
         for form in [json, text, named_json, named_text] {
@@ -241,7 +424,8 @@ mod tests {
             pool.reserve = share;
             pool.safety_margin = share;
         }
-        let whole: Vec<(u8, u8)> = shown(&configured, false).iter().map(shares_of).collect();
+        let kept = shown(&configured, &Gathered::default(), false, NOW);
+        let whole: Vec<(u8, u8)> = kept.iter().map(shares_of).collect();
         assert_eq!(whole, [(100, 100); 4]);
     }
 
@@ -261,6 +445,114 @@ mod tests {
                 assert!(!form.contains(word), "{word} in {form}");
             }
         }
+    }
+
+    #[test]
+    fn an_unmetered_pool_has_no_limit_and_no_source() {
+        let tree = scratch("overview-unmetered");
+        let pools = table("local", "claude-code", "unmetered", "");
+        let snapshot = taken(&options_with(tree.path(), &pools));
+        let local = Pool {
+            left: Left::NoLimit,
+            ..unmeasured(Some("claude-code"), 1, PoolKind::Unmetered)
+        };
+        assert_eq!(snapshot, expected(read_of(vec![local]), 0, false));
+        let text = snapshot.to_text();
+        let line = "\n  claude-code pool 1: no limit\n";
+        assert!(text.contains(line), "{text}");
+    }
+
+    #[test]
+    fn recorded_spend_under_a_monthly_allowance_is_an_upper_bound_measured_now() {
+        let tree = scratch("overview-own-spend");
+        let root = tree.path();
+        run_log(root, vec![spent("api", 10.0)]);
+        let pools = table("api", "codex", "api-key", "monthly_allowance = 40\n");
+        let snapshot = taken(&options_with(root, &pools));
+        // $10 of $40 leaves 0.75 of it, 0.6375 after the 15% margin and 0.4375 after the reserve.
+        let api = Pool {
+            left: Left::AtMost {
+                percent: Percent::rounded_down(4_375),
+            },
+            source: Some(Source::OwnSpend),
+            measured_at: Some(Timestamp::from_unix(NOW)),
+            ..unmeasured(Some("codex"), 1, PoolKind::ApiKey)
+        };
+        assert_eq!(snapshot, expected(read_of(vec![api]), 0, false));
+        let text = snapshot.to_text();
+        let line = "\n  codex pool 1: at most 43% left, from this month's recorded spend\n";
+        assert!(text.contains(line), "{text}");
+    }
+
+    #[test]
+    fn a_recorded_limit_with_its_reset_ahead_uses_up_every_pool_on_that_account() {
+        let tree = scratch("overview-limit-ahead");
+        let root = tree.path();
+        let recorded = limit("home", "claude-code", "2026-12-22T17:00:00Z");
+        run_log(root, vec![recorded]);
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("office", "claude-code", WINDOW, WORK),
+            table("home-alias", "claude-code", WINDOW, ""),
+        ]
+        .concat();
+        let snapshot = taken(&options_with(root, &pools));
+        let (claude, window) = (Some("claude-code"), PoolKind::SubscriptionWindow);
+        let used_up = |pool: Pool| Pool {
+            left: Left::UsedUp,
+            resets_at: Some(Timestamp::from_unix(DEC_22 + 17 * 3_600)),
+            source: Some(Source::RunLog),
+            ..pool
+        };
+        let read = read_of(vec![
+            used_up(unmeasured(claude, 1, window)),
+            unmeasured(claude, 2, window),
+            used_up(alias(1, unmeasured(claude, 3, window))),
+        ]);
+        assert_eq!(snapshot, expected(read, 0, false));
+        let text = snapshot.to_text();
+        for line in [
+            "\n  claude-code pool 1: used up until 2026-12-22 17:00:00 UTC\n",
+            "\n  claude-code pool 2: unknown: nothing has measured it\n",
+            " (same account as claude-code pool 1): used up until 2026-12-22 17:00:00 UTC\n",
+        ] {
+            assert!(text.contains(line), "{line} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_limit_whose_reset_has_passed_leaves_the_pool_unknown_with_that_reset() {
+        let tree = scratch("overview-limit-passed");
+        let root = tree.path();
+        run_log(root, vec![limit("spare", "codex", "2026-12-22T09:00:00Z")]);
+        let snapshot = taken(&options_with(root, &table("spare", "codex", WINDOW, "")));
+        let spare = Pool {
+            left: unknown(UnknownReason::LimitResetPassed),
+            resets_at: Some(Timestamp::from_unix(DEC_22 + 9 * 3_600)),
+            source: Some(Source::RunLog),
+            ..unmeasured(Some("codex"), 1, PoolKind::SubscriptionWindow)
+        };
+        assert_eq!(snapshot, expected(read_of(vec![spare]), 0, false));
+        let text = snapshot.to_text();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("  codex pool 1: "))
+            .expect("the pool has a line");
+        let exhausted = "Exhaustion recorded. Current allowance unknown.";
+        let reset = "Its recorded reset was 2026-12-22 09:00:00 UTC.";
+        for words in [exhausted, reset] {
+            assert!(line.contains(words), "{words} in {line}");
+        }
+        assert!(!line.contains('%'), "{line}");
+    }
+
+    #[test]
+    fn a_share_left_a_hair_under_a_whole_percent_still_counts_as_that_percent() {
+        let percents: Vec<u8> = [0.619_999_9, 0.62, 0.619_9, 0.0, 1.0, 1.5, -0.1, f64::NAN]
+            .into_iter()
+            .map(|share| Percent::rounded_down(left_basis_points(share)).get())
+            .collect();
+        assert_eq!(percents, [62, 62, 61, 0, 100, 100, 0, 0]);
     }
 
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
@@ -367,6 +659,90 @@ mod tests {
             received_at: None,
             windows: Vec::new(),
             left_out: Vec::new(),
+        }
+    }
+
+    fn unusable(number: usize, kind: PoolKind) -> Pool {
+        Pool {
+            left: unknown(UnknownReason::AgentNotKnown),
+            ..unmeasured(None, number, kind)
+        }
+    }
+
+    /// Writes a run log of schema 3 under `root` the way the capacity tests write one, a line of
+    /// JSON per event, each event dated `STAMPED`.
+    fn run_log(root: &Path, recorded: Vec<EventBody>) {
+        let mut bytes = Vec::new();
+        for body in [run_started()].into_iter().chain(recorded) {
+            let event = Event {
+                ts: STAMPED.to_owned(),
+                body,
+            };
+            bytes.extend(serde_json::to_vec(&event).expect("the event serializes"));
+            bytes.push(b'\n');
+        }
+        let log = crate::rundir::public_dir(root, RUN).join(crate::rundir::EVENT_LOG);
+        write_file(&log, &bytes);
+    }
+
+    fn run_started() -> EventBody {
+        EventBody::RunStarted {
+            data: Box::new(RunStarted {
+                schema: crate::events::SCHEMA_VERSION,
+                upstroke_version: "0.1.0-overview".to_owned(),
+                run_id: RUN.to_owned(),
+                branch: format!("upstroke/run-{RUN}"),
+                base_sha: "a".repeat(40),
+                plan_path: "docs/plan.md".to_owned(),
+                config_path: None,
+                plan_hash: "overview-plan-hash".to_owned(),
+                normalized_plan_digest: None,
+                private_dir: format!("/var/lib/upstroke/runs/{RUN}"),
+                gates: Vec::new(),
+                gates_from_config: false,
+                interaction_mode: "never".to_owned(),
+                chains: Vec::new(),
+                effort_policy: None,
+                gate_cmds: None,
+                reviews: None,
+            }),
+        }
+    }
+
+    fn limit(pool: &str, agent: &str, reset_at: &str) -> EventBody {
+        EventBody::PoolExhausted {
+            task: "t-limit".to_owned(),
+            data: PoolExhausted {
+                pool: pool.to_owned(),
+                agent: agent.to_owned(),
+                reset_at: Some(reset_at.to_owned()),
+                detail: "You've hit your limit".to_owned(),
+            },
+        }
+    }
+
+    fn spent(pool: &str, cost_usd: f64) -> EventBody {
+        EventBody::AttemptFinished {
+            task: "t-spend".to_owned(),
+            attempt: 1,
+            rung: 0,
+            profile: "default".to_owned(),
+            data: Box::new(AttemptRecord {
+                attempt: 1,
+                tier: "small".to_owned(),
+                model: "m".to_owned(),
+                pool: Some(pool.to_owned()),
+                resumed: false,
+                duration: Duration::ZERO,
+                cost_usd: Some(cost_usd),
+                reviews: Vec::new(),
+                session_id: None,
+                usage: None,
+                failure: None,
+            }),
+            parking: None,
+            transition: None,
+            prepared_commit: None,
         }
     }
 
