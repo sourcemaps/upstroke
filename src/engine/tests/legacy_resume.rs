@@ -245,3 +245,8 @@ fn a_legacy_answer_file_with_a_foreign_column_still_parks_rather_than_erroring()
 fn following_waits_out_a_silent_live_run_and_stops_once_it_dies() {
     status_and_follow::run_following_waits_out_a_silent_live_run_and_stops_once_it_dies();
 }
+
+#[test]
+fn a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
+    questions_and_answers::run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says();
+}

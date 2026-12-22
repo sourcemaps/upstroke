@@ -659,3 +659,171 @@ pub(in super::super) fn run_ambient_job_join_error_resume() {
 
     resume_parked(&tree, &repo, &run_id, &record, tag);
 }
+
+/// A schema 4 run parked on one known question, with the log as it stood once
+/// the run let go. Fields drop in declaration order, so the scratch tree that
+/// holds the repository goes last.
+struct ParkedTopologyRun {
+    repo: PathBuf,
+    run_id: String,
+    source: SharedTopologyStubs,
+    record: QuestionRecord,
+    log: Vec<u8>,
+    _tree: ScratchTree,
+}
+
+/// The one open question a fresh read of the schema 4 log reports, as a record.
+fn the_sole_open_question(repo: &Path, run_id: &str) -> QuestionRecord {
+    let observed = crate::engine::topology::observe::observe(repo, run_id)
+        .expect("the observer reads the run")
+        .expect("a schema-4 log");
+    let open = observed.open_questions();
+    let [asked] = open.as_slice() else {
+        panic!(
+            "the log holds exactly one open question: {:?}",
+            open.iter().map(|asked| &asked.question).collect::<Vec<_>>()
+        );
+    };
+    QuestionRecord::open(asked.question.clone())
+}
+
+fn a_parked_schema_4_run(tag: &str) -> ParkedTopologyRun {
+    let (tree, repo) = temp_engine_repo(tag);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    let run_id = parked.run_id.clone();
+    assert_eq!(
+        first_line_of_the_log(&repo, &run_id)["data"]["schema"],
+        4,
+        "{tag}: the run wrote schema 4"
+    );
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+
+    let [record] = parked.questions.as_slice() else {
+        panic!("{tag}: the run reports one question: {parked:#?}");
+    };
+    assert!(record.is_open(), "{tag}: nothing answered it: {record:?}");
+    assert_eq!(record.question.kind, QuestionKind::Clarify, "{record:?}");
+    assert_eq!(
+        record.question.affected_tasks,
+        [TaskId("t1".to_owned())],
+        "{record:?}"
+    );
+    assert!(
+        record
+            .question
+            .context
+            .contains("which of the two widget formats does the spec mean?"),
+        "{tag}: the context quotes the agent's question: {}",
+        record.question.context
+    );
+    assert_eq!(
+        record.question.options,
+        [
+            "retry this task (typed text un-parks it and reaches the agent and its reviewer)",
+            "give up on this task (`skip`) — its dependents will be blocked",
+        ],
+        "{tag}: the options schema 4 offers for a clarification"
+    );
+
+    let paths = paths_of(&repo, &run_id);
+    assert!(
+        !paths.questions().exists(),
+        "{tag}: a schema-4 run keeps its question in the log alone"
+    );
+    let summary = parked.render();
+    assert!(
+        !summary.contains("payloads:"),
+        "{tag}: the summary names no payload directory: {summary}"
+    );
+    assert_eq!(
+        &the_sole_open_question(&repo, &run_id),
+        record,
+        "{tag}: the log reads back as the question the run reported"
+    );
+
+    until_released(&repo, &run_id);
+    let log = fs::read(paths.events()).expect("the log");
+    ParkedTopologyRun {
+        repo,
+        run_id,
+        source,
+        record: record.clone(),
+        log,
+        _tree: tree,
+    }
+}
+
+pub(super) fn run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
+    let run = a_parked_schema_4_run("s4payload");
+    // A payload file for the same question that disagrees with the log on
+    // everything but the id, and claims an answer.
+    let questions = paths_of(&run.repo, &run.run_id).questions();
+    fs_create_dir_all(&questions).expect("the questions directory");
+    let injected = QuestionRecord {
+        question: Question {
+            id: run.record.question.id.clone(),
+            kind: QuestionKind::Unblock,
+            affected_tasks: vec![TaskId("t2".to_owned())],
+            context: "a payload file's own account of the question".to_owned(),
+            options: vec!["an option only the payload file offers".to_owned()],
+        },
+        answer: Some(Answer::Answered {
+            text: "an answer only the payload file holds".to_owned(),
+        }),
+    };
+    assert_ne!(injected, run.record, "the file disagrees with the log");
+    write_question_file(&questions, &injected).expect("the injected payload");
+    let payload = question_payload(&run.repo, &run.run_id, &injected);
+    let written = fs::read(&payload).expect("the injected payload's bytes");
+
+    let mut resume = resume_options(&run.repo, &run.run_id);
+    resume.private_root = None;
+    resume.interaction = Some(interaction::InteractionMode::Never);
+    let resumed = resume_with(&resume, &run.source).expect("the resume runs");
+    until_released(&run.repo, &run.run_id);
+    assert_eq!(
+        resumed.outcome(),
+        RunOutcome::Parked,
+        "the logged question is still open, so the run parks again: {resumed:#?}"
+    );
+    assert_eq!(
+        resumed.questions.as_slice(),
+        std::slice::from_ref(&run.record),
+        "the report names the question the log holds"
+    );
+    assert_eq!(
+        the_sole_open_question(&run.repo, &run.run_id),
+        run.record,
+        "the log still holds the question open"
+    );
+
+    let log = fs::read(paths_of(&run.repo, &run.run_id).events()).expect("the log");
+    let appended = log
+        .strip_prefix(run.log.as_slice())
+        .expect("the resume appended after the log it found");
+    assert!(
+        !String::from_utf8_lossy(appended)
+            .lines()
+            .any(|line| line.contains("\"question_answered\"")),
+        "the file's answer was not taken as the question's"
+    );
+
+    assert_eq!(
+        fs::read(&payload).expect("the injected payload"),
+        written,
+        "the injected payload is as the test wrote it"
+    );
+    let names: Vec<_> = fs::read_dir(&questions)
+        .expect("the questions directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(
+        names,
+        [payload.file_name().expect("a file name").to_owned()],
+        "the directory holds the one injected file"
+    );
+}
