@@ -1055,6 +1055,80 @@ pub(super) mod checks {
         }
     }
 
+    pub(in crate::effects::tests) fn windows_sys_items_are_classified_and_denied() {
+        let record = wrappers();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut unread: Vec<String> = Vec::new();
+        for (file, source) in scanned_sources() {
+            match windows_sys_paths(&blank_comments_and_strings(&source)) {
+                Ok(paths) => used.extend(paths),
+                Err(error) => unread.push(format!("{file}:\n{error}")),
+            }
+        }
+        assert!(
+            unread.is_empty(),
+            "the `windows_sys` paths these files name cannot be read:\n{}",
+            unread.join("\n")
+        );
+        assert!(
+            used.len() >= 75,
+            "only {} `windows_sys` paths were found",
+            used.len()
+        );
+
+        let effect: BTreeSet<&str> = record.windows.effect.iter().map(String::as_str).collect();
+        let not_an_effect: BTreeSet<&str> = record
+            .windows
+            .not_an_effect
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let unclassified: Vec<&String> = used
+            .iter()
+            .filter(|path| {
+                !effect.contains(path.as_str()) && !not_an_effect.contains(path.as_str())
+            })
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "these `windows_sys::` paths are named and unclassified: {unclassified:?}"
+        );
+        let overlap: Vec<&&str> = effect.intersection(&not_an_effect).collect();
+        assert!(overlap.is_empty(), "classified both ways: {overlap:?}");
+        let stale: Vec<&&str> = not_an_effect
+            .iter()
+            .filter(|path| !used.contains(**path))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "{WRAPPERS_TOML} classifies {stale:?} not an effect, and the tree no longer \
+             names them"
+        );
+
+        let denied_toml = denylist();
+        let denied = denied_toml.paths();
+        let undenied: Vec<String> = effect
+            .iter()
+            .map(|path| format!("windows_sys::{path}"))
+            .filter(|path| !denied.contains(path.as_str()))
+            .collect();
+        assert!(
+            undenied.is_empty(),
+            "{WRAPPERS_TOML} classifies these an effect and {CLIPPY_TOML} does not deny them: \
+             {undenied:?}"
+        );
+        let unclassified_denials: Vec<&str> = denied
+            .iter()
+            .filter_map(|path| path.strip_prefix("windows_sys::"))
+            .filter(|path| !effect.contains(path))
+            .collect();
+        assert!(
+            unclassified_denials.is_empty(),
+            "{CLIPPY_TOML} denies these below `windows_sys::` and {WRAPPERS_TOML} does not \
+             classify them an effect: {unclassified_denials:?}"
+        );
+    }
+
     const WINDOWS_SYS: &str = "windows_sys";
 
     /// Every path below `windows_sys::` that `text`, its comments and strings
@@ -1066,8 +1140,9 @@ pub(super) mod checks {
     /// refusal makes the whole reading one. A path that ends at a namespace is
     /// refused, the items reached through it being out of sight: the crate
     /// itself, `Win32`, `Wdk` and the areas directly under them, a path the text
-    /// continues with `::` elsewhere, a name a `use` binds followed by `::`, and
-    /// a `::` or a group followed by no item. So is a last part without a capital
+    /// continues with `::` elsewhere, a name a `use` binds followed by a `::`
+    /// that opens neither a turbofish nor a call of `default`, and a `::` or a
+    /// group followed by no item. So is a last part without a capital
     /// that the text neither calls nor continues as a path to a function, a glob,
     /// and a group that never closes.
     fn windows_sys_paths(text: &str) -> Result<BTreeSet<String>, String> {
@@ -1355,21 +1430,24 @@ pub(super) mod checks {
             })
     }
 
-    /// Whether `name` is followed by a `::` that is no turbofish anywhere in
-    /// `text`, as a module a `use` bound would be: at the head of a path or after
-    /// `self::`, `super::`, `crate::` or any other, since a module bound in one
-    /// place is reached through the paths of others.
+    /// Whether `name` is followed anywhere in `text` by a `::` that opens neither
+    /// a turbofish nor a call of `default`, as a module a `use` bound would be:
+    /// at the head of a path or after `self::`, `super::`, `crate::` or any
+    /// other, since a module bound in one place is reached through the paths of
+    /// others. A `::` followed by the whole word `default` and then `(`, over any
+    /// white space, calls the `Default` of a type: windows-sys gives its types
+    /// `Default`, and none of its namespaces holds an item named `default`, so
+    /// that call shows no module. Every other `::` after the name does, also
+    /// where the text follows the same name with `::default()` elsewhere.
     fn heads_a_path(text: &str, name: &str) -> bool {
         word_starts(text, name).any(|at| {
-            text.get(at + name.len()..)
-                .unwrap_or_default()
-                .trim_start_matches(is_rustc_whitespace)
-                .strip_prefix("::")
-                .is_some_and(|tail| {
-                    !tail
-                        .trim_start_matches(is_rustc_whitespace)
-                        .starts_with('<')
-                })
+            let mut cursor = Cursor {
+                text,
+                at: at + name.len(),
+            };
+            cursor.eat("::")
+                && !cursor.next_is("<")
+                && !(cursor.eat_word("default") && cursor.next_is("("))
         })
     }
 
@@ -1524,6 +1602,27 @@ pub(super) mod checks {
                 paths(&["Win32::Foundation::INVALID_HANDLE_VALUE"]),
             ),
             (
+                "an imported type whose `default` is called, alone",
+                "use windows_sys::Win32::Foundation::FILETIME;\n\
+                 let mut created = FILETIME::default();\n",
+                paths(&["Win32::Foundation::FILETIME"]),
+            ),
+            (
+                "an imported type whose `default` is called for the rest of a record",
+                "use windows_sys::Win32::System::IO::OVERLAPPED;\n\
+                 let mut record = OVERLAPPED {\n\
+                 \x20   hEvent: event,\n\
+                 \x20   ..OVERLAPPED::default()\n\
+                 };\n",
+                paths(&["Win32::System::IO::OVERLAPPED"]),
+            ),
+            (
+                "an imported type whose `default` is called, over any white space",
+                "use windows_sys::Win32::System::IO::OVERLAPPED;\n\
+                 let record = OVERLAPPED\n    ::\u{000B}default\t ();\n",
+                paths(&["Win32::System::IO::OVERLAPPED"]),
+            ),
+            (
                 "a path that ends at an area, followed by no item",
                 "use windows_sys::Win32::Foundation;\n",
                 Err(namespace("windows_sys::Win32::Foundation")),
@@ -1573,6 +1672,25 @@ pub(super) mod checks {
                 "the name an `as` binds, heading a path",
                 "use windows_sys::Win32::System::Pipes as pipes;\n\
                  let created = unsafe { pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed once by a call of `default` and once by a path",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let defaults = Pipes::default();\n\
+                 let created = unsafe { Pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed by a longer name that begins with `default`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let named = unsafe { Pipes::default_name(pipe) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed by a `default` that is not called",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let made = Pipes::default;\n",
                 Err(namespace("windows_sys::Win32::System::Pipes")),
             ),
             (

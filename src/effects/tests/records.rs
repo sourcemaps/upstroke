@@ -691,6 +691,11 @@ pub(super) fn denylist_from(text: &str) -> ClippyToml {
 pub(super) struct Wrappers {
     pub(super) module: Vec<ModuleClassification>,
     pub(super) libc: LibcClassification,
+    /// The `[windows_sys]` table. The field cannot bear the crate's name: the
+    /// reader of `windows_sys` paths reads this file too, and refuses the
+    /// crate's name where no `::` follows it.
+    #[serde(rename = "windows_sys")]
+    pub(super) windows: LibcClassification,
 }
 
 #[derive(Debug, Deserialize)]

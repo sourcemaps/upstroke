@@ -2495,28 +2495,25 @@ mod tests {
     #[test]
     fn the_model_uses_the_codes_of_the_windows_sdk() {
         // Each named constant of `pipe_model` beside the constant of the same
-        // name in `windows_sys::Win32::Foundation`.
+        // name in `windows_sys::Win32::Foundation`, which is written with its
+        // full path so that the effect policy's reader sees which item it is.
         macro_rules! same_names {
-            ($($name:ident),+ $(,)?) => {
-                [$((
-                    stringify!($name),
-                    pipe_model::$name,
-                    windows_sys::Win32::Foundation::$name,
-                )),+]
+            ($($name:ident => $sdk:path),+ $(,)?) => {
+                [$((stringify!($name), pipe_model::$name, $sdk)),+]
             };
         }
         let codes = same_names![
-            ERROR_FILE_NOT_FOUND,
-            ERROR_PATH_NOT_FOUND,
-            ERROR_ACCESS_DENIED,
-            ERROR_BROKEN_PIPE,
-            ERROR_SEM_TIMEOUT,
-            ERROR_PIPE_BUSY,
-            ERROR_NO_DATA,
-            ERROR_PIPE_NOT_CONNECTED,
-            ERROR_PIPE_CONNECTED,
-            ERROR_OPERATION_ABORTED,
-            ERROR_IO_PENDING,
+            ERROR_FILE_NOT_FOUND => windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND => windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND,
+            ERROR_ACCESS_DENIED => windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED,
+            ERROR_BROKEN_PIPE => windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE,
+            ERROR_SEM_TIMEOUT => windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT,
+            ERROR_PIPE_BUSY => windows_sys::Win32::Foundation::ERROR_PIPE_BUSY,
+            ERROR_NO_DATA => windows_sys::Win32::Foundation::ERROR_NO_DATA,
+            ERROR_PIPE_NOT_CONNECTED => windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED,
+            ERROR_PIPE_CONNECTED => windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED,
+            ERROR_OPERATION_ABORTED => windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED,
+            ERROR_IO_PENDING => windows_sys::Win32::Foundation::ERROR_IO_PENDING,
         ];
         for (name, model, sdk) in codes {
             assert_eq!(model, sdk, "{name} is the code the Windows SDK gives it");
