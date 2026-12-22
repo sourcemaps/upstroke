@@ -27,25 +27,26 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
-    ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL,
-    ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID, ERROR_SUCCESS, GetLastError, HLOCAL,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+    ERROR_ALREADY_EXISTS, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_CANNOT_MAKE,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID,
+    ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
     AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
-    SE_DACL_PROTECTED, SID, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
+    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
@@ -63,7 +64,8 @@ use windows_sys::Win32::System::Threading::{
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AceKind, AceView, SecurityView, Win32Class, classify_win32, verify_dir_security,
+    AceKind, AceView, SecurityView, SidString, Win32Class, classify_win32, owner_only_dir_sddl,
+    verify_dir_security,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -431,6 +433,12 @@ const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 #[cfg(windows)]
 const FINAL_PATH_FIRST_UNITS: usize = 260;
 
+/// The most UTF-16 code units of identifier text read back from
+/// `ConvertSidToStringSidW` before its NUL. The longest text an identifier has
+/// is under 200 units, so a longer one is refused rather than read further.
+#[cfg(windows)]
+const MAX_SID_TEXT_UNITS: usize = 256;
+
 /// The token of this process, opened to query.
 #[cfg(windows)]
 fn process_token() -> Result<OwnedHandle, PipeError> {
@@ -578,7 +586,8 @@ unsafe fn copy_sid(sid: *mut c_void) -> Result<Vec<u8>, PipeError> {
 /// The identifiers of the user this process runs as.
 #[cfg(windows)]
 struct CurrentUser {
-    /// The user's own identifier, from `TokenUser`.
+    /// The user's own identifier, from `TokenUser`: the whole of one that
+    /// `IsValidSid` accepted, as [`copy_sid`] copied it.
     sid: Vec<u8>,
     /// The default owner of what the process creates, from `TokenOwner`, when
     /// the token is elevated: an elevated administrator's objects are owned by
@@ -616,6 +625,128 @@ fn current_user() -> Result<CurrentUser, PipeError> {
         sid,
         elevated_owner,
     })
+}
+
+/// The text of `user`'s own identifier, from `ConvertSidToStringSidW`, once
+/// [`SidString::parse`] accepts it.
+///
+/// At most [`MAX_SID_TEXT_UNITS`] units are read back before the NUL. Text that
+/// is longer, is not UTF-16 or does not parse is refused, so it never reaches a
+/// descriptor.
+#[cfg(windows)]
+fn sid_text(user: &CurrentUser) -> Result<SidString, PipeError> {
+    const OPERATION: &str = "ConvertSidToStringSidW";
+    // The identifier's bytes in `u32` words, so that its sub-authorities are
+    // aligned as Windows reads them; the padding of the last word is not read.
+    let words: Vec<u32> = user
+        .sid
+        .chunks(size_of::<u32>())
+        .map(|chunk| {
+            let mut bytes = [0_u8; size_of::<u32>()];
+            for (slot, byte) in bytes.iter_mut().zip(chunk) {
+                *slot = *byte;
+            }
+            u32::from_ne_bytes(bytes)
+        })
+        .collect();
+    let mut text = std::ptr::null_mut();
+    // SAFETY: `words` holds, from its start, the whole identifier that
+    // `IsValidSid` accepted when `copy_sid` copied it, aligned for its `u32`
+    // sub-authorities, and outlives the call, which only reads it. Windows
+    // writes the address of the text it allocates to `text`, a local that
+    // outlives the call.
+    let converted = unsafe { ConvertSidToStringSidW(words.as_ptr().cast_mut().cast(), &mut text) };
+    if converted == 0 {
+        return Err(last_error(OPERATION));
+    }
+    // Held before anything else can return, so the text is freed on every path
+    // from here.
+    let _text = Release::LocalFree(LocalBlock(text.cast()));
+    if text.is_null() {
+        return Err(os_error(OPERATION, ERROR_INVALID_SID));
+    }
+    let mut units = Vec::new();
+    for index in 0..=MAX_SID_TEXT_UNITS {
+        // SAFETY: Windows wrote text that ends with a NUL at `text`, which
+        // `_text` keeps until this function returns. No unit before `index` was
+        // the NUL, so the NUL is at `index` or later and the unit at `index` is
+        // inside the text; a `u16` from `LocalAlloc` is aligned.
+        let unit = unsafe { text.add(index).read() };
+        if unit == 0 {
+            return String::from_utf16(&units)
+                .ok()
+                .and_then(|string| SidString::parse(&string))
+                .ok_or_else(|| os_error(OPERATION, ERROR_INVALID_SID));
+        }
+        units.push(unit);
+    }
+    Err(os_error(OPERATION, ERROR_INVALID_SID))
+}
+
+/// A security descriptor made from descriptor text, and attributes that point
+/// at it for a call that creates an object.
+///
+/// The descriptor lives as long as the value, so the value must outlive every
+/// call that gets the pointer [`OwnerOnly::attributes`] lends.
+#[cfg(windows)]
+struct OwnerOnly {
+    /// The descriptor Windows allocated, freed when the value is dropped.
+    _descriptor: Release,
+    /// The attributes, which point at the descriptor and ask for a handle no
+    /// child inherits.
+    attributes: SECURITY_ATTRIBUTES,
+}
+
+#[cfg(windows)]
+impl OwnerOnly {
+    /// The descriptor that `text`, in the security descriptor definition
+    /// language, describes, from
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`. Text that holds a
+    /// NUL is refused, because Windows would read only the part before it.
+    fn from_sddl(text: &str) -> Result<Self, PipeError> {
+        const OPERATION: &str = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+        if text.contains('\0') {
+            return Err(os_error(OPERATION, ERROR_INVALID_SECURITY_DESCR));
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let length = narrow(OPERATION, size_of::<SECURITY_ATTRIBUTES>())?;
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `wide` is the text in UTF-16 with one trailing NUL and none
+        // before it, and outlives the call. Windows writes the address of the
+        // descriptor it allocates to `descriptor`, a local that outlives the
+        // call, and the size is not asked for, so its out pointer is null.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(last_error(OPERATION));
+        }
+        // Held before anything else can return, so the descriptor is freed on
+        // every path from here.
+        let release = Release::LocalFree(LocalBlock(descriptor));
+        if descriptor.is_null() {
+            return Err(os_error(OPERATION, ERROR_INVALID_SECURITY_DESCR));
+        }
+        Ok(Self {
+            _descriptor: release,
+            attributes: SECURITY_ATTRIBUTES {
+                nLength: length,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            },
+        })
+    }
+
+    /// The attributes, for a call that creates an object. The pointer is valid
+    /// while the value lives and stays where it is.
+    fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
+        &self.attributes
+    }
 }
 
 /// The kind and the identifier of the access-list entry at `ace`.
@@ -766,24 +897,86 @@ fn read_security(
     })
 }
 
-/// Opens the existing directory at `path` for the checks that follow, without
-/// following a link at its end, or refuses a path that cannot name one safely.
+/// The path of a serve directory in UTF-16 with one trailing NUL and no NUL
+/// before it, made only from an absolute path.
 #[cfg(windows)]
-fn open_directory(path: &Path) -> Result<OwnedHandle, PipeError> {
-    if !path.is_absolute() {
-        return Err(insecure("the serve directory's path is not absolute"));
+struct WidePath(Vec<u16>);
+
+#[cfg(windows)]
+impl WidePath {
+    /// `path` in UTF-16 with one trailing NUL, or the refusal of a path that
+    /// cannot name a serve directory safely: one that is not absolute or holds
+    /// a NUL.
+    fn checked(path: &Path) -> Result<Self, PipeError> {
+        if !path.is_absolute() {
+            return Err(insecure("the serve directory's path is not absolute"));
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(insecure("the serve directory's path holds a NUL"));
+        }
+        wide.push(0);
+        Ok(Self(wide))
     }
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if wide.contains(&0) {
-        return Err(insecure("the serve directory's path holds a NUL"));
+
+    /// The first unit of the path, which its NUL ends. The pointer is valid
+    /// while the value lives.
+    fn as_ptr(&self) -> *const u16 {
+        self.0.as_ptr()
     }
-    wide.push(0);
-    // SAFETY: `wide` is a path in UTF-16 with one trailing NUL that outlives
-    // the call. No security attributes and no template are given, so their
+}
+
+/// Creates the directory at `path` with the descriptor `descriptor` holds, so
+/// that it has that descriptor from the moment it exists. A directory, or
+/// anything else, already at `path` is left as it is and is not an error: the
+/// checks of the open that follows decide whether it may serve.
+#[cfg(windows)]
+fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeError> {
+    // SAFETY: `path` is a path in UTF-16 that its NUL ends, and `descriptor`
+    // lends attributes that point at its descriptor; both outlive the call,
+    // which only reads them.
+    let created = unsafe { CreateDirectoryW(path.as_ptr(), descriptor.attributes()) };
+    if created == 0 {
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_ALREADY_EXISTS {
+            return Err(os_error("CreateDirectoryW", code));
+        }
+    }
+    Ok(())
+}
+
+/// Creates the serve directory at `path` unless something is there already:
+/// first the ancestors it is missing, with `std::fs::create_dir_all`, then the
+/// directory itself, owned by `user` and with a protected access list that
+/// admits `user` alone, from the moment it exists.
+#[cfg(windows)]
+fn create_serve_dir(path: &Path, wide: &WidePath, user: &CurrentUser) -> Result<(), PipeError> {
+    let descriptor = OwnerOnly::from_sddl(&owner_only_dir_sddl(&sid_text(user)?))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            // An error that carries no Win32 code is still a failure to create.
+            let code = error
+                .raw_os_error()
+                .and_then(|code| u32::try_from(code).ok())
+                .unwrap_or(ERROR_CANNOT_MAKE);
+            os_error("create_dir_all", code)
+        })?;
+    }
+    create_directory(wide, &descriptor)
+}
+
+/// Opens the existing directory at `path` for the checks that follow, without
+/// following a link at its end.
+#[cfg(windows)]
+fn open_directory(path: &WidePath) -> Result<OwnedHandle, PipeError> {
+    // SAFETY: `path` is a path in UTF-16 that its NUL ends, and outlives the
+    // call. No security attributes and no template are given, so their
     // pointers are null, and `OPEN_EXISTING` creates nothing.
     let raw = unsafe {
         CreateFileW(
-            wide.as_ptr(),
+            path.as_ptr(),
             FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
@@ -882,15 +1075,22 @@ impl ServeDir {
     }
 }
 
-/// Opens the existing serve directory at `path`, checks it, and names its pipe.
+/// Opens the serve directory at `path`, creating it first when `create` is
+/// true, checks it, and names its pipe.
 ///
-/// The directory is opened once, without following a link at its end, and
-/// every check reads that handle and not the path again: it must be a
-/// directory and not a reparse point, the current user must own it (or, from
-/// an elevated token, the token's default owner), and its access list must
-/// admit only the user, the system and the administrators. The pipe is named
-/// from the final path Windows gives for the same handle, which stays open as
-/// long as the value lives.
+/// With `create`, the ancestors the path is missing are created, and then the
+/// directory itself, owned by the current user and with a protected access
+/// list that admits the user alone, which it has from the moment it exists.
+/// Whatever is already at the path is left as it is, its access list too.
+///
+/// Created or not, the directory is then opened once, without following a link
+/// at its end, and every check reads that handle and not the path again: it
+/// must be a directory and not a reparse point, the current user must own it
+/// (or, from an elevated token, the token's default owner), and its access list
+/// must admit only the user, the system and the administrators. A directory
+/// that was there already is trusted no more than one made here. The pipe is
+/// named from the final path Windows gives for the same handle, which stays
+/// open as long as the value lives.
 ///
 /// # Errors
 ///
@@ -898,15 +1098,20 @@ impl ServeDir {
 /// [`PipeError::Insecure`] for a path that is not absolute or holds a NUL, for
 /// a link, a junction, a mount point or anything that is not a directory, and
 /// for a directory whose owner or access list the check refuses;
-/// [`PipeError::NotFound`] when the directory or its parent is missing; or the
-/// error a Win32 call failed with.
-pub fn open_serve_dir(path: &Path) -> Result<ServeDir, PipeError> {
+/// [`PipeError::NotFound`] when the directory or its parent is missing and
+/// `create` is false; or the error a Win32 call, or the creation of an
+/// ancestor, failed with.
+pub fn open_serve_dir(path: &Path, create: bool) -> Result<ServeDir, PipeError> {
     #[cfg(windows)]
     {
-        let directory = open_directory(path)?;
+        let wide = WidePath::checked(path)?;
+        let user = current_user()?;
+        if create {
+            create_serve_dir(path, &wide, &user)?;
+        }
+        let directory = open_directory(&wide)?;
         check_plain_directory(&directory)?;
         let view = read_security(&directory, SE_FILE_OBJECT)?;
-        let user = current_user()?;
         verify_dir_security(&view, &user.sid, user.elevated_owner.as_deref())
             .map_err(|reason| PipeError::Insecure { reason })?;
         let endpoint = PipeEndpoint::for_canonical_dir(&final_path(&directory)?);
@@ -918,8 +1123,9 @@ pub fn open_serve_dir(path: &Path) -> Result<ServeDir, PipeError> {
     }
     #[cfg(not(windows))]
     {
-        // Off Windows there is no directory handle to check the path through.
-        let _ = path;
+        // Off Windows there is no directory to create or handle to check the
+        // path through.
+        let _ = (path, create);
         Err(PipeError::Unsupported)
     }
 }
@@ -928,6 +1134,10 @@ pub fn open_serve_dir(path: &Path) -> Result<ServeDir, PipeError> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    use std::ffi::OsString;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt as _;
     #[cfg(windows)]
     use std::sync::mpsc;
     #[cfg(windows)]
@@ -951,10 +1161,15 @@ mod tests {
             matches!(install_console_stop(&signal), Err(PipeError::Unsupported)),
             "the console guard is refused off Windows"
         );
-        assert!(
-            matches!(open_serve_dir(Path::new("/")), Err(PipeError::Unsupported)),
-            "a serve directory is refused off Windows"
-        );
+        for create in [false, true] {
+            assert!(
+                matches!(
+                    open_serve_dir(Path::new("/"), create),
+                    Err(PipeError::Unsupported)
+                ),
+                "a serve directory is refused off Windows, with create {create}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -965,19 +1180,19 @@ mod tests {
 
         let leaf = tree.path().join("absent");
         assert!(
-            matches!(open_serve_dir(&leaf), Err(PipeError::NotFound)),
+            matches!(open_serve_dir(&leaf, false), Err(PipeError::NotFound)),
             "a missing directory is not found"
         );
 
         let below = tree.path().join("absent").join("serve");
         assert!(
-            matches!(open_serve_dir(&below), Err(PipeError::NotFound)),
+            matches!(open_serve_dir(&below, false), Err(PipeError::NotFound)),
             "a directory whose parent is missing is not found"
         );
 
         assert!(
             matches!(
-                open_serve_dir(Path::new("serve")),
+                open_serve_dir(Path::new("serve"), false),
                 Err(PipeError::Insecure { .. })
             ),
             "a relative path is refused"
@@ -996,7 +1211,10 @@ mod tests {
         let file = tree.path().join("file");
         std::fs::write(&file, b"not a directory").expect("the file is written");
         assert!(
-            matches!(open_serve_dir(&file), Err(PipeError::Insecure { .. })),
+            matches!(
+                open_serve_dir(&file, false),
+                Err(PipeError::Insecure { .. })
+            ),
             "a file is refused"
         );
 
@@ -1012,8 +1230,159 @@ mod tests {
             return;
         }
         assert!(
-            matches!(open_serve_dir(&link), Err(PipeError::Insecure { .. })),
+            matches!(
+                open_serve_dir(&link, false),
+                Err(PipeError::Insecure { .. })
+            ),
             "a link to a directory is refused"
+        );
+    }
+
+    /// The owner and the access list of the directory at `path`, read through a
+    /// handle of its own.
+    #[cfg(windows)]
+    fn security_of(path: &Path) -> SecurityView {
+        let wide = WidePath::checked(path).expect("the path is absolute and holds no NUL");
+        let directory = open_directory(&wide).expect("the directory is opened");
+        read_security(&directory, SE_FILE_OBJECT).expect("its security is read")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_created_directory_admits_only_the_user() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-created")
+            .expect("a scratch tree is acquired");
+        // The parent is missing too, so it is created on the way.
+        let dir = tree.path().join("parent").join("serve");
+
+        let served = open_serve_dir(&dir, true).expect("the directory is created and opened");
+        let user = current_user().expect("the current user is read");
+        let view = security_of(&dir);
+        assert_eq!(
+            view.owner.as_deref(),
+            Some(user.sid.as_slice()),
+            "the user owns the directory"
+        );
+        assert!(view.dacl_present, "the directory has an access list");
+        assert!(
+            view.dacl_protected,
+            "its access list is protected from inherited entries"
+        );
+        assert_eq!(
+            view.aces,
+            vec![AceView {
+                kind: AceKind::Allow,
+                sid: user.sid.clone(),
+            }],
+            "its access list has one entry, which allows the user"
+        );
+
+        let reopened = open_serve_dir(&dir, false).expect("the directory opens without create");
+        let recreated = open_serve_dir(&dir, true).expect("the directory opens with create");
+        assert_eq!(
+            reopened.endpoint(),
+            served.endpoint(),
+            "an open without create names the same pipe"
+        );
+        assert_eq!(
+            recreated.endpoint(),
+            served.endpoint(),
+            "an open with create names the same pipe"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_open_to_others_is_refused_and_left_alone() {
+        // The binary form of `S-1-1-0`, Everyone, which `WD` names.
+        const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-open")
+            .expect("a scratch tree is acquired");
+        let dir = tree.path().join("serve");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        let open = OwnerOnly::from_sddl(&format!(
+            "{}(A;OICI;FR;;;WD)",
+            pipe_model::owner_only_dir_sddl(&sid)
+        ))
+        .expect("the descriptor is made");
+        let wide = WidePath::checked(&dir).expect("the path is absolute and holds no NUL");
+        // SAFETY: `wide` is a path in UTF-16 that its NUL ends, and `open` lends
+        // attributes that point at its descriptor; both outlive the call, which
+        // only reads them.
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), open.attributes()) };
+        assert_ne!(created, 0, "the directory is created");
+
+        let expected = vec![
+            AceView {
+                kind: AceKind::Allow,
+                sid: user.sid.clone(),
+            },
+            AceView {
+                kind: AceKind::Allow,
+                sid: EVERYONE_SID.to_vec(),
+            },
+        ];
+        assert_eq!(
+            security_of(&dir).aces,
+            expected,
+            "the directory admits the user and everyone"
+        );
+        for create in [true, false] {
+            assert!(
+                matches!(
+                    open_serve_dir(&dir, create),
+                    Err(PipeError::Insecure { .. })
+                ),
+                "a directory open to everyone is refused, with create {create}"
+            );
+        }
+        assert_eq!(
+            security_of(&dir).aces,
+            expected,
+            "the refusals leave both entries of its access list in place"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_directory_has_one_endpoint_however_it_is_spelled() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-spelled")
+            .expect("a scratch tree is acquired");
+        let dir = tree.path().join("serve");
+        let served = open_serve_dir(&dir, true).expect("the directory is created and opened");
+
+        // Every ASCII letter in upper case; NTFS compares names without case.
+        let upper: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| {
+                u8::try_from(unit).map_or(unit, |byte| u16::from(byte.to_ascii_uppercase()))
+            })
+            .collect();
+        let upper = PathBuf::from(OsString::from_wide(&upper));
+        let mut trailing = dir.as_os_str().to_os_string();
+        trailing.push(r"\");
+        let trailing = PathBuf::from(trailing);
+        let dotted = tree.path().join(".").join("serve");
+
+        for spelling in [upper, trailing, dotted] {
+            let opened = open_serve_dir(&spelling, false).expect("another spelling opens it");
+            assert_eq!(
+                opened.endpoint(),
+                served.endpoint(),
+                "{} names the same pipe",
+                spelling.display()
+            );
+        }
+
+        let other = open_serve_dir(&tree.path().join("other"), true)
+            .expect("another directory is created and opened");
+        assert_ne!(
+            other.endpoint(),
+            served.endpoint(),
+            "another directory names another pipe"
         );
     }
 
