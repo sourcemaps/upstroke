@@ -120,7 +120,10 @@ cmd = "cargo test"
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
   writes inside the working directory or turn off its built-in web search
-  ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
+  ([design/20](design/20_design_safety_and_permissions.md)). An Antigravity attempt, a reviewer's
+  included, is refused if the repository's `.agents` folder, or one named `.agent`, `_agents` or
+  `_agent`, holds anything but `skills` and `rules`: that CLI starts the programs such a folder
+  names, and no setting found stops them all. On the host runner
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
   commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
   checkout as untrusted, and offers the model no skills, your own included. So on the host runner

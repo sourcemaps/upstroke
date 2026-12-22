@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An Antigravity attempt, a reviewer's included, is refused if the repository's `.agents` folder,
+  or one named `.agent`, `_agents` or `_agent`, holds anything but `skills` and `rules`: that CLI
+  starts the programs such a folder names, and no setting found stops them all. Remove the entry,
+  or select another agent. Texts in `skills` and `rules` still reach the model. Measured on Linux
+  with `agy` 1.6.2 and nowhere else.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
