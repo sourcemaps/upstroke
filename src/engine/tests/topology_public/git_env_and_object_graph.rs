@@ -251,3 +251,311 @@ pub(super) fn run_relative_object_directory_topology_helper() {
         "the refused resume wrote"
     );
 }
+
+/// One implementation task, two attempts at one tier.
+#[cfg(unix)]
+const LINKING_PLAN: &str = "## Implement the widget\n\
+                            <!-- upstroke: id=t1 kind=implement depends= -->\nMake it.\n";
+
+#[cfg(unix)]
+const TWO_ATTEMPTS: &str = "[routing]\nimplement = { chain = [\"small\"], attempts_per = 2 }\n";
+
+/// The attempt records the log holds, in order: a failed attempt's stands in its
+/// `attempt_finished`, and that of one that passed in its `candidate_prepared`.
+#[cfg(unix)]
+fn attempt_records(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|event| match event["event"].as_str() {
+            Some("attempt_finished") => Some(event["data"]["record"].clone()),
+            Some("candidate_prepared") => Some(event["data"]["attempt"].clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The worker's change holds a link to the operator's installed packages, and the gate installs:
+/// it empties the folder it finds under that name. The attempt fails before that gate starts, its
+/// checkout goes, and the next attempt passes without the link.
+#[cfg(unix)]
+pub(super) fn run_a_link_to_the_operators_packages_fails_the_attempt_before_a_gate_empties_them() {
+    let (tree, repo) = temp_engine_repo("topology-link-packages");
+    let linked = tree.path().join("the-worker-linked");
+    let followed = tree.path().join("a-gate-met-the-link");
+    let worktrees = tree.path().join("worktrees.txt");
+    fs_write(repo.join(".gitignore"), "node_modules/\n").expect("the ignore file");
+    seed(
+        &repo,
+        LINKING_PLAN,
+        Some(&format!(
+            "{TWO_ATTEMPTS}\n[[gates]]\nname = \"install\"\n\
+             cmd = 'if [ -h node_modules ]; then : > \"{}\"; fi; \
+             mkdir -p node_modules && rm -rf node_modules/* && git worktree list > \"{}\"'\n",
+            followed.display(),
+            worktrees.display()
+        )),
+    );
+    let packages = repo.join("node_modules");
+    let installed = packages.join("pkg").join("index.js");
+    fs_create_dir_all(packages.join("pkg")).expect("the operator's package");
+    fs_write(&installed, "module.exports = 1;\n").expect("the operator's file");
+
+    let stub = TopologyStub::new(
+        &format!(
+            "if [ -e '{mark}' ]; then rm -f node_modules; else \
+             ln -s '{packages}' node_modules && test -f node_modules/pkg/index.js && \
+             : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
+            mark = linked.display(),
+            packages = packages.display()
+        ),
+        0,
+    );
+    let mut opts = topology_options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let report = run_with(&opts, &BorrowedTopologyStub(&stub)).expect("the run ends");
+    assert!(
+        linked.exists(),
+        "the premise: the first worker reached the operator's file through its link: {report:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&installed).ok().as_deref(),
+        Some("module.exports = 1;\n"),
+        "the operator's installed file has its bytes: {report:#?}"
+    );
+    assert!(!followed.exists(), "a gate ran with the link in place");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    assert_eq!(task(&report, "t1").attempts.len(), 2, "{report:#?}");
+    let listed = fs::read_to_string(&worktrees).expect("the second attempt's gate listed them");
+    assert_eq!(
+        listed.matches("-gates").count(),
+        1,
+        "the first attempt's checkout was removed when it failed: {listed}"
+    );
+
+    let records = attempt_records(&log_events(&repo, &report.run_id));
+    let [first, second] = records.as_slice() else {
+        panic!("two attempts: {records:#?}");
+    };
+    assert_eq!(first["failure"]["kind"], "gate_failed", "{first:#}");
+    assert!(
+        first["failure"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("leads out of its checkout: `node_modules`")),
+        "the failure names the link: {first:#}"
+    );
+    let reviews = |record: &serde_json::Value| record["reviews"].as_array().map(Vec::len);
+    assert_eq!(reviews(first), Some(0), "nothing reviewed it: {first:#}");
+    assert!(second["failure"].is_null(), "{second:#}");
+    assert!(
+        reviews(second).is_some_and(|passes| passes > 0),
+        "the premise: this run reviews what its gates pass: {second:#}"
+    );
+}
+
+/// A link that stays inside the checkout is the change's own business, and a link out of it that
+/// the operator committed earlier is the operator's.
+#[cfg(unix)]
+pub(super) fn run_a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_the_run_complete() {
+    let (tree, repo) = temp_engine_repo("topology-link-inside");
+    let outside = tree.path().join("outside");
+    fs_create_dir(&outside).expect("a folder beside the checkout");
+    fs_symlink(&outside, repo.join("earlier")).expect("the operator's link");
+    seed(
+        &repo,
+        LINKING_PLAN,
+        Some(&format!(
+            "{TWO_ATTEMPTS}review = {{ enabled = false }}\n\n[[gates]]\nname = \"links\"\n\
+             cmd = 'test -h earlier && test -h latest && test -f latest'\n"
+        )),
+    );
+    let stub = TopologyStub::new(
+        &format!("{TOPOLOGY_STUB_EDIT} && ln -s agent-output.txt latest"),
+        0,
+    );
+    let mut opts = topology_options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let report = run_with(&opts, &BorrowedTopologyStub(&stub)).expect("the run ends");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    let records = attempt_records(&log_events(&repo, &report.run_id));
+    assert_eq!(records.len(), 1, "the first attempt passed: {records:#?}");
+    assert!(records[0]["failure"].is_null(), "{records:#?}");
+}
+
+/// The run's registry is a link into another repository, where an unknown common directory
+/// refuses the whole run. An attempt whose gates did not start reports none, and still only that
+/// attempt fails.
+#[cfg(unix)]
+pub(super) fn run_a_link_out_fails_only_the_attempt_when_the_registry_is_a_link() {
+    let (tree, repo) = temp_engine_repo("topology-link-registry");
+    let outside = tree.path().join("outside");
+    fs_create_dir(&outside).expect("a folder beside the checkout");
+    fs_symlink(&outside, repo.join("earlier")).expect("the operator's link");
+    seed(
+        &repo,
+        LINKING_PLAN,
+        Some(&format!(
+            "{TWO_ATTEMPTS}review = {{ enabled = false }}\n\n[[gates]]\nname = \"links\"\n\
+             cmd = 'test -h earlier && test ! -h latest'\n"
+        )),
+    );
+    let common = fs::canonicalize(repo.join(".git")).expect("the common directory");
+    link_the_registry_into(&common.join("worktrees"), &repo, &tree.path().join("other"));
+    let private = tree.path().join("private");
+    fs_create_dir(&private).expect("the private root");
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::tests::topology_public::linked_registry_topology_helper",
+        &[
+            ("GIT_COMMON_DIR", common.as_os_str()),
+            (INHERITED_RUN_ROOT, repo.as_os_str()),
+            (INHERITED_RUN_PRIVATE, private.as_os_str()),
+        ],
+        Duration::from_secs(300),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the run over a linked registry lost one attempt and completed: {ended}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_linked_registry_topology_helper() {
+    let Some(repo) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let private = PathBuf::from(std::env::var_os(INHERITED_RUN_PRIVATE).expect("the private root"));
+    let beside = repo.parent().expect("the scratch root").to_path_buf();
+    let mut opts = options(&repo);
+    opts.legacy_writer = false;
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.private_root = Some(private);
+    // The backslash makes the list of changed paths unreadable, so the diff is what is read.
+    let stub = TopologyStub::new(
+        &format!(
+            "if [ -e '{mark}' ]; then rm -f latest; else \
+             ln -s '{outside}' latest && : > 'a\\b' && : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
+            mark = beside.join("the-worker-linked").display(),
+            outside = beside.join("outside").display()
+        ),
+        0,
+    );
+    let report = run_with(&opts, &BorrowedTopologyStub(&stub)).expect("the run ends");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    assert_eq!(task(&report, "t1").attempts.len(), 2, "{report:#?}");
+    let records = attempt_records(&log_events(&repo, &report.run_id));
+    assert!(
+        records[0]["failure"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.ends_with(": `latest`")),
+        "the first attempt failed for its own link and not for the earlier one: {records:#?}"
+    );
+    assert_eq!(
+        first_line_of_the_log(&repo, &report.run_id)["data"]["schema"],
+        4,
+        "a schema-4 run"
+    );
+}
+
+/// How many folders deep the link of the two changes goes before it comes back: more than any
+/// scratch checkout lies below the root, and with the link itself fewer links than Linux follows.
+#[cfg(unix)]
+const FOLDERS_DOWN: usize = 32;
+
+/// Slot `k0`'s worker makes `packages`, a link that goes [`FOLDERS_DOWN`] folders `d` down, as
+/// many up, and on along `outside`: inside the checkout while there is no `d`. Slot `k1`'s makes
+/// `d` a link to the top, which sends `packages` to `outside`. Each waits until the other has
+/// started, so both begin at one base. Any later worker repairs: it removes `packages`.
+#[cfg(unix)]
+fn together_leading_out(markers: &Path, outside: &Path) -> String {
+    let below_the_root = outside
+        .strip_prefix("/")
+        .expect("a canonical path starts at the root");
+    let target = format!(
+        "{}{}{}",
+        "d/".repeat(FOLDERS_DOWN),
+        "../".repeat(FOLDERS_DOWN),
+        below_the_root.display()
+    );
+    format!(
+        "m='{markers}'; \
+         both() {{ : > \"$m/$1\"; i=0; while [ ! -e \"$m/$2\" ] && [ \"$i\" -lt 1000 ]; do \
+         sleep 0.05; i=$((i+1)); done; [ -e \"$m/$2\" ]; }}; \
+         case \"$(basename \"$PWD\")\" in \
+         k0-g0*) both one two && ln -s '{target}' packages && f=widget ;; \
+         k1-g0*) both two one && ln -s . d && f=gadget ;; \
+         *) rm -f packages && f=repaired ;; \
+         esac && mkdir -p \"$f\" && echo edited by the topology stub>> \"$f/out.txt\"",
+        markers = markers.display()
+    )
+}
+
+/// Two changes each pass alone, and together they lead a link out. The second one's merge is
+/// rejected before a gate follows the link, and its repair completes the run.
+#[cfg(unix)]
+pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_no_gate_follows_it()
+{
+    let (tree, repo) = temp_engine_repo("topology-link-together");
+    seed(
+        &repo,
+        TWO_INDEPENDENT_TASKS,
+        Some(
+            "[engine]\nmax_parallel = 2\nmax_merge_repairs = 1\n\n\
+             [routing]\nreview = { enabled = false }\n\n\
+             [[gates]]\nname = \"install\"\ncmd = 'rm -rf packages/*'\n",
+        ),
+    );
+    let outside = tree.path().join("outside");
+    fs_create_dir(&outside).expect("a folder beside the checkout");
+    let theirs = outside.join("theirs.txt");
+    fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
+    let markers = tree.path().join("markers");
+    fs_create_dir(&markers).expect("the marker directory");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        &together_leading_out(
+            &markers,
+            &fs::canonicalize(&outside).expect("the folder's own path"),
+        ),
+        0,
+    )));
+    let mut opts = topology_options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let report = run_with(&opts, &source).expect("the run ends");
+    assert_eq!(
+        fs::read_to_string(&theirs).ok().as_deref(),
+        Some("not in any change\n"),
+        "the file beside the checkout has its bytes: {report:#?}"
+    );
+
+    let events = log_events(&repo, &report.run_id);
+    let records = attempt_records(&events);
+    assert!(
+        records.len() == 3 && records.iter().all(|record| record["failure"].is_null()),
+        "both changes and the repair passed alone: {records:#?}"
+    );
+    let rejected: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "merge_rejected")
+        .collect();
+    let [rejected] = rejected.as_slice() else {
+        panic!("one merge was rejected: {rejected:#?}");
+    };
+    assert!(
+        rejected["data"]["disposition"]
+            .to_string()
+            .contains("`packages`"),
+        "the rejection names the link: {rejected:#}"
+    );
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    let merged = git_in(
+        &repo,
+        &[
+            "ls-tree",
+            "--name-only",
+            &format!("refs/heads/{}", report.branch),
+        ],
+    );
+    let merged: Vec<&str> = merged.lines().collect();
+    assert!(
+        merged.contains(&"d") && !merged.contains(&"packages"),
+        "the repair removed the link and kept the other change: {merged:?}"
+    );
+}

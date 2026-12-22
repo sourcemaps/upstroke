@@ -23,6 +23,8 @@ use super::types::{
 };
 use super::{AttemptSite, Judgement, Judging, Verdict, captured_object_id};
 
+mod links;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotOf {
     Tree { tree: ObjectId, parent: ObjectId },
@@ -251,7 +253,13 @@ impl Judge<'_> {
                 .snapshot(subject.names, subject.names.gates(), &subject.snapshot)
                 .map_err(JudgeError::Other)?;
             let mut composed = Vec::with_capacity(subject.gates.len());
+            failure = self
+                .link_failure(subject, &snapshot)
+                .map_err(JudgeError::Other)?;
             for (index, gate) in subject.gates.iter().enumerate() {
+                if failure.is_some() {
+                    break;
+                }
                 let invocation = subject
                     .identities
                     .gate(u32::try_from(index).unwrap_or(u32::MAX), 0);
@@ -315,6 +323,11 @@ impl Judge<'_> {
                 if refused {
                     break;
                 }
+            }
+            // No gate ran, so none reported a common directory, and an empty list reads as an
+            // unknown one.
+            if composed.is_empty() {
+                composed.push(self.manager.composed_common_dir(snapshot.path()));
             }
             if let super::super::dispatch::Whole::No(found) =
                 super::super::dispatch::registration_whole_under(
@@ -454,6 +467,27 @@ impl Judge<'_> {
             reviews,
             failure,
         })
+    }
+
+    /// The failure of the first gate, which then does not run, when the change leads a link out
+    /// of the checkout at `snapshot`: a gate that followed it would leave the change.
+    fn link_failure(
+        &mut self,
+        subject: &Subject<'_>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<AttemptFailure>, UpstrokeError> {
+        let Some(first) = subject.gates.first() else {
+            return Ok(None);
+        };
+        let base = match &subject.snapshot {
+            SnapshotOf::Tree { parent, .. } => parent.to_string(),
+            SnapshotOf::Commit(commit) => format!("{commit}^"),
+        };
+        let changed =
+            self.manager
+                .changed_paths_pausing(self.hooks.effects(), snapshot.slot(), &base)?;
+        let failure = links::failure(&first.name, snapshot.path(), &changed, &subject.inputs.diff)?;
+        Ok(failure.as_ref().map(crate::engine::classify::gate_failure))
     }
 
     fn snapshot(
