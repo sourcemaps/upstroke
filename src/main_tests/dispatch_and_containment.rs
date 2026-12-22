@@ -58,6 +58,20 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
 }
 
 #[test]
+fn every_dispatch_row_parses_as_the_command_it_names() {
+    for (name, argv, _) in DISPATCH {
+        let matches = Cli::command()
+            .try_get_matches_from(*argv)
+            .unwrap_or_else(|error| panic!("`{name}` does not parse from {argv:?}: {error}"));
+        assert_eq!(
+            matches.subcommand_name(),
+            Some(*name),
+            "the row for `{name}` parses as another command: {argv:?}"
+        );
+    }
+}
+
+#[test]
 fn the_dry_run_preview_is_classified_with_its_arm() {
     let dry = Cli::try_parse_from(["upstroke", "run", "plan.md", "--dry-run"]).expect("parse");
     assert_eq!(command_class(&dry.command), CommandClass::Write);
@@ -279,6 +293,14 @@ fn a_read_only_command_does_not_join_the_ambient_job() {
     for argv in [
         vec!["upstroke", "validate", ABSENT_PLAN],
         vec!["upstroke", "capacity", "--config", ABSENT_PLAN],
+        vec![
+            "upstroke",
+            "plan",
+            "draft",
+            "--out",
+            ABSENT_PLAN,
+            "--dry-run",
+        ],
     ] {
         let command = Cli::try_parse_from(&argv).expect("parse").command;
         assert_eq!(command_class(&command), CommandClass::ReadOnly);
@@ -317,6 +339,38 @@ fn amend_without_dry_run_refuses_before_it_reads() {
     assert!(
         !error.contains(file),
         "the refusal names the file, so the command reached it: {error}"
+    );
+}
+
+#[test]
+fn plan_without_dry_run_refuses_before_it_reads() {
+    let brief = "/upstroke-plan-no-such-brief-6b1e04/brief.md";
+    let out = "/upstroke-plan-no-such-output-dir-6b1e04/plan.md";
+    let command = Cli::try_parse_from(["upstroke", "plan", "--brief", brief, "--out", out])
+        .expect("parse")
+        .command;
+    let contained = containment::establish(&command, || Ok(())).expect("containment");
+    let error = execute(command, contained).expect_err("plan without --dry-run refuses");
+    assert!(
+        error.downcast_ref::<prepare::Refusal>().is_none(),
+        "prepare refused, so the command read its input: {error:#}"
+    );
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("--dry-run"),
+        "the refusal must name the one mode that is built: {error}"
+    );
+    assert!(
+        error.ends_with("Nothing was asked or spent."),
+        "the refusal must end by saying nothing was asked or spent: {error}"
+    );
+    assert!(
+        !error.contains(brief),
+        "the refusal names the brief, so the command reached it: {error}"
+    );
+    assert!(
+        !error.contains(out),
+        "the refusal names the output, so the command reached it: {error}"
     );
 }
 
