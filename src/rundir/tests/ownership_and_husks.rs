@@ -859,3 +859,218 @@ fn an_entry_that_fails_mid_listing_fails_the_whole_listing() {
         "the same entries without the failure list, sorted"
     );
 }
+/// A public directory whose canonical path cannot be resolved yields no proof
+/// (`PR7-STD-OWNERSHIP-PROOF-UNCANONICAL`).
+///
+/// The proof compared the owner record's `public_dir` with
+/// `fs::canonicalize(<public>)` and, when that failed, with the path as it was
+/// spelled -- which is exactly what run creation writes into the record when
+/// it cannot resolve the path either. So the two sides agreed without
+/// evidence: a spelling that passes through links can be pointed at another
+/// directory later, and the proof minted the one token that deletes a private
+/// half on its say-so.
+///
+/// **Linux only, because the failure is real there and needs no fault seam.**
+/// On Linux a path that is short as spelled can lead, through symbolic links,
+/// to a directory whose canonical path is longer than `PATH_MAX`, 4096 bytes.
+/// The kernel follows the links one at a time and never builds that path, so
+/// opening a file by the short spelling works; `fs::canonicalize` builds the
+/// whole resolved path and asks the kernel about it, and is refused with
+/// `ENAMETOOLONG`. macOS and Windows bound paths differently, so the same
+/// fixture is not this shape there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof() {
+    // Linux's number for a name that is too long, `ENAMETOOLONG`, on x86 and
+    // Arm alike.
+    const NAME_TOO_LONG: i32 = 36;
+
+    // Each directory of the two chains is made on its own, through the P0
+    // funnel, whose body is `fs::create_dir_all`: this file forbids the raw
+    // primitive, and on a path whose parent exists that is one `mkdir`. Every
+    // path handed to a system call here stays under 4096 bytes; only the
+    // canonical path the links lead to does not.
+    let make = |dir: &Path| {
+        create_public_dir(dir, &mut NoHooks)
+            .unwrap_or_else(|error| panic!("the fixture makes {}: {error}", dir.display()));
+    };
+    let name = "d".repeat(200);
+
+    let mut husk = BoundHusk::new("public-unresolved");
+    let mut deepest = husk.root.clone();
+    for _ in 0..12 {
+        deepest.push(&name);
+        make(&deepest);
+    }
+    let hop = husk.root.join("hop");
+    link_dir(&hop, &deepest);
+    let mut deeper = hop.clone();
+    for _ in 0..12 {
+        deeper.push(&name);
+        make(&deeper);
+    }
+    let hop2 = husk.root.join("hop2");
+    link_dir(&hop2, &deeper);
+
+    let repo = husk.root.join("long-repo");
+    link_dir(&repo, &hop2);
+    husk.repo = repo;
+    let public = husk.public();
+    let runs = public.parent().expect("the public directory has a parent");
+    make(runs);
+    // What run creation records when it cannot resolve the path: the path as
+    // it is spelled.
+    husk.owner.public_dir = public.to_string_lossy().into_owned();
+    husk.publish();
+
+    // The fixture's own control: the canonical path is unresolvable for the
+    // reason this test is about, and the husk is otherwise readable.
+    let unresolved = fs::canonicalize(&public).expect_err(
+        "the public directory canonicalizes, so this fixture cannot show what the proof does \
+         with one that does not",
+    );
+    assert_eq!(
+        unresolved.raw_os_error(),
+        Some(NAME_TOO_LONG),
+        "the canonical path failed for a reason other than its length ({unresolved}), so this \
+         fixture is not the shape it claims to be"
+    );
+    let marker = fs::read_to_string(public.join(MARKER));
+    assert!(
+        marker.is_ok(),
+        "the marker cannot be read through the short spelling, so the proof would refuse at its \
+         first conjunct and say nothing about the public path: {marker:?}"
+    );
+
+    let before = snapshot_tree(&husk.private);
+    match husk.prove() {
+        PrivateHalfOwnership::Retained(reason) => {
+            assert_eq!(
+                reason.kind(),
+                "owner-record-disagrees",
+                "an unresolvable public directory was retained for some other reason, so the \
+                 public-path conjunct is not what refused it: {reason}"
+            );
+            assert_eq!(
+                reason.owner_field(),
+                Some(OwnerField::PublicDir),
+                "the refusal names a field other than the public path: {reason}"
+            );
+        }
+        other => panic!(
+            "a public directory with no canonical path proved ownership of a private half on the \
+             strength of a spelling: {other:?}"
+        ),
+    }
+    assert_eq!(
+        snapshot_tree(&husk.private),
+        before,
+        "the proof changed the private half it refused, so it is not read-only"
+    );
+
+    // The control the other way: a repository reached through a link to an
+    // ordinary directory, recorded by its canonical path, still proves. The
+    // link alone is not what is refused.
+    let mut linked = BoundHusk::new("public-linked");
+    let link = linked.root.join("linked-repo");
+    link_dir(&link, &linked.repo);
+    linked.repo = link;
+    linked.owner.public_dir = fs::canonicalize(linked.public())
+        .expect("the linked public directory resolves")
+        .into_os_string()
+        .into_string()
+        .expect("the linked public directory's canonical path is text");
+    linked.publish();
+    match linked.prove() {
+        PrivateHalfOwnership::Proven(_) => {}
+        other => panic!(
+            "a public directory reached through a link, whose owner record holds its canonical \
+             path, was refused: the fix refuses links rather than unresolvable paths: {other:?}"
+        ),
+    }
+}
+/// Two public directories whose paths differ only in bytes that are not text
+/// share no proof (`PR7-STD-OWNERSHIP-PROOF-UNCANONICAL`).
+///
+/// The proof rendered the canonical path with `to_string_lossy()`, which puts
+/// U+FFFD in place of every byte sequence that is not UTF-8, so `repo\xFF` and
+/// `repo\xFE` rendered to one string and a record written for either proved
+/// the other. The record is text and cannot name a path that is not, so a
+/// husk whose canonical path is not text proves nothing, whichever of the two
+/// its record was written for.
+///
+/// **Linux only, because only there can the two directories be made.** A Linux
+/// name is bytes, any byte but `/` and NUL; macOS's filesystems refuse a name
+/// that is not UTF-8, and a Windows name is UTF-16, whose own lossy shape is a
+/// different one.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_public_directories_whose_paths_differ_only_in_bytes_that_are_not_text_share_no_proof() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    for (index, (case, names_its_own)) in [
+        ("a record naming the other directory", false),
+        ("a record naming its own directory", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut husk = BoundHusk::new(&format!("public-not-text{index}"));
+        let own_repo = husk.root.join(OsStr::from_bytes(b"repo\xFF"));
+        let other_repo = husk.root.join(OsStr::from_bytes(b"repo\xFE"));
+        for repo in [&own_repo, &other_repo] {
+            let public = public_dir(repo, BOUND_RUN);
+            create_public_dir(&public, &mut NoHooks).unwrap_or_else(|error| {
+                panic!("{case}: the fixture makes {}: {error}", public.display())
+            });
+        }
+        husk.repo = own_repo;
+        let own = fs::canonicalize(husk.public()).expect("this husk's public directory resolves");
+        let other = fs::canonicalize(public_dir(&other_repo, BOUND_RUN))
+            .expect("the other public directory resolves");
+
+        // The fixture's own control: two directories, one rendering.
+        assert_ne!(
+            own, other,
+            "{case}: the two public directories are one directory, so this fixture cannot show \
+             one being proved by the other's record"
+        );
+        assert_eq!(
+            own.to_string_lossy(),
+            other.to_string_lossy(),
+            "{case}: the two canonical paths render differently, so this fixture is not the \
+             shape the finding is about"
+        );
+
+        let named = if names_its_own { &own } else { &other };
+        husk.owner.public_dir = named.to_string_lossy().into_owned();
+        husk.publish();
+
+        let before = snapshot_tree(&husk.private);
+        match husk.prove() {
+            PrivateHalfOwnership::Retained(reason) => {
+                assert_eq!(
+                    reason.kind(),
+                    "owner-record-disagrees",
+                    "{case}: a public directory whose canonical path is not text was retained \
+                     for some other reason, so the public-path conjunct is not what refused it: \
+                     {reason}"
+                );
+                assert_eq!(
+                    reason.owner_field(),
+                    Some(OwnerField::PublicDir),
+                    "{case}: the refusal names a field other than the public path: {reason}"
+                );
+            }
+            other => panic!(
+                "{case}: a record that cannot say which of two directories it means proved \
+                 ownership of a private half: {other:?}"
+            ),
+        }
+        assert_eq!(
+            snapshot_tree(&husk.private),
+            before,
+            "{case}: the proof changed the private half it refused, so it is not read-only"
+        );
+    }
+}

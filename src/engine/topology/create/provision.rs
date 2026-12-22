@@ -355,10 +355,10 @@ fn staged(path: &Path) -> bool {
 /// A path as the records spell it: canonical when the filesystem can say, and
 /// the path itself when it cannot.
 ///
-/// The fallback matters and is deliberate: the proof compares the record against
-/// `canonicalize(<public>)` with the same fallback, so a filesystem that will
-/// not canonicalize produces two equal non-canonical strings rather than one
-/// canonical and one not.
+/// The proof has no such fallback. It compares the record only with a canonical
+/// path that resolved and is text, so a record written here with a path that
+/// did not resolve, or whose bytes are not Unicode, never matches: its husk is
+/// retained and reported rather than reclaimed, and creation itself goes on.
 pub(super) fn canonical_string(path: &Path) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
