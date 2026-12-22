@@ -2,10 +2,13 @@
 //! the pipe's name, the checked text of the owner's security identifier, the
 //! owner-only security descriptors the transport applies, the verdicts on the
 //! descriptors it reads back, the classes of the Win32 errors it meets, the
-//! slices it waits in, and the bounded lines it splits its bytes into.
+//! slices it waits in, how it drives one overlapped operation and one accept to
+//! a safe end, and the bounded lines it splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
-//! on every target, so every rule here is tested on every host.
+//! on every target, so every rule here is tested on every host. The transport
+//! calls the same control flows with closures around its Win32 calls, so their
+//! tests here cover the code that runs in production.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -382,6 +385,164 @@ pub fn wait_slice_ms(remaining_ms: u128, cap_ms: u32) -> u32 {
     u32::try_from(remaining_ms).map_or(cap_ms, |remaining| remaining.min(cap_ms))
 }
 
+/// The longest one wait for an overlapped operation lasts, in milliseconds,
+/// whatever the deadline, so the time left is asked for again at least this
+/// often.
+pub const WAIT_CAP_MS: u32 = 5_000;
+
+/// What starting an overlapped operation reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issued {
+    /// It finished at once, and its result is ready to collect.
+    Done,
+    /// It is pending: Windows holds its buffer and its `OVERLAPPED` record
+    /// until it ends.
+    Pending,
+    /// It did not start, for this Win32 error code, so nothing is pending.
+    Failed(u32),
+}
+
+/// What one wait for a pending operation reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// The operation has finished.
+    Done,
+    /// The server was asked to stop.
+    Stopped,
+    /// The slice passed and the operation is still pending.
+    Elapsed,
+    /// The wait itself failed, for this Win32 error code.
+    Failed(u32),
+}
+
+/// Why an overlapped operation moved no bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoEnd {
+    /// The deadline passed while it was pending, and it was cancelled.
+    TimedOut,
+    /// The server was asked to stop while it was pending, and it was
+    /// cancelled.
+    Stopped,
+    /// Waiting for it failed, for this Win32 error code, and it was cancelled.
+    WaitFailed(u32),
+    /// The operation itself failed, for this Win32 error code.
+    Win32(u32),
+}
+
+/// Drives one overlapped operation to its end and returns the bytes it moved.
+///
+/// `issue` starts the operation. If it does not start, nothing is pending, and
+/// its code is returned at once without a cancel or a collect. While it is
+/// pending, `remaining_ms` gives the time left before the deadline, or `None`
+/// when there is none, and `wait` waits at most the slice it is given:
+/// [`WAIT_CAP_MS`], or less when the deadline is nearer. The wait ends when the
+/// operation finishes, the deadline passes, the server is asked to stop or the
+/// wait itself fails; in every case but the first, `cancel` asks Windows to
+/// abandon the operation.
+///
+/// Windows owns the buffer and the `OVERLAPPED` record until the operation has
+/// ended, so nothing may return while it is pending: once the operation is
+/// pending, every path calls `collect` exactly once before it returns.
+/// `collect` blocks until Windows has let go, and reports the bytes the
+/// operation moved or its Win32 error code. Bytes are returned even after a
+/// cancel, because the operation had already finished and work that is done
+/// is never thrown away. [`ERROR_OPERATION_ABORTED`] after a cancel returns
+/// the reason the wait ended, and any other code is [`IoEnd::Win32`].
+pub fn drive(
+    issue: impl FnOnce() -> Issued,
+    mut remaining_ms: impl FnMut() -> Option<u128>,
+    mut wait: impl FnMut(u32) -> Waited,
+    cancel: impl FnOnce(),
+    collect: impl FnOnce() -> Result<u32, u32>,
+) -> Result<u32, IoEnd> {
+    // Why the wait ended, when it was not because the operation finished.
+    let ended = match issue() {
+        Issued::Failed(code) => return Err(IoEnd::Win32(code)),
+        Issued::Done => None,
+        Issued::Pending => loop {
+            let slice = match remaining_ms() {
+                None => WAIT_CAP_MS,
+                Some(0) => break Some(IoEnd::TimedOut),
+                Some(left) => wait_slice_ms(left, WAIT_CAP_MS),
+            };
+            match wait(slice) {
+                Waited::Done => break None,
+                Waited::Elapsed => {}
+                Waited::Stopped => break Some(IoEnd::Stopped),
+                Waited::Failed(code) => break Some(IoEnd::WaitFailed(code)),
+            }
+        },
+    };
+    // From here every path runs the one `collect` below.
+    if ended.is_some() {
+        cancel();
+    }
+    match (collect(), ended) {
+        (Ok(bytes), _) => Ok(bytes),
+        (Err(ERROR_OPERATION_ABORTED), Some(reason)) => Err(reason),
+        (Err(code), _) => Err(IoEnd::Win32(code)),
+    }
+}
+
+/// The state of a listener's anchor: the one instance of the pipe it always
+/// keeps, so that the pipe's name never disappears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    /// The anchor waits for a client.
+    Listening,
+    /// A client is connected to the anchor, and no instance has been created
+    /// to take the anchor's place yet.
+    Connected,
+}
+
+/// Why [`accept_next`] handed over no instance.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcceptEnd<E> {
+    /// Waiting for a client on the anchor ended without one.
+    Connect(IoEnd),
+    /// A client is connected to the anchor, but the instance to take the
+    /// anchor's place could not be created.
+    Create(E),
+}
+
+/// Accepts the next client and returns the instance that takes the anchor's
+/// place.
+///
+/// When the anchor is listening, `connect` waits for a client on it. Success,
+/// [`ERROR_PIPE_CONNECTED`] and [`ERROR_NO_DATA`] all mean a client connected
+/// and make the anchor connected. The last is a client that connected and has
+/// already left; its instance is handed over like any other, and its reader
+/// sees the end of the stream. Any other end is returned, and the anchor keeps
+/// listening.
+///
+/// With a client on the anchor, `create_next` creates the instance to take its
+/// place. When that succeeds, the anchor is listening again, as the new
+/// instance: the caller puts it in the anchor's place and hands the old one,
+/// with its client, to a worker. When it fails, the anchor stays connected, so
+/// the client keeps its place, the name keeps its instance, and the next call
+/// goes straight to `create_next`.
+pub fn accept_next<H, E>(
+    anchor: &mut Anchor,
+    connect: impl FnOnce() -> Result<(), IoEnd>,
+    create_next: impl FnOnce() -> Result<H, E>,
+) -> Result<H, AcceptEnd<E>> {
+    if *anchor == Anchor::Listening {
+        match connect() {
+            Ok(()) | Err(IoEnd::Win32(ERROR_PIPE_CONNECTED | ERROR_NO_DATA)) => {
+                *anchor = Anchor::Connected;
+            }
+            Err(end) => return Err(AcceptEnd::Connect(end)),
+        }
+    }
+    match create_next() {
+        Ok(next) => {
+            *anchor = Anchor::Listening;
+            Ok(next)
+        }
+        Err(error) => Err(AcceptEnd::Create(error)),
+    }
+}
+
 /// The most bytes one frame may hold: a line of at most
 /// [`MAX_LINE_BYTES`](crate::capacity::protocol::MAX_LINE_BYTES) bytes and the
 /// line feed that ends it.
@@ -514,6 +675,9 @@ fn is_canonical_group(group: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
@@ -1303,10 +1467,8 @@ mod tests {
     }
 
     /// `splitmix64`, whose fixed seed makes every run draw the same trials.
-    #[cfg(unix)]
     struct SplitMix64(u64);
 
-    #[cfg(unix)]
     impl SplitMix64 {
         fn next_u64(&mut self) -> u64 {
             self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1322,6 +1484,23 @@ mod tests {
             usize::try_from(self.next_u64() % bound).expect("a number below a usize is a usize")
         }
 
+        /// A number below `bound`, which is not 0.
+        fn below_u32(&mut self, bound: u32) -> u32 {
+            u32::try_from(self.next_u64() % u64::from(bound))
+                .expect("a number below a u32 is a u32")
+        }
+
+        /// One of `items`, which is not empty.
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            let index = self.below(items.len());
+            *items
+                .get(index)
+                .expect("an index below the length is in bounds")
+        }
+    }
+
+    #[cfg(unix)]
+    impl SplitMix64 {
         /// Any byte but a line feed.
         fn byte_other_than_line_feed(&mut self) -> u8 {
             let byte = u8::try_from(self.below(255)).expect("a number below 255 is a byte");
@@ -1418,6 +1597,729 @@ mod tests {
                     "the model gives {}, not {}",
                     outline(&model),
                     outline(verdict)
+                );
+            }
+        }
+    }
+
+    /// Win32 codes a fake operation fails with. None of them is
+    /// `ERROR_OPERATION_ABORTED`, which a cancelled operation reports.
+    const FAILURE_CODES: [u32; 4] = [
+        ERROR_ACCESS_DENIED,
+        ERROR_BROKEN_PIPE,
+        ERROR_NO_DATA,
+        ERROR_PIPE_NOT_CONNECTED,
+    ];
+
+    /// One call [`drive`] made to a fake operation, with what it answered.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Issue(Issued),
+        Remaining(Option<u128>),
+        Wait(u32, Waited),
+        Cancel,
+        Collect(Result<u32, u32>),
+    }
+
+    /// An overlapped operation that answers [`drive`] from a script.
+    #[derive(Debug)]
+    struct FakeOperation {
+        /// What starting it reports.
+        issued: Issued,
+        /// The time left each time it is asked for, in turn; once these run
+        /// out, the deadline has passed.
+        remaining: Vec<Option<u128>>,
+        /// What each wait reports, in turn; once these run out, every wait
+        /// elapses.
+        waits: Vec<Waited>,
+        /// What collecting it reports.
+        collected: Result<u32, u32>,
+    }
+
+    impl FakeOperation {
+        /// A script drawn from `random`.
+        fn random(random: &mut SplitMix64) -> Self {
+            let issued = match random.below(4) {
+                0 => Issued::Done,
+                1 => Issued::Failed(random.pick(&FAILURE_CODES)),
+                _ => Issued::Pending,
+            };
+            let rounds = random.below(8);
+            let remaining = (0..rounds)
+                .map(|_| match random.below(8) {
+                    0 => Some(0),
+                    1 | 2 => None,
+                    3 => Some(u128::MAX),
+                    _ => Some(u128::from(1 + random.below_u32(20_000))),
+                })
+                .collect();
+            let waits = (0..rounds)
+                .map(|_| match random.below(8) {
+                    0 => Waited::Done,
+                    1 => Waited::Stopped,
+                    2 => Waited::Failed(random.pick(&FAILURE_CODES)),
+                    _ => Waited::Elapsed,
+                })
+                .collect();
+            let collected = match random.below(3) {
+                0 => Ok(random.below_u32(65_537)),
+                1 => Err(ERROR_OPERATION_ABORTED),
+                _ => Err(random.pick(&FAILURE_CODES)),
+            };
+            Self {
+                issued,
+                remaining,
+                waits,
+                collected,
+            }
+        }
+
+        /// What [`drive`] returns for this script, and every call it made, in
+        /// order.
+        fn run(&self) -> (Result<u32, IoEnd>, Vec<Call>) {
+            // The five closures append to one log. `drive` calls them one at
+            // a time, so no borrow of the log outlives the call that takes it.
+            let calls = RefCell::new(Vec::new());
+            let record = |call| calls.borrow_mut().push(call);
+            let mut remaining = self.remaining.iter().copied();
+            let mut waits = self.waits.iter().copied();
+            let result = drive(
+                || {
+                    record(Call::Issue(self.issued));
+                    self.issued
+                },
+                || {
+                    let left = remaining.next().unwrap_or(Some(0));
+                    record(Call::Remaining(left));
+                    left
+                },
+                |slice| {
+                    let waited = waits.next().unwrap_or(Waited::Elapsed);
+                    record(Call::Wait(slice, waited));
+                    waited
+                },
+                || record(Call::Cancel),
+                || {
+                    record(Call::Collect(self.collected));
+                    self.collected
+                },
+            );
+            (result, calls.into_inner())
+        }
+    }
+
+    #[test]
+    fn a_pending_operation_is_collected_before_drive_returns() {
+        let mut random = SplitMix64(0x5EED_0F11_E500_0002);
+        let mut paths = BTreeSet::new();
+        for trial in 0..10_000 {
+            let operation = FakeOperation::random(&mut random);
+            let (result, calls) = operation.run();
+            let Some((first, after_issue)) = calls.split_first() else {
+                panic!("trial {trial}: {operation:?} is never issued");
+            };
+            assert_eq!(
+                *first,
+                Call::Issue(operation.issued),
+                "trial {trial}: the operation is issued first in {calls:?}"
+            );
+            if let Issued::Failed(code) = operation.issued {
+                assert!(
+                    after_issue.is_empty(),
+                    "trial {trial}: nothing is cancelled or collected after a synchronous \
+                     failure, but {calls:?}"
+                );
+                assert_eq!(result, Err(IoEnd::Win32(code)), "trial {trial}");
+                paths.insert(("failed to start", "not collected"));
+                continue;
+            }
+
+            let collects = calls
+                .iter()
+                .filter(|call| matches!(call, Call::Collect(_)))
+                .count();
+            assert_eq!(
+                collects, 1,
+                "trial {trial}: collect runs exactly once in {calls:?}"
+            );
+            let Some((Call::Collect(_), before_collect)) = after_issue.split_last() else {
+                panic!("trial {trial}: collect runs last in {calls:?}");
+            };
+            let (cancelled, waiting) = match before_collect.split_last() {
+                Some((Call::Cancel, waiting)) => (true, waiting),
+                _ => (false, before_collect),
+            };
+            assert!(
+                !waiting.contains(&Call::Cancel),
+                "trial {trial}: cancel runs at most once, just before collect, in {calls:?}"
+            );
+
+            // How the wait ended, and whether it ended because the operation
+            // was done.
+            let (ending, done) = match (operation.issued, waiting.split_last()) {
+                (Issued::Done, None) => ("done at once", true),
+                (Issued::Pending, Some((last, rounds))) => {
+                    assert!(
+                        rounds.iter().all(|call| matches!(
+                            call,
+                            Call::Remaining(None | Some(1..)) | Call::Wait(_, Waited::Elapsed)
+                        )),
+                        "trial {trial}: the wait goes round again only while time is left and \
+                         its slices elapse, in {calls:?}"
+                    );
+                    match last {
+                        Call::Wait(_, Waited::Done) => ("finished", true),
+                        Call::Remaining(Some(0)) => ("timed out", false),
+                        Call::Wait(_, Waited::Stopped) => ("stopped", false),
+                        Call::Wait(_, Waited::Failed(_)) => ("wait failed", false),
+                        _ => panic!(
+                            "trial {trial}: the wait ends on a call that ends nothing in {calls:?}"
+                        ),
+                    }
+                }
+                _ => panic!("trial {trial}: {operation:?} is waited for wrongly in {calls:?}"),
+            };
+            assert_eq!(
+                cancelled, !done,
+                "trial {trial}: cancel runs exactly when the wait did not end in Done, in {calls:?}"
+            );
+
+            let collected = match operation.collected {
+                Ok(bytes) => {
+                    assert_eq!(
+                        result,
+                        Ok(bytes),
+                        "trial {trial}: the bytes collected are returned, in {calls:?}"
+                    );
+                    "bytes"
+                }
+                Err(code) => {
+                    assert!(
+                        result.is_err(),
+                        "trial {trial}: a failure collected is returned, in {calls:?}"
+                    );
+                    if code == ERROR_OPERATION_ABORTED {
+                        "aborted"
+                    } else {
+                        "failed"
+                    }
+                }
+            };
+            paths.insert((ending, collected));
+        }
+
+        let mut every_path = BTreeSet::from([("failed to start", "not collected")]);
+        for ending in [
+            "done at once",
+            "finished",
+            "timed out",
+            "stopped",
+            "wait failed",
+        ] {
+            for collected in ["bytes", "aborted", "failed"] {
+                every_path.insert((ending, collected));
+            }
+        }
+        assert_eq!(
+            paths, every_path,
+            "the trials reach every path through drive"
+        );
+    }
+
+    #[test]
+    fn work_that_is_done_survives_a_deadline_and_a_stop() {
+        /// How a wait is scripted to end: the time left each time it is asked
+        /// for, what each wait reports, and the reason that ends it.
+        type Ending = (&'static [Option<u128>], &'static [Waited], IoEnd);
+
+        let reasons: [Ending; 3] = [
+            (&[Some(40), Some(0)], &[Waited::Elapsed], IoEnd::TimedOut),
+            (&[None], &[Waited::Stopped], IoEnd::Stopped),
+            (
+                &[Some(40)],
+                &[Waited::Failed(ERROR_ACCESS_DENIED)],
+                IoEnd::WaitFailed(ERROR_ACCESS_DENIED),
+            ),
+        ];
+        for (remaining, waits, reason) in reasons {
+            let outcomes = [
+                (Ok(17), Ok(17)),
+                (Ok(0), Ok(0)),
+                (Err(ERROR_OPERATION_ABORTED), Err(reason)),
+                (Err(ERROR_BROKEN_PIPE), Err(IoEnd::Win32(ERROR_BROKEN_PIPE))),
+            ];
+            for (collected, expected) in outcomes {
+                let operation = FakeOperation {
+                    issued: Issued::Pending,
+                    remaining: remaining.to_vec(),
+                    waits: waits.to_vec(),
+                    collected,
+                };
+                let (result, calls) = operation.run();
+                assert_eq!(
+                    result, expected,
+                    "a wait that ends as {reason:?} and collects {collected:?}"
+                );
+                assert!(
+                    calls.ends_with(&[Call::Cancel, Call::Collect(collected)]),
+                    "the operation is cancelled, then collected: {calls:?}"
+                );
+            }
+        }
+    }
+
+    /// The slices [`drive`] waits in, and what it returns, on a clock that each
+    /// wait moves on by its whole slice, when the deadline is `deadline_ms`
+    /// away, or there is none, and the operation finishes `finishes_after_ms`
+    /// after it starts, having moved 7 bytes.
+    fn sliced(
+        deadline_ms: Option<u128>,
+        finishes_after_ms: u128,
+    ) -> (Vec<u32>, Result<u32, IoEnd>) {
+        let now = Cell::new(0_u128);
+        let finished = || now.get() >= finishes_after_ms;
+        let mut slices = Vec::new();
+        let result = drive(
+            || Issued::Pending,
+            || deadline_ms.map(|deadline| deadline.saturating_sub(now.get())),
+            |slice| {
+                slices.push(slice);
+                now.set(now.get() + u128::from(slice));
+                if finished() {
+                    Waited::Done
+                } else {
+                    Waited::Elapsed
+                }
+            },
+            || {},
+            || {
+                if finished() {
+                    Ok(7)
+                } else {
+                    Err(ERROR_OPERATION_ABORTED)
+                }
+            },
+        );
+        (slices, result)
+    }
+
+    #[test]
+    fn the_wait_is_sliced_to_the_deadline() {
+        const NEVER: u128 = u128::MAX;
+        let cap = u128::from(WAIT_CAP_MS);
+        let past_u32 = u128::from(u32::MAX) + 1;
+        let cases = [
+            (
+                "no deadline",
+                None,
+                2 * cap + 1,
+                vec![WAIT_CAP_MS; 3],
+                Ok(7),
+            ),
+            (
+                "a long deadline",
+                Some(2 * cap + 345),
+                NEVER,
+                vec![WAIT_CAP_MS, WAIT_CAP_MS, 345],
+                Err(IoEnd::TimedOut),
+            ),
+            (
+                "a deadline past u32::MAX ms",
+                Some(past_u32),
+                2 * cap,
+                vec![WAIT_CAP_MS; 2],
+                Ok(7),
+            ),
+            (
+                "a short deadline",
+                Some(250),
+                NEVER,
+                vec![250],
+                Err(IoEnd::TimedOut),
+            ),
+            (
+                "a short deadline the operation meets",
+                Some(250),
+                250,
+                vec![250],
+                Ok(7),
+            ),
+            (
+                "a deadline 1 ms away",
+                Some(1),
+                NEVER,
+                vec![1],
+                Err(IoEnd::TimedOut),
+            ),
+            (
+                "a deadline already past",
+                Some(0),
+                NEVER,
+                Vec::new(),
+                Err(IoEnd::TimedOut),
+            ),
+        ];
+        for (name, deadline, finishes_after, slices, result) in cases {
+            assert_eq!(sliced(deadline, finishes_after), (slices, result), "{name}");
+        }
+    }
+
+    /// The most instances a simulated pipe holds at once.
+    fn instance_limit() -> usize {
+        usize::try_from(MAX_PIPE_INSTANCES).expect("the instance limit fits a usize")
+    }
+
+    /// The other end of one simulated pipe instance.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Peer {
+        /// No client has connected: the instance listens.
+        Nobody,
+        /// The client with this number is connected.
+        Client(u32),
+        /// The client with this number connected and has already left.
+        Left(u32),
+    }
+
+    impl Peer {
+        /// The client that connected to the instance, if one did.
+        fn client(self) -> Option<u32> {
+            match self {
+                Peer::Nobody => None,
+                Peer::Client(client) | Peer::Left(client) => Some(client),
+            }
+        }
+    }
+
+    /// One simulated pipe instance.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Instance {
+        /// Its other end.
+        peer: Peer,
+        /// Whether `connect` has reported its client to the listener.
+        accepted: bool,
+    }
+
+    /// The instances of one simulated pipe, by number, and what became of the
+    /// clients that connected to them.
+    #[derive(Debug, Default)]
+    struct PipeTable {
+        instances: BTreeMap<u32, Instance>,
+        /// The instances handed to workers.
+        workers: Vec<u32>,
+        /// Every client that connected, in the order they did.
+        connected: Vec<u32>,
+        /// The clients whose workers have finished with them.
+        served: Vec<u32>,
+        /// The number the next instance is given.
+        next_instance: u32,
+        /// The number the next client is given.
+        next_client: u32,
+    }
+
+    impl PipeTable {
+        /// Creates a listening instance, unless the pipe already holds as many
+        /// as its limit allows or `refused` gives the code creation fails with.
+        fn create(&mut self, refused: Option<u32>) -> Result<u32, u32> {
+            if self.instances.len() >= instance_limit() {
+                return Err(ERROR_PIPE_BUSY);
+            }
+            if let Some(code) = refused {
+                return Err(code);
+            }
+            let number = self.next_instance;
+            self.next_instance += 1;
+            self.instances.insert(
+                number,
+                Instance {
+                    peer: Peer::Nobody,
+                    accepted: false,
+                },
+            );
+            Ok(number)
+        }
+
+        /// A new client connects to instance `number` if it listens, and
+        /// otherwise finds every instance busy and goes away.
+        fn arrive(&mut self, number: u32) {
+            let Some(instance) = self.instances.get_mut(&number) else {
+                return;
+            };
+            if instance.peer == Peer::Nobody {
+                instance.peer = Peer::Client(self.next_client);
+                self.connected.push(self.next_client);
+                self.next_client += 1;
+            }
+        }
+
+        /// The client connected to instance `number`, if one is, leaves at
+        /// once.
+        fn leave(&mut self, number: u32) {
+            if let Some(instance) = self.instances.get_mut(&number) {
+                if let Peer::Client(client) = instance.peer {
+                    instance.peer = Peer::Left(client);
+                }
+            }
+        }
+
+        /// `connect` on instance `number`: a client that is already there is
+        /// reported at once, as Windows reports it; otherwise a new client
+        /// connects while the wait lasts when `waited` is `None`, and the wait
+        /// ends as `waited` says when it is not.
+        fn connect(&mut self, number: u32, waited: Option<IoEnd>) -> Result<(), IoEnd> {
+            let instance = self
+                .instances
+                .get_mut(&number)
+                .expect("connect is called on an instance that exists");
+            assert!(
+                !instance.accepted,
+                "connect is never called again on an instance whose client was accepted"
+            );
+            let answer = match (instance.peer, waited) {
+                (Peer::Client(_), _) => Err(IoEnd::Win32(ERROR_PIPE_CONNECTED)),
+                (Peer::Left(_), _) => Err(IoEnd::Win32(ERROR_NO_DATA)),
+                (Peer::Nobody, Some(end)) => return Err(end),
+                (Peer::Nobody, None) => {
+                    instance.peer = Peer::Client(self.next_client);
+                    self.connected.push(self.next_client);
+                    self.next_client += 1;
+                    Ok(())
+                }
+            };
+            instance.accepted = true;
+            answer
+        }
+
+        /// The worker at `index` finishes with its client, and its instance
+        /// is closed.
+        fn finish(&mut self, index: usize) {
+            let number = self.workers.swap_remove(index);
+            let client = self
+                .instances
+                .remove(&number)
+                .and_then(|instance| instance.peer.client())
+                .expect("a worker's instance exists and holds a client");
+            self.served.push(client);
+        }
+
+        /// Checks that the anchor, instance `anchor_number`, exists and is
+        /// connected exactly when its client was accepted, that every instance
+        /// is the anchor or a worker's, that every worker holds an accepted
+        /// client, and that every client that connected is on an instance or
+        /// has been served, once.
+        fn check(&self, anchor_number: u32, anchor: Anchor, trial: usize, step: usize) {
+            let Some(held) = self.instances.get(&anchor_number) else {
+                panic!("trial {trial}, step {step}: the anchor is gone from {self:?}");
+            };
+            assert_eq!(
+                anchor == Anchor::Connected,
+                held.accepted,
+                "trial {trial}, step {step}: the anchor is connected exactly when its client was \
+                 accepted, in {self:?}"
+            );
+            assert!(
+                self.instances.len() <= instance_limit(),
+                "trial {trial}, step {step}: the pipe holds at most its limit, in {self:?}"
+            );
+            let mut owned: Vec<u32> = self
+                .workers
+                .iter()
+                .copied()
+                .chain([anchor_number])
+                .collect();
+            owned.sort_unstable();
+            assert!(
+                self.instances.keys().copied().eq(owned),
+                "trial {trial}, step {step}: every instance is the anchor or a worker's, in \
+                 {self:?}"
+            );
+            assert!(
+                self.workers.iter().all(|number| {
+                    self.instances.get(number).is_some_and(|instance| {
+                        instance.accepted && instance.peer.client().is_some()
+                    })
+                }),
+                "trial {trial}, step {step}: every worker holds an accepted client, in {self:?}"
+            );
+            let mut accounted: Vec<u32> = self
+                .instances
+                .values()
+                .filter_map(|instance| instance.peer.client())
+                .chain(self.served.iter().copied())
+                .collect();
+            accounted.sort_unstable();
+            assert_eq!(
+                accounted, self.connected,
+                "trial {trial}, step {step}: no client that connected is lost, in {self:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accept_never_leaves_the_name_without_an_instance() {
+        let mut random = SplitMix64(0x5EED_0F11_E500_0004);
+        let mut seen = BTreeSet::new();
+        for trial in 0..10_000 {
+            // The closures given to `accept_next` and the steps between its
+            // calls each borrow the table only for as long as they run.
+            let table = RefCell::new(PipeTable::default());
+            let mut anchor_number = table
+                .borrow_mut()
+                .create(None)
+                .expect("the listener creates its first instance");
+            let mut anchor = Anchor::Listening;
+            // How often a worker finishes in this trial: never in some, so
+            // that the table fills.
+            let finishing = random.below(4);
+            for step in 0..random.below(200) {
+                match random.below(6 + finishing) {
+                    0 => table.borrow_mut().arrive(anchor_number),
+                    1 => table.borrow_mut().leave(anchor_number),
+                    2..=5 => {
+                        let waited = match random.below(8) {
+                            0 => Some(IoEnd::TimedOut),
+                            1 => Some(IoEnd::Stopped),
+                            2 => Some(IoEnd::WaitFailed(ERROR_ACCESS_DENIED)),
+                            3 => Some(IoEnd::Win32(ERROR_BROKEN_PIPE)),
+                            _ => None,
+                        };
+                        let refused = (random.below(12) == 0).then_some(ERROR_ACCESS_DENIED);
+                        let before = anchor;
+                        let accepted = accept_next(
+                            &mut anchor,
+                            || {
+                                let answer = table.borrow_mut().connect(anchor_number, waited);
+                                seen.insert(match answer {
+                                    Ok(()) => "a client connected during the wait",
+                                    Err(IoEnd::Win32(ERROR_PIPE_CONNECTED)) => {
+                                        "a client was already connected"
+                                    }
+                                    Err(IoEnd::Win32(ERROR_NO_DATA)) => "a client had already left",
+                                    Err(_) => "no client came",
+                                });
+                                answer
+                            },
+                            || table.borrow_mut().create(refused),
+                        );
+                        match accepted {
+                            Ok(next) => {
+                                let handed = std::mem::replace(&mut anchor_number, next);
+                                table.borrow_mut().workers.push(handed);
+                                assert_eq!(
+                                    anchor,
+                                    Anchor::Listening,
+                                    "trial {trial}, step {step}: the anchor listens after a \
+                                     success"
+                                );
+                                assert_eq!(
+                                    table.borrow().instances.get(&anchor_number),
+                                    Some(&Instance {
+                                        peer: Peer::Nobody,
+                                        accepted: false,
+                                    }),
+                                    "trial {trial}, step {step}: a listening instance exists \
+                                     after a success"
+                                );
+                                seen.insert(if before == Anchor::Connected {
+                                    "handed over after a failed creation"
+                                } else {
+                                    "handed over"
+                                });
+                            }
+                            Err(AcceptEnd::Connect(_)) => {}
+                            Err(AcceptEnd::Create(ERROR_PIPE_BUSY)) => {
+                                assert_eq!(
+                                    table.borrow().instances.len(),
+                                    instance_limit(),
+                                    "trial {trial}, step {step}: creation fails as busy only \
+                                     when the table is full"
+                                );
+                                seen.insert("the table was full");
+                            }
+                            Err(AcceptEnd::Create(_)) => {
+                                seen.insert("a creation failed");
+                            }
+                        }
+                    }
+                    _ => {
+                        let workers = table.borrow().workers.len();
+                        if workers > 0 {
+                            let index = random.below(workers);
+                            table.borrow_mut().finish(index);
+                        }
+                    }
+                }
+                table.borrow().check(anchor_number, anchor, trial, step);
+            }
+        }
+
+        let every_way = BTreeSet::from([
+            "a client connected during the wait",
+            "a client was already connected",
+            "a client had already left",
+            "no client came",
+            "handed over",
+            "handed over after a failed creation",
+            "the table was full",
+            "a creation failed",
+        ]);
+        assert_eq!(seen, every_way, "the trials reach every way an accept goes");
+    }
+
+    #[test]
+    fn a_failed_next_instance_keeps_the_connected_client() {
+        let accepting = [
+            Ok(()),
+            Err(IoEnd::Win32(ERROR_PIPE_CONNECTED)),
+            Err(IoEnd::Win32(ERROR_NO_DATA)),
+        ];
+        for answer in accepting {
+            for failures in 1..=3 {
+                let mut anchor = Anchor::Listening;
+                // The client on the anchor, by number: each `connect` brings
+                // the next one.
+                let mut on_anchor = None;
+                let mut clients = 1_u32..;
+                let mut connects = 0;
+                for call in 0..=failures {
+                    let created = if call < failures {
+                        Err(ERROR_PIPE_BUSY)
+                    } else {
+                        Ok("the next instance")
+                    };
+                    let result = accept_next(
+                        &mut anchor,
+                        || {
+                            connects += 1;
+                            on_anchor = clients.next();
+                            answer
+                        },
+                        || created,
+                    );
+                    assert_eq!(
+                        connects, 1,
+                        "after {answer:?}, call {call} does not connect again"
+                    );
+                    if call < failures {
+                        assert_eq!(result, Err(AcceptEnd::Create(ERROR_PIPE_BUSY)));
+                        assert_eq!(
+                            anchor,
+                            Anchor::Connected,
+                            "after {answer:?}, call {call} keeps the client on the anchor"
+                        );
+                    } else {
+                        assert_eq!(result, Ok("the next instance"));
+                        assert_eq!(
+                            anchor,
+                            Anchor::Listening,
+                            "after {answer:?}, call {call} leaves the new instance listening"
+                        );
+                    }
+                }
+                assert_eq!(
+                    on_anchor,
+                    Some(1),
+                    "after {answer:?} and {failures} failed creations, the instance handed \
+                     over holds the client that connected first"
                 );
             }
         }
