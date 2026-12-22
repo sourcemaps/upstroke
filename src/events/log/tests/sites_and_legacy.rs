@@ -10,9 +10,12 @@ use std::fs;
 use super::super::*;
 use super::KILL_CASES;
 use super::fixtures::{
-    LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, append_site_lines, appended_timestamps, commit,
-    duration_of, log_path, lossy_duration_attempt, open_grid, scratch, topology_line,
+    LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, Witness, append_site_lines, appended_timestamps, commit,
+    duration_of, log_path, lossy_duration_attempt, open_grid, run_started_event, scratch,
+    topology_line,
 };
+use crate::events::RunSchemaUpgraded;
+use crate::topology::schema::TOPOLOGY_SCHEMA;
 const SITE_ROLES: &[(EventSite, &str)] = &[
     (EventSite::OpenLog, "open"),
     (EventSite::LegacyOpenLog, "open"),
@@ -358,5 +361,274 @@ pub(super) fn every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_
             .any(|(_, point, _)| *point == SubEffectPoint::WrittenFull),
         "`WrittenFull` declares no kill mode, and a case for it would manufacture a coverage \
          obligation the design does not make"
+    );
+}
+/// Whether `message` holds `words` as words of its own. An occurrence that a letter or digit
+/// runs into from before, or a digit runs on from after, names a different number: `schema 4`
+/// inside `schema 42`, or `3 -> 2` inside `13 -> 23`.
+fn says(message: &str, words: &str) -> bool {
+    message.match_indices(words).any(|(start, _)| {
+        let before = message
+            .get(..start)
+            .and_then(|head| head.chars().next_back());
+        let after = message
+            .get(start + words.len()..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(char::is_alphanumeric)
+            && !after.is_some_and(|next| next.is_ascii_digit())
+    })
+}
+fn legacy_started(schema: u32) -> EventBody {
+    let mut body = crate::events::tests::started();
+    let EventBody::RunStarted { data } = &mut body else {
+        panic!("schema {schema}: `started()` builds a `run_started`");
+    };
+    data.schema = schema;
+    body
+}
+fn legacy_upgrade(from: u32, to: u32) -> EventBody {
+    EventBody::RunSchemaUpgraded {
+        data: RunSchemaUpgraded { from, to },
+    }
+}
+/// Appends `body` through a fresh legacy handle on a file of its own, with a `Witness`, and
+/// returns every way the append was not a clean refusal that says `words`: accepted, refused
+/// for another reason, reached a hook, wrote a byte, or poisoned the handle.
+fn legacy_refusal_faults(words: &str, body: EventBody) -> Vec<String> {
+    let path = log_path("legacy-schema-refused");
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings)
+        .unwrap_or_else(|error| panic!("{words}: a legacy handle: {error}"));
+    let mut witness = Witness::default();
+    let outcome = log.append_hooked(EventSite::LegacyAppend, body, &mut witness);
+    let mut faults = Vec::new();
+    match &outcome {
+        Err(UpstrokeError::EventLog {
+            path: named,
+            message,
+        }) => {
+            if !says(message, words) {
+                faults.push(format!(
+                    "{words}: the refusal does not say `{words}`: {message}"
+                ));
+            }
+            if named.as_path() != &*path {
+                faults.push(format!(
+                    "{words}: the refusal names {}, not the log {}",
+                    named.display(),
+                    path.display()
+                ));
+            }
+        }
+        Err(other) => faults.push(format!(
+            "{words}: refused, but not as an event-log refusal: {other:?}"
+        )),
+        Ok(event) => faults.push(format!(
+            "{words}: the append was accepted and returned a `{}`",
+            event.body.kind()
+        )),
+    }
+    if !witness.phases.is_empty() {
+        faults.push(format!(
+            "{words}: the append reached the hook phases {:?}",
+            witness.phases
+        ));
+    }
+    if !witness.offered.is_empty() || !witness.at_consult.is_empty() {
+        faults.push(format!(
+            "{words}: the append consulted the points {:?}",
+            witness.offered
+        ));
+    }
+    match fs::read(&path) {
+        Ok(bytes) if bytes.is_empty() => {}
+        Ok(bytes) => faults.push(format!(
+            "{words}: the log holds {} byte(s): {}",
+            bytes.len(),
+            String::from_utf8_lossy(&bytes)
+        )),
+        Err(error) => faults.push(format!("{words}: the log does not read back: {error}")),
+    }
+    if let Some(point) = log.poisoned_at() {
+        faults.push(format!(
+            "{words}: the refusal poisoned the handle at `{}`",
+            point.name()
+        ));
+    }
+    faults
+}
+/// Appends `body` through a fresh legacy handle on a file of its own, asserts that the append
+/// went through both hook phases and that the log reads back as exactly the one event it
+/// returned, with `body` unchanged, and returns what `read_all` read.
+fn legacy_accepted_read_back(words: &str, body: EventBody) -> Vec<Event> {
+    let path = log_path("legacy-schema-accepted");
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings)
+        .unwrap_or_else(|error| panic!("{words}: a legacy handle: {error}"));
+    let mut witness = Witness::default();
+    let written = log
+        .append_hooked(EventSite::LegacyAppend, body.clone(), &mut witness)
+        .unwrap_or_else(|error| {
+            panic!("{words}: a legacy reader reads it, yet it was refused: {error}")
+        });
+    assert_eq!(
+        witness.phases,
+        vec![
+            (EventSite::LegacyAppend, HookPhase::Before),
+            (EventSite::LegacyAppend, HookPhase::After)
+        ],
+        "{words}: an accepted append goes through both hook phases"
+    );
+    assert_eq!(
+        log.poisoned_at(),
+        None,
+        "{words}: an accepted append does not poison"
+    );
+    let read = crate::events::read_all(&path, &mut warnings)
+        .unwrap_or_else(|error| panic!("{words}: the log reads back: {error}"));
+    assert!(
+        warnings.is_empty(),
+        "{words}: a clean log warns about nothing: {warnings:?}"
+    );
+    assert_eq!(
+        read,
+        vec![written],
+        "{words}: one append, one event, the one the append returned"
+    );
+    assert_eq!(
+        read.first().map(|event| &event.body),
+        Some(&body),
+        "{words}: the body read back is the body appended"
+    );
+    read
+}
+pub(super) fn a_legacy_run_start_with_a_schema_no_legacy_reader_accepts_is_refused_and_writes_nothing()
+ {
+    let faults: Vec<String> = [0, 4, 5, u32::MAX]
+        .into_iter()
+        .flat_map(|schema| {
+            legacy_refusal_faults(&format!("schema {schema}"), legacy_started(schema))
+        })
+        .collect();
+    assert!(
+        faults.is_empty(),
+        "a legacy run_started recording a schema no legacy reader accepts was not refused \
+         cleanly:\n{}",
+        faults.join("\n")
+    );
+
+    for schema in [1, 2, 3] {
+        let words = format!("schema {schema}");
+        let read = legacy_accepted_read_back(&words, legacy_started(schema));
+        assert!(
+            matches!(
+                read.as_slice(),
+                [Event { body: EventBody::RunStarted { data }, .. }] if data.schema == schema
+            ),
+            "{words}: `read_all` returns one run_started recording schema {schema}: {read:?}"
+        );
+    }
+}
+pub(super) fn a_legacy_upgrade_to_a_schema_no_legacy_reader_accepts_is_refused_and_writes_nothing()
+{
+    let faults: Vec<String> = [(3, 4), (2, 4), (1, u32::MAX), (3, 3), (3, 2)]
+        .into_iter()
+        .flat_map(|(from, to)| {
+            legacy_refusal_faults(&format!("{from} -> {to}"), legacy_upgrade(from, to))
+        })
+        .collect();
+    assert!(
+        faults.is_empty(),
+        "a legacy run_schema_upgraded no legacy reader accepts was not refused cleanly:\n{}",
+        faults.join("\n")
+    );
+
+    for (from, to) in [(1, 2), (1, 3), (2, 3)] {
+        let words = format!("{from} -> {to}");
+        let read = legacy_accepted_read_back(&words, legacy_upgrade(from, to));
+        assert!(
+            matches!(
+                read.as_slice(),
+                [Event { body: EventBody::RunSchemaUpgraded { data }, .. }]
+                    if data.from == from && data.to == to
+            ),
+            "{words}: `read_all` returns one run_schema_upgraded {from} -> {to}: {read:?}"
+        );
+    }
+}
+pub(super) fn a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses() {
+    let mut faults = Vec::new();
+    for schema in [0, 1, 3, 5, u32::MAX] {
+        let words = format!("schema {schema}");
+        let mut event = run_started_event();
+        let TopologyEventBody::RunStarted { data } = &mut event.body else {
+            panic!("{words}: `run_started_event` builds a `run_started`");
+        };
+        data.schema = schema;
+        match TopologyLine::round_trip(&event) {
+            Err(UpstrokeError::EventLog { path, message }) => {
+                if !says(&message, &words) {
+                    faults.push(format!(
+                        "{words}: the refusal does not say `{words}`: {message}"
+                    ));
+                }
+                if !path.as_os_str().is_empty() {
+                    faults.push(format!(
+                        "{words}: a line names no log, yet the refusal names {}",
+                        path.display()
+                    ));
+                }
+            }
+            Err(other) => faults.push(format!(
+                "{words}: refused, but not as an event-log refusal: {other:?}"
+            )),
+            Ok((line, _)) => faults.push(format!(
+                "{words}: became a `{}` line of {} byte(s) for `Event.{}`",
+                line.kind(),
+                line.committed_bytes().len(),
+                line.site().name()
+            )),
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "a schema-4 run_started recording a schema the topology reader refuses became a line:\n{}",
+        faults.join("\n")
+    );
+
+    let words = format!("schema {TOPOLOGY_SCHEMA}");
+    let event = run_started_event();
+    let TopologyEventBody::RunStarted { data } = &event.body else {
+        panic!("{words}: `run_started_event` builds a `run_started`");
+    };
+    assert_eq!(
+        data.schema, TOPOLOGY_SCHEMA,
+        "{words}: the fixture records the topology schema"
+    );
+    let (line, _) = TopologyLine::round_trip(&event).unwrap_or_else(|error| {
+        panic!("{words}: the topology reader reads it, yet it was refused: {error}")
+    });
+    let wire = serde_json::to_string(&event)
+        .unwrap_or_else(|error| panic!("{words}: the event serializes: {error}"));
+    assert_eq!(
+        line.committed_bytes(),
+        format!("{wire}\n").as_bytes(),
+        "{words}: the line is the event's own wire form and its commit marker, as before"
+    );
+    assert_eq!(
+        line.site(),
+        EventSite::AppendFirst,
+        "{words}: a run_started opens the log"
+    );
+    let path = log_path("topology-schema-accepted");
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings)
+        .unwrap_or_else(|error| panic!("{words}: a shared handle: {error}"));
+    log.append_topology(EventSite::AppendFirst, &line)
+        .unwrap_or_else(|error| panic!("{words}: `Event.AppendFirst` refused the line: {error}"));
+    assert_eq!(
+        fs::read(&path).unwrap_or_else(|error| panic!("{words}: the log reads back: {error}")),
+        line.committed_bytes(),
+        "{words}: the log holds exactly the line's committed bytes"
     );
 }

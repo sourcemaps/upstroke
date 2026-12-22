@@ -59,6 +59,10 @@ use crate::topology::effects::{
 };
 use crate::topology::events::{TopologyEvent, TopologyEventBody};
 use crate::topology::fold::{FrozenInputs, TopologyFold};
+use crate::topology::schema::{
+    LATEST_LEGACY_SCHEMA, MAX_READABLE_SCHEMA, ReaderSelection, check_upgrade_transition,
+    select_for_schema,
+};
 use crate::util::{DurabilityLedger, DurableStep};
 
 pub trait EventHooks {
@@ -418,6 +422,20 @@ impl EventLog {
         self.append_hooked(site, body, &mut NoEventHooks)
     }
 
+    /// Appends one schema-1..3 event at `Event.LegacyAppend` and returns it as a replay of this
+    /// log reads it back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UpstrokeError::EventLog` naming this log when the site is not
+    /// `Event.LegacyAppend`, the handle was not opened at `Event.LegacyOpenLog`, or the handle is
+    /// poisoned. It refuses the same way a `run_started` whose schema is outside 1 to
+    /// `LATEST_LEGACY_SCHEMA`, and a `run_schema_upgraded` that `check_upgrade_transition`
+    /// refuses, because the legacy reader refuses the log either would leave; that refusal names
+    /// `schema <n>` or `<from> -> <to>`, reaches no hook, writes no byte and does not poison the
+    /// handle. Past those checks, an event that does not survive its own wire format is an
+    /// `UpstrokeError::EventLog`, and a failed or injected write, flush or sync poisons the
+    /// handle.
     pub fn append_hooked(
         &mut self,
         site: EventSite,
@@ -434,6 +452,7 @@ impl EventLog {
         }
         self.check_scope(site)?;
         self.check_poison()?;
+        check_legacy_schema(&body, &self.path)?;
         hooks.phase(site, HookPhase::Before);
         let event = Event::now(body);
         let mut line = serde_json::to_string(&event).map_err(|e| UpstrokeError::EventLog {
@@ -668,6 +687,65 @@ pub fn site_for(body: &TopologyEventBody) -> EventSite {
     }
 }
 
+/// Refuses a schema-4 `run_started` whose schema the topology reader does not select.
+///
+/// A log is refused by its reader for this number, so the writer must not commit it: the first
+/// line names the schema the whole log is read under, and `select_for_schema` is what the reader
+/// asks of it.
+fn check_topology_schema(body: &TopologyEventBody) -> Result<(), UpstrokeError> {
+    let TopologyEventBody::RunStarted { data } = body else {
+        return Ok(());
+    };
+    let message = match select_for_schema(data.schema, MAX_READABLE_SCHEMA) {
+        Ok(ReaderSelection::Topology) => return Ok(()),
+        Ok(ReaderSelection::Legacy { schema }) => format!(
+            "a schema-4 `run_started` cannot record sequential-run schema {schema}: the topology \
+             reader reads only the topology schema, and a sequential run is written through \
+             `Event.LegacyAppend`"
+        ),
+        Err(refusal) => format!(
+            "a schema-4 `run_started` recording schema {} was not made a line: {refusal}",
+            data.schema
+        ),
+    };
+    Err(UpstrokeError::EventLog {
+        path: PathBuf::new(),
+        message,
+    })
+}
+
+/// Refuses a legacy `run_started` or `run_schema_upgraded` that leaves the log at a schema no
+/// legacy reader accepts.
+///
+/// A log is refused by its reader for this number, so the writer must not commit it: the legacy
+/// reader reads schemas 1 to `LATEST_LEGACY_SCHEMA` and refuses every upgrade that
+/// `check_upgrade_transition` refuses.
+fn check_legacy_schema(body: &EventBody, path: &Path) -> Result<(), UpstrokeError> {
+    let message = match body {
+        EventBody::RunStarted { data } if !(1..=LATEST_LEGACY_SCHEMA).contains(&data.schema) => {
+            format!(
+                "a legacy `run_started` cannot record schema {}: the legacy reader reads schemas \
+                 1 to {LATEST_LEGACY_SCHEMA}, and would refuse the log this line begins",
+                data.schema
+            )
+        }
+        EventBody::RunSchemaUpgraded { data } => {
+            match check_upgrade_transition(data.from, data.to) {
+                Ok(()) => return Ok(()),
+                Err(refusal) => format!(
+                    "a legacy `run_schema_upgraded` {} -> {} was not written: {refusal}",
+                    data.from, data.to
+                ),
+            }
+        }
+        _ => return Ok(()),
+    };
+    Err(UpstrokeError::EventLog {
+        path: path.to_path_buf(),
+        message,
+    })
+}
+
 fn wrong_site(
     site: EventSite,
     path: &Path,
@@ -763,7 +841,19 @@ pub struct TopologyLine {
 }
 
 impl TopologyLine {
+    /// Builds the committed line for one schema-4 event, and returns the event as that line
+    /// reads back.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UpstrokeError::EventLog` with an empty path, before anything is serialized,
+    /// when a `run_started` records a schema the topology reader does not select: the message
+    /// carries `select_for_schema`'s own refusal for a schema this binary does not read, and
+    /// names the sequential-run schema for one it reads through the legacy reader. It is also an
+    /// `UpstrokeError::EventLog` when the event does not serialize or does not survive its own
+    /// wire format.
     pub fn round_trip(event: &TopologyEvent) -> Result<(Self, TopologyEvent), UpstrokeError> {
+        check_topology_schema(&event.body)?;
         let kind = event.body.kind();
         let line = serde_json::to_string(event).map_err(|e| UpstrokeError::EventLog {
             path: PathBuf::new(),
