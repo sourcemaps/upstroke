@@ -37,3 +37,5 @@ line 1258. `src/agent/proc/tests.rs` is the same file at
 ## What the change that takes this up should do
 
 Leave the cleanup unable to reach a group that is not the fixture's.
+
+Fixed: the change this pull request makes; the operator removes this file in the same pull request.

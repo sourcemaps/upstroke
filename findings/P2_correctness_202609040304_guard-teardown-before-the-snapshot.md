@@ -21,3 +21,5 @@ deferred: the snapshot is read before any descriptor is closed, at both helpers,
 
 Recorded by PR #125, closed after eight frontier passes; the row is carried out of `48f2af7a:reviews/FINDINGS.md` in the words it
 was written in.
+
+Fixed: the change this pull request makes; the operator removes this file in the same pull request.

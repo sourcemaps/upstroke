@@ -49,3 +49,5 @@ choice: an empty group is not a refusal to retry for ever.
 Filed by the repair of PR125-CLOSE-DISCARDED-KILL-RESULT (pull request 277), which closed the five
 helper-ending sites that finding named and classified the remaining group-signal sites rather than
 leaving them unstated. This is not one of those five: no helper is being ended here.
+
+Fixed: the change this pull request makes; the operator removes this file in the same pull request.
