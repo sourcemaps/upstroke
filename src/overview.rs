@@ -9,6 +9,7 @@
 )]
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Serialize, Serializer};
 
@@ -17,6 +18,7 @@ use crate::capacity::calibrate::BP_SCALE;
 use crate::ir::{Effort, TaskKind};
 use crate::util::rfc3339_utc;
 
+mod allowance;
 mod text;
 
 /// The version of the snapshot's JSON shape.
@@ -154,6 +156,43 @@ impl Snapshot {
     /// from the snapshot alone, and no value in it can add a line or a control character.
     pub fn to_text(&self) -> String {
         text::render(self)
+    }
+}
+
+/// What to take a snapshot of.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The repository whose settings are read.
+    pub repo_root: PathBuf,
+    /// The pools file to read, `None` for the machine's own.
+    pub pools_path: Option<PathBuf>,
+    /// Whether names that can identify an account are shown.
+    pub names: bool,
+}
+
+/// Takes one read-only snapshot at the current time. It starts no work and sets no allowance
+/// aside.
+#[must_use]
+pub fn take(options: &Options) -> Snapshot {
+    take_at(options, crate::util::unix_seconds_now)
+}
+
+fn take_at(options: &Options, clock: impl FnOnce() -> u64) -> Snapshot {
+    let taken_at = Timestamp::from_unix(clock());
+    let (allowance, hidden_warnings) = allowance::read(options);
+    Snapshot {
+        schema: SCHEMA,
+        upstroke_version: env!("CARGO_PKG_VERSION"),
+        taken_at,
+        names_shown: options.names,
+        queue: Queue::NotAvailable {
+            reason: QueueGap::NotReadByThisVersion,
+        },
+        allowance,
+        grants: Grants::NotAvailable {
+            reason: GrantsGap::NoRunAsksYet,
+        },
+        hidden_warnings,
     }
 }
 
