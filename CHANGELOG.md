@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A capture now refuses a worktree that holds another Git repository (a submodule, or one the
+  worker left where Git does not ignore it) or a path under a clean or smudge filter, before the
+  engine's Git stages or compares anything. The task parks with a question and the worker's cost
+  is counted. Before, Git could look inside such a repository under that repository's own
+  configuration, outside the worker's container, and one without a commit ended the run, and a
+  resume then paid for another worker. The review diff and the recorded paths now always show a
+  submodule's change, whatever `.gitmodules` or `diff.ignoreSubmodules` says.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
