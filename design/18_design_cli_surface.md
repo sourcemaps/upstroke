@@ -31,7 +31,10 @@ exactly one of them, at most 65,536 bytes of UTF-8 that is not only whitespace, 
 works. A pipe that nobody writes to makes the command wait, as `cat` does; this is intended, and no
 lock is held. The configuration is read as `validate` reads it, and a refusal carries the loader's
 message. The binding and the effort are those of the primary reviewer, even where review is turned
-off. A container runner is refused.
+off. A container runner is refused. The pool is the one a reviewer on that agent would use (§19):
+the agent's first pool, passing over its paid pools while it has an included one. The pool's
+`profile` and the agent's sign-in are not checked. A run checks them before it starts an agent
+(§17), so the dry run can name a pool that a run then refuses.
 
 The output file would be created in an existing directory that is not Upstroke's own state, under a
 name where nothing exists. Upstroke's own state here means four directories, followed where one is a
@@ -43,9 +46,12 @@ was checked. The route through links, changes made while the command runs, and a
 outside this contract. Nothing is reserved, so a later writer checks again and creates the file only
 if it is still absent. Both paths are printed in quotes: printable ASCII as it is, except the
 percent sign; every other unit as a percent sign and two uppercase hex digits for a Unix byte or
-four for a Windows UTF-16 unit. The command exits 0 when everything passed and the report was
-written, 1 for a refusal or a report that could not be written, and 2 for a command line that does
-not parse. Every refusal is one line that ends in `Nothing was asked or spent.`
+four for a Windows UTF-16 unit. The command exits 0 when everything passed and no write or flush of
+the report reported an error, 1 for a refusal or for a write or a flush that reported an error, and
+2 for a command line that does not parse. As with `--windows` below, exit 0 does not show that the
+report was delivered. A standard output that is closed, or open for reading only, reports no error,
+and the command then exits 0 having written nothing. Every refusal is one line that ends in
+`Nothing was asked or spent.`
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
 text, and appends and writes nothing. Without `--dry-run` the command refuses before it reads
