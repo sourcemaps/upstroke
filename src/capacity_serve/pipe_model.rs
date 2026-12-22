@@ -1,8 +1,8 @@
 //! Pure model of the Windows named-pipe transport for `upstroke capacity serve`:
 //! the pipe's name, the checked text of the owner's security identifier, the
 //! owner-only security descriptors the transport applies, the verdicts on the
-//! descriptors it reads back, the classes of the Win32 errors it meets, and the
-//! slices it waits in.
+//! descriptors it reads back, the classes of the Win32 errors it meets, the
+//! slices it waits in, and the bounded lines it splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host.
@@ -382,6 +382,100 @@ pub fn wait_slice_ms(remaining_ms: u128, cap_ms: u32) -> u32 {
     u32::try_from(remaining_ms).map_or(cap_ms, |remaining| remaining.min(cap_ms))
 }
 
+/// The most bytes one frame may hold: a line of at most
+/// [`MAX_LINE_BYTES`](crate::capacity::protocol::MAX_LINE_BYTES) bytes and the
+/// line feed that ends it.
+pub const MAX_FRAME_BYTES: usize = crate::capacity::protocol::MAX_LINE_BYTES + 1;
+
+/// What [`LineAccumulator::push`] finds in the bytes it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    /// One line, without the line feed that ended it.
+    Line(Vec<u8>),
+    /// The bound was reached with no line feed: this frame is too long, and so
+    /// is every later answer.
+    TooLong,
+    /// No line feed yet: the next bytes are needed.
+    NeedMore,
+}
+
+/// Splits a byte stream into lines bounded as the Unix transport bounds them,
+/// whatever chunks the bytes arrive in.
+///
+/// A reader pushes each chunk it receives and, after every [`Frame::Line`],
+/// pushes an empty slice until the answer is something else, so the model
+/// holds at most the bound and the one chunk last pushed. Each byte is searched
+/// for a line feed once, however few bytes each chunk holds.
+#[derive(Debug)]
+pub struct LineAccumulator {
+    /// The most bytes one frame may hold, its line feed included.
+    max_frame: usize,
+    /// The bytes received and not yet given out in a line.
+    held: Vec<u8>,
+    /// How many of the bytes held, from the first, are searched and hold no
+    /// line feed.
+    searched: usize,
+    /// Whether the bound was reached without a line feed, which no later byte
+    /// can undo.
+    overflowed: bool,
+}
+
+impl LineAccumulator {
+    /// An accumulator that holds nothing and bounds each frame, its line feed
+    /// included, at `max_frame` bytes.
+    pub fn new(max_frame: usize) -> Self {
+        Self {
+            max_frame,
+            held: Vec::new(),
+            searched: 0,
+            overflowed: false,
+        }
+    }
+
+    /// Adds `bytes` to what is held and reports the next frame.
+    ///
+    /// When a line feed lies within the first `max_frame` bytes held, the line
+    /// before it is given out and every byte after it is kept for the next
+    /// call. When `max_frame` bytes are held and none of them is a line feed,
+    /// the frame is too long: what is held is freed, and every later call
+    /// answers [`Frame::TooLong`] without holding more. Otherwise more bytes
+    /// are needed. An empty `bytes` asks for a line that is already held.
+    pub fn push(&mut self, bytes: &[u8]) -> Frame {
+        if self.overflowed {
+            return Frame::TooLong;
+        }
+        self.held.extend_from_slice(bytes);
+        let bound = self.held.len().min(self.max_frame);
+        let unsearched = self.held.get(self.searched..bound).unwrap_or_default();
+        if let Some(offset) = unsearched.iter().position(|&byte| byte == b'\n') {
+            let line_feed = self.searched + offset;
+            let rest = self
+                .held
+                .get(line_feed + 1..)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            self.held.truncate(line_feed);
+            self.searched = 0;
+            return Frame::Line(std::mem::replace(&mut self.held, rest));
+        }
+        if bound == self.max_frame {
+            self.overflowed = true;
+            self.held = Vec::new();
+            self.searched = 0;
+            return Frame::TooLong;
+        }
+        self.searched = bound;
+        Frame::NeedMore
+    }
+
+    /// Whether part of a frame is held: bytes that end no line yet, or a frame
+    /// that reached the bound. A reader asks when the stream ends, to tell an
+    /// end between two lines from an end inside one.
+    pub fn has_partial(&self) -> bool {
+        self.overflowed || !self.held.is_empty()
+    }
+}
+
 /// A refusal of a descriptor for `reason`.
 fn refuse(reason: &str) -> Result<(), String> {
     Err(reason.to_owned())
@@ -420,6 +514,14 @@ fn is_canonical_group(group: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicBool;
+    #[cfg(unix)]
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    use crate::capacity_serve::framing;
 
     const SERVE_DIR: &str = r"\\?\C:\Users\dev\AppData\Local\upstroke\serve";
 
@@ -968,5 +1070,356 @@ mod tests {
             Some(crate::capacity_serve::workers::MAX_CONCURRENT_CONNECTIONS),
             "the Windows server serves as many connections at once as the Unix server"
         );
+    }
+
+    fn line(text: &str) -> Frame {
+        Frame::Line(text.as_bytes().to_vec())
+    }
+
+    /// Pushes each step's text into one accumulator bounded at `max_frame`,
+    /// and checks the frame it answers, whether it then holds part of a frame,
+    /// that it holds at most `max_frame` bytes and the last chunk pushed, that
+    /// it has searched every byte it holds before it asks for more, and that it
+    /// holds nothing once the bound is reached.
+    fn check_steps(max_frame: usize, steps: &[(&str, Frame, bool)]) {
+        let mut lines = LineAccumulator::new(max_frame);
+        assert!(!lines.has_partial(), "a new accumulator holds nothing");
+        let mut chunk = 0;
+        for (step, (text, frame, partial)) in steps.iter().enumerate() {
+            if !text.is_empty() {
+                chunk = text.len();
+            }
+            assert_eq!(
+                &lines.push(text.as_bytes()),
+                frame,
+                "step {step} pushes {text:?}"
+            );
+            assert_eq!(
+                lines.has_partial(),
+                *partial,
+                "after step {step}, a partial frame is held: {partial}"
+            );
+            assert!(
+                lines.held.len() <= max_frame + chunk,
+                "after step {step}, at most the bound and the last chunk are held"
+            );
+            match frame {
+                Frame::Line(_) => assert_eq!(
+                    lines.searched, 0,
+                    "after step {step}, the bytes after the line are not searched yet"
+                ),
+                Frame::TooLong => assert!(
+                    lines.held.is_empty(),
+                    "after step {step}, nothing is held past the bound"
+                ),
+                Frame::NeedMore => assert_eq!(
+                    lines.searched,
+                    lines.held.len(),
+                    "after step {step}, every byte held is searched"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_is_bounded_and_the_bytes_after_a_line_are_kept() {
+        const MAX: usize = 4;
+
+        // Several lines in one push come out one by one, an empty line among
+        // them, and the bytes after each line are kept for the next call.
+        let several = [
+            ("", Frame::NeedMore, false),
+            ("ab\n\ncd\nef", line("ab"), true),
+            ("", line(""), true),
+            ("", line("cd"), true),
+            ("", Frame::NeedMore, true),
+            ("g", Frame::NeedMore, true),
+            // The line feed is byte `MAX` of the frame.
+            ("\nh", line("efg"), true),
+            ("", Frame::NeedMore, true),
+            ("\n", line("h"), false),
+            ("", Frame::NeedMore, false),
+        ];
+        check_steps(MAX, &several);
+
+        // A line whose line feed is byte `MAX` is accepted, in one chunk or
+        // one byte at a time.
+        let at_the_bound = [
+            ("abc\n", line("abc"), false),
+            ("a", Frame::NeedMore, true),
+            ("b", Frame::NeedMore, true),
+            ("c", Frame::NeedMore, true),
+            ("\n", line("abc"), false),
+        ];
+        check_steps(MAX, &at_the_bound);
+
+        // `MAX` bytes without a line feed are too long, and stay so.
+        let in_one_chunk = [
+            ("abcd\n", Frame::TooLong, true),
+            ("\n", Frame::TooLong, true),
+            ("", Frame::TooLong, true),
+        ];
+        check_steps(MAX, &in_one_chunk);
+        let one_byte_at_a_time = [
+            ("a", Frame::NeedMore, true),
+            ("b", Frame::NeedMore, true),
+            ("c", Frame::NeedMore, true),
+            ("d", Frame::TooLong, true),
+            ("\nab\n", Frame::TooLong, true),
+            ("", Frame::TooLong, true),
+        ];
+        check_steps(MAX, &one_byte_at_a_time);
+
+        // The bytes kept after a line are bounded like any others.
+        let kept = [
+            ("a\nb\ncdef\ng\n", line("a"), true),
+            ("", line("b"), true),
+            ("", Frame::TooLong, true),
+            ("", Frame::TooLong, true),
+        ];
+        check_steps(MAX, &kept);
+    }
+
+    /// How a byte stream splits into frames: its lines, whether a frame
+    /// reached the bound, and the bytes received that are in no line.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    struct Split {
+        lines: Vec<Vec<u8>>,
+        too_long: bool,
+        unread: Vec<u8>,
+    }
+
+    /// How the model splits `chunks`, each pushed in turn and followed by empty
+    /// pushes until no line is left.
+    #[cfg(unix)]
+    fn model_split(chunks: &[Vec<u8>]) -> Split {
+        let mut model = LineAccumulator::new(MAX_FRAME_BYTES);
+        let mut lines = Vec::new();
+        for chunk in chunks {
+            let mut frame = model.push(chunk);
+            assert!(
+                model.held.len() <= MAX_FRAME_BYTES + chunk.len(),
+                "the model holds at most the bound and one chunk"
+            );
+            while let Frame::Line(line) = frame {
+                lines.push(line);
+                frame = model.push(&[]);
+            }
+            if frame == Frame::TooLong {
+                return Split {
+                    lines,
+                    too_long: true,
+                    unread: model.held,
+                };
+            }
+        }
+        assert_eq!(
+            model.has_partial(),
+            !model.held.is_empty(),
+            "a partial frame is held exactly when bytes are"
+        );
+        Split {
+            lines,
+            too_long: false,
+            unread: model.held,
+        }
+    }
+
+    /// How the Unix reader splits `chunks`, given one per read.
+    ///
+    /// The reader drops the line feed its buffer keeps, so its lines compare
+    /// with the model's as they are. One more line feed after the chunks makes
+    /// it give out, as its last line, the bytes it received and framed in no
+    /// line.
+    #[cfg(unix)]
+    fn unix_split(chunks: &[Vec<u8>]) -> Split {
+        let closing: &[u8] = b"\n";
+        let mut source = chunks
+            .iter()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(closing));
+        let timeouts = framing::ReadTimeouts {
+            line: Duration::from_secs(3_600),
+            idle_poll_slice: Duration::from_secs(1),
+        };
+        let shutting_down = AtomicBool::new(false);
+        let mut pending = Vec::new();
+        let mut lines = Vec::new();
+        loop {
+            let read = framing::read_bounded_line_with(
+                &mut source,
+                |_, _| Ok(()),
+                |source, buffer| {
+                    let Some(chunk) = source.next() else {
+                        return Ok(0);
+                    };
+                    buffer
+                        .get_mut(..chunk.len())
+                        .expect("a test chunk fits the reader's buffer")
+                        .copy_from_slice(chunk);
+                    Ok(chunk.len())
+                },
+                &mut pending,
+                &shutting_down,
+                timeouts,
+            );
+            match read {
+                framing::LineRead::Line(line) => lines.push(line),
+                framing::LineRead::Overlong(_) => {
+                    return Split {
+                        lines,
+                        too_long: true,
+                        unread: pending,
+                    };
+                }
+                framing::LineRead::CloseSilently => break,
+            }
+        }
+        let unread = lines
+            .pop()
+            .expect("the closing line feed ends one more line");
+        Split {
+            lines,
+            too_long: false,
+            unread,
+        }
+    }
+
+    /// `stream` cut into chunks, each as long as `size` gives for the offset it
+    /// starts at, the last one shorter if the stream ends first.
+    #[cfg(unix)]
+    fn cut(stream: &[u8], mut size: impl FnMut(usize) -> usize) -> Vec<Vec<u8>> {
+        let mut chunks = Vec::new();
+        let mut rest = stream;
+        let mut offset = 0;
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(size(offset).clamp(1, rest.len()));
+            chunks.push(chunk.to_vec());
+            offset += chunk.len();
+            rest = tail;
+        }
+        chunks
+    }
+
+    /// `splitmix64`, whose fixed seed makes every run draw the same trials.
+    #[cfg(unix)]
+    struct SplitMix64(u64);
+
+    #[cfg(unix)]
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^ (mixed >> 31)
+        }
+
+        /// A number below `bound`, which is not 0.
+        fn below(&mut self, bound: usize) -> usize {
+            let bound = u64::try_from(bound).expect("a test bound fits in 64 bits");
+            usize::try_from(self.next_u64() % bound).expect("a number below a usize is a usize")
+        }
+
+        /// Any byte but a line feed.
+        fn byte_other_than_line_feed(&mut self) -> u8 {
+            let byte = u8::try_from(self.below(255)).expect("a number below 255 is a byte");
+            if byte < b'\n' { byte } else { byte + 1 }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn random_chunks_split_like_the_unix_reader() {
+        let mut random = SplitMix64(0x5EED_0F11_E500_0001);
+        for trial in 0..10_000 {
+            let length = random.below(97);
+            let one_in = 1 + random.below(8);
+            let stream: Vec<u8> = (0..length)
+                .map(|_| {
+                    if random.below(one_in) == 0 {
+                        b'\n'
+                    } else {
+                        random.byte_other_than_line_feed()
+                    }
+                })
+                .collect();
+            let largest = 1 + random.below(16);
+            let chunks = cut(&stream, |_| 1 + random.below(largest));
+            assert_eq!(
+                model_split(&chunks),
+                unix_split(&chunks),
+                "trial {trial} cuts {stream:?} into {chunks:?}"
+            );
+        }
+    }
+
+    /// The line lengths, the verdict and the unread bytes of `split`, short
+    /// enough to print.
+    #[cfg(unix)]
+    fn outline(split: &Split) -> String {
+        let lengths: Vec<usize> = split.lines.iter().map(Vec::len).collect();
+        format!(
+            "lines of {lengths:?} bytes, too long: {}, unread: {:?}",
+            split.too_long, split.unread
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_reader_and_the_model_agree_at_the_frame_bound() {
+        assert_eq!(
+            MAX_FRAME_BYTES,
+            framing::MAX_FRAME_BYTES,
+            "both readers bound a frame at the same length"
+        );
+        let longest = vec![b'a'; MAX_FRAME_BYTES - 1];
+        // The line feed as the last byte allowed, then one byte too late, each
+        // followed by bytes a reader keeps when it accepts the frame.
+        let mut in_time = longest.clone();
+        in_time.extend_from_slice(b"\nbc\nd");
+        let mut too_late = longest.clone();
+        too_late.extend_from_slice(b"a\nbc\nd");
+        let accepted = Split {
+            lines: vec![longest, b"bc".to_vec()],
+            too_long: false,
+            unread: b"d".to_vec(),
+        };
+        let refused = Split {
+            lines: Vec::new(),
+            too_long: true,
+            unread: Vec::new(),
+        };
+
+        let byte_by_byte_near_the_bound = |offset: usize| {
+            if offset + 8_192 < MAX_FRAME_BYTES - 1 {
+                8_192
+            } else {
+                1
+            }
+        };
+        for (stream, verdict) in [(&in_time, &accepted), (&too_late, &refused)] {
+            for chunks in [
+                cut(stream, |_| 8_192),
+                cut(stream, |_| 8_191),
+                cut(stream, byte_by_byte_near_the_bound),
+            ] {
+                let unix = unix_split(&chunks);
+                let model = model_split(&chunks);
+                assert!(
+                    unix == *verdict,
+                    "the Unix reader gives {}, not {}",
+                    outline(&unix),
+                    outline(verdict)
+                );
+                assert!(
+                    model == *verdict,
+                    "the model gives {}, not {}",
+                    outline(&model),
+                    outline(verdict)
+                );
+            }
+        }
     }
 }
