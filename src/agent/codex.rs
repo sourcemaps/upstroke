@@ -140,6 +140,16 @@ impl AgentAdapter for CodexAdapter {
         if let Some(refusal) = edit_refusal(&run.profile) {
             return Err(refusal);
         }
+        if run.workspace.to_str().is_none() {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "codex cannot run in {}: the path is not valid UTF-8, and codex has to be \
+                     told by that path, as text, to take no settings from the checkout. Put the \
+                     repository and the private root under paths that are valid UTF-8.",
+                    run.workspace.display()
+                ),
+            });
+        }
         cli().spec(&build_args(run))
     }
 
@@ -319,6 +329,10 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
 
 pub fn build_args(run: &TaskRun) -> Vec<String> {
     let mut args = vec!["exec".to_owned()];
+    // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
+    // session takes its sandbox from Codex's own configuration.
+    args.push("--sandbox".to_owned());
+    args.push(sandbox_mode(&run.profile).to_owned());
     if let Some(session) = &run.resume_session {
         args.push("resume".to_owned());
         args.push(session.clone());
@@ -330,13 +344,31 @@ pub fn build_args(run: &TaskRun) -> Vec<String> {
         args.push("-c".to_owned());
         args.push(format!("model_reasoning_effort={}", effort_flag(effort)));
     }
-    if run.resume_session.is_none() {
-        args.push("--sandbox".to_owned());
-        args.push(sandbox_mode(&run.profile).to_owned());
-    }
+    args.push("-c".to_owned());
+    args.push(untrusted_checkout(&run.workspace));
+    args.push("-c".to_owned());
+    args.push(r#"approval_policy="never""#.to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
     args.push("-".to_owned());
     args
+}
+
+/// Codex loads a trusted repository's own settings folder, which can start programs outside the
+/// sandbox, and an entry for the checkout's own path wins over one for its repository. The entry
+/// is an inline table because Codex splits a dotted key at every dot, those in the path included.
+/// Codex compares resolved paths, so another spelling of the checkout does nothing.
+fn untrusted_checkout(workspace: &std::path::Path) -> String {
+    let mut trust = toml::Table::new();
+    trust.insert(
+        "trust_level".to_owned(),
+        toml::Value::String("untrusted".to_owned()),
+    );
+    let mut projects = toml::Table::new();
+    projects.insert(
+        workspace.to_string_lossy().into_owned(),
+        toml::Value::Table(trust),
+    );
+    format!("projects={}", toml::Value::Table(projects))
 }
 
 pub(crate) const CLI: &str = "codex";
@@ -1018,27 +1050,127 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     }
 
     #[test]
-    fn a_fresh_attempt_sets_its_sandbox_and_a_resumed_one_must_not() {
-        let fresh = build_args(&run(PermissionMode::Edit, None));
-        assert!(fresh.starts_with(&["exec".to_owned()]), "{fresh:?}");
-        assert!(!fresh.contains(&"resume".to_owned()), "{fresh:?}");
-        assert!(fresh.contains(&"--sandbox".to_owned()), "{fresh:?}");
-        assert!(fresh.contains(&"workspace-write".to_owned()), "{fresh:?}");
-
-        let resumed = build_args(&run(PermissionMode::Edit, Some("019ff122-4d61")));
+    fn every_attempt_names_its_own_confinement_fresh_or_resumed() {
+        let attempts = [
+            ("fresh Edit", PermissionMode::Edit, None),
+            ("fresh ReadOnly", PermissionMode::ReadOnly, None),
+            ("resumed Edit", PermissionMode::Edit, Some("019ff122-4d61")),
+            (
+                "resumed ReadOnly",
+                PermissionMode::ReadOnly,
+                Some("019ff122-4d61"),
+            ),
+        ];
+        let named: Vec<(&str, Vec<String>)> = attempts
+            .into_iter()
+            .map(|(label, permissions, resume)| {
+                let mut task = run(permissions, resume);
+                task.profile.extra_args = vec!["--color".to_owned(), "never".to_owned()];
+                (label, build_args(&task))
+            })
+            .collect();
+        let tail = [
+            "--json",
+            "--model",
+            "gpt-5.6-sol",
+            "-c",
+            "model_reasoning_effort=medium",
+            "-c",
+            r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
+            "-c",
+            r#"approval_policy="never""#,
+            "--color",
+            "never",
+            "-",
+        ];
+        let list = |head: &[&str]| -> Vec<String> {
+            head.iter()
+                .chain(&tail)
+                .map(|arg| (*arg).to_owned())
+                .collect()
+        };
+        let expected = vec![
+            (
+                "fresh Edit",
+                list(&["exec", "--sandbox", "workspace-write"]),
+            ),
+            ("fresh ReadOnly", list(&["exec", "--sandbox", "read-only"])),
+            (
+                "resumed Edit",
+                list(&[
+                    "exec",
+                    "--sandbox",
+                    "workspace-write",
+                    "resume",
+                    "019ff122-4d61",
+                ]),
+            ),
+            (
+                "resumed ReadOnly",
+                list(&["exec", "--sandbox", "read-only", "resume", "019ff122-4d61"]),
+            ),
+        ];
         assert_eq!(
-            resumed[..3],
-            [
-                "exec".to_owned(),
-                "resume".to_owned(),
-                "019ff122-4d61".to_owned()
-            ],
-            "{resumed:?}"
+            named, expected,
+            "every attempt must name its own sandbox, checkout and approval policy"
         );
-        assert!(
-            !resumed.contains(&"--sandbox".to_owned()),
-            "a resumed attempt must not re-specify the sandbox: {resumed:?}"
-        );
+    }
+
+    #[test]
+    fn a_checkout_is_named_exactly_whatever_its_path_holds() {
+        let paths = [
+            "/srv/checkout",
+            "/srv/check\"out",
+            "/srv/check'out",
+            "/srv/check'\"out",
+            "/srv/check\\out",
+            "/srv/.upstroke/check.out",
+            "/srv/check=out",
+            "/srv/check}out",
+            "/srv/check out",
+            "/srv/check\nout",
+            "/srv/checké",
+        ];
+        let entry = |key: &str, value| toml::Table::from_iter([(key.to_owned(), value)]);
+        for path in paths {
+            let mut task = run(PermissionMode::ReadOnly, None);
+            task.workspace = PathBuf::from(path);
+            let named: Vec<_> = build_args(&task)
+                .iter()
+                .filter(|arg| arg.starts_with("projects="))
+                .map(|arg| {
+                    arg.parse::<toml::Table>()
+                        .map_err(|error| error.to_string())
+                })
+                .collect();
+            let trust = entry("trust_level", toml::Value::String("untrusted".to_owned()));
+            let projects = entry(path, toml::Value::Table(trust));
+            let document = entry("projects", toml::Value::Table(projects));
+            assert_eq!(
+                named,
+                [Ok(document)],
+                "{path:?}: the checkout must be the one key"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_whose_path_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let workspace = PathBuf::from(std::ffi::OsStr::from_bytes(b"/srv/check\xffout"));
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            for resume in [None, Some("019ff122-4d61")] {
+                let mut task = run(permissions, resume);
+                task.workspace = workspace.clone();
+                let error = CodexAdapter
+                    .build(&task)
+                    .expect_err("a checkout no argument can name must be refused")
+                    .to_string();
+                assert!(error.contains("not valid UTF-8"), "{resume:?}: {error}");
+            }
+        }
     }
 
     #[test]
@@ -1072,7 +1204,12 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         let mut run = run(PermissionMode::Edit, None);
         run.profile.effort = None;
         let args = build_args(&run);
-        assert!(!args.contains(&"-c".to_owned()), "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("model_reasoning_effort")),
+            "{args:?}"
+        );
     }
 
     #[test]
