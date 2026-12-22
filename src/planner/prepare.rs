@@ -87,7 +87,7 @@ impl Prepared {
         self.effort
     }
 
-    /// The name of the first pool for the binding's agent, if there is one.
+    /// The name of the pool a reviewer on the binding's agent would use, if the agent has one.
     pub fn pool(&self) -> Option<&str> {
         self.pool.as_deref()
     }
@@ -195,7 +195,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, Refusal> {
     if let Err(error) = crate::review::check_primary_effort(&binding, effort) {
         return Err(Refusal::UnsupportedEffort(error.to_string()));
     }
-    let pool = crate::capacity::pool_for(&binding.agent, &config.pools);
+    let pool = crate::engine::pool_for(&binding.agent, &config.pools);
     let pool = pool.map(|pool| pool.name.clone());
     if !crate::validate::builtin_adapter(&binding.agent) {
         return Err(Refusal::NoPlannerBinding);
@@ -612,5 +612,46 @@ mod tests {
 
         assert_eq!(prepare(&refusing).err(), Some(Refusal::ContainerRunner));
         assert_eq!(contents(tree.path()), before);
+    }
+
+    /// Prepares with `pools` for the agent `antigravity`, each pool a name and a kind in file
+    /// order, and checks that `chosen` is the pool `Prepared::pool` answers and the report names.
+    fn reports_pool(tree: &Path, pools: &[(&str, &str)], chosen: &str) {
+        let config = concat!(
+            "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n",
+            "model = \"gemini-4-neon\"\neffort = \"low\"\n",
+        );
+        let brief = Brief::Text("Plan the work.".to_string());
+        let options = configured(tree, config, brief);
+        let mut listed = String::new();
+        for (name, kind) in pools {
+            listed.push_str(&format!("[pools.{name}]\nkind = \"{kind}\"\n"));
+            listed.push_str("agent = \"antigravity\"\n");
+        }
+        write_file(&tree.join("pools.toml"), listed.as_bytes());
+        let prepared = prepare(&options).expect("the pools load");
+        assert!(prepared.warnings().is_empty(), "{listed}");
+        assert_eq!(prepared.pool(), Some(chosen), "{listed}");
+        let line = format!(
+            "Prospective agent: antigravity, model: gemini-4-neon, effort: low, pool: {chosen}\n"
+        );
+        let report = prepared.report();
+        let first = report.split_inclusive('\n').next();
+        assert_eq!(first, Some(line.as_str()), "{report}");
+    }
+
+    #[test]
+    fn the_pool_reported_is_the_one_a_reviewer_would_use() {
+        let tree = scratch("prepare-config-pools");
+        let paid_first = [("paid", "credits"), ("window", "subscription-window")];
+        reports_pool(tree.path(), &paid_first, "window");
+        let key_first = [("key", "api-key"), ("open", "unmetered")];
+        reports_pool(tree.path(), &key_first, "open");
+        reports_pool(tree.path(), &[("paid", "credits")], "paid");
+        let windows = [
+            ("west", "subscription-window"),
+            ("east", "subscription-window"),
+        ];
+        reports_pool(tree.path(), &windows, "west");
     }
 }
