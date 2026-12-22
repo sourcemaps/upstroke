@@ -60,7 +60,7 @@ pub(crate) struct WorkerAssembly<'a> {
     pub paths: &'a RunPaths,
     pub(crate) stem: &'a str,
     pub(crate) attempt: u32,
-    pub(crate) retry: Option<&'a RetryBrief>,
+    pub(super) retry: Option<&'a RetryBrief>,
     pub(crate) workspace: &'a Path,
     pub(crate) resume_session: Option<String>,
 }

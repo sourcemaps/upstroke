@@ -195,7 +195,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, Refusal> {
     if let Err(error) = crate::review::check_primary_effort(&binding, effort) {
         return Err(Refusal::UnsupportedEffort(error.to_string()));
     }
-    let pool = crate::engine::pool_for(&binding.agent, &config.pools);
+    let pool = crate::engine::assembly::pool_for(&binding.agent, &config.pools);
     let pool = pool.map(|pool| pool.name.clone());
     if !crate::validate::builtin_adapter(&binding.agent) {
         return Err(Refusal::NoPlannerBinding);

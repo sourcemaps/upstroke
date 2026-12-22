@@ -2,7 +2,7 @@
 #![cfg_attr(not(test), forbid(clippy::disallowed_types))]
 #![forbid(clippy::disallowed_macros)]
 
-mod assembly;
+pub(crate) mod assembly;
 mod attempt;
 mod classify;
 mod coordinator;
@@ -12,7 +12,6 @@ mod report;
 mod resume;
 pub(crate) mod topology;
 
-pub(crate) use assembly::pool_for;
 pub use coordinator::{run, run_harness, run_with};
 pub use options::{
     DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_MAX_DEFERS, Harness, ResumeOptions, RunOptions,
