@@ -256,8 +256,11 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
 
     const SAMPLING_N: u32 = 8;
     /// One bounded retry: when the first `SAMPLING_N` all completed before
-    /// their kill, the ladder has been re-aimed inside what they took, and
-    /// `SAMPLING_N` more are sampled on it before the refusal below fires.
+    /// their kill, `SAMPLING_N` more are sampled before the refusal below
+    /// fires, and their kills are not aimed by the ladder that has just
+    /// missed `SAMPLING_N` times: while none has landed while the pick was
+    /// writing, each waits for the pick's index lock, which git holds only
+    /// while it writes the index (`KillableGitChild::run_until_exists`).
     const MAX_SPAWNS: u32 = 2 * SAMPLING_N;
     /// A warm-up the budget discards, then the three it takes the median of.
     const PROBE_PICKS: usize = 4;
@@ -307,11 +310,16 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
         let staging = plant_staging_worktree(&fixture, 1, head.as_str());
 
         let aim = budget.aim(run % SAMPLING_N, SAMPLING_N);
+        let index_lock = (run >= SAMPLING_N && killed_while_writing == 0)
+            .then(|| worktree_git_dir(&staging).join("index.lock"));
         let mut child = KillableGitChild::spawn(
             &staging,
             &["cherry-pick".to_owned(), planted.commit.0.clone()],
         );
-        let ran = child.run_until(aim);
+        let ran = match &index_lock {
+            Some(lock) => child.run_until_exists(lock),
+            None => child.run_until(aim),
+        };
         let running_at_kill = ran.is_none();
         let status = child.wait();
         let died_by_kill = died_by_kill(&status);
@@ -347,7 +355,11 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
             .reaped()
             .map_or_else(|| "never".to_owned(), |reaped| format!("{reaped:?}"));
         timeline.push(format!(
-            "run {run}: aimed at {aim:?}, {}",
+            "run {run}: {}, {}",
+            match index_lock {
+                Some(_) => "aimed at its index lock".to_owned(),
+                None => format!("aimed at {aim:?}"),
+            },
             match (ran, child.kill_error()) {
                 (Some(ran), _) => format!("completed in {ran:?}"),
                 (None, _) if died_by_kill => format!("killed, the kill returned at {fired}"),
@@ -394,11 +406,12 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
 
         // The first batch is in. When no kill in it landed inside a writing
         // pick — every child completed before its kill, or every kill found
-        // a child that had not begun or one that had finished — the ladder
-        // has by then been re-aimed inside every pick that completed, and a
-        // whole second batch is sampled on it, as the T-ATTEMPT sibling's is
-        // — not a second batch cut short at its first kill, which made one
-        // earliest-rung kill the evidence of eight.
+        // a child that had not begun or one that had finished — a whole
+        // second batch is sampled, as the T-ATTEMPT sibling's is, not a
+        // second batch cut short at its first kill, which made one
+        // earliest-rung kill the evidence of eight. Its kills wait for the
+        // pick's index lock, not a rung of the ladder that has just missed
+        // eight times, until one of them lands while the pick is writing.
         if spawns == SAMPLING_N && killed_while_writing == 0 {
             planned = MAX_SPAWNS;
         }
@@ -418,8 +431,8 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
         killed_while_running >= 1,
         "no sample died by the kill: the ladder is aimed at fractions of the probe's median pick \
          and re-aimed inside every pick that completed before its kill, and when the first \
-         {SAMPLING_N} samples all completed, {SAMPLING_N} more were sampled on the re-aimed \
-         ladder, so a kill that reaches a running child cannot leave it exit 0, and a run in \
+         {SAMPLING_N} samples all completed, {SAMPLING_N} more were sampled whose kills waited \
+         for the pick's index lock, so a kill that reaches a running child cannot leave it exit 0, and a run in \
          which every child exited cleanly is a run in which nothing was killed — the evidence of \
          {spawns} samples was of completed picks, not of kills: {observed:?}; the probe measured \
          {:?}, and the ladder followed {} completion(s): {timeline:?}",
