@@ -427,19 +427,28 @@ fn the_requested_frontier_pins_load_exactly_with_their_catalogued_family() {
 
 #[test]
 fn a_fable_5_2_frontier_pin_loads_and_binds_the_frontier_tier_alone() {
+    assert_a_claude_code_frontier_pin_binds_the_frontier_tier_alone("claude-fable-5-2");
+}
+
+#[test]
+fn an_opus_5_6_frontier_pin_loads_and_binds_the_frontier_tier_alone() {
+    assert_a_claude_code_frontier_pin_binds_the_frontier_tier_alone("claude-opus-5-6");
+}
+
+fn assert_a_claude_code_frontier_pin_binds_the_frontier_tier_alone(model: &str) {
     let path = scratch(
-        "fable52pin.toml",
-        "[[pins]]\ntier = \"frontier\"\nagent = \"claude-code\"\nmodel = \"claude-fable-5-2\"\n",
+        &format!("frontierpin-{model}.toml"),
+        &format!("[[pins]]\ntier = \"frontier\"\nagent = \"claude-code\"\nmodel = \"{model}\"\n"),
     );
     let mut warnings = Vec::new();
     let cfg = load(Some(&path), &hermetic(), Some(&missing()), &mut warnings)
-        .unwrap_or_else(|error| panic!("claude-code/claude-fable-5-2 must load: {error}"));
+        .unwrap_or_else(|error| panic!("claude-code/{model} must load: {error}"));
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(cfg.pins.len(), 1);
     let pin = &cfg.pins[0];
     assert_eq!(
         (pin.tier, pin.agent.as_str(), pin.model.as_str(), pin.effort),
-        (Tier::Frontier, "claude-code", "claude-fable-5-2", None),
+        (Tier::Frontier, "claude-code", model, None),
         "the pin keeps the exact pair it was given"
     );
     assert_eq!(
@@ -489,7 +498,7 @@ fn a_fable_5_2_frontier_pin_loads_and_binds_the_frontier_tier_alone() {
             (
                 Tier::Frontier,
                 "claude-code".to_owned(),
-                "claude-fable-5-2".to_owned(),
+                model.to_owned(),
                 true
             ),
         ],
