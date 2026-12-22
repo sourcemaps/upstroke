@@ -15,10 +15,14 @@ use thiserror::Error;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 #[cfg(windows)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, WAIT_TIMEOUT};
+#[cfg(windows)]
+use windows_sys::Win32::System::Console::{
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
@@ -193,6 +197,136 @@ impl StopSignal {
     }
 }
 
+/// What this module undoes when a value it handed out is dropped. Each kind of
+/// teardown is a variant, so the module has one `Drop` and the effect policy
+/// one row for it.
+#[cfg(windows)]
+#[derive(Debug)]
+enum Release {
+    /// Unregisters [`console_handler`] and then empties [`ACTIVE_STOP`].
+    ConsoleHandler,
+}
+
+#[cfg(windows)]
+impl Drop for Release {
+    fn drop(&mut self) {
+        match self {
+            Release::ConsoleHandler => {
+                // Unregister before emptying the slot, and without its lock
+                // held, for the reason `install_console_stop` gives. A handler
+                // Windows started before this still finds a signal it can stop,
+                // or an empty slot.
+                // SAFETY: the pointer is `console_handler`, the function
+                // `install_console_stop` registered, which lives for the whole
+                // process; the call passes no memory. A failure is ignored:
+                // the slot is emptied below, so a handler left registered
+                // returns 0 and the default handler acts.
+                let _ = unsafe { SetConsoleCtrlHandler(Some(console_handler), 0) };
+                // The signal is taken out and dropped after the lock is let go.
+                drop(
+                    ACTIVE_STOP
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take(),
+                );
+            }
+        }
+    }
+}
+
+/// The signal the console handler stops, `Some` while a [`ConsoleStopGuard`]
+/// lives, which makes it the claim that admits one guard at a time. It holds a
+/// clone, so the event cannot close while the handler can still run.
+#[cfg(windows)]
+static ACTIVE_STOP: Mutex<Option<StopSignal>> = Mutex::new(None);
+
+/// The console handler that [`install_console_stop`] registers. Windows runs it
+/// on a thread of its own for each console event.
+///
+/// For Ctrl-C, Ctrl-Break, a console close and a shutdown it stops the signal
+/// in [`ACTIVE_STOP`] and returns 1, which tells Windows the event is handled.
+/// With no signal in the slot, for a signal that cannot be stopped and for any
+/// other event it returns 0, so that the next handler, and in the end the
+/// default one, acts.
+#[cfg(windows)]
+extern "system" fn console_handler(event: u32) -> i32 {
+    if !matches!(
+        event,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        return 0;
+    }
+    let slot = ACTIVE_STOP.lock().unwrap_or_else(PoisonError::into_inner);
+    match slot.as_ref().map(StopSignal::stop) {
+        Some(Ok(())) => 1,
+        Some(Err(_)) | None => 0,
+    }
+}
+
+/// While it lives, Ctrl-C, Ctrl-Break, a console close and a shutdown stop the
+/// [`StopSignal`] given to [`install_console_stop`]. Dropping it unregisters
+/// the handler and then lets go of the signal.
+#[derive(Debug)]
+pub struct ConsoleStopGuard {
+    /// The teardown that runs when the guard is dropped, held for that alone.
+    #[cfg(windows)]
+    _release: Release,
+}
+
+/// Makes the console's Ctrl-C, Ctrl-Break, close and shutdown events stop
+/// `signal`, as `SIGINT` and `SIGTERM` stop the Unix server, until the guard it
+/// returns is dropped. One guard can live in a process at a time.
+///
+/// After a close or a shutdown event Windows may end the process soon after the
+/// handler returns, whatever the server is doing then. Anything that must
+/// survive the stop has to be on disk before then.
+///
+/// # Errors
+///
+/// [`PipeError::Unsupported`] off Windows; on Windows,
+/// [`PipeError::AlreadyInstalled`] while another guard lives, or the error
+/// `SetConsoleCtrlHandler` failed with.
+pub fn install_console_stop(signal: &StopSignal) -> Result<ConsoleStopGuard, PipeError> {
+    #[cfg(windows)]
+    {
+        // The slot's lock is never held across `SetConsoleCtrlHandler`. Windows
+        // may hold its own lock on the handler list while it runs a handler,
+        // and the handler waits for the slot's lock, so a thread that called in
+        // holding the slot's lock could wait on Windows forever while the
+        // handler waits on it.
+        {
+            let mut slot = ACTIVE_STOP.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_some() {
+                return Err(PipeError::AlreadyInstalled);
+            }
+            *slot = Some(signal.clone());
+        }
+        // SAFETY: `console_handler` has the signature and the `system` calling
+        // convention of a `PHANDLER_ROUTINE`, and a function lives for the whole
+        // process, so Windows may call it from any thread at any time.
+        let added = unsafe { SetConsoleCtrlHandler(Some(console_handler), 1) };
+        if added == 0 {
+            let error = last_error("SetConsoleCtrlHandler");
+            drop(
+                ACTIVE_STOP
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+            return Err(error);
+        }
+        Ok(ConsoleStopGuard {
+            _release: Release::ConsoleHandler,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // Off Windows there is no console handler to give the signal to.
+        let _ = signal;
+        Err(PipeError::Unsupported)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +347,12 @@ mod tests {
         assert!(
             matches!(StopSignal::create(), Err(PipeError::Unsupported)),
             "a stop signal is refused off Windows"
+        );
+        // Off Windows a stop signal has no field, so a literal makes one.
+        let signal = StopSignal {};
+        assert!(
+            matches!(install_console_stop(&signal), Err(PipeError::Unsupported)),
+            "the console guard is refused off Windows"
         );
     }
 
@@ -246,6 +386,51 @@ mod tests {
         signal.stop().expect("a second stop succeeds");
         assert!(signal.is_stopped(), "a second stop leaves it stopped");
         assert!(clone.is_stopped(), "the stop stays");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_guard_admits_one_owner_and_empties_its_slot() {
+        // No console event Windows defines has this number.
+        const UNKNOWN_EVENT: u32 = u32::MAX;
+
+        let signal = StopSignal::create().expect("a stop signal is created");
+        let guard = install_console_stop(&signal).expect("the first install succeeds");
+        assert!(
+            matches!(
+                install_console_stop(&signal),
+                Err(PipeError::AlreadyInstalled)
+            ),
+            "a second install is refused while the first guard lives"
+        );
+
+        assert_eq!(
+            console_handler(UNKNOWN_EVENT),
+            0,
+            "an unknown event is left to the default handler"
+        );
+        assert!(
+            !signal.is_stopped(),
+            "an unknown event leaves the signal alone"
+        );
+
+        assert_eq!(
+            console_handler(CTRL_BREAK_EVENT),
+            1,
+            "Ctrl-Break is handled"
+        );
+        assert!(signal.is_stopped(), "Ctrl-Break stops the signal");
+
+        drop(guard);
+        assert_eq!(
+            console_handler(CTRL_BREAK_EVENT),
+            0,
+            "with the guard dropped the slot is empty, so the default handler acts"
+        );
+
+        let other = StopSignal::create().expect("another stop signal is created");
+        let again = install_console_stop(&other).expect("an install after the drop succeeds");
+        drop(again);
     }
 
     #[cfg(windows)]

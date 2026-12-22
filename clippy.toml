@@ -188,10 +188,12 @@ disallowed-methods = [
     { path = "upstroke::capacity_serve::ask", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `ask` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
     { path = "upstroke::capacity_serve::close", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `close` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
     { path = "upstroke::capacity_serve::serve", reason = "UPSTROKE-WRAPPER: capacity serve Unix socket listener and durable replay log; invoked only by `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27)" },
-    # The Windows named-pipe transport's stop signal. Both paths exist on every
-    # target, where they refuse off Windows, so they resolve on every host.
+    # The Windows named-pipe transport's stop signal and the console guard that
+    # stops it. Each path exists on every target, where it refuses off Windows,
+    # so it resolves on every host.
     { path = "upstroke::capacity_serve::win_pipe::StopSignal::create", reason = "UPSTROKE-WRAPPER: creates the Windows transport's stop signal, an unnamed manual-reset Win32 event whose handle no child inherits (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::StopSignal::stop", reason = "UPSTROKE-WRAPPER: sets the Windows transport's stop signal for every holder of it, for good, which tells the server to stop (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::install_console_stop", reason = "UPSTROKE-WRAPPER: registers the Windows transport's process-wide console handler, which makes Ctrl-C, Ctrl-Break, a console close and a shutdown stop the server's stop signal until its guard is dropped (DESIGN.md §13, §18, §20, §27)" },
     # The legacy engine's own conductors, in the classification domain since
     # #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`): `pub(super)` items of the private
     # modules `engine::{attempt,coordinator,resume}`, which every module under

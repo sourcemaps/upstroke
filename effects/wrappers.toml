@@ -2365,12 +2365,21 @@ funnel = []
 # signal creates a kernel event object, and stopping it sets that event for
 # every holder; both are denied by path in `clippy.toml`, as the serve entry
 # points above are, so only the transport and the serve loop reach them.
-# `is_stopped` waits 0 ms on the event, which only reads its state.
+# `install_console_stop` registers a process-wide console handler that makes
+# Ctrl-C, Ctrl-Break, a console close and a shutdown stop that signal, and is
+# denied by path the same way. `is_stopped` waits 0 ms on the event, which only
+# reads its state.
 effectful = [
     "StopSignal::create",
     "StopSignal::stop",
+    "install_console_stop",
 ]
-effectful_unnameable = []
+# The module's one `Drop` body is `Release::drop`, which undoes what the module
+# set up: it unregisters the console handler and empties its slot when a
+# `ConsoleStopGuard` is dropped (multiplicity 1).
+effectful_unnameable = [
+    "drop",
+]
 effect_free = [
     "is_stopped",
 ]
