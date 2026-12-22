@@ -2372,8 +2372,13 @@ funnel = []
 # attributes, its owner and its access list through that one handle and the
 # process token, and keeps the handle open in the `ServeDir` it returns; it is
 # denied by path the same way. `ServeDir::path` and `ServeDir::endpoint` only
-# return what the open stored.
+# return what the open stored. `PipeConnection::receive_line` reads a
+# connected pipe and `PipeConnection::send_line` writes to it, each by
+# overlapped Win32 I/O under a deadline and the stop signal, and each is denied
+# by path the same way.
 effectful = [
+    "PipeConnection::receive_line",
+    "PipeConnection::send_line",
     "StopSignal::create",
     "StopSignal::stop",
     "install_console_stop",

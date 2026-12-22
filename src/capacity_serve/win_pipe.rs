@@ -24,12 +24,15 @@ use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(windows)]
+use std::time::Instant;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_CANNOT_MAKE,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID,
-    ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -50,22 +53,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
-    READ_CONTROL, VOLUME_NAME_DOS,
+    READ_CONTROL, ReadFile, VOLUME_NAME_DOS, WriteFile,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
 };
 #[cfg(windows)]
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AceKind, AceView, SecurityView, SidString, Win32Class, classify_win32, owner_only_dir_sddl,
-    verify_dir_security,
+    AceKind, AceView, Frame, IoEnd, Issued, LineAccumulator, PIPE_BUFFER_BYTES, SecurityView,
+    SidString, Waited, Win32Class, classify_win32, drive, owner_only_dir_sddl, verify_dir_security,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -160,6 +166,34 @@ fn insecure(reason: &str) -> PipeError {
     }
 }
 
+/// A new manual-reset event with no name, created not signalled and with a
+/// handle no child process inherits, or the Win32 error `CreateEventW` failed
+/// with.
+#[cfg(windows)]
+fn manual_reset_event() -> Result<OwnedHandle, u32> {
+    let manual_reset = 1;
+    let initially_signalled = 0;
+    // SAFETY: every argument is a value or a null pointer. No security
+    // attributes give the event the default descriptor and a handle no child
+    // inherits, and no name leaves it unnamed, so no other process can open it.
+    let raw = unsafe {
+        CreateEventW(
+            std::ptr::null(),
+            manual_reset,
+            initially_signalled,
+            std::ptr::null(),
+        )
+    };
+    if raw.is_null() {
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        return Err(unsafe { GetLastError() });
+    }
+    // SAFETY: `CreateEventW` succeeded, so `raw` is a valid handle that nothing
+    // else owns, and it is wrapped exactly once, here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
 /// A switch that tells every holder of a clone that the server is to stop.
 ///
 /// On Windows it is a manual-reset event with no name, created not signalled
@@ -182,26 +216,7 @@ impl StopSignal {
     pub fn create() -> Result<StopSignal, PipeError> {
         #[cfg(windows)]
         {
-            let manual_reset = 1;
-            let initially_signalled = 0;
-            // SAFETY: every argument is a value or a null pointer. No security
-            // attributes give the event the default descriptor and a handle no
-            // child inherits, and no name leaves it unnamed, so no other
-            // process can open it.
-            let raw = unsafe {
-                CreateEventW(
-                    std::ptr::null(),
-                    manual_reset,
-                    initially_signalled,
-                    std::ptr::null(),
-                )
-            };
-            if raw.is_null() {
-                return Err(last_error("CreateEventW"));
-            }
-            // SAFETY: `CreateEventW` succeeded, so `raw` is a valid handle that
-            // nothing else owns, and it is wrapped exactly once, here.
-            let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let event = manual_reset_event().map_err(|code| os_error("CreateEventW", code))?;
             Ok(StopSignal {
                 event: Arc::new(event),
             })
@@ -1127,6 +1142,362 @@ pub fn open_serve_dir(path: &Path, create: bool) -> Result<ServeDir, PipeError> 
         // path through.
         let _ = (path, create);
         Err(PipeError::Unsupported)
+    }
+}
+
+/// A limit on how long a call may take, counted from when it began.
+///
+/// It keeps the start and the limit and compares the time elapsed since the
+/// start with the limit. It never adds the limit to the start, because a long
+/// enough limit makes that `Instant` overflow.
+#[cfg(windows)]
+struct Deadline {
+    /// When the call began.
+    start: Instant,
+    /// How long the call may take.
+    limit: std::time::Duration,
+}
+
+#[cfg(windows)]
+impl Deadline {
+    /// A deadline `limit` from now.
+    fn from_now(limit: std::time::Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            limit,
+        }
+    }
+
+    /// The milliseconds left before the deadline, rounded up, so that it is 0
+    /// only once the deadline has passed.
+    fn remaining_ms(&self) -> u128 {
+        const NANOS_PER_MS: u128 = 1_000_000;
+        self.limit
+            .saturating_sub(self.start.elapsed())
+            .as_nanos()
+            .div_ceil(NANOS_PER_MS)
+    }
+}
+
+/// One overlapped transfer on a pipe, with the buffer it moves bytes through.
+#[cfg(windows)]
+enum Transfer<'a> {
+    /// A read of at most as many bytes as the buffer holds, into it.
+    Read(&'a mut [u8]),
+    /// A write of at most the whole buffer, from it.
+    Write(&'a [u8]),
+}
+
+/// Runs `transfer` on `handle`, a pipe opened for overlapped I/O, through
+/// [`drive`], and returns the bytes it moved.
+///
+/// The wait ends early when `deadline` passes, if there is one, or when `stop`
+/// is stopped, if there is one; work that finished wins over a stop. The event
+/// the operation signals and its `OVERLAPPED` record belong to this call's
+/// frame, and `drive` does not return while the operation is pending, so
+/// neither they nor the buffer go away while Windows may still write to them.
+///
+/// An event that cannot be created ends the call before anything is issued, as
+/// [`IoEnd::Win32`] with the code `CreateEventW` failed with.
+#[cfg(windows)]
+fn run_overlapped(
+    handle: &OwnedHandle,
+    transfer: Transfer<'_>,
+    deadline: Option<&Deadline>,
+    stop: Option<&StopSignal>,
+) -> Result<u32, IoEnd> {
+    // What `WaitForMultipleObjects` returns when the stop event, the second
+    // object, is the first one signalled.
+    const STOP_OBJECT: u32 = WAIT_OBJECT_0 + 1;
+
+    let event = manual_reset_event().map_err(IoEnd::Win32)?;
+    let pipe = handle.as_raw_handle();
+    let mut record = OVERLAPPED {
+        hEvent: event.as_raw_handle(),
+        ..OVERLAPPED::default()
+    };
+    // Windows writes to the record while the operation is pending, so from here
+    // on it is reached through this one pointer alone, never by a reference.
+    let overlapped = &raw mut record;
+    // The operation's event comes first, so that when both are signalled the
+    // wait reports the finished work and not the stop.
+    let objects = [
+        event.as_raw_handle(),
+        stop.map_or(std::ptr::null_mut(), |signal| signal.event.as_raw_handle()),
+    ];
+    let count: u32 = if stop.is_some() { 2 } else { 1 };
+
+    let issue = move || {
+        let started = match transfer {
+            Transfer::Read(buffer) => {
+                let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+                let start = buffer.as_mut_ptr();
+                // SAFETY: `pipe` is the handle `handle` owns for the whole call.
+                // The buffer is borrowed for the whole call and holds at least
+                // `length` bytes from `start`. `overlapped` points to this
+                // frame's record, whose event is set, and `drive` collects a
+                // pending operation before this function returns, so the buffer
+                // and the record outlive it. The count pointer is null, as an
+                // overlapped call allows.
+                unsafe { ReadFile(pipe, start, length, std::ptr::null_mut(), overlapped) }
+            }
+            Transfer::Write(buffer) => {
+                let length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+                let start = buffer.as_ptr();
+                // SAFETY: `pipe` is the handle `handle` owns for the whole call.
+                // The buffer is borrowed for the whole call and holds at least
+                // `length` bytes from `start`, which Windows only reads.
+                // `overlapped` points to this frame's record, whose event is
+                // set, and `drive` collects a pending operation before this
+                // function returns, so the buffer and the record outlive it.
+                // The count pointer is null, as an overlapped call allows.
+                unsafe { WriteFile(pipe, start, length, std::ptr::null_mut(), overlapped) }
+            }
+        };
+        if started != 0 {
+            return Issued::Done;
+        }
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        let code = unsafe { GetLastError() };
+        if code == ERROR_IO_PENDING {
+            Issued::Pending
+        } else {
+            Issued::Failed(code)
+        }
+    };
+    let remaining_ms = move || deadline.map(Deadline::remaining_ms);
+    let wait = move |slice: u32| {
+        let first = objects.as_ptr();
+        // SAFETY: `first` is the start of `objects`, whose first `count`
+        // entries are valid handles for the whole call: the event this frame
+        // owns and, when there is a stop signal, its event, which `stop` keeps
+        // open. The call only waits on them.
+        let waited = unsafe { WaitForMultipleObjects(count, first, 0, slice) };
+        match waited {
+            WAIT_OBJECT_0 => Waited::Done,
+            STOP_OBJECT => Waited::Stopped,
+            WAIT_TIMEOUT => Waited::Elapsed,
+            _ => {
+                // SAFETY: `GetLastError` takes no argument and only reads the
+                // calling thread's last-error value, directly after the call
+                // that failed.
+                Waited::Failed(unsafe { GetLastError() })
+            }
+        }
+    };
+    let cancel = move || {
+        // SAFETY: `pipe` is the handle `handle` owns for the whole call, and
+        // `overlapped` points to this frame's record, which names the one
+        // operation to cancel; Windows does not keep the pointer. The result is
+        // ignored: when the call fails, the operation has ended already, and
+        // `collect` reports how.
+        let _ = unsafe { CancelIoEx(pipe, overlapped) };
+    };
+    let collect = move || {
+        let mut moved = 0;
+        // SAFETY: `pipe` and `overlapped` are the handle and the record the
+        // operation was issued with, and both are valid for the whole call. A
+        // wait of 1 returns only once the operation has ended, so Windows has
+        // let go of the record and the buffer. `moved` is a local that outlives
+        // the call.
+        let finished = unsafe { GetOverlappedResult(pipe, overlapped, &mut moved, 1) };
+        if finished == 0 {
+            // SAFETY: `GetLastError` takes no argument and only reads the
+            // calling thread's last-error value, directly after the call that
+            // failed.
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(moved)
+    };
+    drive(issue, remaining_ms, wait, cancel, collect)
+}
+
+/// The error for `end`, the way an overlapped run of the Win32 call
+/// `operation` ended without moving bytes.
+#[cfg(windows)]
+fn io_end_error(operation: &'static str, end: IoEnd) -> PipeError {
+    match end {
+        IoEnd::TimedOut => PipeError::TimedOut,
+        IoEnd::Stopped => PipeError::Stopped,
+        IoEnd::WaitFailed(code) => PipeError::Os {
+            operation: "WaitForMultipleObjects",
+            code,
+        },
+        IoEnd::Win32(code) => os_error(operation, code),
+    }
+}
+
+/// The answer a reader gives for `frame`, which the line accumulator reported,
+/// or `None` when the accumulator needs the next bytes.
+#[cfg(windows)]
+fn found(frame: Frame) -> Option<ReadLine> {
+    match frame {
+        Frame::Line(line) => Some(ReadLine::Line(line)),
+        Frame::TooLong => Some(ReadLine::TooLong),
+        Frame::NeedMore => None,
+    }
+}
+
+/// What [`PipeConnection::receive_line`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadLine {
+    /// One line, without the line feed that ended it.
+    Line(Vec<u8>),
+    /// The bound was reached with no line feed: the line is too long, and
+    /// every later call answers the same.
+    TooLong,
+    /// The other end closed the pipe.
+    Eof {
+        /// Whether bytes that end no line were held when it closed, so that it
+        /// closed inside a line rather than between two.
+        partial: bool,
+    },
+}
+
+/// One end of a connected pipe, which reads and writes lines under a deadline
+/// and a stop signal.
+///
+/// On Windows it owns the pipe's handle, opened for overlapped I/O, and the
+/// bytes read past the last line it gave out, bounded by
+/// [`MAX_FRAME_BYTES`](super::pipe_model::MAX_FRAME_BYTES) for each line.
+///
+/// Dropping it closes the handle and does nothing else. It does not call
+/// `FlushFileBuffers`, which waits until the other end has read everything and
+/// so can block for ever, nor `DisconnectNamedPipe`, which throws away the
+/// bytes the other end has not read yet.
+#[derive(Debug)]
+pub struct PipeConnection {
+    /// The pipe's handle, opened for overlapped I/O, which only this value
+    /// owns and its drop closes.
+    #[cfg(windows)]
+    handle: OwnedHandle,
+    /// The bytes read and not yet given out in a line, each frame bounded by
+    /// [`MAX_FRAME_BYTES`](super::pipe_model::MAX_FRAME_BYTES).
+    #[cfg(windows)]
+    lines: LineAccumulator,
+}
+
+impl PipeConnection {
+    /// Reads the next line, and gives it out without its line feed.
+    ///
+    /// A line already held from an earlier read is given out first, without a
+    /// read. Otherwise it reads chunks of at most
+    /// [`PIPE_BUFFER_BYTES`](super::pipe_model::PIPE_BUFFER_BYTES) until a line
+    /// ends, the bound is reached or the other end closes the pipe. A read of 0
+    /// bytes is the other end's write of 0 bytes and not the end of the stream,
+    /// so the reading goes on. Before each chunk it checks `stop` and then the
+    /// deadline, which counts from the call.
+    ///
+    /// The bytes read past the line are held for the next call, and so are the
+    /// bytes read before a [`PipeError::TimedOut`] or a [`PipeError::Stopped`],
+    /// so a later call goes on from there.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::Unsupported`] off Windows. On Windows,
+    /// [`PipeError::Stopped`] once `stop` is stopped, [`PipeError::TimedOut`]
+    /// once `deadline` has passed, or the error a Win32 call failed with.
+    pub fn receive_line(
+        &mut self,
+        deadline: std::time::Duration,
+        stop: Option<&StopSignal>,
+    ) -> Result<ReadLine, PipeError> {
+        #[cfg(windows)]
+        {
+            const OPERATION: &str = "ReadFile";
+            let deadline = Deadline::from_now(deadline);
+            if let Some(held) = found(self.lines.push(&[])) {
+                return Ok(held);
+            }
+            let mut chunk = vec![0_u8; widen(OPERATION, PIPE_BUFFER_BYTES)?];
+            loop {
+                if stop.is_some_and(StopSignal::is_stopped) {
+                    return Err(PipeError::Stopped);
+                }
+                if deadline.remaining_ms() == 0 {
+                    return Err(PipeError::TimedOut);
+                }
+                let transfer = Transfer::Read(chunk.as_mut_slice());
+                let read = match run_overlapped(&self.handle, transfer, Some(&deadline), stop) {
+                    Ok(read) => widen(OPERATION, read)?,
+                    Err(IoEnd::Win32(code)) if classify_win32(code) == Win32Class::PeerClosed => {
+                        return Ok(ReadLine::Eof {
+                            partial: self.lines.has_partial(),
+                        });
+                    }
+                    Err(end) => return Err(io_end_error(OPERATION, end)),
+                };
+                let bytes = chunk
+                    .get(..read)
+                    .ok_or_else(|| os_error(OPERATION, ERROR_INSUFFICIENT_BUFFER))?;
+                if let Some(line) = found(self.lines.push(bytes)) {
+                    return Ok(line);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // Off Windows there is no pipe to read from.
+            let _ = (deadline, stop);
+            Err(PipeError::Unsupported)
+        }
+    }
+
+    /// Writes exactly `bytes`, in chunks of at most
+    /// [`PIPE_BUFFER_BYTES`](super::pipe_model::PIPE_BUFFER_BYTES). The caller
+    /// ends the line with its line feed; nothing is added.
+    ///
+    /// Before each chunk it checks `stop` and then the deadline, which counts
+    /// from the call.
+    ///
+    /// After an error the other end may have received part of the line, which
+    /// nothing can take back, so the caller drops the connection rather than
+    /// write to it again.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::Unsupported`] off Windows. On Windows,
+    /// [`PipeError::Stopped`] once `stop` is stopped, [`PipeError::TimedOut`]
+    /// once `deadline` has passed, [`PipeError::BrokenPipe`] when the other end
+    /// has closed the pipe, or the error a Win32 call failed with.
+    pub fn send_line(
+        &mut self,
+        bytes: &[u8],
+        deadline: std::time::Duration,
+        stop: Option<&StopSignal>,
+    ) -> Result<(), PipeError> {
+        #[cfg(windows)]
+        {
+            const OPERATION: &str = "WriteFile";
+            let deadline = Deadline::from_now(deadline);
+            let most = widen(OPERATION, PIPE_BUFFER_BYTES)?;
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                if stop.is_some_and(StopSignal::is_stopped) {
+                    return Err(PipeError::Stopped);
+                }
+                if deadline.remaining_ms() == 0 {
+                    return Err(PipeError::TimedOut);
+                }
+                let length = rest.len().min(most);
+                let transfer = Transfer::Write(rest.get(..length).unwrap_or_default());
+                let written = run_overlapped(&self.handle, transfer, Some(&deadline), stop)
+                    .map_err(|end| io_end_error(OPERATION, end))?;
+                let written = widen(OPERATION, written)?;
+                if written > length {
+                    return Err(os_error(OPERATION, ERROR_INSUFFICIENT_BUFFER));
+                }
+                rest = rest.get(written..).unwrap_or_default();
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            // Off Windows there is no pipe to write to.
+            let _ = (bytes, deadline, stop);
+            Err(PipeError::Unsupported)
+        }
     }
 }
 
