@@ -22,7 +22,8 @@ use crate::util;
 use super::{
     COMMIT_RECORD, COMMIT_RECORD_STAGED, CommitRecord, CreatingMarker, MARKER, MARKER_STAGED,
     NoHooks, OWNER_RECORD, OWNER_RECORD_STAGED, OwnerRecord, PLAN, PRIVATE_DIRS, PUBLIC_DIRS,
-    RunDirHooks, RunPaths, create_dir, funnel, publish, remove_file_if_present, stage_json,
+    RunDirHooks, RunPaths, checked_component, create_dir, funnel, publish, remove_file_if_present,
+    stage_json,
 };
 
 impl RunPaths {
@@ -314,12 +315,20 @@ pub fn write_plan(
 }
 
 /// `RunDir.WriteQuestionPayload` — written before the question is announced.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] when `component` is not a name
+/// [`util::filename_component`] would return unchanged, before the site is
+/// reached and before anything is written. Otherwise whatever the funnel
+/// returns.
 pub fn write_question_payload<T: Serialize>(
     questions: &Path,
     component: &str,
     payload: &T,
     hooks: &mut dyn RunDirHooks,
 ) -> Result<(), UpstrokeError> {
+    let component = checked_component(component)?;
     funnel(
         hooks,
         EffectSiteId::RunDir(RunDirSite::WriteQuestionPayload),
