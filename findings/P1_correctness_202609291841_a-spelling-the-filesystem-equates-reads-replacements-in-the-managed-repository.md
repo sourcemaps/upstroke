@@ -5,7 +5,7 @@ disposition: accepted-risk
 category: correctness
 pr: 326
 reviewed_sha: 6acf1216410f0a1485ef2bfbbd23994c44618d92
-location: src/runner/host/environment.rs:345
+location: src/runner/host/environment.rs:309
 provenance: fix_regression   # corrected on the owner's ruling of 2026-09-29: at master d6f65cbb the gate passes through the missed spelling, and #326's repair makes it fail; the Provenance section gives the measurement
 first_bad: b2e6dc60c45916b57759ff5bc310a86a3f511bc1   # the path-scoped include it escapes; prior finding LEGACY-WORKSPACE-V1-RUNNER-READS-THE-REPLACED-GRAPH-OVER-A-RECORDED-SNAPSHOT
 guard: a report of a role that names a Git directory with such a character without meaning to
@@ -14,10 +14,11 @@ guard: a report of a role that names a Git directory with such a character witho
 ## What is left
 
 A v0.1 role reads the replaced graph over a snapshot the v0.1 workspace wrote from the recorded one, so the
-producer and the role disagree, where the managed repository's path is entirely ASCII and the role names its Git
-directory with a character outside ASCII that the filesystem folds onto an ASCII letter. Under a path outside
-ASCII, the runner now appends `core.useReplaceRefs=false` itself after the includes, which matches no path; the
-test `a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_every_spelling` witnesses it.
+producer and the role disagree, where the role names its Git directory with a look-alike character, one outside
+ASCII that the filesystem folds onto an ASCII letter, in place of that letter in an all-ASCII component of the
+managed repository's path, whatever its other components hold. A component that holds a byte outside ASCII is
+matched by `*`, so every spelling of it is matched; the test
+`a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_every_spelling` witnesses it.
 
 ## Measurement
 
@@ -29,7 +30,7 @@ conditions, `git --git-dir=<spelling> cat-file -p`; `WORKTREES` read the recorde
 
 ## Cause
 
-`matched` (`src/runner/host/environment.rs:345`) spells a folding component's ASCII letters as classes of both
+`matched` (`src/runner/host/environment.rs:309`) spells a folding component's ASCII letters as classes of both
 cases and leaves every other byte literal. Git's `includeIf.gitdir:` is a byte pattern over the realpath of the
 command's Git directory, and on Linux that realpath keeps the spelling it was given, while the filesystem, not Git,
 decides which other spellings name the same directory.
@@ -57,8 +58,9 @@ takes `git replace` away from every other repository the roles read, for every m
 ignores case, because `worktrees` itself holds a `k` and an `s`.
 
 Decided on the owner's behalf on 2026-12-22 by ruling r449, continuation 1 (Claude Opus 5.6 at max), under the
-owner's words of 2026-12-22T00:21:08Z: 'for all decisions use opus on max, or astra on max'. This does not record
-that the owner read or accepted this item.
+owner's words of 2026-12-22T00:21:08Z: 'for all decisions use opus on max, or astra on max'. Ruling r443 of the
+same day, under the same words, extends this to the all-ASCII components of a path that also holds other ones.
+This does not record that the owner read or accepted this item.
 
 It is an exception to the rules in `MAINTAINING.md` step 5 and `findings/PROCESS.md` that a reproduced finding is
 fixed or rejected. To undo it: set `core.useReplaceRefs=false` without a condition whenever the disk ignores case,
