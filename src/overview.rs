@@ -14,6 +14,7 @@ use serde::{Serialize, Serializer};
 
 use crate::capacity::PoolKind;
 use crate::capacity::calibrate::BP_SCALE;
+use crate::ir::{Effort, TaskKind};
 use crate::util::rfc3339_utc;
 
 mod text;
@@ -223,6 +224,242 @@ pub enum Grants {
 pub enum GrantsGap {
     /// No run asks the capacity handler for a grant yet.
     NoRunAsksYet,
+}
+
+/// The repository's unfinished runs, and how many of the other runs and folders there are.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Runs {
+    /// One entry per unfinished run.
+    pub runs: Vec<Run>,
+    /// How many runs have finished.
+    pub finished_runs: usize,
+    /// How many runs an older version of Upstroke wrote, which the overview doesn't read.
+    pub older_format_runs: usize,
+    /// The runs that couldn't be read, `None` for an id that isn't in Upstroke's shape.
+    pub unreadable_runs: Vec<Option<Id>>,
+    /// How many folders among the runs hold no run.
+    pub folders_without_a_run: usize,
+}
+
+/// One unfinished run, with its tasks that could start, are running or wait.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Run {
+    /// The run's id, `None` when it isn't in Upstroke's shape.
+    pub run: Option<Id>,
+    /// Where the run stands.
+    pub state: RunState,
+    /// When the run's last event was written, when that is known.
+    pub last_event_at: Option<Timestamp>,
+    /// How many places the run has for its tasks, and how many are in use.
+    pub places: Places,
+    /// How many of the plan's own tasks there are, and how many have merged or failed.
+    pub tasks: TaskCounts,
+    /// The command that continues the run, `None` while a process holds it or when its id has
+    /// another shape.
+    pub next_command: Option<String>,
+    /// The steps that could start now, in the run's own order.
+    pub could_start: Vec<Startable>,
+    /// The tasks with a step under way.
+    pub running: Vec<Running>,
+    /// The tasks that wait, each with every reason it waits.
+    pub waiting: Vec<Waiting>,
+}
+
+/// How many places a run has for its tasks, and how many are in use.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Places {
+    /// How many tasks the run lets work at once.
+    pub limit: u32,
+    /// How many places are in use.
+    pub in_use: u32,
+}
+
+/// How many of the plan's own tasks there are, and how many have merged or failed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct TaskCounts {
+    /// How many tasks the plan has.
+    pub total: u32,
+    /// How many of them have merged.
+    pub merged: u32,
+    /// How many of them have failed.
+    pub failed: u32,
+}
+
+/// Where an unfinished run stands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum RunState {
+    /// A process holds the run and starts its next steps.
+    Running,
+    /// The run stopped to wait for answers to its questions.
+    WaitingForAnswers,
+    /// The run stopped at its budget.
+    AtRunBudget,
+    /// The run stopped at a task's budget.
+    AtTaskBudget,
+    /// The run stopped, and none of the other states says why.
+    Stopped,
+}
+
+/// A task as the plan numbers it. Its id and title are there only when names were asked for.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Task {
+    /// The task's number, from 1, written as `task`.
+    #[serde(rename = "task")]
+    pub number: u32,
+    /// The plan's task this one repairs, for a repair the run made.
+    pub repair_of: Option<u32>,
+    /// What kind of work the task is.
+    pub kind: TaskKind,
+    /// The task's id in the plan, when names were asked for.
+    pub id: Option<String>,
+    /// The task's title in the plan, when names were asked for.
+    pub title: Option<String>,
+}
+
+/// The worker's agent and model, `None` where this version doesn't know the word.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Route {
+    /// The agent that does the work, when this version knows it.
+    pub agent: Option<&'static str>,
+    /// The model the agent runs, when this version knows it.
+    pub model: Option<&'static str>,
+    /// The effort the worker is asked for, when one is set.
+    pub effort: Option<Effort>,
+}
+
+/// A task with a step that could start now. The task's fields are written beside `step`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Startable {
+    /// The task.
+    #[serde(flatten)]
+    pub task: Task,
+    /// The step that could start.
+    pub step: Step,
+}
+
+/// A step that could start now, written with its word under `kind`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Step {
+    /// The task's attempt passed, and its merge is first in line.
+    Merge,
+    /// The task's last attempt may be tried again.
+    Retry {
+        /// Who would make the attempt.
+        route: Route,
+    },
+    /// The task's first attempt, now that the tasks it needs have merged.
+    Start {
+        /// The tasks it needs, all of them merged.
+        needs: Vec<u32>,
+        /// Who would make the attempt.
+        route: Route,
+    },
+}
+
+/// A task with a step under way. The task's fields are written beside `doing`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Running {
+    /// The task.
+    #[serde(flatten)]
+    pub task: Task,
+    /// The step under way.
+    pub doing: Doing,
+    /// When the step started, when that is known.
+    pub since: Option<Timestamp>,
+}
+
+/// A step under way, written with its word under `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Doing {
+    /// An attempt at the task.
+    Attempt {
+        /// Who makes the attempt.
+        route: Route,
+    },
+    /// The task's merge.
+    Merge,
+}
+
+/// A task that can't start yet, with every reason it waits. The task's fields are written beside
+/// `reasons`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Waiting {
+    /// The task.
+    #[serde(flatten)]
+    pub task: Task,
+    /// Why the task waits.
+    pub reasons: Vec<WaitReason>,
+}
+
+/// Why a task waits, written with its word under `code`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "code", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WaitReason {
+    /// It needs tasks that are not merged yet.
+    NeedsTask {
+        /// The tasks it needs that are not merged yet.
+        tasks: Vec<u32>,
+    },
+    /// It depends on tasks that failed, directly or not.
+    Blocked {
+        /// The failed tasks it depends on, directly or not.
+        tasks: Vec<u32>,
+    },
+    /// It needs your answer to a question.
+    NeedsAnswer {
+        /// The question, `None` when its id isn't in Upstroke's shape.
+        question: Option<Id>,
+    },
+    /// Its question is answered, and the run hasn't read the answer yet.
+    AnswerNotRead {
+        /// The question, `None` when its id isn't in Upstroke's shape.
+        question: Option<Id>,
+    },
+    /// Repairs are under way for it.
+    NeedsRepair {
+        /// The repairs under way for it.
+        tasks: Vec<u32>,
+    },
+    /// It waits a while before trying again.
+    BackingOff,
+    /// It is done, and the repairs of other tasks hold the same files.
+    BehindRepair {
+        /// The tasks whose repairs hold the same files.
+        tasks: Vec<u32>,
+    },
+    /// It is done, and another merge goes first.
+    WaitingToMerge,
+    /// It was under way when the run stopped, and a resume settles it.
+    Interrupted,
+    /// Another task holds files it may change.
+    FilesInUse,
+    /// Every place the run has for its tasks is in use.
+    NoFreePlace,
+    /// The run stopped at its budget.
+    RunAtBudget,
+    /// The run halted at a task.
+    RunHalted {
+        /// The task that halted it.
+        tasks: Vec<u32>,
+    },
+    /// This version can't say why.
+    Unknown,
 }
 
 /// What is left in each of the machine's pools.
@@ -695,5 +932,203 @@ mod tests {
         let json = serde_json::to_value(&allowance).expect("an allowance serializes");
         let expected = serde_json::json!({"state": "read", "pools": [], "windows_file": null});
         assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn a_waiting_task_writes_all_fourteen_reasons_as_exactly_these_values() {
+        use serde_json::json;
+
+        let asked = format!("q-{RUN}");
+        let question = Id::question(&asked);
+        let table: [(WaitReason, serde_json::Value); 14] = [
+            (
+                WaitReason::NeedsTask { tasks: vec![2, 3] },
+                json!({"code": "needs-task", "tasks": [2, 3]}),
+            ),
+            (
+                WaitReason::Blocked { tasks: vec![8] },
+                json!({"code": "blocked", "tasks": [8]}),
+            ),
+            (
+                WaitReason::NeedsAnswer { question },
+                json!({"code": "needs-answer", "question": asked}),
+            ),
+            (
+                WaitReason::AnswerNotRead { question: None },
+                json!({"code": "answer-not-read", "question": null}),
+            ),
+            (
+                WaitReason::NeedsRepair { tasks: vec![11] },
+                json!({"code": "needs-repair", "tasks": [11]}),
+            ),
+            (WaitReason::BackingOff, json!({"code": "backing-off"})),
+            (
+                WaitReason::BehindRepair { tasks: vec![2] },
+                json!({"code": "behind-repair", "tasks": [2]}),
+            ),
+            (
+                WaitReason::WaitingToMerge,
+                json!({"code": "waiting-to-merge"}),
+            ),
+            (WaitReason::Interrupted, json!({"code": "interrupted"})),
+            (WaitReason::FilesInUse, json!({"code": "files-in-use"})),
+            (WaitReason::NoFreePlace, json!({"code": "no-free-place"})),
+            (WaitReason::RunAtBudget, json!({"code": "run-at-budget"})),
+            (
+                WaitReason::RunHalted { tasks: vec![9] },
+                json!({"code": "run-halted", "tasks": [9]}),
+            ),
+            (WaitReason::Unknown, json!({"code": "unknown"})),
+        ];
+        let (reasons, values): (Vec<_>, Vec<_>) = table.into_iter().unzip();
+        let waiting = Waiting {
+            task: plain(5, TaskKind::Docs),
+            reasons,
+        };
+        let expected = json!({
+            "task": 5,
+            "repair_of": null,
+            "kind": "docs",
+            "id": null,
+            "title": null,
+            "reasons": values
+        });
+        let json = serde_json::to_value(&waiting).expect("a waiting task serializes");
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn every_step_and_every_doing_is_written_beside_its_task_as_exactly_this_json() {
+        use serde_json::json;
+
+        let astra = Route {
+            agent: Some("codex"),
+            model: Some("gpt-6.2-astra"),
+            effort: Some(Effort::High),
+        };
+        let sonnet = Route {
+            agent: Some("claude-code"),
+            model: Some("claude-sonnet-5-5"),
+            effort: Some(Effort::Medium),
+        };
+        let unknown_model = Route {
+            agent: Some("codex"),
+            model: None,
+            effort: None,
+        };
+        let repair = Task {
+            repair_of: Some(2),
+            ..plain(11, TaskKind::Fix)
+        };
+        let named = Task {
+            id: Some("t-json".to_owned()),
+            title: Some("Write the JSON".to_owned()),
+            ..plain(4, TaskKind::Test)
+        };
+        let could_start = vec![
+            Startable {
+                task: plain(2, TaskKind::Fix),
+                step: Step::Merge,
+            },
+            Startable {
+                task: repair,
+                step: Step::Retry { route: astra },
+            },
+            Startable {
+                task: named,
+                step: Step::Start {
+                    needs: vec![1, 6],
+                    route: sonnet,
+                },
+            },
+        ];
+        let running = vec![
+            Running {
+                task: plain(2, TaskKind::Implement),
+                doing: Doing::Attempt {
+                    route: unknown_model,
+                },
+                since: Some(Timestamp::from_unix(1_797_948_071)),
+            },
+            Running {
+                task: plain(3, TaskKind::Test),
+                doing: Doing::Merge,
+                since: None,
+            },
+        ];
+        let expected_could_start = json!([
+            {
+                "task": 2,
+                "repair_of": null,
+                "kind": "fix",
+                "id": null,
+                "title": null,
+                "step": {"kind": "merge"}
+            },
+            {
+                "task": 11,
+                "repair_of": 2,
+                "kind": "fix",
+                "id": null,
+                "title": null,
+                "step": {
+                    "kind": "retry",
+                    "route": {"agent": "codex", "model": "gpt-6.2-astra", "effort": "high"}
+                }
+            },
+            {
+                "task": 4,
+                "repair_of": null,
+                "kind": "test",
+                "id": "t-json",
+                "title": "Write the JSON",
+                "step": {
+                    "kind": "start",
+                    "needs": [1, 6],
+                    "route": {
+                        "agent": "claude-code",
+                        "model": "claude-sonnet-5-5",
+                        "effort": "medium"
+                    }
+                }
+            }
+        ]);
+        let expected_running = json!([
+            {
+                "task": 2,
+                "repair_of": null,
+                "kind": "implement",
+                "id": null,
+                "title": null,
+                "doing": {
+                    "kind": "attempt",
+                    "route": {"agent": "codex", "model": null, "effort": null}
+                },
+                "since": "2026-12-22T14:01:11Z"
+            },
+            {
+                "task": 3,
+                "repair_of": null,
+                "kind": "test",
+                "id": null,
+                "title": null,
+                "doing": {"kind": "merge"},
+                "since": null
+            }
+        ]);
+        let startable = serde_json::to_value(&could_start).expect("the steps serialize");
+        assert_eq!(startable, expected_could_start);
+        let under_way = serde_json::to_value(&running).expect("the running tasks serialize");
+        assert_eq!(under_way, expected_running);
+    }
+
+    fn plain(number: u32, kind: TaskKind) -> Task {
+        Task {
+            number,
+            repair_of: None,
+            kind,
+            id: None,
+            title: None,
+        }
     }
 }
