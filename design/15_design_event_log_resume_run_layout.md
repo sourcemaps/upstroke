@@ -497,14 +497,14 @@ a linked work tree of such a repository reads the replaced graph
 (`PR781-A-LINKED-REGISTRY-ESCAPES-THE-INCLUDES-OF-A-HOST-ROLE`, deferred). Each component of
 those paths, `worktrees` included, is matched with case unless the directory holding it finds it
 under the other case, and then with either case of each ASCII letter. In a component that holds a
-byte outside ASCII, each run of such bytes, with the ASCII character before it, is written as
-`*[! -~]*`, any text that holds a byte outside printable ASCII, and every other character as in an
-all-ASCII component: a filesystem may find such a name in a spelling its bytes do not give, a
-letter in its other case or another Unicode normalization. A run that is all ASCII in upper case,
-such as `ß`, is written as `?*`, or as `[!.]*` where it starts the name or follows the dot that
-does, because a filesystem may find it under ASCII letters alone. A repository whose path differs
-from the managed one's only in names that fit the same pattern, `cafè` beside `café`, is then read
-as recorded too
+byte outside ASCII, each run of such bytes, with the ASCII character before it unless that is a dot
+starting the name, is written as `*[! -~]*`, any text that holds a byte outside printable ASCII,
+and every other character as in an all-ASCII component: a filesystem may find such a name in a
+spelling its bytes do not give, a letter in its other case or another Unicode normalization. A run
+that is all ASCII in upper case, such as `ß`, is written as `?*`, or as `[!.]*` where it starts the
+name or follows the dot that does, because a filesystem may find it under ASCII letters alone. A
+repository whose path differs from the managed one's only in names that fit the same pattern,
+`cafè` beside `café`, is then read as recorded too
 (`PR781-A-NEIGHBOUR-THAT-DIFFERS-IN-AN-ACCENTED-COMPONENT-LOSES-ITS-REPLACEMENTS`, deferred). Git
 reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted `GIT_CONFIG_*`
 pairs, so in the managed repository's main worktree and in every linked one, the run's snapshots

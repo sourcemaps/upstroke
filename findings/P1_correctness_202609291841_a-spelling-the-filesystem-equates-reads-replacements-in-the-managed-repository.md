@@ -16,8 +16,9 @@ guard: a report of a role that names a Git directory with such a character witho
 A v0.1 role reads the replaced graph over a snapshot the v0.1 workspace wrote from the recorded one, so the
 producer and the role disagree, where the role names its Git directory in a spelling that the filesystem equates
 and the conditions do not match. In a component that holds a byte outside ASCII each run of such bytes, with the
-ASCII character before it, is matched by a wildcard; every other character of the path is matched as itself, a
-letter in either case where its directory folds case. Three kinds of spelling are left:
+ASCII character before it unless that is a dot starting the name, is matched by a wildcard; every other character
+of the path is matched as itself, a letter in either case where its directory folds case. Three kinds of spelling
+are left:
 
 1. a character matched as itself, written as a look-alike: the Kelvin sign for `k`, the long s for `s`, `ß` for
    `ss`;
