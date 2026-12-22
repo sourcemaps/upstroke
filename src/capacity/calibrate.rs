@@ -114,7 +114,7 @@ const NANO_PER_MICRO: u128 = 1_000;
 const RATIO_MILLIS_SCALE: u128 = 1_000;
 
 // ---------------------------------------------------------------------------
-// Grant-local BurnEvidence & 19-model nano-dollar pricing table
+// Grant-local BurnEvidence & nano-dollar pricing table
 // ---------------------------------------------------------------------------
 
 /// Grant-local API-equivalent burn evidence derived from a protocol [`Close`].
@@ -149,11 +149,12 @@ pub struct ModelRates {
     pub model: &'static str,
     /// Uncached input token rate in nano-dollars per token.
     pub input_nano: u64,
-    /// Prompt cache-creation input token rate in nano-dollars per token: the one-hour
-    /// rate where writes are priced by how long they are kept.
+    /// Prompt cache-creation input token rate in nano-dollars per token: the rate
+    /// for the longest listed time where writes are priced by how long they are kept.
     pub cache_write_nano: u64,
-    /// Lowest listed cache-creation rate in nano-dollars per token: the five-minute
-    /// rate where writes are priced by how long they are kept, else `cache_write_nano`.
+    /// Lowest listed cache-creation rate in nano-dollars per token: the rate for the
+    /// shortest listed time where writes are priced by how long they are kept, else
+    /// `cache_write_nano`.
     pub cache_write_min_nano: u64,
     /// Prompt cache-read input token rate in nano-dollars per token.
     pub cache_read_nano: u64,
@@ -198,8 +199,8 @@ const fn anthropic_rates(
     }
 }
 
-/// Static nano-dollar/token pricing table covering all 19 catalogued models.
-pub const MODEL_RATES: [ModelRates; 19] = [
+/// API-equivalent nano-dollar rates for each distinct catalogued model.
+pub const MODEL_RATES: [ModelRates; 20] = [
     // Anthropic family: input, five-minute write, one-hour write, cache read, output
     anthropic_rates("claude-opus-5-5", 4_000, 5_000, 8_000, 200, 20_000),
     anthropic_rates("claude-fable-5-2", 8_000, 10_000, 16_000, 200, 40_000),
@@ -217,6 +218,11 @@ pub const MODEL_RATES: [ModelRates; 19] = [
     rates("gpt-6-astra", 2_500, 2_500, 250, 15_000),
     rates("gpt-6.2-sol", 2_500, 2_500, 250, 15_000),
     rates("gpt-6.2-astra", 2_500, 2_500, 250, 15_000),
+    // Standard short-context text; writes are $10 for 30 minutes, $20 for 12 hours (§17).
+    ModelRates {
+        cache_write_min_nano: 10_000,
+        ..rates("gpt-6.3-astra", 8_000, 20_000, 400, 40_000)
+    },
     // Google family
     rates("gemini-3.1-pro", 2_000, 2_000, 200, 12_000),
     rates("gemini-4-hydrogen", 500, 500, 50, 3_000),
@@ -732,8 +738,8 @@ fn supported_effort_count(agent: &str, model: &str) -> u32 {
 /// `(agent, model)`.
 ///
 /// Narrower buckets rank lower so tie-breaking spends narrower capacity before
-/// broader capacity: `6` (Antigravity 3P) < `11` (Antigravity Gemini) < `20`
-/// (Codex) < `25` (Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
+/// broader capacity: `6` (Antigravity 3P) < `11` (Antigravity Gemini) < `25`
+/// (Codex and Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
 #[must_use]
 pub fn capability_breadth(agent: &str, model: &Name) -> u32 {
     let target_buckets = if agent == "antigravity" && model.text().is_none() {

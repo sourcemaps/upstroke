@@ -280,6 +280,11 @@ fn prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidence_classes() {
 }
 
 #[test]
+fn astra_6_3_prices_disjoint_text_tokens_by_name_or_digest() {
+    pricing::run_astra_6_3_prices_disjoint_text_tokens_by_name_or_digest();
+}
+
+#[test]
 fn pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
     pricing::run_pricing_table_covers_every_catalogued_model_by_text_and_sha256();
 }
@@ -295,8 +300,8 @@ fn every_claude_model_is_priced_at_its_list_rates() {
 }
 
 #[test]
-fn only_claude_models_have_two_cache_write_rates() {
-    pricing::run_only_claude_models_have_two_cache_write_rates();
+fn only_claude_models_and_astra_6_3_have_two_cache_write_rates() {
+    pricing::run_only_claude_models_and_astra_6_3_have_two_cache_write_rates();
 }
 
 #[test]

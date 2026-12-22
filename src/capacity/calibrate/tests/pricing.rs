@@ -172,8 +172,44 @@ pub(super) fn run_prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidenc
     );
 }
 
+pub(super) fn run_astra_6_3_prices_disjoint_text_tokens_by_name_or_digest() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    let usage = |cache_write| {
+        TokenUsage::new(tc(1_000), tc(10), cache_write, tc(100), tc(5)).expect("valid token usage")
+    };
+    for name in [Name::of("gpt-6.3-astra"), digest_of("gpt-6.3-astra")] {
+        assert_eq!(
+            lookup_model_rates("codex", &name),
+            Some(ModelRates {
+                model: "gpt-6.3-astra",
+                input_nano: 8_000,
+                cache_write_nano: 20_000,
+                cache_write_min_nano: 10_000,
+                cache_read_nano: 400,
+                output_nano: 40_000,
+            })
+        );
+        for (cost, tokens, expected) in [
+            // The writes are worth 500 micros at the low rate and 1,000 at the high one.
+            (None, Some(usage(tc(50))), LowerBound(8_940)),
+            (None, Some(usage(tc(0))), Complete(8_440)),
+            (None, Some(usage(None)), LowerBound(8_440)),
+            (None, None, Unknown),
+            (Some(77), Some(usage(tc(50))), Complete(77)),
+        ] {
+            let close = close_msg(Outcome::Held, cost, tokens);
+            assert_eq!(
+                burn_evidence("codex", &name, &close),
+                expected,
+                "{name:?}, cost {cost:?}, {tokens:?}"
+            );
+        }
+    }
+}
+
 pub(super) fn run_pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
-    assert_eq!(MODEL_RATES.len(), 19);
+    assert_eq!(MODEL_RATES.len(), 20);
     let mut seen = BTreeSet::new();
     for entry in MODEL_RATES {
         assert!(seen.insert(entry.model), "duplicate model {}", entry.model);
@@ -281,11 +317,11 @@ pub(super) fn run_every_claude_model_is_priced_at_its_list_rates() {
     );
 }
 
-pub(super) fn run_only_claude_models_have_two_cache_write_rates() {
+pub(super) fn run_only_claude_models_and_astra_6_3_have_two_cache_write_rates() {
     for row in MODEL_RATES {
         assert_eq!(
             row.cache_write_min_nano != row.cache_write_nano,
-            row.model.starts_with("claude-"),
+            row.model.starts_with("claude-") || row.model == "gpt-6.3-astra",
             "{}",
             row.model
         );
