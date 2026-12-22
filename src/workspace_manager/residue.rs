@@ -64,7 +64,7 @@
 )]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{
@@ -355,8 +355,9 @@ pub fn observed_residue_elements(
     let repository = target.repository;
     let mut present = Vec::new();
     // Every `?` here propagates a parent inspection unchanged (module doc,
-    // §7); the one read this module makes itself is `name_present`.
-    let git_dir = git_dir_of(worktree)?;
+    // §7); the reads this module makes itself are `name_present` and
+    // `git_dir_established`.
+    let git_dir = named_git_dir(worktree)?;
     // A name in the owning worktree's git dir; no git dir, no name.
     let in_git_dir = |name: &str| match git_dir.as_deref() {
         Some(dir) => name_present(dir, name),
@@ -493,14 +494,14 @@ fn state_file_present(git_dir: &Path, name: &str) -> Result<bool, UpstrokeError>
 /// two reads can be read as `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AddState {
-    /// `git worktree list` does not name the worktree.
+    /// No entry of the repository's registration store names the worktree.
     Unregistered,
     /// Registered, and the population did not finish: `git worktree add`
     /// holds an `initializing` lock for the whole of its run, so a surviving
     /// lock is Git's own statement to that effect; or no git dir is behind
-    /// the worktree's `.git` as `git_dir_of` reads it, which is where a
-    /// pointer file a kill left empty, or one that is not a pointer, lands,
-    /// whatever `Path::exists` says of the name.
+    /// the worktree's `.git`, as [`git_dir_established`] reads it, which is
+    /// where a pointer file a kill left empty, one that is not a pointer, and
+    /// one whose target is no git dir all land.
     Unpopulated,
     /// Registered, unlocked, and a git dir is behind the pointer.
     Populated,
@@ -508,27 +509,63 @@ enum AddState {
 
 /// Which of the three the store shows for `worktree`.
 ///
-/// What it reads is the parent's `registration_for` and `git_dir_of`, so it
-/// is only as trustworthy as those are: `registration_for` binds a
-/// registration by its `gitdir` bytes the way the removal does and passes an
-/// entry that names nothing (`locked` with no `gitdir`, or with an empty one,
-/// the two states an add killed before it wrote the path leaves), so that
-/// worktree reads as unregistered — Git's own reading of the store, which
-/// lists no such entry — while the states killed later (an empty `HEAD` or
-/// `commondir`, which make Git's enumeration refuse or die) read as
-/// registered and unpopulated; and `git_dir_of` accepts any target text
-/// after `gitdir:`, an open finding for the parent's sweep in `findings/`.
-/// This function's own contribution is that the after phase and the residue
-/// element are two arms of one reading rather than two hand-written
-/// complements.
+/// What it reads is the parent's `registration_for` and `git_dir_of`, the
+/// second through [`git_dir_established`], so it is only as trustworthy as
+/// those are: `registration_for` binds a registration by its `gitdir` bytes the
+/// way the removal does and passes an entry that names nothing (`locked` with
+/// no `gitdir`, or with an empty one, the two states an add killed before it
+/// wrote the path leaves), so that worktree reads as unregistered — Git's own
+/// reading of the store, which lists no such entry — while the states killed
+/// later (an empty `HEAD` or `commondir`, which make Git's enumeration refuse
+/// or die) read as registered and unpopulated. This function's own contribution
+/// is that the after phase and the residue element are two arms of one reading
+/// rather than two hand-written complements.
 fn add_state(repository: &Path, worktree: &Path) -> Result<AddState, UpstrokeError> {
     let Some(registration) = registration_for(repository, worktree)? else {
         return Ok(AddState::Unregistered);
     };
-    if registration.initializing || git_dir_of(worktree)?.is_none() {
+    if registration.initializing || !git_dir_established(worktree)? {
         return Ok(AddState::Unpopulated);
     }
     Ok(AddState::Populated)
+}
+
+/// The git dir the worktree's `.git` names, or `None` where it names none.
+///
+/// [`git_dir_of`] answers the text after `gitdir:` as it stands. Git reads a
+/// relative one against the checkout that holds the pointer, and refuses a line
+/// with nothing after it as an invalid gitfile; a name joined onto either as it
+/// stands is a name in this process's own working directory.
+fn named_git_dir(worktree: &Path) -> Result<Option<PathBuf>, UpstrokeError> {
+    Ok(git_dir_of(worktree)?
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| worktree.join(dir)))
+}
+
+/// Whether a git dir is behind the worktree's `.git`: a directory holding a
+/// `HEAD` that is not an empty file.
+///
+/// This is not the whole of what Git asks of a git dir; it is what tells one
+/// from a target that is absent, a regular file or an ordinary directory. A
+/// target reached through a link is followed, as Git follows it.
+fn git_dir_established(worktree: &Path) -> Result<bool, UpstrokeError> {
+    let Some(git_dir) = named_git_dir(worktree)? else {
+        return Ok(false);
+    };
+    let path = git_dir.join("HEAD");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(!(metadata.is_file() && metadata.len() == 0)),
+        // No `HEAD` there, or a regular file where the git dir would be.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(source) => Err(UpstrokeError::Io { path, source }),
+    }
 }
 
 /// Whether the worktree's index lock survives.
@@ -537,7 +574,7 @@ fn add_state(repository: &Path, worktree: &Path) -> Result<AddState, UpstrokeErr
 /// `index.lock` renamed over `index`, so a surviving lock is the interrupted
 /// prefix. No git dir behind the worktree's `.git`, no lock.
 fn index_lock_present(worktree: &Path) -> Result<bool, UpstrokeError> {
-    match git_dir_of(worktree)? {
+    match named_git_dir(worktree)? {
         Some(dir) => name_present(&dir, "index.lock"),
         None => Ok(false),
     }
