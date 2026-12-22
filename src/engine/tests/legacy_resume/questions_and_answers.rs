@@ -215,6 +215,10 @@ const QUESTION_PAYLOAD_KILL_CHILD: &str = "engine::tests::question_payload_kill_
 const SCHEMA_4_PARKING_SETTLEMENT_KILL_CHILD: &str =
     "engine::tests::legacy_resume::schema_4_parking_settlement_kill_child";
 
+#[cfg(windows)]
+const SCHEMA_4_POISONED_AMBIENT_RESUME_CHILD: &str =
+    "engine::tests::legacy_resume::schema_4_poisoned_ambient_resume_child";
+
 const KILL_CHILD_BOUND: Duration = Duration::from_secs(120);
 
 const ASKING_PLAN: &str =
@@ -941,62 +945,91 @@ pub(super) fn run_a_schema_4_run_killed_once_its_question_is_durable_parks_on_it
     );
 }
 
+/// What the child's poisoned ambient cell reports in place of a join.
+#[cfg(windows)]
+const POISONED_AMBIENT: &str = "it could not be created (simulated by the schema 4 resume child)";
+
+/// Where the child leaves its refusal: beside the repository, in the scratch
+/// tree, outside the run's public directory and its private half.
+#[cfg(windows)]
+fn refusal_beside(repo: &Path) -> PathBuf {
+    repo.with_file_name("refusal.txt")
+}
+
+#[cfg(windows)]
+pub(super) fn run_schema_4_poisoned_ambient_resume_child() {
+    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    assert!(
+        crate::agent::proc::poison_ambient_for_tests(POISONED_AMBIENT),
+        "the ambient cell was already spent, so this child measures nothing"
+    );
+    let run_id = rundir::latest_run(&repo).expect("the parent's run");
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    resume.interaction = Some(interaction::InteractionMode::Never);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let before = crate::runner::host::containment_establishments();
+    let refused =
+        resume_with(&resume, &source).expect_err("a resume whose ambient join fails refuses");
+    assert_eq!(
+        crate::runner::host::containment_establishments(),
+        before,
+        "a containment was counted although the join failed: {refused}"
+    );
+    fs_write(refusal_beside(&repo), refused.to_string()).expect("the refusal, for the parent");
+}
+
 #[cfg(windows)]
 pub(super) fn run_schema_4_ambient_job_join_error_resume() {
-    use crate::topology::effects::{HookHarness, HookPhase, InjectionMode, SubEffectPoint};
-
     let tag = "s4-ambient-join-error-resume";
     let run = a_parked_schema_4_run(tag);
     let paths = paths_of(&run.repo, &run.run_id);
     let private = private_dir_of(&run.repo, &run.run_id);
-    let site = crate::runner::SPAWN_SITE;
-    let point = SubEffectPoint::AmbientJobJoined;
-    let mode = InjectionMode::ErrorReturn;
-    let harness = std::sync::Arc::new(Mutex::new(HookHarness::new()));
-    harness
-        .lock()
-        .expect("the harness")
-        .arm(site, point, mode)
-        .expect("the ambient join supports an error return");
-    let mut hooks = CreationsRecorded {
-        inner: crate::runner::HarnessHooks::new(std::sync::Arc::clone(&harness)),
-        created: Vec::new(),
-    };
-    let runner = RecordingRunner::new();
-    let mut resume = resume_options(&run.repo, &run.run_id);
-    resume.private_root = None;
-    resume.interaction = Some(interaction::InteractionMode::Never);
-
+    let refusal = refusal_beside(&run.repo);
     let private_before = private_snapshot(&private);
     let public_before = private_snapshot(&paths.public);
-    let refused = resume_contained(&resume, &Harness::new(&run.source), &runner, || {
-        crate::runner::host::contain_write_command(&mut hooks)
-    })
-    .expect_err("a resume whose ambient job join errs refuses");
-    let private_after = private_snapshot(&private);
-    let public_after = private_snapshot(&paths.public);
-    let refused = refused.to_string();
+
+    // Held while the child runs. A resume that went past its join would reach
+    // this lease and name it in its refusal.
+    let lease = WorktreeLock::acquire(&run.repo).expect("nothing holds the worktree lease");
+    let temporary = run._tree.path().as_os_str();
+    let ended = crate::workspace_manager::fixture::run_kill_child_within(
+        SCHEMA_4_POISONED_AMBIENT_RESUME_CHILD,
+        &[
+            ("UPSTROKE_CRASH_REPO", run.repo.as_os_str()),
+            ("TMPDIR", temporary),
+            ("TMP", temporary),
+            ("TEMP", temporary),
+        ],
+        KILL_CHILD_BOUND,
+    );
+    drop(lease);
+    let Some(status) = ended else {
+        panic!(
+            "{tag}: the poisoned resume did not end within {KILL_CHILD_BOUND:?}, and was killed \
+             and reaped"
+        );
+    };
+    assert!(
+        status.success(),
+        "{tag}: the poisoned resume's own assertions failed: {status:?}"
+    );
+    let refused = fs::read_to_string(&refusal).expect("the child wrote its refusal");
     assert!(
         refused.contains("INV-18")
-            && refused.contains("(simulated failure). No process was spawned"),
-        "{tag}: the refusal is the containment step's, for the injected failure: {refused}"
+            && refused.contains(POISONED_AMBIENT)
+            && refused.contains("No process was spawned"),
+        "{tag}: the refusal is the containment step's, for the poisoned join: {refused}"
     );
     assert!(
-        harness
-            .lock()
-            .expect("the harness")
-            .observed(site, HookPhase::Point { point, mode }),
-        "{tag}: the armed point fired"
-    );
-    assert!(
-        hooks.created.is_empty(),
-        "{tag}: the funnel created a process: {:?}",
-        hooks.created
-    );
-    assert!(
-        runner.seen().is_empty(),
-        "{tag}: the resume went on and ran a process: {:?}",
-        runner.seen()
+        !refused.contains("already driving worktree"),
+        "{tag}: the resume reached the lock the parent held before it joined: {refused}"
     );
     assert_eq!(
         fs::read(paths.events()).expect("the log"),
@@ -1008,21 +1041,59 @@ pub(super) fn run_schema_4_ambient_job_join_error_resume() {
         "{tag}: the resume went on and made a questions directory: {refused}"
     );
     assert_eq!(
-        private_after, private_before,
+        private_snapshot(&private),
+        private_before,
         "{tag}: the resume went on and wrote the run's private half: {refused}"
     );
     assert_eq!(
-        public_after, public_before,
+        private_snapshot(&paths.public),
+        public_before,
         "{tag}: the resume went on and wrote the run's public directory: {refused}"
     );
     assert!(
         !rundir::is_running(&paths.public),
         "{tag}: nothing holds the run"
     );
-    drop(WorktreeLock::acquire(&run.repo).expect("nothing holds the worktree lease"));
-    drop(hooks);
 
-    // Past its closure `resume_contained` is the old engine's, so this half takes `resume_with`.
+    // Here, in the parent, the join works and the next resume converges.
+    a_resume_parks_on_the_logged_question_again(&run, tag);
+}
+
+pub(super) fn run_a_schema_4_resume_is_contained_before_it_is_prepared() {
+    let tag = "s4-contained-first";
+    let run = a_parked_schema_4_run(tag);
+    let paths = paths_of(&run.repo, &run.run_id);
+    let plan = paths.plan_json();
+    let frozen = fs::read(&plan).expect("the frozen plan");
+    let mut spaced = frozen.clone();
+    spaced.push(b' ');
+    fs_write(&plan, &spaced).expect("the frozen plan, one space longer");
+
+    let mut resume = resume_options(&run.repo, &run.run_id);
+    resume.private_root = None;
+    resume.interaction = Some(interaction::InteractionMode::Never);
+    let before = crate::runner::host::containment_establishments();
+    let refused = resume_with(&resume, &run.source)
+        .expect_err("preparing the resume refuses a plan whose digest moved");
+    let established = crate::runner::host::containment_establishments();
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("digests to"),
+        "{tag}: the preparation refused the plan by its digest: {refused}"
+    );
+    assert_eq!(
+        established,
+        before + 1,
+        "{tag}: the resume joined its ambient job once, before the preparation refused: \
+         {refused}"
+    );
+    assert_eq!(
+        fs::read(paths.events()).expect("the log"),
+        run.log,
+        "{tag}: the refused resume appended: {refused}"
+    );
+
+    fs_write(&plan, &frozen).expect("the frozen plan's own bytes");
     a_resume_parks_on_the_logged_question_again(&run, tag);
 }
 

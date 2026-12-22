@@ -263,6 +263,18 @@ fn a_schema_4_resume_whose_ambient_job_join_errs_runs_nothing_and_the_next_resum
     questions_and_answers::run_schema_4_ambient_job_join_error_resume();
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "spawned by the schema 4 ambient join witness"]
+fn schema_4_poisoned_ambient_resume_child() {
+    questions_and_answers::run_schema_4_poisoned_ambient_resume_child();
+}
+
+#[test]
+fn a_schema_4_resume_is_contained_before_it_is_prepared() {
+    questions_and_answers::run_a_schema_4_resume_is_contained_before_it_is_prepared();
+}
+
 #[test]
 fn a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
     questions_and_answers::run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says();
