@@ -440,6 +440,10 @@ impl WorkspaceManager {
     /// `-M` is passed explicitly rather than left to configuration, so the
     /// records do not depend on the operator's `diff.renames`, and the status
     /// field is what tells a two-endpoint record from a one-endpoint one.
+    /// `--ignore-submodules=none` is passed for the same reason: a gitmodules
+    /// file's `ignore = all`, or `diff.ignoreSubmodules`, would otherwise leave
+    /// a submodule's change out of the records while the review diff
+    /// ([`crate::workspace::REVIEW_DIFF_FLAGS`]) shows it.
     ///
     /// `git diff --cached <base>` rather than the passage's `diff-tree base
     /// tree`: this primitive is asked what a worktree's *index* holds, which is
@@ -486,6 +490,7 @@ impl WorkspaceManager {
                     OsString::from("--cached"),
                     OsString::from("--name-status"),
                     OsString::from("-M"),
+                    OsString::from("--ignore-submodules=none"),
                     OsString::from("-z"),
                     OsString::from(base),
                 ],

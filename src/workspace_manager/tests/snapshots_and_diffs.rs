@@ -1618,3 +1618,78 @@ fn the_candidate_diff_shows_a_submodules_change_whatever_the_settings_hide() {
         assert!(diff.contains(removal), "{what}: {diff}");
     }
 }
+
+/// `changed_paths` names a submodule's change whatever the repository's
+/// settings would hide, as the candidate diff shows it: a base that holds an
+/// entry of mode 160000 and a gitmodules file, against an index that no longer
+/// holds the entry, both written with plain Git, under a gitmodules file that
+/// says `ignore = all` and then under `diff.ignoreSubmodules` set to `all`.
+#[test]
+fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
+    let fixture = Fixture::created("changed-paths-submodule");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let a_base = |gitmodules: &str| -> String {
+        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
+        git(&checkout, &["add", ".gitmodules"]);
+        git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendored", fixture.seed),
+            ],
+        );
+        let tree = git(&checkout, &["write-tree"]);
+        let base = git(
+            &checkout,
+            &[
+                "-c",
+                "user.name=upstroke tests",
+                "-c",
+                "user.email=tests@upstroke.local",
+                "commit-tree",
+                &tree,
+                "-m",
+                "a base that holds the entry",
+            ],
+        );
+        git(&checkout, &["update-index", "--force-remove", "vendored"]);
+        base
+    };
+    for (what, gitmodules, setting) in [
+        (
+            "the gitmodules file says `ignore = all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n",
+            None,
+        ),
+        (
+            "`diff.ignoreSubmodules` is `all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n",
+            Some("all"),
+        ),
+    ] {
+        if let Some(value) = setting {
+            git(&fixture.base, &["config", "diff.ignoreSubmodules", value]);
+        }
+        let base = a_base(gitmodules);
+        let hidden = git(&checkout, &["diff", "--cached", "--name-status", &base]);
+        assert!(
+            !hidden.contains("vendored"),
+            "{what}: plain `git diff --cached --name-status` leaves the path out, so the \
+             setting hides something: {hidden}"
+        );
+        let captured = fixture
+            .manager
+            .changed_paths(&slot, &base)
+            .expect("the changed paths");
+        let paths: Vec<&str> = captured
+            .prefixes()
+            .expect("decoded")
+            .iter()
+            .map(GitPath::as_str)
+            .collect();
+        assert_eq!(paths, vec!["vendored"], "{what}");
+    }
+}
