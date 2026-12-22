@@ -13,6 +13,14 @@
   path and the container is the boundary, and a run from an older build (schema 1 to 3) resumed
   with its private directory behind a symbolic link. An attempt whose checkout path is not valid
   UTF-8 is refused.
+- A change that adds or alters a symbolic link that leads out of its checkout, or alters a name on
+  the way of one, now fails before its gates run, and the worker is told which link it is. A gate
+  used to follow it: with `node_modules/` ignored, a worker's link to your installed packages was
+  committed, and an `npm ci` gate emptied your own folder. The check runs again when a change is put
+  on a head that has moved. An absolute target always counts as outside, the null device too. A link
+  you committed yourself does not count while no change alters it or a name on its way. A run that an
+  older version started (schema 1 to 3) and this one resumes is not checked
+  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
   support multi-candidate cross-adapter requests. On the wire, `request` replaces single
