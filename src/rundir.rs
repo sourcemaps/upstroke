@@ -152,6 +152,8 @@ impl RunPaths {
 /// the repo would keep runs working on a machine with no `HOME` while silently
 /// dropping the isolation this module exists for — a security property that
 /// degrades quietly is worse than one that was never claimed.
+/// A new run and the resume of an older run never use the fallback, because
+/// both are refused first.
 pub fn default_private_root() -> PathBuf {
     util::user_upstroke_dir().unwrap_or_else(|| std::env::temp_dir().join("upstroke"))
 }

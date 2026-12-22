@@ -749,3 +749,329 @@ fn a_runtime_that_reads_no_image_environment_refuses_rather_than_inventing_one()
         "{error:?}"
     );
 }
+
+/// The refusal of a new run that neither HOME nor USERPROFILE gives a home
+/// folder, word for word.
+#[cfg(unix)]
+const NO_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE is set, so this run has no private \
+                               folder for its worktrees and logs. Set HOME and run it again. \
+                               Nothing was locked or created.";
+
+/// The variables [`home_folder_child`] is told its scratch tree and its case
+/// by. Without both it does nothing.
+#[cfg(unix)]
+const HOME_FOLDER_TREE: &str = "UPSTROKE_TEST_HOME_FOLDER_TREE";
+#[cfg(unix)]
+const HOME_FOLDER_CASE: &str = "UPSTROKE_TEST_HOME_FOLDER_CASE";
+
+/// The four cases: no home folder and no fallback folder yet, no home folder
+/// and a fallback folder another user could have made first, a private root
+/// given, and only USERPROFILE set.
+#[cfg(unix)]
+const FALLBACK_ABSENT: &str = "fallback-absent";
+#[cfg(unix)]
+const FALLBACK_PRESENT: &str = "fallback-present";
+#[cfg(unix)]
+const ROOT_GIVEN: &str = "root-given";
+#[cfg(unix)]
+const PROFILE_ONLY: &str = "profile-only";
+
+/// What a case's scratch tree holds: a checkout with a one-task plan, the
+/// folder for the child's temporary files, the fallback folder
+/// `rundir::default_private_root` names in it, the folder given as
+/// `private_root` and the folder USERPROFILE names. Each case makes only the
+/// folders it needs.
+#[cfg(unix)]
+struct HomeFolderTree {
+    root: PathBuf,
+    checkout: PathBuf,
+    temporary: PathBuf,
+    fallback: PathBuf,
+    given: PathBuf,
+    profile: PathBuf,
+}
+
+#[cfg(unix)]
+impl HomeFolderTree {
+    fn at(root: PathBuf) -> Self {
+        let temporary = root.join("tmp");
+        Self {
+            checkout: root.join("checkout"),
+            fallback: temporary.join("upstroke"),
+            given: root.join("given"),
+            profile: root.join("profile"),
+            temporary,
+            root,
+        }
+    }
+}
+
+/// The line [`home_folder_child`] prints last, so that a child which did
+/// nothing cannot pass for one that held its case.
+#[cfg(unix)]
+fn home_folder_line(case: &str) -> String {
+    format!("home_folder_child held the case `{case}`")
+}
+
+/// An adapter source that records each id it is asked for and answers `None`.
+#[cfg(unix)]
+#[derive(Default)]
+struct RecordingAdapters(Mutex<Vec<String>>);
+
+#[cfg(unix)]
+impl RecordingAdapters {
+    fn asked(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[cfg(unix)]
+impl crate::agent::AdapterSource for RecordingAdapters {
+    fn get(&self, id: &str) -> Option<&dyn crate::agent::AgentAdapter> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id.to_owned());
+        None
+    }
+}
+
+/// Every path under `root`, sorted, found without following a link.
+#[cfg(unix)]
+fn every_path_under(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = dir
+            .read_dir()
+            .unwrap_or_else(|error| panic!("listing {}: {error}", dir.display()));
+        for entry in entries {
+            let entry =
+                entry.unwrap_or_else(|error| panic!("an entry of {}: {error}", dir.display()));
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .unwrap_or_else(|error| panic!("the type of {}: {error}", path.display()));
+            if kind.is_dir() {
+                pending.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Run [`home_folder_child`] for `case` over a scratch tree of its own, with
+/// this process's variables less HOME, USERPROFILE and every `GIT_` one, and
+/// answer every path under the tree before the child and after it.
+#[cfg(unix)]
+fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::ffi::{OsStr, OsString};
+
+    use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
+    use crate::runner::{
+        CommandSpec, ExecutionRole, InvocationId, ProbeTarget, Runner, RunnerRequest,
+    };
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new(&format!("home-folder-{case}"));
+    let tree = HomeFolderTree::at(fixture::canonical(scratch.path()));
+    fixture::create_dir(&tree.checkout);
+    fixture::write_file(
+        &tree.checkout.join("plan.md"),
+        b"## One\n<!-- upstroke: id=t1 depends= -->\n",
+    );
+    fixture::create_dir(&tree.temporary);
+    match case {
+        FALLBACK_PRESENT => fixture::create_dir(&tree.fallback),
+        ROOT_GIVEN => fixture::create_dir(&tree.given),
+        PROFILE_ONLY => fixture::create_dir(&tree.profile),
+        _ => {}
+    }
+
+    let set_here = [
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        HOME_FOLDER_TREE,
+        HOME_FOLDER_CASE,
+    ];
+    let mut base: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(name, _)| {
+            !name.as_encoded_bytes().starts_with(b"GIT_")
+                && !set_here
+                    .iter()
+                    .any(|own| name.as_os_str() == OsStr::new(own))
+        })
+        .collect();
+    base.push(("TMPDIR".into(), tree.temporary.clone().into_os_string()));
+    base.push((HOME_FOLDER_TREE.into(), tree.root.clone().into_os_string()));
+    base.push((HOME_FOLDER_CASE.into(), case.into()));
+    if case == PROFILE_ONLY {
+        base.push(("USERPROFILE".into(), tree.profile.clone().into_os_string()));
+    }
+
+    let exe = std::env::current_exe().expect("the test binary knows where it is");
+    let request = RunnerRequest {
+        command: CommandSpec {
+            program: exe.display().to_string(),
+            args: vec![
+                "--exact".to_owned(),
+                "engine::topology::prelock::tests::home_folder_child".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+                "--test-threads".to_owned(),
+                "1".to_owned(),
+            ],
+            env: Vec::new(),
+            stdin: Vec::new(),
+            settings_file: None,
+        },
+        workspace: tree.root.clone(),
+        role: ExecutionRole::Gate,
+        timeout: std::time::Duration::from_secs(120),
+        agent: None,
+        invocation: InvocationId::probe(ProbeTarget::Shell, 12)
+            .expect("a probe identity for the spawned child"),
+        credential_profile: None,
+    };
+    let before = every_path_under(&tree.root);
+    let output = HostRunner::new()
+        .with_environment(HostEnvironment::with_base(base, KeyCase::current()))
+        .run_blocking(&request)
+        .expect("the child runs");
+    let after = every_path_under(&tree.root);
+
+    assert!(
+        !output.timed_out,
+        "`{case}`: the child never finished. Its stderr: {}",
+        output.stderr
+    );
+    assert_eq!(
+        output.code,
+        Some(0),
+        "`{case}`: the child did not hold its case. Its stdout: {}\nIts stderr: {}",
+        output.stdout,
+        output.stderr
+    );
+    assert!(
+        output.stdout.contains("test result: ok. 1 passed"),
+        "`{case}`: the child ran no single passing test: {}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.contains(&home_folder_line(case)),
+        "`{case}`: the child never printed that it held its case, so it did nothing: {}",
+        output.stderr
+    );
+    (before, after)
+}
+
+/// The child of the two tests below: with no HOME, a new run's preparation
+/// under the case its parent names.
+#[cfg(unix)]
+#[test]
+#[ignore = "spawned by a_new_run_without_a_home_folder_is_refused_and_creates_nothing and \
+            a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable"]
+fn home_folder_child() {
+    use crate::engine::topology::entry::prepare_fresh;
+    use crate::engine::{Harness, RunOptions};
+
+    let (Some(root), Some(case)) = (
+        std::env::var_os(HOME_FOLDER_TREE),
+        std::env::var_os(HOME_FOLDER_CASE),
+    ) else {
+        return;
+    };
+    let case = case.to_string_lossy().into_owned();
+    let tree = HomeFolderTree::at(PathBuf::from(root));
+
+    assert_eq!(
+        std::env::var_os("HOME"),
+        None,
+        "`{case}`: the premise is a process without HOME"
+    );
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    assert_eq!(
+        profile,
+        (case == PROFILE_ONLY).then(|| tree.profile.clone()),
+        "`{case}`: USERPROFILE is set in its own case alone"
+    );
+    if profile.is_none() {
+        assert_eq!(
+            crate::rundir::default_private_root(),
+            tree.fallback,
+            "`{case}`: with neither variable set the fallback is `upstroke` in the folder for \
+             temporary files, which is the folder this case is about"
+        );
+    }
+
+    let mut opts = RunOptions::new(tree.checkout.join("plan.md"), tree.checkout.clone());
+    if case == ROOT_GIVEN {
+        opts.private_root = Some(tree.given.clone());
+    }
+    let adapters = RecordingAdapters::default();
+    let prepared = prepare_fresh(&opts, &Harness::new(&adapters));
+    match case.as_str() {
+        FALLBACK_ABSENT | FALLBACK_PRESENT => {
+            match prepared {
+                Err(UpstrokeError::Refused { message }) => assert_eq!(
+                    message, NO_HOME_REFUSAL,
+                    "`{case}`: the refusal says why and what to do"
+                ),
+                Err(other) => panic!("`{case}`: refused for another reason: {other}"),
+                Ok(prepared) => panic!(
+                    "`{case}`: a new run without a home folder was prepared under {}, a \
+                     folder other local users can make first",
+                    prepared.private_root().display()
+                ),
+            }
+            assert_eq!(
+                adapters.asked(),
+                Vec::<String>::new(),
+                "`{case}`: an adapter was asked for before the refusal"
+            );
+        }
+        ROOT_GIVEN | PROFILE_ONLY => {
+            let prepared = prepared
+                .unwrap_or_else(|error| panic!("`{case}`: the run was not prepared: {error}"));
+            let expected = if case == ROOT_GIVEN {
+                crate::workspace_manager::fixture::canonical(&tree.given)
+            } else {
+                tree.profile.join(".upstroke")
+            };
+            assert_eq!(
+                prepared.private_root(),
+                expected.as_path(),
+                "`{case}`: the run is prepared under the root it was given or under the home \
+                 folder USERPROFILE names"
+            );
+        }
+        other => panic!("no such case: `{other}`"),
+    }
+    crate::workspace_manager::fixture::say(&home_folder_line(&case));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_run_without_a_home_folder_is_refused_and_creates_nothing() {
+    for case in [FALLBACK_ABSENT, FALLBACK_PRESENT] {
+        let (before, after) = home_folder_case(case);
+        assert_eq!(
+            after, before,
+            "`{case}`: the refused run changed what is under its scratch tree"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable() {
+    for case in [ROOT_GIVEN, PROFILE_ONLY] {
+        home_folder_case(case);
+    }
+}

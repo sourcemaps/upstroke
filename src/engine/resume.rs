@@ -54,8 +54,12 @@ pub fn resume_harness(
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
     }
+    let private_root = match &opts.private_root {
+        Some(root) => root.clone(),
+        None => super::topology::prelock::home_private_root()?,
+    };
     let repository =
-        Workspace::open(&opts.repo_root)?.recorded_objects_scope(opts.private_root.as_deref())?;
+        Workspace::open(&opts.repo_root)?.recorded_objects_scope(Some(&private_root))?;
     resume_harness_on(opts, harness, &HostRunner::for_legacy_workspace(repository))
 }
 

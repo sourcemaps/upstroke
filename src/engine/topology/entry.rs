@@ -162,7 +162,7 @@ pub fn prepare_fresh(
             })?)
         }
         None => {
-            let root = rundir::default_private_root();
+            let root = prelock::home_private_root()?;
             let mounts = mount_context(&analysis.config.runner, &opts.repo_root, &root)?;
             prelock::refuse_unspellable_default_root(&root)?;
             Authorization::Pending {

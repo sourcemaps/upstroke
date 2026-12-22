@@ -170,6 +170,24 @@ fn resolve_policy(
     })
 }
 
+/// The private root a run takes when it is given none: the `.upstroke` folder
+/// in the home folder that HOME or USERPROFILE names. A new run and the resume
+/// of an older run must never take the fallback of
+/// [`crate::rundir::default_private_root`] instead, because other local users
+/// can write in the temporary folder it names and so make that folder first.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] when neither HOME nor USERPROFILE is set.
+pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
+    crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+        message: "neither HOME nor USERPROFILE is set, so this run has no private folder for \
+                  its worktrees and logs. Set HOME and run it again. Nothing was locked or \
+                  created."
+            .to_owned(),
+    })
+}
+
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {
     let absolute = std::path::absolute(root).map_err(|source| UpstrokeError::Io {
         path: root.to_path_buf(),
