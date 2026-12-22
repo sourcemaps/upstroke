@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Serialize, Serializer};
 
+use crate::capacity::PoolKind;
 use crate::capacity::calibrate::BP_SCALE;
 use crate::util::rfc3339_utc;
 
@@ -222,6 +223,212 @@ pub enum GrantsGap {
     NoRunAsksYet,
 }
 
+/// What is left in each of the machine's pools.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Pools {
+    /// One entry per pool set up on this machine.
+    pub pools: Vec<Pool>,
+    /// What a saved windows document gave, `None` when none was named.
+    pub windows_file: Option<WindowsFile>,
+}
+
+/// What a saved windows document gave, when one was named.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct WindowsFile {
+    /// Which logins the document is taken to come from.
+    pub login: Login,
+    /// How many of the document's entries match no pool set up here.
+    pub unmatched_pools: usize,
+}
+
+/// Nothing in the document says which login it came from, so the snapshot says what was assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Login {
+    /// The document is taken to come from the same logins as the pools set up here.
+    AssumedSame,
+}
+
+/// What is left in one pool, and the readings behind that figure.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Pool {
+    /// The agent, when this version knows it.
+    pub agent: Option<&'static str>,
+    /// The pool's number among those of the same agent, from 1.
+    pub number: usize,
+    /// The pool's name, only when names are shown.
+    pub name: Option<String>,
+    /// How the pool is metered, written as the word its settings use.
+    #[serde(serialize_with = "kind_text")]
+    pub kind: PoolKind,
+    /// The number of the first pool of the same agent that draws on the same account.
+    pub same_account_as: Option<usize>,
+    /// The share of the pool kept back as its reserve, rounded up.
+    pub reserve_percent: Percent,
+    /// The pool's safety margin, as a share rounded up.
+    pub safety_margin_percent: Percent,
+    /// What is left in the pool.
+    pub left: Left,
+    /// When the limit behind `left` resets, when that is known.
+    pub resets_at: Option<Timestamp>,
+    /// What `left` was drawn from, when anything was.
+    pub source: Option<Source>,
+    /// When the figure was measured. It is never filled in from the time it was received, so it
+    /// is `None` when no time of measurement is known.
+    pub measured_at: Option<Timestamp>,
+    /// When the figure reached this machine, when that is known.
+    pub received_at: Option<Timestamp>,
+    /// The readings of the saved windows document that count for this pool.
+    pub windows: Vec<Window>,
+    /// The readings of the saved windows document that don't count for this pool.
+    pub left_out: Vec<LeftOut>,
+}
+
+/// What is left in a pool.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Left {
+    /// An upper bound on the share left after the pool's reserve, rounded down. 0 means under 1%.
+    AtMost {
+        /// The share left, from 0 to 100.
+        percent: Percent,
+    },
+    /// The pool is used up until its limit resets.
+    UsedUp,
+    /// The pool has no limit.
+    NoLimit,
+    /// What is left isn't known, for the reason given. No unknown is shown as 0 or 100.
+    Unknown {
+        /// Why what is left isn't known.
+        reason: UnknownReason,
+    },
+}
+
+/// Where a pool's figure comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Source {
+    /// A reading in the saved windows document.
+    WindowsFile,
+    /// A usage report the provider gave.
+    ProviderReport,
+    /// The spend this machine recorded.
+    OwnSpend,
+    /// A limit recorded in a run's log.
+    RunLog,
+}
+
+/// Why what is left in a pool isn't known.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum UnknownReason {
+    /// A limit was recorded, and no reset time recorded with it can be read.
+    LimitWithoutReset,
+    /// A limit was recorded and its reset has passed, but nothing has shown what is left since.
+    LimitResetPassed,
+    /// This version can't use the pool's agent.
+    AgentNotKnown,
+    /// Only some of the account's models were measured.
+    OnlyModelsMeasured,
+    /// The pool names a usage provider, and no stored report gives a figure.
+    NoUsableReport,
+    /// Nothing has measured the pool.
+    NotMeasured,
+    /// A reading of the saved windows document doesn't count, for the reason given. It is
+    /// written as that reason's word alone.
+    #[serde(untagged)]
+    LeftOut(LeftOutReason),
+}
+
+/// One reading of a usage window in the saved windows document.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct Window {
+    /// How long the window lasts.
+    pub window: WindowPeriod,
+    /// What use the window counts.
+    pub covers: Covers,
+    /// The share of the window used, rounded up.
+    pub used_percent: Percent,
+    /// When the window resets, when the document says.
+    pub resets_at: Option<Timestamp>,
+    /// When the reading was measured, `None` when the document doesn't say.
+    pub measured_at: Option<Timestamp>,
+    /// When the reading was received.
+    pub received_at: Timestamp,
+}
+
+/// How long a usage window lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum WindowPeriod {
+    /// Five hours.
+    FiveHour,
+    /// A week.
+    Week,
+}
+
+/// What use a usage window counts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Covers {
+    /// Everything the account uses.
+    Account,
+    /// Gemini models only.
+    GeminiModels,
+    /// Opus models only.
+    OpusModels,
+    /// Sonnet models only.
+    SonnetModels,
+    /// Haiku models only.
+    HaikuModels,
+    /// Fable models only.
+    FableModels,
+    /// Third-party models only.
+    ThirdPartyModels,
+}
+
+/// A reading in the saved document that doesn't count. `window` and `covers` are both missing
+/// when the document has no reading for the pool at all.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LeftOut {
+    /// How long the window lasts, when there is a window.
+    pub window: Option<WindowPeriod>,
+    /// What use the window counts, when there is a window.
+    pub covers: Option<Covers>,
+    /// Why the reading doesn't count.
+    pub reason: LeftOutReason,
+}
+
+/// Why a reading in the saved windows document doesn't count.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum LeftOutReason {
+    /// The document's entry for the pool wasn't read.
+    PoolNotRead,
+    /// The document marks the window as unreadable.
+    WindowNotRead,
+    /// The reading is dated too far ahead of this clock.
+    ReadingFromTheFuture,
+    /// The reading is too old to count.
+    ReadingTooOld,
+    /// The window has reset since the reading.
+    WindowResetPassed,
+    /// The reading can't be used for another reason.
+    ReadingNotUsable,
+}
+
 fn ascii_only(json: &str) -> String {
     let mut escaped = String::with_capacity(json.len());
     for character in json.chars() {
@@ -238,9 +445,34 @@ fn ascii_only(json: &str) -> String {
     escaped
 }
 
+fn kind_text<S: Serializer>(kind: &PoolKind, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWN_REASONS: [(UnknownReason, &str); 6] = [
+        (UnknownReason::LimitWithoutReset, "limit-without-reset"),
+        (UnknownReason::LimitResetPassed, "limit-reset-passed"),
+        (UnknownReason::AgentNotKnown, "agent-not-known"),
+        (UnknownReason::OnlyModelsMeasured, "only-models-measured"),
+        (UnknownReason::NoUsableReport, "no-usable-report"),
+        (UnknownReason::NotMeasured, "not-measured"),
+    ];
+
+    const LEFT_OUT_REASONS: [(LeftOutReason, &str); 6] = [
+        (LeftOutReason::PoolNotRead, "pool-not-read"),
+        (LeftOutReason::WindowNotRead, "window-not-read"),
+        (
+            LeftOutReason::ReadingFromTheFuture,
+            "reading-from-the-future",
+        ),
+        (LeftOutReason::ReadingTooOld, "reading-too-old"),
+        (LeftOutReason::WindowResetPassed, "window-reset-passed"),
+        (LeftOutReason::ReadingNotUsable, "reading-not-usable"),
+    ];
 
     const RUN: &str = "01JFZ3Q8K4M2N6P7R9S0T1V2W3";
     const HEAD: &str = "01JFZ3Q8K4M2N6P7R9S0T1V2W";
@@ -350,5 +582,105 @@ mod tests {
         assert_eq!(escaped, r#""caf\u00e9 \u202ex\u007fy \ud83d\ude00""#);
         let parsed: String = serde_json::from_str(&escaped).expect("it parses");
         assert_eq!(parsed, text);
+    }
+
+    #[test]
+    fn each_of_the_twelve_reasons_a_pool_is_unknown_is_written_as_its_exact_word() {
+        let wrapped = LEFT_OUT_REASONS.map(|(why, word)| (UnknownReason::LeftOut(why), word));
+        for (reason, word) in OWN_REASONS.into_iter().chain(wrapped) {
+            let left = Left::Unknown { reason };
+            let json = serde_json::to_value(left).expect("a pool's state serializes");
+            let expected = serde_json::json!({"state": "unknown", "reason": word});
+            assert_eq!(json, expected);
+        }
+    }
+
+    #[test]
+    fn a_subscription_window_pool_serializes_to_exactly_this_json_value() {
+        let measured = Timestamp::from_unix(1_797_948_071);
+        let received = Timestamp::from_unix(1_797_948_131);
+        let resets = Timestamp::from_unix(1_798_189_200);
+        let account = Window {
+            window: WindowPeriod::Week,
+            covers: Covers::Account,
+            used_percent: Percent::rounded_up(2_755),
+            resets_at: Some(resets),
+            measured_at: Some(measured),
+            received_at: received,
+        };
+        let opus = Window {
+            window: WindowPeriod::Week,
+            covers: Covers::OpusModels,
+            used_percent: Percent::rounded_up(4_000),
+            resets_at: None,
+            measured_at: None,
+            received_at: received,
+        };
+        let reset_passed = LeftOut {
+            window: Some(WindowPeriod::FiveHour),
+            covers: Some(Covers::Account),
+            reason: LeftOutReason::WindowResetPassed,
+        };
+        let too_old = LeftOut {
+            window: Some(WindowPeriod::Week),
+            covers: Some(Covers::SonnetModels),
+            reason: LeftOutReason::ReadingTooOld,
+        };
+        let pool = Pool {
+            agent: Some("claude-code"),
+            number: 2,
+            name: Some("work".to_owned()),
+            kind: PoolKind::SubscriptionWindow,
+            same_account_as: Some(1),
+            reserve_percent: Percent::rounded_up(1_000),
+            safety_margin_percent: Percent::rounded_up(1_500),
+            left: Left::AtMost {
+                percent: Percent::rounded_down(6_245),
+            },
+            resets_at: Some(resets),
+            source: Some(Source::WindowsFile),
+            measured_at: Some(measured),
+            received_at: Some(received),
+            windows: vec![account, opus],
+            left_out: vec![reset_passed, too_old],
+        };
+        let expected = serde_json::json!({
+            "agent": "claude-code",
+            "number": 2,
+            "name": "work",
+            "kind": "subscription-window",
+            "same_account_as": 1,
+            "reserve_percent": 10,
+            "safety_margin_percent": 15,
+            "left": {"state": "at-most", "percent": 62},
+            "resets_at": "2026-12-25T09:00:00Z",
+            "source": "windows-file",
+            "measured_at": "2026-12-22T14:01:11Z",
+            "received_at": "2026-12-22T14:02:11Z",
+            "windows": [
+                {
+                    "window": "week",
+                    "covers": "account",
+                    "used_percent": 28,
+                    "resets_at": "2026-12-25T09:00:00Z",
+                    "measured_at": "2026-12-22T14:01:11Z",
+                    "received_at": "2026-12-22T14:02:11Z"
+                },
+                {
+                    "window": "week",
+                    "covers": "opus-models",
+                    "used_percent": 40,
+                    "resets_at": null,
+                    "measured_at": null,
+                    "received_at": "2026-12-22T14:02:11Z"
+                }
+            ],
+            "left_out": [
+                {"window": "five-hour", "covers": "account", "reason": "window-reset-passed"},
+                {"window": "week", "covers": "sonnet-models", "reason": "reading-too-old"}
+            ]
+        });
+        let json = serde_json::to_value(&pool).expect("a pool serializes");
+        assert_eq!(json, expected);
     }
 }
