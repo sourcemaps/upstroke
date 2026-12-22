@@ -139,6 +139,7 @@ impl ManagedRepository {
                 "its path contains a newline, which Git cannot read in a configuration key",
             ));
         }
+        let outside_ascii = !common.is_ascii();
         let included = rule.spelling(&included);
         let unmeasured = |why: String| {
             refuse(&format!(
@@ -191,6 +192,14 @@ impl ManagedRepository {
             parameters.extend(single_quoted(&key));
             parameters.push(b'=');
             parameters.extend(single_quoted(&included));
+        }
+        // A filesystem may reach a name outside ASCII in spellings the two conditions,
+        // matched byte by byte, do not name: another case, another Unicode normalisation.
+        // The setting itself matches no path, and Git takes its last value. The cost: under
+        // such a path every repository a role reads is read as recorded, one it made itself
+        // included.
+        if outside_ascii {
+            parameters.extend_from_slice(b" 'core.useReplaceRefs'='false'");
         }
         let Some(parameters) = os_string(parameters) else {
             return Err(refuse("the include entries are not valid Unicode"));
@@ -439,9 +448,10 @@ impl HostEnvironment {
                 );
             }
             ObjectGraph::RecordedIn(repository) => {
+                // The last entry of the name, which is the one a child would have received.
                 let mut parameters = composed
                     .iter()
-                    .find(|(name, _)| self.case.same_key(name, OsStr::new(CONFIG_PARAMETERS)))
+                    .rfind(|(name, _)| self.case.same_key(name, OsStr::new(CONFIG_PARAMETERS)))
                     .map(|(_, value)| value.clone())
                     .unwrap_or_default();
                 if !parameters.is_empty() {
@@ -487,12 +497,25 @@ impl HostEnvironment {
     }
 }
 
+/// Leaves one entry of `key`, holding `value`, in the place and spelling of the first one, and
+/// removes the others: a child receives the last entry of a name, so a later one would win.
 fn upsert(into: &mut Vec<(OsString, OsString)>, case: KeyCase, key: OsString, value: OsString) {
-    if let Some(slot) = into.iter_mut().find(|(name, _)| case.same_key(name, &key)) {
-        slot.1 = value;
-        return;
+    let mut value = Some(value);
+    into.retain_mut(|(name, held)| {
+        if !case.same_key(name, &key) {
+            return true;
+        }
+        match value.take() {
+            Some(value) => {
+                *held = value;
+                true
+            }
+            None => false,
+        }
+    });
+    if let Some(value) = value {
+        into.push((key, value));
     }
-    into.push((key, value));
 }
 
 #[cfg(test)]
@@ -651,6 +674,144 @@ mod tests {
         .expect_err("Git matches a path with no `..` in it")
         .to_string();
         assert!(refused.contains("`..`"), "{refused}");
+    }
+
+    #[test]
+    fn only_a_path_outside_ascii_ends_its_entries_with_the_setting_itself() {
+        let root = std::env::temp_dir();
+        let include = root.join("recorded-objects.gitconfig");
+        let entry = "'core.useReplaceRefs'='false'";
+        for (common, accented) in [
+            (root.join("repo").join(".git"), false),
+            (root.join("caf\u{e9}").join(".git"), true),
+            (root.join("caf\u{e9}").join("repo").join(".git"), true),
+        ] {
+            let scope =
+                ManagedRepository::matching(&common, &include, GitdirRule::native(), |_, _| {
+                    Ok(false)
+                })
+                .expect("an absolute path Git can read in a key");
+            let parameters = scope.parameters().to_string_lossy();
+            if accented {
+                assert!(
+                    parameters.ends_with(&format!(" {entry}"))
+                        && parameters.matches(entry).count() == 1,
+                    "{}: no condition can name every spelling of a path outside ASCII, so the \
+                     entries end, once, with the setting itself: {parameters}",
+                    common.display()
+                );
+            } else {
+                assert!(
+                    !parameters
+                        .to_ascii_lowercase()
+                        .contains("core.usereplacerefs"),
+                    "{}: an ASCII path keeps the two includes alone: {parameters}",
+                    common.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_the_base_repeats_leaves_the_runners_entries_last() {
+        let (common, include) = if cfg!(windows) {
+            (r"C:\qxz-repeated\.git", r"C:\qxz-repeated\include")
+        } else {
+            ("/qxz-repeated/.git", "/qxz-repeated/include")
+        };
+        let scope = ManagedRepository::matching(
+            Path::new(common),
+            Path::new(include),
+            GitdirRule::native(),
+            |_, _| Ok(false),
+        )
+        .expect("a fixed absolute path Git can read in a key");
+        let ours = scope.parameters().to_string_lossy().into_owned();
+        let made_up = "QXZ_REPEATED_NAME";
+        let kept = "QXZ_KEPT_TWICE";
+        for case in KeyCase::ALL {
+            for (name, objects, overlay, expected) in [
+                (
+                    CONFIG_PARAMETERS,
+                    ObjectGraph::RecordedIn(scope.clone()),
+                    None,
+                    format!("'core.useReplaceRefs'='true' {ours}"),
+                ),
+                (
+                    CONFIG_PARAMETERS,
+                    ObjectGraph::RecordedIn(scope.clone()),
+                    Some("'color.ui'='auto'"),
+                    format!("'color.ui'='auto' {ours}"),
+                ),
+                (
+                    NO_REPLACEMENT_OBJECTS.0,
+                    ObjectGraph::Recorded,
+                    None,
+                    NO_REPLACEMENT_OBJECTS.1.to_owned(),
+                ),
+                (
+                    made_up,
+                    ObjectGraph::Recorded,
+                    Some("overlaid"),
+                    "overlaid".to_owned(),
+                ),
+            ] {
+                let (first, second) = if name == CONFIG_PARAMETERS {
+                    ("'color.ui'='false'", "'core.useReplaceRefs'='true'")
+                } else {
+                    ("0", "the-operators-own")
+                };
+                let spelled = match case {
+                    KeyCase::Sensitive => name.to_owned(),
+                    KeyCase::Insensitive => name.to_ascii_lowercase(),
+                };
+                let base = [
+                    (kept, "kept-first"),
+                    (spelled.as_str(), first),
+                    (kept, "kept-second"),
+                    (name, second),
+                ]
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .to_vec();
+                let overlay: Vec<(String, String)> = overlay
+                    .map(|value| vec![(name.to_owned(), value.to_owned())])
+                    .unwrap_or_default();
+                let composed = HostEnvironment::with_base(base, *case)
+                    .reading(objects)
+                    .compose(&ExecutionRole::Gate, None, None, &overlay)
+                    .expect("compose");
+                let held = |name: &str| -> Vec<(usize, String, String)> {
+                    composed
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (held, _))| case.same_key(held, OsStr::new(name)))
+                        .map(|(at, (held, value))| {
+                            (
+                                at,
+                                held.to_string_lossy().into_owned(),
+                                value.to_string_lossy().into_owned(),
+                            )
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    held(name),
+                    [(1, spelled.clone(), expected)],
+                    "{case:?}, {name}, overlay {overlay:?}: a base that holds the name twice \
+                     leaves one entry, where the first was and spelled as it was, holding what \
+                     the runner and the overlay set, because a child receives the last entry \
+                     of a name"
+                );
+                assert_eq!(
+                    held(kept),
+                    [
+                        (0, kept.to_owned(), "kept-first".to_owned()),
+                        (2, kept.to_owned(), "kept-second".to_owned()),
+                    ],
+                    "{case:?}, {name}: a name nobody sets keeps its entries as they are"
+                );
+            }
+        }
     }
 
     #[test]

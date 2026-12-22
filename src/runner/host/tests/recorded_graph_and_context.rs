@@ -238,6 +238,19 @@ fn a_repository_whose_path_differs_from_the_managed_one_only_in_case_keeps_its_r
     );
 }
 
+#[test]
+fn a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_every_spelling() {
+    let status = crate::workspace_manager::fixture::run_replacement_witness_child(
+        "runner::host::tests::v1_accented_repository_helper",
+    );
+    assert!(
+        status.success(),
+        "the child scopes a v0.1 runner to `caf\u{e9}`, has its gates read it in each spelling \
+         its directory reaches and read a repository beside it, and scopes a control to an \
+         ASCII path, and ended {status:?}"
+    );
+}
+
 const INHERITED_SELECTORS: [(&str, &str); 4] = [
     ("GIT_DIR", "/inherited/selected.git"),
     ("GIT_WORK_TREE", "/inherited/work"),
