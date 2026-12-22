@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::capacity::protocol::Token;
+use crate::catalog::known_models;
 
 fn tok(text: &str) -> Token {
     Token::new(text).expect("valid test token")
@@ -163,7 +164,7 @@ pub(super) fn run_prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidenc
             &codex_model,
             &close_msg(Outcome::Held, None, Some(partial_no_cw))
         ),
-        BurnEvidence::LowerBound(675_000)
+        BurnEvidence::LowerBound(2_500_000)
     );
     // Both None -> Unknown
     assert_eq!(
@@ -178,18 +179,9 @@ pub(super) fn run_astra_6_3_prices_disjoint_text_tokens_by_name_or_digest() {
     let usage = |cache_write| {
         TokenUsage::new(tc(1_000), tc(10), cache_write, tc(100), tc(5)).expect("valid token usage")
     };
+    let row = codex_rates("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000);
     for name in [Name::of("gpt-6.3-astra"), digest_of("gpt-6.3-astra")] {
-        assert_eq!(
-            lookup_model_rates("codex", &name),
-            Some(ModelRates {
-                model: "gpt-6.3-astra",
-                input_nano: 8_000,
-                cache_write_nano: 20_000,
-                cache_write_min_nano: 10_000,
-                cache_read_nano: 400,
-                output_nano: 40_000,
-            })
-        );
+        assert_eq!(lookup_model_rates("codex", &name), Some(row));
         for (cost, tokens, expected) in [
             // The writes are worth 500 micros at the low rate and 1,000 at the high one.
             (None, Some(usage(tc(50))), LowerBound(8_940)),
@@ -317,11 +309,114 @@ pub(super) fn run_every_claude_model_is_priced_at_its_list_rates() {
     );
 }
 
-pub(super) fn run_only_claude_models_and_astra_6_3_have_two_cache_write_rates() {
+/// Model, input, lowest cache write, highest cache write, cache read, output and
+/// `short_request_max`.
+type ListedRow = (&'static str, u64, u64, u64, u64, u64, Option<u64>);
+
+fn listed_rows(wanted: impl Fn(&str) -> bool) -> Vec<ListedRow> {
+    MODEL_RATES
+        .iter()
+        .filter(|row| wanted(row.model))
+        .map(|row| {
+            (
+                row.model,
+                row.input_nano,
+                row.cache_write_min_nano,
+                row.cache_write_nano,
+                row.cache_read_nano,
+                row.output_nano,
+                row.short_request_max,
+            )
+        })
+        .collect()
+}
+
+pub(super) fn run_every_codex_model_is_priced_at_its_list_rates() {
+    let codex = known_models("codex");
+    let limit = Some(272_000);
+    // Input, 30-minute cache write, 12-hour cache write, cache read and output.
+    assert_eq!(
+        listed_rows(|model| codex.contains(&model)),
+        [
+            ("gpt-5.6-sol", 5_000, 6_250, 12_500, 500, 30_000, limit),
+            ("gpt-6-astra", 10_000, 12_500, 25_000, 1_000, 50_000, limit),
+            ("gpt-6.2-sol", 2_000, 2_500, 5_000, 100, 10_000, limit),
+            ("gpt-6.2-astra", 8_000, 10_000, 20_000, 400, 40_000, limit),
+            ("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000, limit),
+        ]
+    );
+}
+
+pub(super) fn run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let evidence = |agent, model, (input, cache_read), cost| {
+        let tokens = TokenUsage::new(tc(input), tc(10), tc(0), tc(cache_read), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, cost, Some(tokens));
+        burn_evidence(agent, &Name::of(model), &close)
+    };
+    // Input and cache reads: 272,000 tokens in all, then one more.
+    let (at_limit, over_limit) = ((271_900, 100), (271_901, 100));
+    for (counts, cost, expected) in [
+        (at_limit, None, Complete(2_175_640)),
+        (over_limit, None, LowerBound(2_175_648)),
+        ((1_000, 271_000), None, Complete(116_800)),
+        ((1_000, 271_001), None, LowerBound(116_800)),
+        (over_limit, Some(77), Complete(77)),
+    ] {
+        let actual = evidence("codex", "gpt-6.3-astra", counts, cost);
+        assert_eq!(actual, expected, "{counts:?}, cost {cost:?}");
+    }
+    for model in known_models("codex") {
+        let pair = [at_limit, over_limit].map(|counts| evidence("codex", model, counts, None));
+        assert!(
+            matches!(pair, [Complete(_), LowerBound(_)]),
+            "{model}: {pair:?}"
+        );
+    }
+    // This row has no limit.
+    let unlimited = evidence("copilot", "gpt-5.3-codex", over_limit, None);
+    assert_eq!(unlimited, Complete(475_984));
+}
+
+pub(super) fn run_every_gemini_model_is_priced_at_its_list_rates() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let limit = Some(200_000);
+    // Input, the one cache-write rate twice, cache read and output.
+    assert_eq!(
+        listed_rows(|model| model.starts_with("gemini-")),
+        [
+            ("gemini-3.1-pro", 2_000, 2_000, 2_000, 200, 12_000, limit),
+            ("gemini-4-hydrogen", 1_500, 1_500, 1_500, 75, 7_500, None),
+            ("gemini-4-carbon", 4_000, 4_000, 4_000, 200, 20_000, None),
+            ("gemini-4-neon", 3_000, 3_000, 3_000, 150, 15_000, None),
+        ]
+    );
+    for (input, cache_write, expected) in [
+        (200_000, 0, Complete(400_120)),
+        (200_001, 0, LowerBound(400_122)),
+        // Cache writes count towards the limit too.
+        (100_000, 100_001, LowerBound(400_122)),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(10), tc(cache_write), tc(0), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, None, Some(tokens));
+        assert_eq!(
+            burn_evidence("copilot", &Name::of("gemini-3.1-pro"), &close),
+            expected,
+            "{tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_only_claude_and_codex_models_have_two_cache_write_rates() {
+    let codex = known_models("codex");
     for row in MODEL_RATES {
         assert_eq!(
             row.cache_write_min_nano != row.cache_write_nano,
-            row.model.starts_with("claude-") || row.model == "gpt-6.3-astra",
+            row.model.starts_with("claude-") || codex.contains(&row.model),
             "{}",
             row.model
         );

@@ -305,8 +305,23 @@ fn every_claude_model_is_priced_at_its_list_rates() {
 }
 
 #[test]
-fn only_claude_models_and_astra_6_3_have_two_cache_write_rates() {
-    pricing::run_only_claude_models_and_astra_6_3_have_two_cache_write_rates();
+fn every_codex_model_is_priced_at_its_list_rates() {
+    pricing::run_every_codex_model_is_priced_at_its_list_rates();
+}
+
+#[test]
+fn a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
+    pricing::run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound();
+}
+
+#[test]
+fn every_gemini_model_is_priced_at_its_list_rates() {
+    pricing::run_every_gemini_model_is_priced_at_its_list_rates();
+}
+
+#[test]
+fn only_claude_and_codex_models_have_two_cache_write_rates() {
+    pricing::run_only_claude_and_codex_models_have_two_cache_write_rates();
 }
 
 #[test]

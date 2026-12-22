@@ -1057,7 +1057,7 @@ fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
     let mut partial = Ledger::new();
     let granted = route(&partial, &prior, T1, &[], &[]);
     partial.apply(&granted).expect("lower-bound grant applies");
-    let tokens = TokenUsage::new(TokenCount::new(600_000), None, None, None, None)
+    let tokens = TokenUsage::new(TokenCount::new(187_500), None, None, None, None)
         .expect("lower-bound input count");
     let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
     let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
@@ -2041,14 +2041,14 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
             "forecast over lower bound",
             "codex",
             "gpt-6.2-astra",
-            (200_000, None, 40_000),
+            (200_000, None, 12_500),
             BurnEvidence::LowerBound(100_000),
         ),
         (
             "lower bound over forecast",
             "codex",
             "gpt-6.2-astra",
-            (100_000, None, 80_000),
+            (100_000, None, 25_000),
             BurnEvidence::LowerBound(200_000),
         ),
         (
@@ -2091,7 +2091,7 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
     let granted = route(&ledger, &prior, 1_000, &pools, &readings);
     assert_eq!(granted, granted_on(&prior, "g-0001", 1_000), "{case}");
     ledger.apply(&granted).expect(case);
-    let input = TokenUsage::new(TokenCount::new(40_000), None, None, None, None).expect(case);
+    let input = TokenUsage::new(TokenCount::new(12_500), None, None, None, None).expect(case);
     let close = close_full("g-0001", Outcome::Held, None, Some(input), session.clone());
     let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
     assert_eq!(evidence, BurnEvidence::LowerBound(100_000), "{case}");
@@ -2121,10 +2121,10 @@ fn two_partial_closes_on_one_budget_each_draw_their_own_largest_amount() {
     // The first close draws its forecast and the second its lower bound, 200,000
     // each. Taking the larger of the summed forecasts and the summed lower bounds
     // instead would draw 300,000 and leave room.
-    let closes = [(200_000, None, 1), (100_000, None, 80_000)];
+    let closes = [(200_000, None, 1), (100_000, None, 25_000)];
     let (ledger, evidence) = replay_budget_closes(agent, model, &closes);
     let expected = [
-        BurnEvidence::LowerBound(2),
+        BurnEvidence::LowerBound(8),
         BurnEvidence::LowerBound(200_000),
     ];
     assert_eq!(evidence, expected, "{case}");
@@ -2136,7 +2136,7 @@ fn a_partial_close_draws_nothing_once_its_spend_settles() {
     let (agent, model) = ("codex", "gpt-6.2-astra");
     // The forecast is the whole allowance, and the close at 1,001 settles at 1,301.
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, None, 1)]);
-    assert_eq!(evidence, [BurnEvidence::LowerBound(2)], "partial close");
+    assert_eq!(evidence, [BurnEvidence::LowerBound(8)], "partial close");
     for (case, instant, admitted) in [
         ("unsettled partial close", (1_300, 1_300, 0), false),
         ("settled partial close", (1_301, 1_301, 399_999), true),

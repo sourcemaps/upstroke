@@ -123,8 +123,8 @@ const RATIO_MILLIS_SCALE: u128 = 1_000;
 pub enum BurnEvidence {
     /// Complete grant-local burn in micro-dollars.
     Complete(u64),
-    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens, or
-    /// cache writes kept for an unknown time).
+    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens, cache
+    /// writes kept for an unknown time, or enough input for one request at a higher price).
     LowerBound(u64),
     /// Burn could not be established reliably.
     Unknown,
@@ -160,6 +160,9 @@ pub struct ModelRates {
     pub cache_read_nano: u64,
     /// Output token rate in nano-dollars per token (covers any reasoning subset).
     pub output_nano: u64,
+    /// Most input tokens, cached ones included, that one request may hold at these
+    /// rates. `None` where no higher price is listed for longer requests.
+    pub short_request_max: Option<u64>,
 }
 
 const fn rates(
@@ -176,6 +179,7 @@ const fn rates(
         cache_write_min_nano: cache_write_nano,
         cache_read_nano,
         output_nano,
+        short_request_max: None,
     }
 }
 
@@ -199,6 +203,30 @@ const fn anthropic_rates(
     }
 }
 
+/// Most input tokens in one Codex request at OpenAI's short-context list rates.
+const CODEX_SHORT_REQUEST_MAX: u64 = 272_000;
+
+const fn codex_rates(
+    model: &'static str,
+    input_nano: u64,
+    cache_write_30m_nano: u64,
+    cache_write_12h_nano: u64,
+    cache_read_nano: u64,
+    output_nano: u64,
+) -> ModelRates {
+    ModelRates {
+        cache_write_min_nano: cache_write_30m_nano,
+        short_request_max: Some(CODEX_SHORT_REQUEST_MAX),
+        ..rates(
+            model,
+            input_nano,
+            cache_write_12h_nano,
+            cache_read_nano,
+            output_nano,
+        )
+    }
+}
+
 /// API-equivalent nano-dollar rates for each distinct catalogued model.
 pub const MODEL_RATES: [ModelRates; 20] = [
     // Anthropic family: input, five-minute write, one-hour write, cache read, output
@@ -214,20 +242,20 @@ pub const MODEL_RATES: [ModelRates; 20] = [
     // OpenAI family
     rates("gpt-5-mini", 250, 250, 25, 2_000),
     rates("gpt-5.3-codex", 1_750, 1_750, 175, 14_000),
-    rates("gpt-5.6-sol", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6-astra", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6.2-sol", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6.2-astra", 2_500, 2_500, 250, 15_000),
-    // Standard short-context text; writes are $10 for 30 minutes, $20 for 12 hours (§17).
-    ModelRates {
-        cache_write_min_nano: 10_000,
-        ..rates("gpt-6.3-astra", 8_000, 20_000, 400, 40_000)
-    },
+    // Codex: input, 30-minute write, 12-hour write, cache read, output
+    codex_rates("gpt-5.6-sol", 5_000, 6_250, 12_500, 500, 30_000),
+    codex_rates("gpt-6-astra", 10_000, 12_500, 25_000, 1_000, 50_000),
+    codex_rates("gpt-6.2-sol", 2_000, 2_500, 5_000, 100, 10_000),
+    codex_rates("gpt-6.2-astra", 8_000, 10_000, 20_000, 400, 40_000),
+    codex_rates("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000),
     // Google family
-    rates("gemini-3.1-pro", 2_000, 2_000, 200, 12_000),
-    rates("gemini-4-hydrogen", 500, 500, 50, 3_000),
-    rates("gemini-4-carbon", 1_500, 1_500, 150, 10_000),
-    rates("gemini-4-neon", 3_000, 3_000, 300, 18_000),
+    ModelRates {
+        short_request_max: Some(200_000),
+        ..rates("gemini-3.1-pro", 2_000, 2_000, 200, 12_000)
+    },
+    rates("gemini-4-hydrogen", 1_500, 1_500, 75, 7_500),
+    rates("gemini-4-carbon", 4_000, 4_000, 200, 20_000),
+    rates("gemini-4-neon", 3_000, 3_000, 150, 15_000),
 ];
 
 /// Resolves exact [`ModelRates`] for `(agent, model)`, matching both plaintext
@@ -349,6 +377,24 @@ pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> O
     price_tokens_u128(tokens, lowest)
 }
 
+/// Reports whether the input, cache writes and cache reads in `tokens` add up to more
+/// than [`ModelRates::short_request_max`]. A close gives totals, not single requests, so
+/// one request may then have been charged a higher price than `rates`.
+fn may_hold_a_long_request(tokens: &TokenUsage, rates: ModelRates) -> bool {
+    let input: u128 = [
+        tokens.input(),
+        tokens.cache_creation_input(),
+        tokens.cache_read_input(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|count| u128::from(count.get()))
+    .sum();
+    rates
+        .short_request_max
+        .is_some_and(|max| input > u128::from(max))
+}
+
 /// Derives grant-local [`BurnEvidence`] for a protocol [`Close`].
 ///
 /// With exact-model rates, `p` is the [`price_tokens`] price and `min` the same price
@@ -363,7 +409,8 @@ pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> O
 ///   cross-check) yields `Complete(cost)`.
 /// - Any adapter with `cost == None` and `Some(tokens)` yields `Unknown` under
 ///   [`RateQuality::TierFallback`] or overflow, `Complete(p)` when
-///   [`tokens_complete`] and `p == min`, and `LowerBound(min)` otherwise.
+///   [`tokens_complete`], `p == min` and the input, cache writes and cache reads add up
+///   to at most [`ModelRates::short_request_max`], if set, else `LowerBound(min)`.
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
@@ -418,7 +465,10 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
                     return BurnEvidence::Unknown;
                 };
                 // Equal prices mean that no write's retention could change the amount.
-                if tokens_complete(agent, &t) && price_tokens(&t, model_rates) == Some(min) {
+                if tokens_complete(agent, &t)
+                    && price_tokens(&t, model_rates) == Some(min)
+                    && !may_hold_a_long_request(&t, model_rates)
+                {
                     BurnEvidence::Complete(min)
                 } else {
                     BurnEvidence::LowerBound(min)
