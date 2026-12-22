@@ -418,8 +418,11 @@ impl Ledger {
     }
 
     /// Decides one protocol line without mutating the ledger. Standings correspond
-    /// to `pools` by index. Missing standings give the pool its own slot and no
-    /// reading. Open-work and session placement take precedence over ranking.
+    /// to `pools` by index. Omitting a standing gives the pool its own slot and
+    /// no policy or reading. A supplier must preserve every budget's position,
+    /// slot and `Budgeted` policy and supply `Unavailable` if it cannot establish
+    /// current spend (§13 and §27). Open-work and session placement take
+    /// precedence over ranking.
     pub fn decide_with_standings(
         &self,
         line: &[u8],
@@ -515,14 +518,20 @@ impl Ledger {
                 }) {
                     continue;
                 }
-                match pool.as_of() {
-                    Some(date) => as_of = Some(earlier_time(as_of, date)),
-                    None => all_dated = false,
-                }
                 let hold = slot_holds.get(pool.slot).copied();
-                let applicable = pool.applicable_buckets(&candidate.model);
-                let (rank, reset) = match route_fit(&pool, &applicable, &activity, need, now, hold)
-                {
+                let fit = if pool.budget_spend_unknown() {
+                    // Only the slot hold can supply a retry for an unmeasured budget.
+                    all_dated = false;
+                    RouteFit::Blocked(hold)
+                } else {
+                    match pool.as_of() {
+                        Some(date) => as_of = Some(earlier_time(as_of, date)),
+                        None => all_dated = false,
+                    }
+                    let applicable = pool.applicable_buckets(&candidate.model);
+                    route_fit(&pool, &applicable, &activity, need, now, hold)
+                };
+                let (rank, reset) = match fit {
                     RouteFit::Eligible { rank, reset } => (rank, reset),
                     RouteFit::Blocked(Some(until)) => {
                         earliest_wait = Some(earlier_time(earliest_wait, until));
@@ -584,6 +593,9 @@ impl Ledger {
         };
         if let Some(&until) = slot_holds.get(pool.slot) {
             return wait_request(request, "session-pool-busy", until, now, None);
+        }
+        if pool.budget_spend_unknown() {
+            return deny_request(request, "session-pool-exhausted", now, None);
         }
         let as_of = pool.as_of();
         if let Some(StandingReading::Fresh {
@@ -885,7 +897,9 @@ impl Ledger {
                 continue;
             };
             let agent = &closed.grant.agent;
-            let known = match calibrate::burn_evidence(agent.as_str(), model, &closed.close) {
+            let (evidence, rates) =
+                calibrate::burn_evidence_and_rates(agent.as_str(), model, &closed.close);
+            let known = match evidence {
                 BurnEvidence::Complete(burn) | BurnEvidence::LowerBound(burn) => Some(burn),
                 BurnEvidence::Unknown => None,
                 BurnEvidence::NotStarted => continue,
@@ -896,12 +910,14 @@ impl Ledger {
             if let Some(pool) = pool {
                 let at = closed.closed.at;
                 activity.record_warmth(pool.slot, agent, model, at, now);
-                let burn = known.unwrap_or_else(|| expected_burn(&closed.request));
-                for bucket in pool.applicable_buckets(model) {
+                let buckets = pool.applicable_buckets(model);
+                if buckets.is_empty() {
+                    continue;
+                }
+                let draw = retained_draw(closed, rates, evidence);
+                for bucket in buckets {
                     let pending = activity.draws.entry((pool.slot, bucket)).or_default();
-                    pending
-                        .closed
-                        .push((at.unix_seconds(), Some(u128::from(burn))));
+                    pending.closed.push((at.unix_seconds(), draw));
                 }
             }
         }
@@ -984,6 +1000,27 @@ struct RoutePool<'a> {
 }
 
 impl RoutePool<'_> {
+    fn budget_spend_unknown(&self) -> bool {
+        let Some(PoolStanding {
+            policy: PoolRoutePolicy::Budgeted,
+            reading,
+            ..
+        }) = self.standing
+        else {
+            return false;
+        };
+        let StandingReading::Fresh { buckets, .. } = reading else {
+            return true;
+        };
+        // Require an exact amount on every applicable bucket. A percentage alone
+        // cannot establish spend, even if a partial reading also carries a reset.
+        let mut monthly = buckets
+            .iter()
+            .filter(|bucket| bucket.key() == MONTHLY_BUDGET_BUCKET)
+            .peekable();
+        monthly.peek().is_none() || monthly.any(|bucket| bucket.monthly_spent_micros.is_none())
+    }
+
     fn applicable_buckets(&self, model: &Name) -> Vec<BucketId> {
         match self.standing.map(|standing| standing.policy) {
             Some(PoolRoutePolicy::Budgeted) => vec![MONTHLY_BUDGET_BUCKET],
@@ -1218,6 +1255,39 @@ fn expected_burn(request: &Request) -> u64 {
     request
         .expected()
         .map_or(DEFAULT_NEED_MICROS, UsdMicros::get)
+}
+
+/// Returns what a retained close draws until its spend settles. `None` means its
+/// token price overflowed, which blocks the bucket.
+fn retained_draw(
+    closed: &ClosedGrant,
+    rates: Option<calibrate::ModelRates>,
+    evidence: BurnEvidence,
+) -> Option<u128> {
+    let forecast = u128::from(expected_burn(&closed.request));
+    // Complete counts without a cost leave only the writes' retention unknown, so the
+    // price at the highest listed rate bounds the spend from above.
+    let counted = closed.close.tokens().zip(rates).filter(|(tokens, _)| {
+        closed.close.cost().is_none()
+            && calibrate::tokens_complete(closed.grant.agent.as_str(), tokens)
+    });
+    if let Some((tokens, rates)) = counted {
+        return calibrate::price_tokens_u128(&tokens, rates);
+    }
+    match evidence {
+        BurnEvidence::NotStarted => Some(0),
+        BurnEvidence::Complete(burn) => Some(u128::from(burn)),
+        BurnEvidence::LowerBound(burn) => Some(forecast.max(u128::from(burn))),
+        BurnEvidence::Unknown => {
+            // Each amount bounds the same grant from below, so take the largest.
+            let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
+            let subtotal = match closed.close.tokens().zip(rates) {
+                Some((tokens, rates)) => calibrate::min_price_tokens_u128(&tokens, rates)?,
+                None => 0,
+            };
+            Some(forecast.max(cost).max(subtotal))
+        }
+    }
 }
 
 fn median_closed_burn(burns: &mut [u64]) -> Option<u64> {

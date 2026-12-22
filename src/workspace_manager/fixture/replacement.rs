@@ -8,7 +8,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
 
-use super::{create_dir, git, neutral_git_config, scratch, write_file};
+use super::{
+    create_dir, git, neutral_git_config, run_challenged_replacement_witness_child, scratch,
+    write_file,
+};
 
 // -----------------------------------------------------------------------
 // The ambient controls over `refs/replace/*`
@@ -131,17 +134,26 @@ pub(crate) fn environment_without_ambient_replacement_controls() -> Vec<(OsStrin
 /// Every enumerated control this process still carries, with its value, for
 /// a diagnostic that says what the environment actually was.
 ///
-/// **Two of them carry their value redacted, and that is not caution.** This
-/// box's build wrapper derives `GIT_CONFIG_COUNT=1`,
+/// **Every indexed key, every indexed value and `GIT_CONFIG_PARAMETERS` carry
+/// their value redacted, and that is not caution.** This box's build wrapper
+/// derives `GIT_CONFIG_COUNT=1`,
 /// `GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader` and a
 /// `GIT_CONFIG_VALUE_0` holding a GitHub personal access token, and exports all
 /// three into every `cargo test` it runs (measured 2026-09-12). A diagnostic
 /// that prints an enumerated control's value therefore prints that token into a
 /// failing test's output, and into CI's log, the first time one of these
-/// assertions fires. `GIT_CONFIG_PARAMETERS` is redacted for the same reason:
-/// it is how Git propagates `-c` to its own subprocesses, so it carries the
-/// same pairs. The length is kept, because "set and empty" and "set to
-/// something" are different diagnoses.
+/// assertions fires.
+///
+/// The keys are redacted with the values because a Git configuration key can
+/// hold a credential as well: Git accepts `url.<base>.insteadOf` with any URL
+/// as `<base>`, so a key of the form `url.https://<token>@<host>/.insteadOf`
+/// carries a token in its URL's user part. Every name that starts with a member
+/// of [`REPLACEMENT_CONTROL_PREFIXES`] is redacted, through that constant
+/// itself, so what is redacted here and what is enumerated as a control cannot
+/// drift apart. `GIT_CONFIG_PARAMETERS` is redacted for the same reason: it is
+/// how Git propagates `-c` to its own subprocesses, so it carries the same
+/// pairs, keys and values both. The length is kept, because "set and empty" and
+/// "set to something" are different diagnoses.
 pub(crate) fn ambient_replacement_controls() -> Vec<String> {
     let mut seen: Vec<String> = std::env::vars_os()
         .filter(|(key, _)| is_ambient_replacement_control(key))
@@ -158,11 +170,15 @@ pub(crate) fn ambient_replacement_controls() -> Vec<String> {
     seen
 }
 
-/// Whether `key`'s **value** may be a credential, and so must never reach a
-/// panic message. See [`ambient_replacement_controls`] for the measurement.
+/// Whether `key`'s **value** may be a credential -- a Git configuration key
+/// included -- and so must never reach a panic message. See
+/// [`ambient_replacement_controls`] for the measurement.
 fn carries_a_credential(key: &OsStr) -> bool {
     let name = key.to_string_lossy().to_ascii_uppercase();
-    name.starts_with("GIT_CONFIG_VALUE_") || name == "GIT_CONFIG_PARAMETERS"
+    name == "GIT_CONFIG_PARAMETERS"
+        || REPLACEMENT_CONTROL_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Refuse to measure replacement behaviour in a process that still carries an
@@ -342,4 +358,38 @@ pub(crate) fn assert_replacement_refs_are_live(tag: &str) {
              weakening this check"
         ),
     }
+}
+
+/// Where a replacement witness tells its helper to do the work.
+///
+/// Guarded by a variable because each helper is `#[ignore]`, and a run with
+/// `--include-ignored` would otherwise execute its body in a process that still
+/// carries whatever the machine exported -- which is the one environment a
+/// replacement witness must never be measured in.
+pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS";
+
+/// Run this test binary again at `test`, `--exact --ignored`, with **every**
+/// ambient control over `refs/replace/*` taken away from the child, and return
+/// its exit status.
+///
+/// [`super::run_kill_child`] sets variables; this one takes away the ones that would
+/// make a witness pass for the wrong reason. `Command` inherits the parent's
+/// environment, so a suite run under an exported `GIT_NO_REPLACE_OBJECTS=1` --
+/// which is what this pull request makes upstroke's own gates supply -- would
+/// hand the child the protection the child exists to prove the code installs.
+/// Round 2 removed that one variable and the reviewer reached the same silent
+/// pass through `core.useReplaceRefs=false` instead, so what is removed here is
+/// the enumeration [`super::without_ambient_replacement_controls`] carries, and the
+/// child measures what is left before it trusts it.
+///
+/// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
+/// extra challenge variables. Witnesses in `gates::tests` and
+/// `workspace::tests::replacements_and_census` keep their ignored helpers in
+/// the same module. Witnesses in `workspace_manager::tests::snapshots_and_diffs`,
+/// `engine::tests::legacy_interaction::replacement_witnesses`,
+/// `engine::tests::topology_public::git_env_and_object_graph`, and
+/// `runner::host::tests::recorded_graph_and_context` use ignored helpers
+/// defined in their respective parent modules.
+pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
+    run_challenged_replacement_witness_child(test, &[])
 }

@@ -6,6 +6,198 @@
 
 use super::super::*;
 
+pub(in super::super) fn key_of(value: &serde_json::Value) -> Option<u64> {
+    let data = value.get("data")?;
+    data.get("key")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            data.get("candidate")
+                .and_then(|candidate| candidate.get("key"))
+                .and_then(serde_json::Value::as_u64)
+        })
+}
+
+pub(in super::super) fn dispatched_bases(events: &[TopologyEvent]) -> BTreeMap<u32, String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskDispatched { data } => {
+                Some((data.key.0, data.base_sha.0.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(in super::super) fn canonical(
+    events: &[TopologyEvent],
+    run_id: &str,
+) -> Vec<serde_json::Value> {
+    const DROPPED: [&str; 10] = [
+        "run_id",
+        "incarnation",
+        "integration_ref",
+        "execution_root",
+        "private_dir",
+        "upstroke_version",
+        "plan_path",
+        "config_path",
+        "worktree_path",
+        "runner",
+    ];
+    const COMMITS: [&str; 8] = [
+        "commit_sha",
+        "base_sha",
+        "parent_sha",
+        "expected_head",
+        "proposed_sha",
+        "candidate_sha",
+        "rejecting_head",
+        "merged_sha",
+    ];
+    fn scrub(value: &mut serde_json::Value, labels: &mut BTreeMap<String, String>, run_id: &str) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for dropped in DROPPED {
+                    map.remove(dropped);
+                }
+                if let Some(serde_json::Value::Object(limits)) = map.get_mut("limits") {
+                    limits.remove("max_parallel");
+                }
+                map.retain(|_, inner| {
+                    !matches!(inner, serde_json::Value::String(text) if text.contains(run_id))
+                });
+                for (field, inner) in map.iter_mut() {
+                    match inner {
+                        serde_json::Value::String(sha) if COMMITS.contains(&field.as_str()) => {
+                            let next = format!("commit-{}", labels.len());
+                            // The map keeps the SHA and each field owns its label.
+                            *sha = labels.entry(sha.clone()).or_insert(next).clone();
+                        }
+                        _ => scrub(inner, labels, run_id),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    scrub(item, labels, run_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut labels = BTreeMap::new();
+    events
+        .iter()
+        .map(|event| {
+            let mut value = serde_json::to_value(&event.body).expect("an event serializes");
+            scrub(&mut value, &mut labels, run_id);
+            value
+        })
+        .collect()
+}
+
+fn per_key(projection: &[serde_json::Value]) -> BTreeMap<u64, Vec<serde_json::Value>> {
+    let mut keyed: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
+    for value in projection {
+        if let Some(key) = key_of(value) {
+            // Each task trace owns its events independently of the borrowed projection.
+            keyed.entry(key).or_default().push(value.clone());
+        }
+    }
+    keyed
+}
+
+const ATTEMPT_LEVEL: [&str; 5] = [
+    "task_dispatched",
+    "attempt_started",
+    "attempt_finished",
+    "candidate_prepared",
+    "task_candidate_created",
+];
+
+const ONE_SUCCEEDING_ATTEMPT: [&str; 4] = [
+    "task_dispatched",
+    "attempt_started",
+    "candidate_prepared",
+    "task_candidate_created",
+];
+
+pub(in super::super) fn attempt_level(
+    events: &[TopologyEvent],
+    run_id: &str,
+) -> BTreeMap<u64, Vec<String>> {
+    let mut traces: BTreeMap<u64, Vec<TopologyEvent>> = BTreeMap::new();
+    for event in events
+        .iter()
+        .filter(|event| ATTEMPT_LEVEL.contains(&event.body.kind()))
+    {
+        let key = event
+            .body
+            .key()
+            .expect("an attempt-level event names its task");
+        // §6: canonical() labels one slice of events and a key's trace is not contiguous in
+        // the log, so each selected event is copied into its own key's trace.
+        traces
+            .entry(u64::from(key.0))
+            .or_default()
+            .push(event.clone());
+    }
+    traces
+        .into_iter()
+        .map(|(key, trace)| {
+            let projected = canonical(&trace, run_id)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            (key, projected)
+        })
+        .collect()
+}
+
+fn projected_kinds(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| {
+            serde_json::from_str::<serde_json::Value>(value)
+                .expect("a projected event is JSON")
+                .get("event")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+pub(in super::super) fn attempt_level_problems(
+    keyed: &BTreeMap<u64, Vec<String>>,
+    keys: &[u64],
+) -> BTreeMap<u64, String> {
+    let mut problems: BTreeMap<u64, String> = keyed
+        .keys()
+        .filter(|key| !keys.contains(key))
+        .map(|key| (*key, "projected, and not an expected key".to_owned()))
+        .collect();
+    for key in keys {
+        let kinds = projected_kinds(keyed.get(key).map(Vec::as_slice).unwrap_or_default());
+        if kinds != ONE_SUCCEEDING_ATTEMPT {
+            problems.insert(
+                *key,
+                format!("projects {kinds:?}, not {ONE_SUCCEEDING_ATTEMPT:?}"),
+            );
+        }
+    }
+    problems
+}
+
+pub(in super::super) fn final_tree(wide: &Wide) -> String {
+    let head = wide.env.head(&wide.run);
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["rev-parse", &format!("{head}^{{tree}}")],
+    )
+}
+
 pub(super) fn one_seed_reproduces_one_run_down_to_what_each_process_saw_when_it_started() {
     type Started = Vec<(String, Vec<String>, String)>;
     let tasks = three();

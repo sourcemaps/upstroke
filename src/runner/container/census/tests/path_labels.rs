@@ -7,9 +7,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use super::super::DiscoveredBy;
 use super::super::private_root_label;
+#[cfg(unix)]
+use super::helpers::{Harness, INC_2, INC_3, REPO_KEY_B, RUN_B, RUN_C, agent_probe, fresh};
 use super::helpers::{INC_1, Owner, REPO_KEY_A, RUN_A, shell_probe};
+#[cfg(unix)]
+use super::{Present, seed};
 use crate::runner::container::intent::{LABEL_PRIVATE_ROOT, decode_path_label, path_label};
+#[cfg(unix)]
+use crate::runner::container::runtime::Liveness;
 
 pub(super) fn the_private_root_label_this_census_filters_on_is_the_one_the_intent_writes() {
     const EXPECTED: &[(&str, &str)] = &[
@@ -244,6 +252,87 @@ pub(super) fn the_recorded_run_directory_distinguishes_directories_a_lossy_rende
             "the record and `intent::path_label` render one path two ways"
         );
     }
+}
+
+#[cfg(unix)]
+pub(super) fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
+    let mut harness = Harness::new("hostile-run-dir-live-owner");
+    let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
+    let lossy = PathBuf::from("/repo/a/.upstroke/runs/B");
+    assert_ne!(real, lossy);
+
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
+    let held = seed(
+        &harness.root,
+        &harness.runtime,
+        &live,
+        &shell_probe(),
+        Present::Both,
+        Liveness::Running,
+    );
+    let dead = Owner::new(RUN_C, INC_3, REPO_KEY_B);
+    let orphan = seed(
+        &harness.root,
+        &harness.runtime,
+        &dead,
+        &agent_probe(),
+        Present::Both,
+        Liveness::Running,
+    );
+
+    let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.contains(&live.run_dir),
+            "the census never asked about the directory the owner actually locked: {log:?}"
+        );
+        assert!(
+            !log.contains(&lossy),
+            "the census probed `{}`, a different real directory, where there is no lock: {log:?}",
+            lossy.display()
+        );
+    });
+    assert!(
+        complete.report().was_untouched(&held),
+        "a live owner's container was reclaimed"
+    );
+    assert!(harness.holds(&held) && harness.intent_exists(&held));
+    assert!(
+        !harness.holds(&orphan),
+        "the dead orphan beside it survived"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() {
+    let mut harness = Harness::new("hostile-run-dir-label-only");
+    let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
+    let held = seed(
+        &harness.root,
+        &harness.runtime,
+        &live,
+        &shell_probe(),
+        Present::LabelOnly,
+        Liveness::Running,
+    );
+
+    let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
+    harness.liveness.with_probe_log(|log| {
+        assert_eq!(
+            log,
+            std::slice::from_ref(&live.run_dir),
+            "the label half of discovery probed a different directory than the record half"
+        );
+    });
+    assert!(complete.report().was_untouched(&held));
+    assert_eq!(
+        complete.report().untouched[0].discovered_by,
+        DiscoveredBy::LabelOnly
+    );
+    assert!(harness.holds(&held));
 }
 
 pub(super) fn a_path_label_decodes_exactly_or_refuses() {

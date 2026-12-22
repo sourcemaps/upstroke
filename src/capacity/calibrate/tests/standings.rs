@@ -10,7 +10,7 @@ pub(super) fn run_metered_standings_use_exact_sub_dollar_allowances_for_every_ad
     let allowance = 300_000;
     let now = 2_000;
     for (agent, model, breadth) in [
-        ("claude-code", "claude-opus-5-5", 35),
+        ("claude-code", "claude-opus-5-5", 40),
         ("codex", "gpt-6-astra", 20),
         ("copilot", "claude-opus-5", 25),
         ("antigravity", "gemini-4-neon", 11),
@@ -310,7 +310,7 @@ pub(super) fn run_capability_breadth_ranks_narrower_hosted_3p_below_full_claude(
     assert_eq!(agy_gem_xhigh, 11);
     assert_eq!(codex, 20);
     assert_eq!(copilot, 25);
-    assert_eq!(claude, 35);
+    assert_eq!(claude, 40);
     assert_eq!(unknown_agent, u32::MAX);
     assert_eq!(unknown_agy, u32::MAX);
 

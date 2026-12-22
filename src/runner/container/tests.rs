@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::fake::absent_reason;
 use super::intent::{
-    self, CONTAINERS_DIR, ContainerIntent, ContainerName, INTENT_SUFFIX, LABEL_INCARNATION,
-    LABEL_INVOCATION, LABEL_PRIVATE_ROOT, LABEL_RUN, LABEL_RUN_DIR, LABELS, containers_dir,
-    invocation_hash, private_root_label,
+    self, CONTAINERS_DIR, ContainerName, INTENT_SUFFIX, LABEL_INCARNATION, LABEL_INVOCATION,
+    LABEL_PRIVATE_ROOT, LABEL_RUN, LABEL_RUN_DIR, LABELS, containers_dir, invocation_hash,
+    private_root_label,
 };
 use super::runtime::{
     ContainerExecution, ContainerRuntime, ContainerTrace, ContainerUser, CreateSpec,
@@ -30,168 +30,10 @@ use super::{
     start_container, stop_container, unmount_git_view, write_intent,
 };
 use crate::error::UpstrokeError;
-use crate::rundir::scratch_tree::ScratchTree;
-use crate::runner::{AgentId, CommandSpec, InvocationId, ProbeTarget, host};
+use crate::runner::{CommandSpec, InvocationId, ProbeTarget, host};
 use crate::topology::effects::{
     Adjacent, ContainerSite, DurableEvent, EffectSiteId, FaultRow, ResourceRow, SiteScope,
 };
-
-/// A scratch tree for one test, guarded by the token that authorises its
-/// deletion.
-///
-/// The helper here built `temp_dir()/upstroke-container-<tag>-<pid>-<thread>` and pre-cleaned it with a
-/// discarded `remove_dir_all` before it had any claim on the name, then
-/// returned a root nothing reclaimed (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`,
-/// `PR7-SCRATCH-FIXTURE-LEAK`). A thread id distinguishes two fixtures inside
-/// one process and nothing else: a second process, or a second run of this one
-/// under a pid Windows recycled, reaches the same name. `acquire` refuses an
-/// occupied root rather than emptying it, keys on a ULID no recycled pid can
-/// supply, and reclaims on drop.
-///
-/// **Bind the guard to a live local**: `let _ = scratch("x")` drops it at the
-/// end of that statement and deletes the fixture.
-fn scratch(tag: &str) -> ScratchTree {
-    let parent = std::env::temp_dir();
-    match crate::rundir::scratch_tree::acquire(&parent, tag) {
-        Ok(tree) => tree,
-        Err(refusal) => panic!(
-            "a scratch tree for `{tag}` under {}: {refusal:?}",
-            parent.display()
-        ),
-    }
-}
-
-const REPO_KEY: &str = "0123456789abcdef";
-const RUN_A: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
-const RUN_B: &str = "01KZS7R0V1ZD6MC290MG350QXF";
-const INCARNATION_1: &str = "01KZTAAAAAAAAAAAAAAAAAAAAA";
-const INCARNATION_2: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
-
-const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-const OTHER_IMAGE_ID: &str =
-    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-const IMAGE_REFERENCE: &str = "ghcr.io/example/upstroke-runner:v1";
-const MANIFEST_DIGEST: &str =
-    "sha256:3333333333333333333333333333333333333333333333333333333333333333";
-const POLICY_DIGEST: &str =
-    "sha256:4444444444444444444444444444444444444444444444444444444444444444";
-
-fn shell_probe() -> InvocationId {
-    InvocationId::probe(ProbeTarget::Shell, 0).expect("the shell probe identity")
-}
-
-fn agent_probe() -> InvocationId {
-    InvocationId::probe(ProbeTarget::Agent(AgentId::new("claude-code")), 0)
-        .expect("the agent probe identity")
-}
-
-fn intent_for(run: &str, incarnation: &str, invocation: &InvocationId) -> ContainerIntent {
-    ContainerIntent {
-        run_id: run.to_owned(),
-        run_dir: format!("/srv/public/{run}"),
-        incarnation: incarnation.to_owned(),
-        repo_key: REPO_KEY.to_owned(),
-        invocation: invocation.render(),
-        runner_policy_sha256: POLICY_DIGEST.to_owned(),
-    }
-}
-
-fn name_for(run: &str, incarnation: &str, invocation: &InvocationId) -> ContainerName {
-    ContainerName::new(REPO_KEY, run, incarnation, invocation).expect("a container name")
-}
-
-fn labels_for(root: &Path, record: &ContainerIntent) -> BTreeMap<String, String> {
-    record.labels(root)
-}
-
-fn spec_for(
-    name: &ContainerName,
-    record: &ContainerIntent,
-    root: &Path,
-    image_id: &str,
-) -> CreateSpec {
-    CreateSpec {
-        name: name.as_str().to_owned(),
-        image_id: image_id.to_owned(),
-        labels: labels_for(root, record),
-        mounts: vec![Mount::Path {
-            source: PathBuf::from("/srv/work/task"),
-            target: "/work".to_owned(),
-            read_only: false,
-        }],
-        env: vec![("HOME".to_owned(), "/home/upstroke".to_owned())],
-        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()],
-        workdir: Some("/work".to_owned()),
-        read_only_root: true,
-        user: None,
-        open_stdin: false,
-    }
-}
-
-struct Fixture {
-    /// The guard over the root [`Fixture::new`] acquired, kept for the
-    /// fixture's whole life so the tree is reclaimed when it drops -- on a
-    /// panicking assertion as much as on a normal return. `None` when the
-    /// caller supplied a root it guards itself ([`Fixture::at`]).
-    _tree: Option<ScratchTree>,
-    root: PathBuf,
-    trace: ContainerTrace,
-    runtime: FakeRuntime,
-    view: DisposableDirView,
-    plan: LaunchPlan,
-}
-
-impl Fixture {
-    fn new(tag: &str, run: &str, incarnation: &str, invocation: &InvocationId) -> Self {
-        let tree = scratch(tag);
-        let mut fixture = Self::at(tree.path().to_path_buf(), run, incarnation, invocation);
-        fixture._tree = Some(tree);
-        fixture
-    }
-
-    /// [`Fixture::new`], built in `root`, a directory the caller owns.
-    ///
-    /// For the witnesses that hold a `rundir::scratch_tree` guard over their
-    /// fixture, so that the guard reclaims the fixture's private root however
-    /// the witness ends (#292's review round 6). [`Fixture::new`] now holds a
-    /// guard of its own and reaches its root through this.
-    fn at(root: PathBuf, run: &str, incarnation: &str, invocation: &InvocationId) -> Self {
-        let trace = ContainerTrace::recording();
-        let runtime = FakeRuntime::new(trace.clone());
-        runtime.add_image(IMAGE_ID, Some(MANIFEST_DIGEST));
-        runtime.add_image(OTHER_IMAGE_ID, None);
-        runtime.tag(IMAGE_REFERENCE, IMAGE_ID);
-        let record = intent_for(run, incarnation, invocation);
-        let name = name_for(run, incarnation, invocation);
-        let spec = spec_for(&name, &record, &root, IMAGE_ID);
-        let view = GitViewRequest {
-            path: root.join("views").join(name.as_str()),
-            workspace: PathBuf::from("/srv/work/task"),
-            head: Some("0".repeat(40)),
-        };
-        Self {
-            // `at` is handed a root the caller guards; `new` puts its own
-            // guard in immediately after this returns.
-            _tree: None,
-            plan: LaunchPlan {
-                private_root: root.clone(),
-                name,
-                invocation: invocation.clone(),
-                intent: record,
-                spec,
-                view,
-            },
-            view: DisposableDirView::new(trace.clone()),
-            runtime,
-            trace,
-            root,
-        }
-    }
-
-    fn hooks(&self) -> RecordingHooks {
-        RecordingHooks::new(self.trace.clone())
-    }
-}
 
 fn skipped(reason: &str) {
     assert_eq!(
@@ -208,15 +50,6 @@ fn no_image(reason: &str) {
         "{} is set and a gated test found no usable image: {reason}",
         super::fake::REQUIRE_DOCKER
     );
-}
-
-fn at(trace: &ContainerTrace, needle: &str) -> usize {
-    trace.position(needle).unwrap_or_else(|| {
-        panic!(
-            "`{needle}` is not in the trace, which is {:#?}",
-            trace.rendered()
-        )
-    })
 }
 
 /// J6, `PR12-ATTACHED-START-UNBOUNDED-DOCKER-OBSERVATION`. An attached start waits for its
@@ -478,168 +311,50 @@ fn an_unarmed_inspection_runtime_answers_as_an_absent_runtime() {
 
 #[test]
 fn a_funnel_api_refuses_a_site_that_does_not_name_its_operation() {
-    let mut accepted = 0;
-    let mut refused = 0;
-    for (index, own_site) in ContainerSite::ALL.iter().copied().enumerate() {
-        let tree = scratch(&format!("site-guard-{index}"));
-        let root = tree.path();
-        let trace = ContainerTrace::recording();
-        let runtime = FakeRuntime::new(trace.clone());
-        runtime.add_image(IMAGE_ID, Some(MANIFEST_DIGEST));
-        let view = DisposableDirView::new(trace.clone());
-        let ordinal = u32::try_from(index).expect("eight sites");
-        let invocation =
-            InvocationId::probe(ProbeTarget::Shell, ordinal).expect("a probe identity");
-        let name = name_for(RUN_A, INCARNATION_1, &invocation);
-        let record = intent_for(RUN_A, INCARNATION_1, &invocation);
-        let spec = spec_for(&name, &record, root, IMAGE_ID);
-        let view_path = root.join("views").join(name.as_str());
-        let request = GitViewRequest {
-            path: view_path.clone(),
-            workspace: PathBuf::from("/srv/work/task"),
-            head: None,
-        };
-        let intent_path = name.intent_path(root);
-        let labels = record.labels(root);
-        let seed = |state: Liveness| {
-            runtime.seed_container(name.as_str(), labels.clone(), IMAGE_ID, IMAGE_ID, state);
-        };
-        let proof = matches!(own_site, ContainerSite::Create | ContainerSite::Start).then(|| {
+    funnel_and_intents::assert_funnel_site_guards();
+}
+
+fn prepare_funnel_site(
+    own_site: ContainerSite,
+    tree: &crate::rundir::scratch_tree::ScratchTree,
+    runtime: &FakeRuntime,
+    name: &ContainerName,
+    record: &intent::ContainerIntent,
+) -> (PathBuf, PathBuf, Option<intent::IntentWritten>) {
+    let root = tree.path();
+    let view_path = root.join("views").join(name.as_str());
+    let intent_path = name.intent_path(root);
+    let labels = record.labels(root);
+    let seed = |state: Liveness| {
+        runtime.seed_container(name.as_str(), labels, IMAGE_ID, IMAGE_ID, state);
+    };
+    let proof = matches!(own_site, ContainerSite::Create | ContainerSite::Start).then(|| {
+        fs::create_dir_all(containers_dir(root)).expect("the namespace");
+        fs::write(
+            &intent_path,
+            serde_json::to_vec(record).expect("a serializable record"),
+        )
+        .expect("the record this container's proof reads");
+        crate::runner::container::intent::IntentWritten::certify(root, name)
+            .expect("the record is on disk, so it certifies")
+    });
+
+    match own_site {
+        ContainerSite::WriteIntent => {}
+        ContainerSite::Create => {}
+        ContainerSite::Start => seed(Liveness::Exited),
+        ContainerSite::MountGitView => {}
+        ContainerSite::Stop => seed(Liveness::Running),
+        ContainerSite::Remove => seed(Liveness::Exited),
+        ContainerSite::UnmountGitView => {
+            fs::create_dir_all(&view_path).expect("a view there is to remove");
+        }
+        ContainerSite::RemoveIntent => {
             fs::create_dir_all(containers_dir(root)).expect("the namespace");
-            fs::write(
-                &intent_path,
-                serde_json::to_vec(&record).expect("a serializable record"),
-            )
-            .expect("the record this container's proof reads");
-            crate::runner::container::intent::IntentWritten::certify(root, &name)
-                .expect("the record is on disk, so it certifies")
-        });
-
-        match own_site {
-            ContainerSite::WriteIntent => {}
-            ContainerSite::Create => {}
-            ContainerSite::Start => seed(Liveness::Exited),
-            ContainerSite::MountGitView => {}
-            ContainerSite::Stop => seed(Liveness::Running),
-            ContainerSite::Remove => seed(Liveness::Exited),
-            ContainerSite::UnmountGitView => {
-                fs::create_dir_all(&view_path).expect("a view there is to remove");
-            }
-            ContainerSite::RemoveIntent => {
-                fs::create_dir_all(containers_dir(root)).expect("the namespace");
-                fs::write(&intent_path, b"{}").expect("a record there is to remove");
-            }
+            fs::write(&intent_path, b"{}").expect("a record there is to remove");
         }
-
-        let drive = |site: ContainerSite, hooks: &mut RecordingHooks| match own_site {
-            ContainerSite::WriteIntent => {
-                write_intent(hooks, site, root, &name, &record).map(|_| ())
-            }
-            ContainerSite::Create => {
-                let proof = proof.as_ref().expect("the Create cell mints one");
-                create_container(
-                    hooks,
-                    site,
-                    &runtime,
-                    proof,
-                    CoveredCreate::without_a_reaper(&spec),
-                )
-                .map(|_| ())
-            }
-            ContainerSite::Start => {
-                let proof = proof.as_ref().expect("the Start cell mints one");
-                start_container(
-                    hooks,
-                    site,
-                    &runtime,
-                    proof,
-                    CoveredStart::without_a_reaper(name.as_str()),
-                )
-                .map_err(|failure| failure.error)
-            }
-
-            ContainerSite::MountGitView => mount_git_view(hooks, site, &view, &request).map(|_| ()),
-            ContainerSite::Stop => {
-                stop_container(hooks, site, &runtime, &name, StopMode::Graceful).map(|_| ())
-            }
-            ContainerSite::Remove => remove_container(hooks, site, &runtime, &name).map(|_| ()),
-
-            ContainerSite::UnmountGitView => unmount_git_view(hooks, site, &view, &view_path),
-            ContainerSite::RemoveIntent => remove_intent(hooks, site, root, &name),
-        };
-
-        for wrong in ContainerSite::ALL.iter().copied() {
-            if wrong == own_site {
-                continue;
-            }
-            trace.clear();
-            let mut hooks = RecordingHooks::new(trace.clone());
-            let Err(error) = drive(wrong, &mut hooks) else {
-                panic!(
-                    "{} accepted `Container.{}`, which names another operation",
-                    own_site.name(),
-                    wrong.name()
-                );
-            };
-            assert!(
-                matches!(error, UpstrokeError::Refused { .. }),
-                "{}/{}: {error}",
-                own_site.name(),
-                wrong.name()
-            );
-            assert_eq!(
-                trace.rendered(),
-                Vec::<String>::new(),
-                "{} under `Container.{}` refused and something still happened",
-                own_site.name(),
-                wrong.name()
-            );
-            let held = runtime.container(name.as_str());
-            match own_site {
-                ContainerSite::WriteIntent => assert!(!intent_path.exists()),
-                ContainerSite::Create => {
-                    assert_eq!(runtime.container_names(), Vec::<String>::new())
-                }
-                ContainerSite::Start => {
-                    assert_eq!(held.map(|c| c.state), Some(Liveness::Exited));
-                }
-                ContainerSite::MountGitView => assert!(!view_path.exists()),
-                ContainerSite::Stop => {
-                    assert_eq!(held.map(|c| c.state), Some(Liveness::Running));
-                }
-                ContainerSite::Remove => assert!(held.is_some()),
-                ContainerSite::UnmountGitView => assert!(view_path.exists()),
-                ContainerSite::RemoveIntent => assert!(intent_path.exists()),
-            }
-            refused += 1;
-        }
-
-        trace.clear();
-        let mut hooks = RecordingHooks::new(trace.clone());
-        drive(own_site, &mut hooks).expect("the site that names the operation is accepted");
-        assert!(
-            !trace.rendered().is_empty(),
-            "{}: the accepted call recorded nothing, so the refusals above are vacuous",
-            own_site.name()
-        );
-        let held = runtime.container(name.as_str());
-        match own_site {
-            ContainerSite::WriteIntent => assert!(intent_path.exists()),
-            ContainerSite::Create => assert!(held.is_some()),
-            ContainerSite::Start => assert_eq!(held.map(|c| c.state), Some(Liveness::Running)),
-            ContainerSite::MountGitView => assert!(view_path.is_dir()),
-            ContainerSite::Stop => assert_eq!(held.map(|c| c.state), Some(Liveness::Exited)),
-            ContainerSite::Remove => assert!(held.is_none()),
-            ContainerSite::UnmountGitView => assert!(!view_path.exists()),
-            ContainerSite::RemoveIntent => assert!(!intent_path.exists()),
-        }
-        accepted += 1;
     }
-    assert_eq!(
-        (accepted, refused),
-        (8, 56),
-        "eight APIs, each accepting its own site and refusing the other seven"
-    );
+    (view_path, intent_path, proof)
 }
 
 #[test]
@@ -2375,6 +2090,11 @@ use capabilities::{
 use capability_codec::*;
 use capability_protocol::*;
 use censuses::walk;
+use fake_runtime::{
+    Fixture, IMAGE_ID, IMAGE_REFERENCE, INCARNATION_1, INCARNATION_2, MANIFEST_DIGEST,
+    OTHER_IMAGE_ID, POLICY_DIGEST, REPO_KEY, RUN_A, RUN_B, agent_probe, at, intent_for, name_for,
+    scratch, shell_probe, spec_for,
+};
 use racing_and_helpers::*;
 pub(super) use racing_and_helpers::{RacingPerformed, note_racing_attempt, note_racing_performed};
 

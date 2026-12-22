@@ -26,7 +26,7 @@ use super::*;
 /// one pair taken out of it, which is the enumeration; the measurement that
 /// does not depend on the enumeration is
 /// [`assert_a_role_process_sees_replacements`].
-pub(super) fn base_without_replacement_isolation() -> HostEnvironment {
+fn base_without_replacement_isolation() -> HostEnvironment {
     let case = KeyCase::current();
     let base: Vec<(OsString, OsString)> = environment_without_ambient_replacement_controls()
         .into_iter()
@@ -101,7 +101,7 @@ pub(super) fn assert_a_role_process_sees_replacements(tag: &str) {
 }
 
 /// One `git` gate, run through the production runner in `workspace`.
-pub(super) fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> ProcessOutput {
+fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> ProcessOutput {
     let request = crate::runner::gate_request(
         CommandSpec {
             program: "git".to_owned(),
@@ -128,6 +128,135 @@ pub(super) fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> P
         workspace.display()
     );
     output
+}
+
+pub(super) fn assert_snapshot_uses_judged_tree(
+    fixture: &Fixture,
+    judged_tree: &str,
+    other_commit: &str,
+) {
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 1),
+            &SnapshotInput::Tree {
+                tree: oid(judged_tree),
+                parent: oid(other_commit),
+            },
+        )
+        .expect("the judged tree is a tree of this repository");
+
+    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so the bytes
+    // checked out are the bytes committed on every platform and this
+    // comparison is about which blob, not about line endings.
+    assert_eq!(
+        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
+        "A\n",
+        "the snapshot materialises the judged tree, not the object replacing it"
+    );
+    let recorded = git(
+        &fixture.base,
+        &["cat-file", "commit", snapshot.head().as_str()],
+    );
+    assert!(
+        recorded.contains(&format!("tree {judged_tree}")),
+        "the ephemeral commit records the judged tree: {recorded}"
+    );
+
+    fixture
+        .manager
+        .remove_snapshot(&mut NoHooks, &snapshot)
+        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+}
+
+pub(super) fn assert_role_reads_judged_tree(
+    fixture: &Fixture,
+    judged_tree: &str,
+    other_commit: &str,
+) {
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 1),
+            &SnapshotInput::Tree {
+                tree: oid(judged_tree),
+                parent: oid(other_commit),
+            },
+        )
+        .expect("the judged tree is a tree of this repository");
+
+    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so what a role
+    // process reads back is the blob and not the platform's line endings.
+    assert_eq!(
+        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
+        "A\n",
+        "the manager's own commands already materialise the judged tree"
+    );
+
+    let runner = HostRunner::new().with_environment(base_without_replacement_isolation());
+    let shown = gate_in(&runner, snapshot.path(), &["show", "HEAD:replaced.txt"]);
+    assert_eq!(
+        shown.stdout, "A\n",
+        "a gate reading the snapshot through Git read the object `git replace` \
+         points at, not the tree the snapshot was taken of"
+    );
+    let status = gate_in(&runner, snapshot.path(), &["status", "--porcelain"]);
+    assert_eq!(
+        status.stdout.trim(),
+        "",
+        "a gate saw the untouched snapshot as dirty, because Git compared its \
+         index against the replacing tree"
+    );
+
+    fixture
+        .manager
+        .remove_snapshot(&mut NoHooks, &snapshot)
+        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+}
+
+pub(super) fn assert_quiescence_over_replaced_tree(fixture: &Fixture) {
+    let slot = fixture.add_task(&mut NoHooks, "q", 1);
+    let path = fixture
+        .manager
+        .slot_target(&slot)
+        .expect("the worktree path");
+
+    let held = git(&path, &["rev-parse", "HEAD^{tree}"]);
+    let other = git(
+        &fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", fixture.seed)],
+    );
+    assert_ne!(held, other, "two distinct trees");
+
+    assert!(
+        matches!(
+            fixture
+                .manager
+                .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
+                .expect("verify"),
+            Ok(())
+        ),
+        "the worktree holds its own tree before anything is installed"
+    );
+
+    git(&fixture.base, &["replace", &held, &other]);
+    assert_eq!(
+        git(&fixture.base, &["replace", "-l"]),
+        held,
+        "the replacement is in place"
+    );
+
+    let verdict = fixture
+        .manager
+        .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
+        .expect("verify");
+    assert!(
+        matches!(verdict, Ok(())),
+        "a worktree nothing wrote to is quiescent; Git answered about \
+         `refs/replace/{held}` instead: {verdict:?}"
+    );
 }
 
 /// Where [`the_neutraliser_defeats_every_ambient_control_it_enumerates`] tells
@@ -506,6 +635,69 @@ fn the_neutraliser_defeats_every_ambient_control_it_enumerates() {
         "no row is a control on the Git running this suite, so this grid \
          measured nothing at all"
     );
+}
+
+/// The control diagnostic redacts every indexed key, not only the indexed
+/// values (PR #271, round 4). It printed each `GIT_CONFIG_KEY_<n>` whole, and
+/// Git accepts a key of the form `url.https://<token>@<host>/.insteadOf`, so a
+/// refused probe printed the token in that key into its panic message and into
+/// CI's log. Every token here is synthetic, and each variable has its own, so a
+/// leak names the variable it came through.
+#[test]
+fn the_control_diagnostic_prints_no_indexed_key_or_value() {
+    // Each variable that holds a token: its name, its token, and its value.
+    let carried: [(&str, &str, &str); 4] = [
+        (
+            "GIT_CONFIG_KEY_0",
+            "synthetic-key-zero-token",
+            "url.https://synthetic-key-zero-token@example.invalid/.insteadOf",
+        ),
+        (
+            "GIT_CONFIG_KEY_11",
+            "synthetic-key-eleven-token",
+            "url.https://synthetic-key-eleven-token@example.invalid/.insteadOf",
+        ),
+        (
+            "GIT_CONFIG_VALUE_0",
+            "synthetic-value-zero-token",
+            "https://synthetic-value-zero-token@example.invalid/",
+        ),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "synthetic-parameters-token",
+            "'http.extraheader'='Authorization: Bearer synthetic-parameters-token'",
+        ),
+    ];
+    let mut env = vec![("GIT_CONFIG_COUNT", "1")];
+    env.extend(carried.iter().map(|&(name, _, value)| (name, value)));
+    let output = refused_control_probe(&env);
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "the probe did not refuse its environment with a panic, so it printed no \
+         diagnostic for this test to read"
+    );
+    for &(name, token, _) in &carried {
+        assert!(
+            !text.contains(token),
+            "`{name}`'s token reached the diagnostic: the refused probe printed it \
+             into its panic message, and so into CI's log"
+        );
+    }
+    for &(name, _, value) in &carried {
+        let redacted = format!("{name}=<redacted, {} bytes>", value.len());
+        assert!(
+            text.contains(&redacted),
+            "the diagnostic does not say `{redacted}`, so it was never printed or \
+             no longer says what was set: {text}"
+        );
+    }
 }
 
 /// Where the helper tells its parent which repository to inspect.

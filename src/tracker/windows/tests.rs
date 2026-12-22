@@ -92,6 +92,21 @@ fn each_account_is_asked_once_and_pools_on_one_directory_share_the_reading() {
 }
 
 #[test]
+fn alias_order_survives_an_unasked_profile() {
+    claude_accounts::alias_order_survives_an_unasked_profile();
+}
+
+#[test]
+fn placement_preserves_pool_slots_and_first_names() {
+    claude_accounts::placement_preserves_pool_slots_and_first_names();
+}
+
+#[test]
+fn placement_keeps_schema_one_output_for_unavailable_aliases() {
+    claude_accounts::placement_keeps_schema_one_output_for_unavailable_aliases();
+}
+
+#[test]
 fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none() {
     claude_accounts::a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none();
 }

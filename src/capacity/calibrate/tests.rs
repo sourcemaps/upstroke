@@ -285,6 +285,46 @@ fn pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
 }
 
 #[test]
+fn opus_5_6_is_priced_at_its_exact_list_rates() {
+    pricing::run_opus_5_6_is_priced_at_its_exact_list_rates();
+}
+
+#[test]
+fn every_claude_model_is_priced_at_its_list_rates() {
+    pricing::run_every_claude_model_is_priced_at_its_list_rates();
+}
+
+#[test]
+fn only_claude_models_have_two_cache_write_rates() {
+    pricing::run_only_claude_models_have_two_cache_write_rates();
+}
+
+#[test]
+fn cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price() {
+    pricing::run_cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price();
+}
+
+#[test]
+fn a_sonnet_close_is_checked_against_the_list_price_of_its_input() {
+    pricing::run_a_sonnet_close_is_checked_against_the_list_price_of_its_input();
+}
+
+#[test]
+fn an_antigravity_digest_prices_and_draws_like_its_text() {
+    pricing::run_an_antigravity_digest_prices_and_draws_like_its_text();
+}
+
+#[test]
+fn an_antigravity_digest_of_an_unlisted_model_has_unknown_breadth() {
+    pricing::run_an_antigravity_digest_of_an_unlisted_model_has_unknown_breadth();
+}
+
+#[test]
+fn a_claude_code_digest_of_an_unlisted_model_draws_the_same_buckets_as_its_text() {
+    pricing::run_a_claude_code_digest_of_an_unlisted_model_draws_the_same_buckets_as_its_text();
+}
+
+#[test]
 fn checked_u128_overflow_and_max_derived_price_boundaries_never_panic_or_truncate() {
     pricing::run_checked_u128_overflow_and_max_derived_price_boundaries_never_panic_or_truncate();
 }

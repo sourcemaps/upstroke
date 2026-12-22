@@ -6,13 +6,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use super::premove::PremoveEventLog;
 use super::*;
 use crate::events::{DesignDefect, EventBody};
 use crate::ir::QuestionId;
-use crate::topology::events::{TopologyEvent, TopologyEventBody};
 use crate::util::DurableStep;
 
 #[cfg(test)]
@@ -27,9 +24,9 @@ mod fixtures;
 mod sites_and_legacy;
 
 use fixtures::{
-    FailAt, LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, LogFixture, Witness, appended_timestamps,
-    commit, duration_of, inputs, log_path, lossy_duration_attempt, open_grid, run_started_event,
-    scratch, topology_event, topology_line,
+    FailAt, LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, Witness, after_append_events,
+    appended_timestamps, assert_replays_twice_to, commit, digest_of, duration_of, inputs, log_path,
+    lossy_duration_attempt, open_grid, replayable_prefix, scratch, seeded_prefix, topology_line,
 };
 
 fn defect(question: &str) -> EventBody {
@@ -1010,235 +1007,24 @@ fn invalid_terminated_line_refused_not_repaired() {
     );
 }
 
-fn digest_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn seeded_prefix(tag: &str) -> (LogFixture, Vec<u8>, Vec<TopologyEvent>) {
-    let path = log_path(tag);
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::Append, &topology_line(7))
-        .expect("the before-append prefix");
-    drop(log);
-    let bytes = fs::read(&path).expect("the seeded log");
-    let events = TopologyFold::parse_log(&bytes).expect("the seed replays");
-    (path, bytes, events)
-}
-
-fn after_append_events(before: &[TopologyEvent]) -> Vec<TopologyEvent> {
-    let mut events = before.to_vec();
-    events.push(topology_event(1));
-    events
-}
-
-fn replayable_prefix(tag: &str) -> (LogFixture, Vec<u8>) {
-    let mut started = run_started_event();
-    let TopologyEventBody::RunStarted { data } = &mut started.body else {
-        panic!("`run_started_event` builds a `run_started`");
-    };
-    let digest = crate::topology::registry::TaskRegistry::originals_with_agents(
-        &inputs().plan,
-        &data.registry_record(),
-        &data.probed_agents,
-    )
-    .expect("the fixture record derives a registry")
-    .digest();
-    data.registry_digest = digest;
-    let line = TopologyLine::round_trip(&started)
-        .expect("a run_started survives its own wire format")
-        .0;
-    let path = log_path(tag);
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::AppendFirst, &line)
-        .expect("the replayable prefix");
-    drop(log);
-    let bytes = fs::read(&path).expect("the seeded log");
-    (path, bytes)
-}
-
-#[track_caller]
-fn assert_replays_twice_to(path: &Path, recovered: &TopologyFold) {
-    let bytes = fs::read(path).expect("the log after the next open");
-    let events = TopologyFold::parse_log(&bytes).expect("the surviving prefix parses");
-    let once = TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays");
-    let twice =
-        TopologyFold::replay(inputs(), &events).expect("the surviving prefix replays again");
-    assert_eq!(once.state(), twice.state(), "two replays disagree");
-    assert_eq!(
-        recovered.state(),
-        once.state(),
-        "the next open's fold and a replay of the surviving prefix disagree"
-    );
-}
-
 #[test]
 fn torn_tail_truncated_on_open_and_recovery_matches_before_append_row() {
-    let (path, before, before_events) = seeded_prefix("torn-before-append-row");
-
-    let killed = kill_at("written-torn", SubEffectPoint::Written, &path);
-    assert!(
-        killed.len() > before.len(),
-        "the child died before it wrote anything, so there is no torn tail to truncate"
-    );
-    assert!(
-        !killed.ends_with(b"\n"),
-        "a torn tail has no commit marker: {}",
-        String::from_utf8_lossy(&killed[before.len()..])
-    );
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-
-    let survived = fs::read(&path).expect("the log after the open");
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&before),
-        "the surviving prefix is not the before-append one"
-    );
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        before_events,
-        "recovery would follow the after-append order for a line that was never committed"
-    );
-    assert!(
-        warnings
-            .iter()
-            .any(|warning| warning.contains("never finished being written")),
-        "the truncation is reported: {warnings:?}"
-    );
-    assert_ne!(before_events, after_append_events(&before_events));
+    barrier::torn_tail_truncated_on_open_and_recovery_matches_before_append_row();
 }
 
 #[test]
 fn unsynced_line_recovery_matches_whichever_prefix_survived() {
-    let (path, _before, before_events) = seeded_prefix("unsynced-whichever");
-    let after_events = after_append_events(&before_events);
-    assert_ne!(before_events, after_events, "the two rows must differ");
-
-    let killed = kill_at("written-complete", SubEffectPoint::Written, &path);
-    assert!(
-        killed.ends_with(b"\n"),
-        "the complete-unsynced shape is the whole line, commit marker included"
-    );
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the open");
-    let recovered = TopologyFold::parse_log(&survived).expect("the surviving prefix replays");
-
-    assert!(
-        recovered == before_events || recovered == after_events,
-        "recovery followed neither row: {recovered:?}"
-    );
-    assert_eq!(
-        recovered, after_events,
-        "on this machine the line survived the kill, so recovery follows the after-append order"
-    );
-    assert!(
-        warnings.is_empty(),
-        "a complete line is not a torn tail and nothing was truncated: {warnings:?}"
-    );
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&killed),
-        "the open changed a prefix that was already at a commit marker"
-    );
+    barrier::unsynced_line_recovery_matches_whichever_prefix_survived();
 }
 
 #[test]
 fn synced_line_recovery_matches_after_append_row() {
-    let (path, before, before_events) = seeded_prefix("synced-after-append-row");
-    let after_events = after_append_events(&before_events);
-
-    let killed = kill_at("synced", SubEffectPoint::Synced, &path);
-    assert!(killed.ends_with(b"\n"));
-    assert!(killed.len() > before.len());
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the open");
-
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        after_events,
-        "a synced line is not 'either prefix'"
-    );
-    assert_ne!(
-        TopologyFold::parse_log(&survived).expect("replays"),
-        before_events,
-        "recovery followed the before-append row for a line that was made durable"
-    );
-    assert!(warnings.is_empty(), "{warnings:?}");
-
-    let (replayable, seeded) = replayable_prefix("synced-after-append-row-replayable");
-    let killed = kill_at("synced", SubEffectPoint::Synced, &replayable);
-    assert!(killed.ends_with(b"\n") && killed.len() > seeded.len());
-    let mut warnings = Vec::new();
-    let recovered = establish_stable_prefix(
-        &replayable,
-        inputs(),
-        None,
-        &mut warnings,
-        &mut NoEventHooks,
-    )
-    .expect("the next open proves the run's prefix with the synced line in it");
-    assert_eq!(
-        recovered.events(),
-        &after_append_events(&TopologyFold::parse_log(&seeded).expect("the seed parses"))[..],
-        "a synced line is part of the run's surviving prefix"
-    );
-    assert_replays_twice_to(&replayable, recovered.fold());
+    barrier::synced_line_recovery_matches_after_append_row();
 }
 
 #[test]
 fn unsynced_line_made_durable_by_barrier_survives_later_power_loss() {
-    let (path, _before, before_events) = seeded_prefix("barrier-durability");
-    let after_events = after_append_events(&before_events);
-
-    let unsynced = kill_at("written-complete", SubEffectPoint::Written, &path);
-    assert!(unsynced.ends_with(b"\n"));
-    let full = unsynced.len() as u64;
-
-    let mut witness = Witness::default().recording_durability();
-    let mut warnings = Vec::new();
-    let log = EventLog::open_hooked(EventSite::OpenLog, &path, &mut warnings, &mut witness)
-        .expect("open");
-    drop(log);
-    assert_eq!(
-        witness.file_syncs(),
-        vec![full],
-        "the open synced the surviving prefix at its full length"
-    );
-    assert!(witness.steps().contains(&DurableStep::SyncedFile));
-
-    let torn = kill_at("written-torn", SubEffectPoint::Written, &path);
-    assert!(
-        !torn.ends_with(b"\n"),
-        "the second crash left no commit marker"
-    );
-    assert!(torn.len() > unsynced.len());
-
-    let mut warnings = Vec::new();
-    let log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    drop(log);
-    let survived = fs::read(&path).expect("the log after the second open");
-
-    assert_eq!(
-        digest_of(&survived),
-        digest_of(&unsynced),
-        "the barrier-synced prefix did not survive the second crash"
-    );
-    assert_eq!(
-        TopologyFold::parse_log(&survived).expect("the surviving prefix replays"),
-        after_events,
-        "the line the barrier made durable was reverted by a later loss"
-    );
-    assert_ne!(before_events, after_events);
+    barrier::unsynced_line_made_durable_by_barrier_survives_later_power_loss();
 }
 
 #[test]
@@ -1333,60 +1119,6 @@ fn unstable_reread_after_open_sync_refuses_resumably() {
     );
 }
 
-#[derive(Debug)]
-struct BuildRefusal {
-    code: String,
-    line: usize,
-    body: String,
-}
-
-fn declared_build_refusals() -> Vec<BuildRefusal> {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/events/log.rs"))
-            .expect("the event log funnel source");
-    let mut refusals = Vec::new();
-    let mut open: Option<BuildRefusal> = None;
-    for (index, raw_line) in source.lines().enumerate() {
-        let Some(doc) = raw_line
-            .trim_start()
-            .strip_prefix("//!")
-            .or_else(|| raw_line.trim_start().strip_prefix("///"))
-        else {
-            continue;
-        };
-        let doc = doc.strip_prefix(' ').unwrap_or(doc);
-        if let Some(refusal) = open.as_mut() {
-            if doc.trim_end() == "```" {
-                refusals.push(open.take().expect("a block is open"));
-            } else {
-                refusal.body.push_str(doc);
-                refusal.body.push('\n');
-            }
-            continue;
-        }
-        if let Some(info) = doc.trim_end().strip_prefix("```compile_fail") {
-            let code = info.trim_start_matches(',').trim().to_owned();
-            assert!(
-                code.len() == 5 && code.starts_with('E') && code[1..].chars().all(char::is_numeric),
-                "a compile_fail fence at src/events/log.rs:{} declares `{code}`, which is not an \
-                 error code — a fence with no code is green whether it failed for the intended \
-                 reason or a typo",
-                index + 1
-            );
-            open = Some(BuildRefusal {
-                code,
-                line: index + 1,
-                body: String::new(),
-            });
-        }
-    }
-    assert!(
-        open.is_none(),
-        "an unterminated compile_fail block in src/events/log.rs"
-    );
-    refusals
-}
-
 fn typecheck(dir: &Path, name: &str, body: &str) -> (bool, String) {
     let built = crate::effects::tests::crate_under_test();
     let source = dir.join(format!("{name}.rs"));
@@ -1413,83 +1145,9 @@ fn typecheck(dir: &Path, name: &str, body: &str) -> (bool, String) {
     )
 }
 
-fn error_codes(stderr: &str) -> BTreeSet<String> {
-    stderr
-        .match_indices("error[")
-        .filter_map(|(at, _)| {
-            let rest = &stderr[at + "error[".len()..];
-            let end = rest.find(']')?;
-            Some(rest[..end].to_owned())
-        })
-        .collect()
-}
-
 #[test]
 fn every_declared_build_refusal_fails_for_the_reason_it_declares() {
-    let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("the manifest");
-    assert!(
-        manifest.contains("edition = \"2024\""),
-        "this harness compiles its fixtures at edition 2024 and the crate no longer is"
-    );
-
-    let tree = scratch("build-refusal");
-    let dir = tree.path();
-
-    let (control_ok, control_stderr) = typecheck(
-        dir,
-        "control",
-        "use std::path::Path;\n\
-         use upstroke::events::{EventLog, LogTail, read_all};\n\
-         use upstroke::topology::effects::EventSite;\n\
-         let mut warnings = Vec::new();\n\
-         let log = EventLog::open(EventSite::OpenLog, Path::new(\"events.jsonl\"), &mut warnings)\n\
-         .expect(\"open\");\n\
-         let _ = log.path();\n\
-         let _ = read_all(Path::new(\"events.jsonl\"), &mut warnings);\n\
-         let _ = LogTail::new(Path::new(\"events.jsonl\").to_path_buf());\n",
-    );
-    assert!(
-        control_ok,
-        "the control did not compile. Either this harness cannot tell a refusal from a broken \
-         invocation, or a public path an external caller names has moved:\n{control_stderr}"
-    );
-
-    let refusals = declared_build_refusals();
-    assert_eq!(
-        refusals.len(),
-        3,
-        "three build-refusal fixtures: the private handle, the schema-4 event handed to the \
-         schema-1..3 append, and the un-round-tripped line. Found {:?}",
-        refusals.iter().map(|r| &r.code).collect::<Vec<_>>()
-    );
-    assert_eq!(
-        refusals
-            .iter()
-            .map(|refusal| refusal.code.clone())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        3,
-        "three fixtures, three distinct reasons; two that fail the same way test one thing twice"
-    );
-
-    for refusal in &refusals {
-        let name = format!("refusal-{}", refusal.code);
-        let (compiled, stderr) = typecheck(dir, &name, &refusal.body);
-        assert!(
-            !compiled,
-            "src/events/log.rs:{} declares `{}` and the fixture compiled",
-            refusal.line, refusal.code
-        );
-        assert_eq!(
-            error_codes(&stderr),
-            BTreeSet::from([refusal.code.clone()]),
-            "src/events/log.rs:{} must fail with exactly `{}` — anything else means it failed for \
-             a reason the fixture is not about:\n{stderr}",
-            refusal.line,
-            refusal.code
-        );
-    }
+    censuses::every_declared_build_refusal_fails_for_the_reason_it_declares();
 }
 
 #[test]
@@ -1525,6 +1183,26 @@ fn the_legacy_append_returns_the_event_a_replay_of_this_log_yields() {
 #[test]
 fn every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented() {
     sites_and_legacy::every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented();
+}
+
+#[test]
+fn a_legacy_run_start_at_a_schema_no_run_can_be_read_at_is_refused_and_writes_nothing() {
+    sites_and_legacy::a_legacy_run_start_at_a_schema_no_run_can_be_read_at_is_refused_and_writes_nothing();
+}
+
+#[test]
+fn a_legacy_upgrade_that_leaves_no_readable_run_is_refused_and_writes_nothing() {
+    sites_and_legacy::a_legacy_upgrade_that_leaves_no_readable_run_is_refused_and_writes_nothing();
+}
+
+#[test]
+fn the_older_append_accepts_a_schema_number_exactly_when_a_run_can_be_read_with_it() {
+    sites_and_legacy::the_older_append_accepts_a_schema_number_exactly_when_a_run_can_be_read_with_it();
+}
+
+#[test]
+fn a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses() {
+    sites_and_legacy::a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses();
 }
 
 #[test]

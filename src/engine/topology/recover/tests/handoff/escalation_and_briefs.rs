@@ -107,6 +107,169 @@ pub(super) fn run_a_retried_worker_is_told_what_the_last_attempt_failed_on() {
     );
 }
 
+pub(in super::super) fn run_the_retaining_incarnation_retries_in_place() {
+    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
+    use crate::engine::topology::select::Ceiling;
+
+    const RETRY_POOL: &str = "the-retrying-agents-pool";
+
+    let fixture = Fixture::healthy("driver-retries");
+    let caps = vec![(
+        crate::engine::topology::scaffold::AGENT.to_owned(),
+        crate::agent::Caps {
+            version: "1.2.3".to_owned(),
+            json_output: true,
+            session_resume: true,
+            cost_reporting: true,
+            read_only_mode: true,
+            acp: false,
+            model_list: false,
+        },
+    )];
+    let harness = harness();
+    let (_recovered, handle) =
+        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
+
+    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
+    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
+    let sleeper = RecordingSleeper::default();
+    let manager = fixture.manager();
+    let runner = RecordingRunner::editing();
+    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
+    let paths = crate::rundir::RunPaths::with_private_root(
+        &fixture.repo_root,
+        &fixture.started.run_id,
+        &fixture.private_root,
+    );
+    paths.create().expect("the run directories are creatable");
+    let pools = vec![crate::capacity::Pool::discovered(
+        RETRY_POOL,
+        crate::capacity::PoolKind::SubscriptionWindow,
+        crate::engine::topology::scaffold::AGENT,
+        vec![crate::capacity::Source::Signals],
+    )];
+    let plans = crate::engine::assembly::FrozenPlans {
+        adapters: &adapters,
+        paths: &paths,
+        gates: &[],
+        pools: &pools,
+        caps: &caps,
+        worker_timeout: std::time::Duration::from_secs(300),
+        decisions: &[],
+    };
+    let seams = RunSeams {
+        manager: &manager,
+        clock: &Frozen,
+        sleeper: &sleeper,
+        runner: &runner,
+        adapters: &adapters,
+        paths: &paths,
+        plans: &plans,
+        reviews: &crate::engine::attempt::LegacyReviewPasses,
+        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
+        answers: &crate::interaction::UnattendedAnswers,
+        ids: &FixedIds,
+        halts_run: false,
+    };
+
+    let first = run
+        .step(&seams, &mut hooks)
+        .expect("the first attempt settles");
+    let Progress::Settled { accepted, .. } = first else {
+        panic!("the first iteration did not settle: {first:?}");
+    };
+    assert!(!accepted, "an agent error is not an acceptable attempt");
+
+    let retained = TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("the log parses")
+        .into_iter()
+        .filter_map(|event| match event.body {
+            TopologyEventBody::AttemptFinished { data } => Some(data.settlement),
+            _ => None,
+        })
+        .next_back()
+        .expect("the first attempt settled");
+    assert!(
+        matches!(retained, AttemptSettlement::Retained { .. }),
+        "the generation did not retain its session: {retained:?}"
+    );
+
+    let second = run
+        .step(&seams, &mut hooks)
+        .expect("the retry runs in the retained generation");
+    let Progress::Settled { key, .. } = second else {
+        panic!("the second iteration did not run a retry: {second:?}");
+    };
+    assert_eq!(key, TaskKey(0));
+
+    let starts: Vec<(u32, bool, Option<String>)> = TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("the log parses")
+        .into_iter()
+        .filter_map(|event| match event.body {
+            TopologyEventBody::AttemptStarted { data } => Some((
+                data.attempt.0,
+                data.resume_session.is_some(),
+                data.pool.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            (1, false, Some(RETRY_POOL.to_owned())),
+            (2, true, Some(RETRY_POOL.to_owned())),
+        ],
+        "the retry is not the same generation's second attempt on a resumed session, drawing on \
+         the pool the assembler resolves for its agent. A `None` here is the ledger and the plan \
+         disagreeing about which subscription one attempt drained"
+    );
+    assert_eq!(
+        durable_kinds(&fixture)
+            .iter()
+            .filter(|kind| *kind == "task_dispatched")
+            .count(),
+        1,
+        "the retry opened a fresh generation instead of continuing the retained one"
+    );
+
+    let briefed = runner
+        .requests()
+        .iter()
+        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
+        .filter(|request| {
+            request
+                .command
+                .args
+                .iter()
+                .any(|arg| arg.contains("agent error"))
+        })
+        .count();
+    assert_eq!(
+        briefed, 1,
+        "exactly one of the two worker prompts should carry the previous \
+         attempt's failure, and it is the second"
+    );
+
+    assert!(
+        run.invocations_balance(),
+        "the invocation ledger does not balance, so some process was \
+         registered and never settled"
+    );
+
+    let resumed = runner
+        .requests()
+        .iter()
+        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
+        .filter(|request| request.command.args.iter().any(|arg| arg == "--resume"))
+        .count();
+    assert_eq!(
+        resumed, 1,
+        "exactly one of the two worker invocations should carry a session to \
+         resume, and it is the second"
+    );
+}
+
 pub(super) fn run_the_driver_escalates_onto_the_rung_above() {
     use crate::engine::topology::run::{RunSeams, TopologyRun};
     use crate::engine::topology::select::Ceiling;

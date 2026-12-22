@@ -46,15 +46,13 @@ mod selection;
 #[cfg(test)]
 mod startup;
 
+use self::attempts::{
+    attempt_finished_mut, attempt_record, attempt_started, attempt_started_resuming,
+    candidate_created, candidate_of, candidate_prepared, candidate_prepared_at,
+    candidate_prepared_mut, frozen_binding, review_pass, settle, settle_failing,
+};
+
 const RUN_ID: &str = "01FOLD0000000000000000000A";
-
-type BreakRunner = fn(&mut RunnerPolicy);
-
-type BreakLadder = fn(&mut FrozenLadder);
-
-type BreakFrozenInputs = fn(&mut Plan, &mut ChainSummary);
-
-type BreakSpawn = fn(&mut FrozenSpawn);
 
 type BreakBinding = fn(&mut RungBinding);
 
@@ -467,80 +465,6 @@ fn accepts(fold: &TopologyFold, event: &TopologyEvent) {
     }
 }
 
-#[track_caller]
-fn attempt_finished_mut(event: &mut TopologyEvent) -> &mut AttemptFinished4 {
-    match &mut event.body {
-        TopologyEventBody::AttemptFinished { data } => data,
-        other => panic!(
-            "the fixture builds an `attempt_finished`, and this is a `{}`",
-            other.kind()
-        ),
-    }
-}
-
-#[track_caller]
-fn candidate_prepared_mut(event: &mut TopologyEvent) -> &mut CandidatePrepared {
-    match &mut event.body {
-        TopologyEventBody::CandidatePrepared { data } => data,
-        other => panic!(
-            "the fixture builds a `candidate_prepared`, and this is a `{}`",
-            other.kind()
-        ),
-    }
-}
-
-fn review_pass(pass: &str, outcome: ReviewPassOutcome) -> ReviewRecord {
-    ReviewRecord {
-        pass: pass.to_owned(),
-        agent: "copilot".to_owned(),
-        model: "gpt-5.6".to_owned(),
-        adapter: Some("copilot".to_owned()),
-        preflight_cli_version: Some("0.9.3".to_owned()),
-        effort: Some(Effort::Medium),
-        pool: Some("copilot-business".to_owned()),
-        cost_usd: None,
-        outcome,
-    }
-}
-
-fn attempt_record_for(key: TaskKey, attempt: u32) -> AttemptRecord {
-    let mut record = attempt_record(attempt);
-    let plan = review_plan(key.0 as usize + 1);
-    if plan
-        .second_opinion
-        .get(key.0 as usize)
-        .is_some_and(Option::is_some)
-    {
-        record
-            .reviews
-            .push(review_pass("second-opinion", ReviewPassOutcome::Passed));
-    }
-    record
-}
-
-fn attempt_record(attempt: u32) -> AttemptRecord {
-    AttemptRecord {
-        attempt,
-        tier: "mid".to_owned(),
-        model: "zeta-mid-model".to_owned(),
-        pool: Some("codex-plus".to_owned()),
-        resumed: false,
-        duration: Duration::from_millis(123_456),
-        cost_usd: Some(1.25),
-        reviews: vec![review_pass("review", ReviewPassOutcome::Passed)],
-        session_id: Some("sess-ÜNI-0042".to_owned()),
-        usage: Some(Usage {
-            input_tokens: Some(9_001),
-            output_tokens: Some(313),
-            cache_creation_input_tokens: Some(17),
-            cache_read_input_tokens: Some(4_096),
-            num_turns: Some(6),
-            reasoning_output_tokens: Some(101),
-        }),
-        failure: None,
-    }
-}
-
 fn question(id: &str, key: TaskKey) -> FrozenQuestion {
     FrozenQuestion {
         id: QuestionId::from(id),
@@ -595,147 +519,6 @@ fn dispatch_in(
         };
     }
     event
-}
-
-fn frozen_binding(fold: &TopologyFold, key: TaskKey, rung: usize) -> RungBinding {
-    fold.frozen_rung_binding(key, u32::try_from(rung).expect("a small fixture rung"))
-        .expect("the run has started and the fixture task has this rung")
-}
-
-fn attempt_started(
-    fold: &TopologyFold,
-    key: TaskKey,
-    generation: u32,
-    attempt: u32,
-    rung: u32,
-) -> TopologyEvent {
-    ev(TopologyEventBody::AttemptStarted {
-        data: AttemptStarted4 {
-            key,
-            generation: GenerationId(generation),
-            attempt: AttemptNumber(attempt),
-            rung,
-            binding: frozen_binding(fold, key, rung as usize),
-            pool: Some("codex-plus".to_owned()),
-            resume_session: None,
-            materialization_observed: None,
-        },
-    })
-}
-
-fn attempt_started_resuming(
-    fold: &TopologyFold,
-    key: TaskKey,
-    generation: u32,
-    attempt: u32,
-    rung: u32,
-    session: &str,
-) -> TopologyEvent {
-    let mut event = attempt_started(fold, key, generation, attempt, rung);
-    if let TopologyEventBody::AttemptStarted { data } = &mut event.body {
-        data.resume_session = Some(SessionId(session.to_owned()));
-    }
-    event
-}
-
-fn settle(
-    key: TaskKey,
-    generation: u32,
-    attempt: u32,
-    settlement: AttemptSettlement,
-) -> TopologyEvent {
-    let mut record = attempt_record(attempt);
-    record.failure = Some(crate::events::FailureRecord {
-        kind: crate::ladder::FailureKind::GateFailed,
-        origin: crate::ladder::FailureOrigin::Worker,
-        reason: "the fixture's judged failure".to_owned(),
-        detail: None,
-    });
-    if let AttemptSettlement::Retained {
-        retained_session, ..
-    } = &settlement
-    {
-        record.session_id = Some(retained_session.0.clone());
-    }
-    ev(TopologyEventBody::AttemptFinished {
-        data: Box::new(AttemptFinished4 {
-            key,
-            generation: GenerationId(generation),
-            attempt: AttemptNumber(attempt),
-            record: Box::new(record),
-            settlement,
-        }),
-    })
-}
-
-fn settle_failing(
-    key: TaskKey,
-    generation: u32,
-    attempt: u32,
-    kind: crate::ladder::FailureKind,
-    settlement: AttemptSettlement,
-) -> TopologyEvent {
-    let mut record = attempt_record(attempt);
-    record.failure = Some(crate::events::FailureRecord {
-        kind,
-        origin: crate::ladder::FailureOrigin::Worker,
-        reason: "the fixture's failure".to_owned(),
-        detail: None,
-    });
-    ev(TopologyEventBody::AttemptFinished {
-        data: Box::new(AttemptFinished4 {
-            key,
-            generation: GenerationId(generation),
-            attempt: AttemptNumber(attempt),
-            record: Box::new(record),
-            settlement,
-        }),
-    })
-}
-
-fn candidate_of(key: TaskKey, generation: u32) -> CandidateRef {
-    CandidateRef {
-        key,
-        generation: GenerationId(generation),
-        commit_sha: sha(&format!("commit-{}-{generation}", key.0)),
-        candidate_ref: git_ref(&format!("candidates/{}/{generation}", key.0)),
-    }
-}
-
-fn candidate_prepared(key: TaskKey, generation: u32, base: &CommitSha) -> TopologyEvent {
-    candidate_prepared_at(key, generation, 1, base)
-}
-
-fn candidate_prepared_at(
-    key: TaskKey,
-    generation: u32,
-    attempt: u32,
-    base: &CommitSha,
-) -> TopologyEvent {
-    ev(TopologyEventBody::CandidatePrepared {
-        data: Box::new(CandidatePrepared {
-            key,
-            generation: GenerationId(generation),
-            attempt: Box::new(attempt_record_for(key, attempt)),
-            base_sha: base.clone(),
-            parent_sha: base.clone(),
-            tree_sha: sha(&format!("tree-{}-{generation}", key.0)),
-            commit_sha: sha(&format!("commit-{}-{generation}", key.0)),
-            message: format!("  {} candidate  ", key.0),
-            prepared_ref: git_ref(&format!("candidate-prepared/{}/{generation}", key.0)),
-            candidate_ref: git_ref(&format!("candidates/{}/{generation}", key.0)),
-            actual_paths: region(key),
-            lease_effect: CandidateLeaseEffect::ReplacesPredicted { paths: region(key) },
-        }),
-    })
-}
-
-fn candidate_created(key: TaskKey, generation: u32) -> TopologyEvent {
-    ev(TopologyEventBody::TaskCandidateCreated {
-        data: TaskCandidateCreated {
-            candidate: candidate_of(key, generation),
-        },
-    })
 }
 
 fn fast_publication(
@@ -846,18 +629,6 @@ fn resume(runner: RunnerPolicy) -> TopologyEvent {
     })
 }
 
-fn bindings_for(tiers: &[Tier]) -> Vec<BindingSummary> {
-    tiers
-        .iter()
-        .map(|tier| BindingSummary {
-            tier: *tier,
-            agent: format!("zeta-{tier}-agent"),
-            model: format!("zeta-{tier}-model"),
-            pinned: *tier == Tier::Frontier,
-        })
-        .collect()
-}
-
 fn rungs_for(tiers: &[Tier]) -> Vec<FrozenRung> {
     tiers
         .iter()
@@ -868,37 +639,6 @@ fn rungs_for(tiers: &[Tier]) -> Vec<FrozenRung> {
             pinned: *tier == Tier::Frontier,
         })
         .collect()
-}
-
-fn run_started_with_ladder(break_it: BreakFrozenInputs) -> (FrozenInputs, TopologyEvent) {
-    let started = run_started();
-    let mut plan = plan();
-    let mut chains = started.chains.clone();
-    let index = chains
-        .iter()
-        .position(|chain| chain.task == "zeta")
-        .expect("zeta's chain");
-    break_it(&mut plan, &mut chains[index]);
-    let record = RunStarted4 { chains, ..started };
-    let digest = TaskRegistry::originals_with_agents(
-        &plan,
-        &record.registry_record(),
-        &record.probed_agents,
-    )
-    .expect("the derivation accepts every ladder in this table")
-    .digest();
-    (
-        FrozenInputs {
-            plan,
-            normalized_plan_digest: NORMALIZED_DIGEST.to_owned(),
-        },
-        ev(TopologyEventBody::RunStarted {
-            data: Box::new(RunStarted4 {
-                registry_digest: digest,
-                ..record
-            }),
-        }),
-    )
 }
 
 fn repair_spawn(key: TaskKey, root: TaskKey, parent: TaskKey) -> FrozenSpawn {

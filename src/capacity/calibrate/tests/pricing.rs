@@ -17,6 +17,10 @@ fn tc(n: u64) -> Option<TokenCount> {
     Some(TokenCount::new(n).expect("valid token count"))
 }
 
+fn digest_of(model: &str) -> Name {
+    Name::from_sha256(&Name::of(model).sha256()).expect("valid sha256 digest")
+}
+
 fn close_msg(outcome: Outcome, cost: Option<u64>, tokens: Option<TokenUsage>) -> Close {
     Close::new(
         tok("g-0001"),
@@ -169,7 +173,7 @@ pub(super) fn run_prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidenc
 }
 
 pub(super) fn run_pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
-    assert_eq!(MODEL_RATES.len(), 18);
+    assert_eq!(MODEL_RATES.len(), 19);
     let mut seen = BTreeSet::new();
     for entry in MODEL_RATES {
         assert!(seen.insert(entry.model), "duplicate model {}", entry.model);
@@ -229,6 +233,163 @@ pub(super) fn run_pricing_table_covers_every_catalogued_model_by_text_and_sha256
         rate_quality("claude-code", &non_agy_suffixed),
         RateQuality::TierFallback
     );
+}
+
+pub(super) fn run_opus_5_6_is_priced_at_its_exact_list_rates() {
+    assert_eq!(
+        lookup_model_rates("claude-code", &Name::of("claude-opus-5-6")),
+        Some(anthropic_rates(
+            "claude-opus-5-6",
+            4_000,
+            5_000,
+            8_000,
+            200,
+            20_000
+        ))
+    );
+}
+
+pub(super) fn run_every_claude_model_is_priced_at_its_list_rates() {
+    let priced: Vec<_> = MODEL_RATES
+        .iter()
+        .filter(|row| row.model.starts_with("claude-"))
+        .map(|row| {
+            (
+                row.model,
+                row.input_nano,
+                row.cache_write_min_nano,
+                row.cache_write_nano,
+                row.cache_read_nano,
+                row.output_nano,
+            )
+        })
+        .collect();
+    // Input, five-minute cache write, one-hour cache write, cache read and output.
+    assert_eq!(
+        priced,
+        [
+            ("claude-opus-5-5", 4_000, 5_000, 8_000, 200, 20_000),
+            ("claude-fable-5-2", 8_000, 10_000, 16_000, 200, 40_000),
+            ("claude-opus-5-6", 4_000, 5_000, 8_000, 200, 20_000),
+            ("claude-opus-5", 5_000, 6_250, 10_000, 500, 25_000),
+            ("claude-opus-4-8", 5_000, 6_250, 10_000, 500, 25_000),
+            ("claude-sonnet-5-5", 2_000, 2_500, 4_000, 100, 10_000),
+            ("claude-sonnet-5", 2_000, 2_500, 4_000, 200, 10_000),
+            ("claude-sonnet-4-5", 3_000, 3_750, 6_000, 300, 15_000),
+            ("claude-haiku-4-5", 1_000, 1_250, 2_000, 100, 5_000),
+        ]
+    );
+}
+
+pub(super) fn run_only_claude_models_have_two_cache_write_rates() {
+    for row in MODEL_RATES {
+        assert_eq!(
+            row.cache_write_min_nano != row.cache_write_nano,
+            row.model.starts_with("claude-"),
+            "{}",
+            row.model
+        );
+    }
+}
+
+pub(super) fn run_cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    let usage = |input, output, cache_write, cache_read| {
+        TokenUsage::new(input, output, cache_write, cache_read, None).expect("valid token usage")
+    };
+    // The writes are worth $0.50 if kept for five minutes and $0.80 for an hour.
+    let complete = usage(tc(1_000), tc(1_000), tc(100_000), tc(0));
+    let writes = |count| usage(None, None, tc(count), None);
+    let no_writes = usage(tc(1_000), tc(1_000), tc(0), tc(0));
+    for (cost, tokens, expected) in [
+        (None, complete, LowerBound(524_000)),
+        (None, writes(100_000), LowerBound(500_000)),
+        (None, no_writes, Complete(24_000)),
+        (Some(524_000), complete, Complete(524_000)),
+        (Some(824_000), complete, Complete(824_000)),
+        (Some(524_000), writes(100_000), Complete(524_000)),
+        (Some(500_000), writes(100_000), Complete(500_000)),
+        (Some(499_999), writes(100_000), Unknown),
+        // Only the one-hour price is over the cap, then both prices are.
+        (None, writes(150_000_000_000), LowerBound(750_000_000_000)),
+        (None, writes(1_000_000_000_000), Unknown),
+    ] {
+        let close = close_msg(Outcome::Held, cost, Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of("claude-opus-5-6"), &close),
+            expected,
+            "cost {cost:?}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_a_sonnet_close_is_checked_against_the_list_price_of_its_input() {
+    // Worth $0.20 at $2 per million tokens.
+    let input = TokenUsage::new(tc(100_000), None, None, None, None).expect("valid input tokens");
+    for model in ["claude-sonnet-5-5", "claude-sonnet-5"] {
+        for (cost, expected) in [
+            (None, BurnEvidence::LowerBound(200_000)),
+            (Some(250_000), BurnEvidence::Complete(250_000)),
+        ] {
+            let close = close_msg(Outcome::Held, cost, Some(input));
+            assert_eq!(
+                burn_evidence("claude-code", &Name::of(model), &close),
+                expected,
+                "{model} with cost {cost:?}"
+            );
+        }
+    }
+}
+
+pub(super) fn run_an_antigravity_digest_prices_and_draws_like_its_text() {
+    for entry in MODEL_RATES {
+        let (text, digest) = (Name::of(entry.model), digest_of(entry.model));
+        assert_eq!(
+            lookup_model_rates("antigravity", &digest),
+            Some(entry),
+            "{}",
+            entry.model
+        );
+        assert_eq!(
+            buckets_for_model("antigravity", &digest),
+            buckets_for_model("antigravity", &text),
+            "{}",
+            entry.model
+        );
+    }
+}
+
+pub(super) fn run_an_antigravity_digest_of_an_unlisted_model_has_unknown_breadth() {
+    let breadth = |model| capability_breadth("antigravity", &digest_of(model));
+    assert_eq!(breadth("claude-opus-5-6"), u32::MAX);
+    assert_eq!(breadth("claude-opus-5-5"), 6);
+    // An effort suffix still resolves to its model.
+    assert_eq!(breadth("gemini-4-neon-xhigh"), 11);
+    for entry in MODEL_RATES {
+        let listed = CATALOG
+            .iter()
+            .any(|row| row.agent == "antigravity" && row.model == entry.model);
+        let text = capability_breadth("antigravity", &Name::of(entry.model));
+        let expected = if listed { text } else { u32::MAX };
+        assert_eq!(breadth(entry.model), expected, "{}", entry.model);
+    }
+}
+
+pub(super) fn run_a_claude_code_digest_of_an_unlisted_model_draws_the_same_buckets_as_its_text() {
+    let model = "claude-sonnet-5-5";
+    assert_eq!(lookup("claude-code", model), None);
+    for name in [Name::of(model), digest_of(model)] {
+        assert_eq!(
+            buckets_for_model("claude-code", &name),
+            [
+                (BucketPeriod::FiveHour, BucketScope::All),
+                (BucketPeriod::Week, BucketScope::All),
+                (BucketPeriod::Week, BucketScope::Model(ModelScope::Sonnet)),
+            ],
+            "{name:?}"
+        );
+    }
 }
 
 pub(super) fn run_checked_u128_overflow_and_max_derived_price_boundaries_never_panic_or_truncate() {

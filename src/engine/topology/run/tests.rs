@@ -28,145 +28,6 @@ fn the_transcribed_loop_branches_are_the_packets_seven() {
     );
 }
 
-fn blanked_bytes(source: &str, code: &str) -> usize {
-    assert_eq!(
-        code.len(),
-        source.len(),
-        "a production region of {} bytes against {} of source did not blank in place, so \
-         every line number derived from an offset into it names a different line",
-        code.len(),
-        source.len()
-    );
-    source
-        .as_bytes()
-        .iter()
-        .zip(code.as_bytes())
-        .filter(|(from, to)| from != to)
-        .count()
-}
-
-fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: usize) {
-    let blanked = blanked_bytes(source, code);
-    assert!(
-        blanked > 0,
-        "nothing was blanked out of {file}'s {} bytes. Either the file carries no comment \
-         and no literal, or the blanker has stopped removing them — and the second reads \
-         exactly like a clean file to every needle below",
-        source.len()
-    );
-    let source_non_ws = source
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .count();
-    let retained_non_ws = code
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .count();
-    assert!(
-        retained_non_ws * retained_floor > source_non_ws,
-        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
-         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
-         for the part it never read"
-    );
-}
-
-const DRIVEN_TRANSITIONS: [(&str, usize, usize); 5] = [
-    ("begin_dispatch", 1, 1),
-    ("begin_retry", 1, 1),
-    ("settle_judged", 2, 1),
-    ("close_run", 2, 2),
-    ("hard_block", 1, 1),
-];
-
-fn transition_calls(code: &str, transition: &str) -> Vec<(String, bool)> {
-    let needle = format!("{transition}(");
-    let bytes = code.as_bytes();
-    code.match_indices(&needle)
-        .filter_map(|(at, _)| {
-            let before = at
-                .checked_sub(1)
-                .and_then(|index| bytes.get(index))
-                .copied();
-            if before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
-                return None;
-            }
-            let rest = code.get(at + needle.len()..)?;
-            let mut depth = 0_usize;
-            let mut end = rest.len();
-            for (index, character) in rest.char_indices() {
-                match character {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' if depth == 0 => {
-                        end = index;
-                        break;
-                    }
-                    ')' | ']' | '}' => depth -= 1,
-                    ',' if depth == 0 => {
-                        end = index;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let operator = rest
-                .get(..end)?
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            Some((operator, before == Some(b'.')))
-        })
-        .collect()
-}
-
-fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
-    let mut bypasses = Vec::new();
-    for (transition, in_run, in_coordinator) in DRIVEN_TRANSITIONS {
-        let defined = run
-            .matches(&format!(
-                "pub(in crate::engine::topology) fn {transition}<O: Operator + ?Sized>("
-            ))
-            .count();
-        if defined != 1 {
-            bypasses.push(format!(
-                "`{transition}` is defined {defined} time(s) generic over its operator, not once"
-            ));
-        }
-        let calls = transition_calls(run, transition);
-        if calls.len() != in_run {
-            bypasses.push(format!(
-                "engine/topology/run calls `{transition}` {} time(s), not {in_run}: {calls:?}",
-                calls.len()
-            ));
-        }
-        for (operator, method) in &calls {
-            if *method
-                || !["&mut self.stepping(seams, hooks)", "operator"].contains(&operator.as_str())
-            {
-                bypasses.push(format!(
-                    "engine/topology/run calls `{transition}` with `{operator}`, which is neither \
-                     the width-1 step's own `Stepping` nor the operator it was handed"
-                ));
-            }
-        }
-        let calls = transition_calls(coordinator, transition);
-        if calls.len() != in_coordinator {
-            bypasses.push(format!(
-                "coordinator.rs calls `{transition}` {} time(s), not {in_coordinator}: {calls:?}",
-                calls.len()
-            ));
-        }
-        for (operator, method) in &calls {
-            if *method || operator != "self" {
-                bypasses.push(format!(
-                    "coordinator.rs calls `{transition}` with `{operator}`, not with itself as the \
-                     operator"
-                ));
-            }
-        }
-    }
-    bypasses
-}
-
 fn module_production_sources(
     rel_file: &str,
     rel_dir: &str,
@@ -905,7 +766,6 @@ mod scaffold_runner {
 }
 
 const FIVE_HOUR_LIMIT: &str = "You've hit your 5-hour limit · resets 5:30am (UTC)";
-const WEEKLY_LIMIT: &str = "You've hit your weekly limit · resets Nov 14, 5pm (UTC)";
 
 struct RunClock;
 
@@ -981,21 +841,6 @@ fn step_answered_by(
     wide.run.step(&seams, hooks).expect("a step")
 }
 
-fn rate_limited_step_past_any_wait(
-    wide: &mut crate::engine::topology::scaffold::Wide,
-    hooks: &mut dyn TopologyHooks,
-) -> Progress {
-    use crate::engine::topology::scaffold::ScaffoldAdapters;
-
-    for _ in 0..64 {
-        let progress = step_answered_by(wide, ScaffoldAdapters::rate_limiting(), hooks);
-        if !matches!(progress, Progress::Waiting { .. }) {
-            return progress;
-        }
-    }
-    panic!("the run never came back from its wait toward the reset");
-}
-
 fn pools_exhausted(
     wide: &crate::engine::topology::scaffold::Wide,
 ) -> Vec<(String, Option<String>)> {
@@ -1027,40 +872,6 @@ fn failures_of(
 
 fn signal(reset_at: &str) -> (String, Option<String>) {
     ("claude-max".to_owned(), Some(reset_at.to_owned()))
-}
-
-fn durable_on_claude_max(
-    tag: &str,
-    tasks: &[crate::engine::topology::scaffold::WideTask],
-    limited: &[(TaskKey, GenerationId, &'static str)],
-) -> crate::engine::topology::scaffold::Wide {
-    use crate::engine::topology::scaffold::{Wide, WidePlans};
-
-    Wide::durable(
-        tag,
-        tasks,
-        1,
-        WidePlans {
-            pool: Some("claude-max".to_owned()),
-            ..WidePlans::default()
-        },
-        limited_runner(tasks, limited, &[]),
-    )
-}
-
-fn resumed_limiting(
-    wide: crate::engine::topology::scaffold::Wide,
-    tasks: &[crate::engine::topology::scaffold::WideTask],
-    limited: &[(TaskKey, GenerationId, &'static str)],
-) -> crate::engine::topology::scaffold::Wide {
-    let (_, resumed) = wide
-        .resume(
-            "inc-2",
-            limited_runner(tasks, limited, &[]),
-            Ceiling::unlimited(),
-        )
-        .expect("the next process resumes the run");
-    resumed
 }
 
 struct CutAfterPoolExhausted {
@@ -1230,22 +1041,6 @@ fn assert_backs_off_as_before(tag: &str, steps: &[Stepped], sleeper: &RecordingS
 
 const UNREAD_LIMIT: &str = "429 Too Many Requests";
 
-struct AfterTheReset;
-
-impl TimeSource for AfterTheReset {
-    fn now_rfc3339(&self) -> String {
-        "2026-11-11T06:00:00Z".to_owned()
-    }
-}
-
-struct OnMarchThird;
-
-impl TimeSource for OnMarchThird {
-    fn now_rfc3339(&self) -> String {
-        "2026-03-03T00:00:00Z".to_owned()
-    }
-}
-
 struct AnsweredAfterSlices<'a> {
     sleeper: &'a RecordingSleeper,
     slices: usize,
@@ -1300,58 +1095,6 @@ impl Notifier for WaitingLines {
 
 static WAITING_LINES: WaitingLines = WaitingLines(std::sync::Mutex::new(Vec::new()));
 
-struct MovingClock<'a>(&'a RecordingSleeper);
-
-impl TimeSource for MovingClock<'_> {
-    fn now_rfc3339(&self) -> String {
-        let from = unix_seconds_of(&RunClock.now_rfc3339()).expect("`RunClock` reads as UTC");
-        let slept: std::time::Duration = self.0.slept().iter().sum();
-        crate::util::rfc3339_utc(from + slept.as_secs())
-    }
-}
-
-fn on_two_claude_max_pools(
-    tag: &str,
-    tasks: &[crate::engine::topology::scaffold::WideTask],
-    limited: &[(TaskKey, GenerationId, &'static str)],
-    failing_gates: &[(u32, u32)],
-) -> crate::engine::topology::scaffold::Wide {
-    use crate::engine::topology::scaffold::{AGENT, Wide, WidePlans};
-
-    Wide::started_with(
-        tag,
-        tasks,
-        1,
-        WidePlans {
-            pools: vec![
-                (AGENT, Some("claude-max".to_owned())),
-                (AGENT, Some("claude-max-2".to_owned())),
-            ],
-            ..WidePlans::default()
-        },
-        limited_runner(tasks, limited, failing_gates),
-    )
-}
-
-fn served_steps_until_settled(
-    wide: &mut crate::engine::topology::scaffold::Wide,
-    key: TaskKey,
-    hooks: &mut dyn TopologyHooks,
-) -> Vec<Progress> {
-    use crate::engine::topology::scaffold::ScaffoldAdapters;
-
-    let mut steps = Vec::new();
-    while steps.len() < 64 {
-        let progress = step_answered_by(wide, ScaffoldAdapters::new(), hooks);
-        let settled = matches!(&progress, Progress::Settled { key: of, .. } if *of == key);
-        steps.push(progress);
-        if settled {
-            return steps;
-        }
-    }
-    panic!("task {key} settled no attempt in 64 steps: {steps:?}");
-}
-
 fn attempts_started(
     wide: &crate::engine::topology::scaffold::Wide,
     key: TaskKey,
@@ -1366,61 +1109,10 @@ fn attempts_started(
         .collect()
 }
 
-fn limited_once_on_two_pools(
-    tag: &str,
-    failing_gates: &[(u32, u32)],
-) -> crate::engine::topology::scaffold::Wide {
-    use crate::engine::topology::scaffold::{ScaffoldAdapters, WideTask};
-
-    let mut wide = on_two_claude_max_pools(
-        tag,
-        &[WideTask::independent("alpha")],
-        &[(TaskKey(0), GenerationId(0), FIVE_HOUR_LIMIT)],
-        failing_gates,
-    );
-    let mut hooks = wide.env.hooks();
-    let limited = step_answered_by(&mut wide, ScaffoldAdapters::rate_limiting(), &mut hooks);
-    assert!(
-        matches!(
-            limited,
-            Progress::Settled {
-                key: TaskKey(0),
-                accepted: false,
-                ..
-            }
-        ),
-        "{tag}: generation 0 is rate limited: {limited:?}"
-    );
-    assert_eq!(
-        pools_exhausted(&wide),
-        [signal("2026-11-11T05:30:00Z")],
-        "{tag}: the limit is signalled on `claude-max`, the first pool of the agent"
-    );
-    wide
-}
-
-fn last_settlement(
-    wide: &crate::engine::topology::scaffold::Wide,
-    key: TaskKey,
-) -> Option<AttemptSettlement> {
-    wide.env
-        .durable_events()
-        .into_iter()
-        .rev()
-        .find_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } if data.key == key => Some(data.settlement),
-            _ => None,
-        })
-}
-
 fn deferral_of(wide: &crate::engine::topology::scaffold::Wide, key: TaskKey) -> (TaskState, u32) {
     let task = wide.run.fold().task(key).expect("the task is in the fold");
     (task.state, task.defers)
 }
-
-const LIMIT_RESET_A_MINUTE_AGO: &str = "You've hit your 5-hour limit · resets 2:59am (UTC)";
-
-const SEVEN_AM_LIMIT: &str = "You've hit your 5-hour limit · resets 7am (UTC)";
 
 struct SleptClock<'a>(&'a RecordingSleeper);
 
@@ -1600,51 +1292,6 @@ fn refused_again_on_resume(tag: &str, at: &'static str) -> crate::engine::topolo
         "{tag}: both pools are held, so the refusal defers the task again"
     );
     resumed
-}
-
-fn escalated_log(interrupted_first: bool) -> (TopologyFold, Vec<TopologyEvent>) {
-    use crate::engine::topology::settle::tests::{
-        ALEPH, apply, attempt_started, dispatch, ev, finished, settle_into, started,
-    };
-    use crate::topology::events::{AttemptInterrupted4, LeaseDisposition};
-
-    let mut fold = started();
-    let mut events = Vec::new();
-    let mut generation = 0;
-    if interrupted_first {
-        for event in [
-            dispatch(ALEPH, 0),
-            attempt_started(&fold, ALEPH, 0, 1),
-            ev(TopologyEventBody::AttemptInterrupted {
-                data: AttemptInterrupted4 {
-                    key: ALEPH,
-                    generation: GenerationId(0),
-                    attempt: AttemptNumber(1),
-                    lease: LeaseDisposition::PredictedReleased,
-                    detail: "the coordinator that started this attempt did not survive it"
-                        .to_owned(),
-                },
-            }),
-        ] {
-            apply(&mut fold, &event);
-            events.push(event);
-        }
-        generation = 1;
-    }
-    let dispatched = dispatch(ALEPH, generation);
-    apply(&mut fold, &dispatched);
-    events.push(dispatched);
-    let start = attempt_started(&fold, ALEPH, generation, 1);
-    apply(&mut fold, &start);
-    events.push(start);
-    let settled = settle_into(
-        &mut fold,
-        &finished(ALEPH, generation, 1, crate::ladder::Next::Escalate),
-    );
-    events.push(ev(TopologyEventBody::AttemptFinished {
-        data: Box::new(settled),
-    }));
-    (fold, events)
 }
 
 #[cfg(test)]

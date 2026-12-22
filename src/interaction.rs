@@ -6,6 +6,8 @@
     reason = "terminal question delivery and the answer prompt are this module's §13 output surface"
 )]
 
+mod render;
+
 use std::cell::Cell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
@@ -14,6 +16,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use self::render::{announcement, waiting_shown};
 use crate::error::UpstrokeError;
 use crate::events::{EffectiveAttribution, QuestionAttribution, UncitedConviction, cited};
 use crate::ir::{Answer, Question, QuestionId};
@@ -196,38 +199,11 @@ fn read_answer_as<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Returns the question header, trimmed context and options numbered from one
+/// as newline-terminated terminal lines. Control characters within each line
+/// become spaces or visible escapes.
 pub fn render_question(question: &Question) -> String {
-    let header = format!(
-        "question {} [{}] — parks: {}",
-        question.id,
-        question.kind,
-        question
-            .affected_tasks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let context = question.context.trim();
-    let all = format!("{header}{context}{}", question.options.concat());
-    let typed = if all.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
-        r"\u{5c}u{"
-    } else {
-        r"\u{"
-    };
-    let mut out = util::terminal::TerminalLines::default();
-    out.push(format_args!("{}", header.replace(r"\u{", typed)));
-    for line in context.split('\n') {
-        out.push(format_args!("{}", line.replace(r"\u{", typed)));
-    }
-    for (index, option) in question.options.iter().enumerate() {
-        out.push(format_args!(
-            "  {}) {}",
-            index + 1,
-            option.replace(r"\u{", typed)
-        ));
-    }
-    out.into_string()
+    render::question(question)
 }
 
 pub trait Notifier {
@@ -255,35 +231,6 @@ impl Notifier for CliNotifier {
             source,
         })
     }
-}
-
-fn waiting_shown(line: &str) -> String {
-    if line.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
-        util::terminal::one_line(line.replace(r"\u{", r"\u{5c}u{"))
-    } else {
-        util::terminal::one_line(line.to_owned())
-    }
-}
-
-fn announcement(question: &Question) -> String {
-    let first_line = question
-        .context
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("(no context)");
-    waiting_shown(&format!(
-        "question {} [{}]: {} — parking {}; the run continues",
-        question.id,
-        question.kind,
-        util::head(first_line, 160),
-        question
-            .affected_tasks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
 }
 
 static CLI_NOTIFIER: CliNotifier = CliNotifier;
@@ -548,13 +495,12 @@ pub fn reset_wait_until(now_unix: u64, resets_unix: impl IntoIterator<Item = u64
         .map(|reset| reset.saturating_add(RESET_WAIT_MARGIN.as_secs()))
 }
 
+/// Returns a reset notice with `pool` and `reset_at` inserted verbatim.
+/// Pass the time remaining until two minutes after the reset as `wait`.
+/// During that grace period, pass only the time left in it. The display
+/// rounds whole seconds up to minutes and shows the result in hours and minutes.
 pub fn reset_wait_line(pool: &str, reset_at: &str, wait: Duration) -> String {
-    let whole_minutes = wait.as_secs().div_ceil(60);
-    let (hours, minutes) = (whole_minutes / 60, whole_minutes % 60);
-    format!(
-        "waiting for pool {pool}'s usage limit to reset at {reset_at}: {hours}h {minutes}m, to \
-         two minutes past it"
-    )
+    render::reset_wait_line(pool, reset_at, wait)
 }
 
 #[cfg(test)]

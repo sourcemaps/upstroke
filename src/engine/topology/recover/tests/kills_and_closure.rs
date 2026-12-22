@@ -20,6 +20,35 @@ mod mount_and_staging_kills;
 pub(super) const STAGING_PATH_KILL_CHILD: &str =
     "engine::topology::recover::tests::staging_path_kill_child";
 
+fn plant_live(
+    fixture: &Fixture,
+    handle: &mut RunHandle,
+    bodies: Vec<TopologyEventBody>,
+    hooks: &mut dyn TopologyHooks,
+) {
+    use crate::engine::topology::emit::{EmitState, RunIdentity, emit};
+    use crate::engine::topology::identity::Reservations;
+    let identity = RunIdentity {
+        run_id: RUN_ID.to_owned(),
+        inputs: fixture.inputs(),
+        committed_first_line_sha256: Some(handle.committed_first_line_sha256.clone()),
+    };
+    let mut reservations = Reservations::new();
+    let mut warnings = Vec::new();
+    for body in bodies {
+        let kind = body.kind().to_owned();
+        let mut state = EmitState {
+            fold: &mut handle.fold,
+            log: &mut handle.log,
+            events: &mut handle.events,
+            reservations: &mut reservations,
+            warnings: &mut warnings,
+        };
+        emit(&identity, &mut state, &Frozen, body, hooks)
+            .unwrap_or_else(|error| panic!("`{kind}` is appended in the live epoch: {error:?}"));
+    }
+}
+
 fn refuses_end(fold: &TopologyFold, outcome: RunOutcome, halted_at: Option<TaskKey>) -> String {
     let refused = fold
         .plan_transition(&event(run_finished(outcome.clone(), halted_at)))

@@ -18,6 +18,135 @@ fn command_spec_carries_exactly_the_four_frozen_fields() {
     assert_eq!(spec.stdin, b"prompt".to_vec());
 }
 
+pub(super) fn assert_payload_independent_of_arguments() {
+    use crate::agent::bin::Invocation;
+
+    fn run(agent: &str, resume: Option<&str>) -> crate::agent::TaskRun {
+        crate::agent::TaskRun {
+            prompt: "Do the thing.".to_owned(),
+            profile: crate::ir::WorkerProfile {
+                name: "impl-mid".to_owned(),
+                agent: agent.to_owned(),
+                model: "a-model".to_owned(),
+                pool: "a-pool".to_owned(),
+                permissions: crate::ir::PermissionMode::ReadOnly,
+                effort: Some(crate::ir::Effort::Medium),
+                max_turns: Some(30),
+                extra_args: Vec::new(),
+            },
+            workspace: PathBuf::from("."),
+            gate_cmds: Vec::new(),
+            resume_session: resume.map(str::to_owned),
+            settings_path: None,
+        }
+    }
+
+    let mut argument_vectors: Vec<Vec<String>> = vec![
+        vec!["--version".to_owned()],
+        vec!["--help".to_owned()],
+        vec!["exec".to_owned(), "--help".to_owned()],
+        vec![
+            "exec".to_owned(),
+            "--ignore-user-config".to_owned(),
+            "--strict-config".to_owned(),
+            "-c".to_owned(),
+            "model_reasoning_effort=xhigh".to_owned(),
+        ],
+        vec!["login".to_owned(), "status".to_owned()],
+        vec!["debug".to_owned(), "models".to_owned()],
+        Vec::new(),
+        vec!["app-server".to_owned()],
+    ];
+    for id in ["claude-code", "codex", "copilot", "antigravity"] {
+        for resume in [None, Some("session-1")] {
+            argument_vectors.push(match id {
+                "claude-code" => crate::agent::claude::build_args(&run(id, resume)),
+                "codex" => {
+                    crate::agent::codex::build_args(&run(id, resume)).expect("valid fixture")
+                }
+                "antigravity" => {
+                    crate::agent::antigravity::build_args(&run(id, resume)).expect("valid fixture")
+                }
+                _ => crate::agent::copilot::build_args(&run(id, resume)),
+            });
+        }
+    }
+    assert!(
+        argument_vectors.len() >= 16,
+        "the argument vectors are production's own: {}",
+        argument_vectors.len()
+    );
+    assert!(
+        argument_vectors
+            .iter()
+            .any(|args| args.first().is_some_and(|arg| arg == "--version")),
+        "a probe's argument vector must be among them, or the claim is untested"
+    );
+    assert!(
+        argument_vectors
+            .iter()
+            .any(|args| args.first().is_some_and(|arg| arg == "exec")),
+        "and a work command's"
+    );
+
+    let invocation = Invocation::at(if cfg!(windows) {
+        r"C:\nowhere\claude.cmd"
+    } else {
+        "/nowhere/claude"
+    });
+    type Payload = (Vec<(String, String)>, Vec<u8>);
+    let mut payloads: Vec<Payload> = Vec::new();
+    for args in &argument_vectors {
+        let spec = invocation.spec(args).expect("a Unicode path");
+        assert_eq!(&spec.args, args, "the arguments are carried verbatim");
+        payloads.push((spec.env, spec.stdin));
+    }
+    // Snapshot the baseline so even the first row is compared with an independent pair.
+    // Each argument vector produced one payload in order, preserving the diagnostic indices.
+    let first = payloads.first().expect("at least one vector").clone();
+    for (index, payload) in payloads.iter().enumerate() {
+        assert_eq!(
+            payload, &first,
+            "`Invocation::spec` gave argument vector {index} ({:?}) a different \
+             payload than it gave {:?} — pre-flight would then certify an \
+             environment other than the one that spends",
+            argument_vectors[index], argument_vectors[0]
+        );
+    }
+    assert_eq!(
+        first,
+        (Vec::new(), Vec::new()),
+        "and the payload production's constructor writes is empty"
+    );
+
+    let mut shell_payloads: Vec<Payload> = Vec::new();
+    use crate::gates::ShellKind;
+    for shell in [
+        ShellKind::Cmd,
+        ShellKind::Sh,
+        ShellKind::Bash,
+        ShellKind::PowerShell,
+        ShellKind::Pwsh,
+    ] {
+        for line in ["exit 0", "cargo test --all", "echo \"quoted arg\""] {
+            let spec = shell.spec(line);
+            shell_payloads.push((spec.env, spec.stdin));
+        }
+    }
+    assert_eq!(
+        shell_payloads.len(),
+        15,
+        "five dialects, three command lines"
+    );
+    for payload in &shell_payloads {
+        assert_eq!(
+            payload,
+            &(Vec::new(), Vec::new()),
+            "`ShellKind::spec` populated a payload field"
+        );
+    }
+}
+
 #[test]
 fn command_payload_debug_shows_counts_in_both_layouts() {
     let names = ["SYNTH_NAME_ALPHA", "SYNTH_NAME_BRAVO"];
