@@ -470,12 +470,13 @@ a role that creates or is handed a repository of its own lost that repository's 
 (`PR326-SCHEMA4-ROLE-ENVIRONMENT-REFUSES-REPLACEMENTS-EVERYWHERE`). A host role reads the managed
 repository's recorded graph through the run's conditional include, the mechanism the next paragraph
 describes for the v0.1 conductor, with its conditions spelled from the workspace manager's own common
-directory and with the residual spellings that paragraph names (root's Q1, open). A container role
-reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
-view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
-accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
-Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
+directory and with the residual spellings that paragraph names (root's Q1, an accepted risk). A
+container role reads it through its projected Git view, whose own `config` sets
+`core.useReplaceRefs = false`; the view is writable and higher-precedence configuration outranks a
+repository's, so that is the policy of the view and not a tamper-proof boundary
+(`src/runner/container/view.rs`; root's Q2, accepted only in its host-witnessed scope). Under an
+all-ASCII path (next paragraph), a repository a role creates, clones or is handed keeps Git's own
+semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
 that depended on one would not be reproducible from the record; an operator who wants the replaced
 history judged rewrites it, and the run judges what the repository then holds. The variable is one
 constant, `NO_REPLACEMENT_OBJECTS` in `src/workspace_manager.rs`, named at each boundary that sets it.
@@ -487,23 +488,34 @@ each of them starts from, which reads the same constant and also passes
 `-c core.useReplaceRefs=false`: on Git 2.41 a configured `core.useReplaceRefs = true` outranks the
 variable, and a command-line setting outranks every configuration file. The runner the v0.1
 conductor installs keeps its gates, reviewers and implementers on the recorded graph of the
-repository the run manages. For every role it appends two conditional includes to
+repository the run manages. For every role it appends two or three conditional includes to
 `GIT_CONFIG_PARAMETERS`, after every entry the role inherits or its overlay sets —
-`includeIf.gitdir:<common dir>.path` and `includeIf.gitdir:<common dir>/worktrees/*.path` — both
-naming a file that holds `[core] useReplaceRefs = false`. Each component of those paths, `worktrees`
-included, is matched with case unless the directory holding it finds it under the other case, and
-then with either case of each ASCII letter; a letter outside ASCII is matched as the canonical path
-spells it. Git reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted
-`GIT_CONFIG_*` pairs, so in the managed repository's main worktree and in every linked one, the
-run's snapshots included, that setting comes last wherever Git names the Git directory in a
-spelling those conditions match. A spelling the filesystem equates with the stored one that they do
-not match, such as a letter outside ASCII in its other case or Unicode normalization, or a character
-the filesystem folds onto an ASCII letter, reads the replaced graph, and a gate over an untouched
+`includeIf.gitdir:<common dir>.path` and `includeIf.gitdir:<common dir>/worktrees/*.path` — each
+naming a file that holds `[core] useReplaceRefs = false`. Where `worktrees` is a link, a third
+include names the directory it resolves to, because Git resolves the link before it matches. Where
+nothing has checked the link, because `GIT_COMMON_DIR` was inherited or the run was made by the
+v0.1 conductor and is resumed, it can lead into another repository, and that repository's linked
+work trees then read recorded objects too. Each component of those paths, `worktrees` included, is
+matched with case unless the directory holding it finds it under the other case, and then with
+either case of each ASCII letter; a letter outside ASCII is matched as the canonical path spells
+it. Where the path of the common Git directory holds a byte outside ASCII, the runner also appends
+`core.useReplaceRefs=false` itself, after the includes: a filesystem may reach such a path in a
+spelling the conditions do not match, a letter in its other case or another Unicode normalization,
+and this entry matches no path. Every repository a role reads is then read as recorded, one the
+role made included, so a project whose own tests use `git replace` fails them in a host gate until
+its common Git directory is under an ASCII path or the role runs in a container. Git reads
+`GIT_CONFIG_PARAMETERS` after every configuration file and after the counted `GIT_CONFIG_*` pairs,
+so in the managed repository's main worktree and in every linked one, the run's snapshots
+included, that setting comes last wherever Git names the Git directory in a spelling those
+conditions match. What they still miss under an all-ASCII path is a character outside ASCII that
+the filesystem folds onto an ASCII letter, such as the Kelvin sign for `k` or the long s for `s`: a
+role that names the Git directory with it reads the replaced graph, and a gate over an untouched
 snapshot then fails
-(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, deferred:
-which spellings name one directory is the filesystem's decision, not Git's and not this code's). A
-repository a role creates for itself matches neither condition
-and keeps its replacements. So does a repository whose path differs from the managed one's only in
+(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, an accepted
+risk: no case or Unicode conversion turns an ordinary letter into one of those, so a role has to
+write one deliberately, and a role that wants replacements can turn them on anyway). Under an
+all-ASCII path, a repository a role creates for itself matches no condition and keeps its
+replacements. So does a repository whose path differs from the managed one's only in
 the ASCII case of components held by directories that keep case, unless such a directory also holds
 an alias of the managed path's component named with each ASCII letter's case swapped: a junction or
 a bind mount then makes that directory look as though it folds, and the conditions reach the other
