@@ -1105,3 +1105,100 @@ pub(super) fn run_a_kill_after_a_parked_questions_payload_write_retains_the_file
         "{tag}: the resume left the payload's bytes alone"
     );
 }
+
+pub(super) fn run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file()
+ {
+    let tag = "s4-payload-answer-file";
+    let run = a_parked_schema_4_run_killed_at_its_payload_write(
+        crate::topology::effects::HookPhase::After,
+        tag,
+    );
+    let paths = paths_of(&run.repo, &run.run_id);
+    let id = run.record.question.id.as_str();
+    let payload = question_payload(&run.repo, &run.run_id, &run.record);
+    let left = fs::read(&payload).expect("the payload the killed write left");
+    let log = fs::read(paths.events()).expect("the log");
+    let answers = paths.public.join("answers");
+
+    let shown = crate::answer::show(&run.repo, id)
+        .expect_err("the id names a payload file and a logged question");
+    let submitted = submit_answer(
+        &run.repo,
+        id,
+        crate::answer::Reply::Text("the first format".to_owned()),
+    )
+    .expect_err("the id names a payload file and a logged question");
+    for refused in [shown.to_string(), submitted.to_string()] {
+        assert!(
+            refused.contains(id) && refused.contains("cannot say which run it is for"),
+            "{tag}: the refusal names the id and why: {refused}"
+        );
+    }
+    assert!(!answers.exists(), "{tag}: the refusals wrote no answer");
+    assert_eq!(
+        fs::read(&payload).expect("the payload"),
+        left,
+        "{tag}: the refusals left the payload alone"
+    );
+    assert_eq!(
+        fs::read(paths.events()).expect("the log"),
+        log,
+        "{tag}: the refusals appended nothing"
+    );
+
+    fs_create_dir_all(&answers).expect("the run's answers directory");
+    write_answer_file(
+        &answers,
+        &run.record.question.id,
+        &interaction::AnswerRecord::unattributed(Answer::Answered {
+            text: "the first format".to_owned(),
+        }),
+    )
+    .expect("the answer is delivered");
+    let answer_path = interaction::answer_path(&answers, &run.record.question.id);
+    let delivered = fs::read(&answer_path).expect("the answer's bytes");
+
+    let mut resume = resume_options(&run.repo, &run.run_id);
+    resume.private_root = None;
+    let resumed = resume_with(&resume, &run.source).expect("the resume runs");
+    until_released(&run.repo, &run.run_id);
+    assert_eq!(
+        resumed.outcome(),
+        RunOutcome::Complete,
+        "{tag}: the answer file un-parks the task: {resumed:#?}"
+    );
+
+    let after = fs::read(paths.events()).expect("the log");
+    let appended = after
+        .strip_prefix(log.as_slice())
+        .expect("the resume appended after the log it found");
+    let answered: Vec<serde_json::Value> = String::from_utf8_lossy(appended)
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("an event"))
+        .filter(|event| event["event"] == "question_answered")
+        .collect();
+    let [answered] = answered.as_slice() else {
+        panic!("{tag}: the resume answered the question once: {answered:?}");
+    };
+    assert_eq!(
+        answered["data"]["question"], id,
+        "{tag}: the answer is for the parked question"
+    );
+    let observed = crate::engine::topology::observe::observe(&run.repo, &run.run_id)
+        .expect("the observer reads the run")
+        .expect("a schema-4 log");
+    assert!(
+        observed.open_questions().is_empty(),
+        "{tag}: no question is open"
+    );
+    assert_eq!(
+        fs::read(&answer_path).expect("the answer file"),
+        delivered,
+        "{tag}: the resume left the answer file alone"
+    );
+    assert_eq!(
+        fs::read(&payload).expect("the payload"),
+        left,
+        "{tag}: the resume left the payload alone"
+    );
+}

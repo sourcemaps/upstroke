@@ -262,3 +262,8 @@ fn a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_t
  {
     questions_and_answers::run_a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log();
 }
+
+#[test]
+fn a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file() {
+    questions_and_answers::run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file();
+}
