@@ -61,6 +61,8 @@ without checking again (`~/orch-pr11/reviews/review-330-d3-triage.md`, FUC-D3-RR
 
 ## What the change that takes this up should do
 
+The first step below, the native measurement, is not retried: see "Accepted on today's terms (2026-12-22)". The rest stands for a change that takes this up.
+
 First decide the ceiling: on the Windows guest, terminate an `update-ref` child inside its publication (a filter
 driver or a slow volume can hold the call), reclaim the lock as the successor does, write the ref twice, and see whether
 the late rename lands. Then, if it can:
@@ -103,6 +105,6 @@ review and #330 has merged: #330's record §5.5 asks for a reviewed acceptance.
 
 ## Accepted on today's terms (2026-12-22)
 
-Accepted on today's terms: every new run has used this engine since 2026-11-02 (`4f335baa`), on Windows too. Nothing new was measured.
+Accepted on today's terms: every new run on master has used this engine since 2026-11-07 (#353, `6b594033`), on Windows too. Nothing new was measured. This replaces the guard that the 2026-10-11 section calls unchanged.
 
 Decided on the owner's behalf on 2026-12-22 by ruling r448 (Claude Opus 5.6 at max), under the owner's words of 2026-12-22T00:21:08Z: "for all decisions use opus on max, or astra on max". This does not record that the owner read or accepted this item.
