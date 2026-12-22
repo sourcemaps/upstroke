@@ -184,6 +184,24 @@ pub(super) fn run_legacy_status_still_refuses_a_mismatched_self_reported_plan_ha
 /// The source hash the hand-written run freezes and records at its start.
 const LEGACY_SOURCE_HASH: &str = "legacy-source-hash";
 
+/// The frozen plan the hand-written run writes: one task, under the source
+/// hash [`LEGACY_SOURCE_HASH`].
+const LEGACY_PLAN: &str = "{\"source\":{\"adapter\":\"markdown\",\"hash\":\"legacy-source-hash\"},\
+     \"tasks\":[{\"id\":\"t1\",\"kind\":\"implement\",\"title\":\"Read the old run\",\
+     \"body\":\"Read it as it was written.\",\"depends_on\":[],\"acceptance\":[],\
+     \"path_hints\":[],\"suggested_tier\":null,\"min_tier\":null,\"artifacts_in\":[],\
+     \"artifacts_out\":[]}],\"artifacts\":[]}\n";
+
+/// The digest of [`LEGACY_PLAN`]'s bytes, written out so that a change of the
+/// digest function cannot pass unseen.
+const LEGACY_PLAN_DIGEST: &str =
+    "sha256:959121c262b5847ca45ae0a509b8d624089e9ddc264377307f712d490b7b8a54";
+
+/// The digest of [`LEGACY_PLAN`] with its title `Read the old run` replaced by
+/// `a title never frozen`.
+const RETITLED_PLAN_DIGEST: &str =
+    "sha256:601148f9dbd7519621da5287487b508d497fe4b2ff65495dea3da69187dc632b";
+
 /// Writes a legacy run of `schema` by hand: the public run directory, a frozen
 /// plan with one task, and a log whose only event is `run_started`. The bytes
 /// are spelled out so the readers are held to the format on disk rather than
@@ -192,19 +210,11 @@ const LEGACY_SOURCE_HASH: &str = "legacy-source-hash";
 fn hand_written_legacy_run(repo: &Path, run_id: &str, schema: u32) -> RunPaths {
     let paths = paths_of(repo, run_id);
     fs_create_dir_all(&paths.public).expect("the legacy run's public directory");
-    let plan = format!(
-        "{{\"source\":{{\"adapter\":\"markdown\",\"hash\":\"{LEGACY_SOURCE_HASH}\"}},\
-         \"tasks\":[{{\"id\":\"t1\",\"kind\":\"implement\",\"title\":\"Read the old run\",\
-         \"body\":\"Read it as it was written.\",\"depends_on\":[],\"acceptance\":[],\
-         \"path_hints\":[],\"suggested_tier\":null,\"min_tier\":null,\"artifacts_in\":[],\
-         \"artifacts_out\":[]}}],\"artifacts\":[]}}\n"
-    );
-    fs_write(paths.plan_json(), &plan).expect("the legacy run's frozen plan");
+    fs_write(paths.plan_json(), LEGACY_PLAN).expect("the legacy run's frozen plan");
     let identity = if schema >= 3 {
         format!(
-            ",\"normalized_plan_digest\":\"{}\",\"reviews\":{{\"enabled\":false,\
-             \"alternative_available\":false,\"pass_timeout_secs\":600,\"second_opinion\":[]}}",
-            crate::events::normalized_plan_digest(plan.as_bytes())
+            ",\"normalized_plan_digest\":\"{LEGACY_PLAN_DIGEST}\",\"reviews\":{{\"enabled\":false,\
+             \"alternative_available\":false,\"pass_timeout_secs\":600,\"second_opinion\":[]}}"
         )
     } else {
         String::new()
@@ -262,23 +272,14 @@ pub(super) fn run_legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_
     let paths = hand_written_legacy_run(&repo, run_id, 3);
     let log = fs::read(paths.events()).expect("the legacy log");
     let original = fs::read(paths.plan_json()).expect("the frozen plan");
-    let recorded = crate::events::normalized_plan_digest(&original);
     legacy_readers_accept(&repo, run_id, 3);
 
-    let mut plan: serde_json::Value =
-        serde_json::from_slice(&original).expect("the frozen plan is JSON");
-    plan["tasks"][0]["title"] = serde_json::Value::String("a title never frozen".to_owned());
-    let retitled = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&plan).expect("serialize plan")
-    );
+    let retitled = LEGACY_PLAN.replace("Read the old run", "a title never frozen");
     fs_write(paths.plan_json(), &retitled).expect("retitle the frozen plan");
-    let changed = crate::events::normalized_plan_digest(retitled.as_bytes());
-    assert_ne!(changed, recorded, "the retitled bytes differ");
     for error in legacy_readers_refuse(&repo, run_id) {
         assert!(error.contains("normalized plan digest"), "{error}");
-        assert!(error.contains(&changed), "{error}");
-        assert!(error.contains(&recorded), "{error}");
+        assert!(error.contains(RETITLED_PLAN_DIGEST), "{error}");
+        assert!(error.contains(LEGACY_PLAN_DIGEST), "{error}");
     }
 
     fs_write(paths.plan_json(), &original).expect("restore the frozen plan");

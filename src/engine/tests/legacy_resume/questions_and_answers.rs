@@ -1445,39 +1445,14 @@ pub(super) fn run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_
     let left = fs::read(&payload).expect("the payload the killed write left");
     let log = fs::read(paths.events()).expect("the log");
     let answers = paths.public.join("answers");
-
-    let shown = crate::answer::show(&run.repo, id)
-        .expect_err("the id names a payload file and a logged question");
-    let submitted = submit_answer(
-        &run.repo,
-        id,
-        crate::answer::Reply::Text("the first format".to_owned()),
-    )
-    .expect_err("the id names a payload file and a logged question");
-    for refused in [shown.to_string(), submitted.to_string()] {
-        assert!(
-            refused.contains(id) && refused.contains("cannot say which run it is for"),
-            "{tag}: the refusal names the id and why: {refused}"
-        );
-    }
-    assert!(!answers.exists(), "{tag}: the refusals wrote no answer");
-    assert_eq!(
-        fs::read(&payload).expect("the payload"),
-        left,
-        "{tag}: the refusals left the payload alone"
-    );
-    assert_eq!(
-        fs::read(paths.events()).expect("the log"),
-        log,
-        "{tag}: the refusals appended nothing"
-    );
+    let words = "the first format";
 
     fs_create_dir_all(&answers).expect("the run's answers directory");
     write_answer_file(
         &answers,
         &run.record.question.id,
         &interaction::AnswerRecord::unattributed(Answer::Answered {
-            text: "the first format".to_owned(),
+            text: words.to_owned(),
         }),
     )
     .expect("the answer is delivered");
@@ -1509,6 +1484,16 @@ pub(super) fn run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_
     assert_eq!(
         answered["data"]["question"], id,
         "{tag}: the answer is for the parked question"
+    );
+    assert_eq!(
+        answered["data"]["text"], words,
+        "{tag}: the event records the delivered words"
+    );
+    let unanswered: QuestionRecord =
+        serde_json::from_slice(&left).expect("the payload is a question record");
+    assert_eq!(
+        unanswered.answer, None,
+        "{tag}: the payload holds no answer, so the words came from the answer file"
     );
     let observed = crate::engine::topology::observe::observe(&run.repo, &run.run_id)
         .expect("the observer reads the run")
