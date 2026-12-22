@@ -720,6 +720,52 @@ mod tests {
 
     const MIB: usize = 1_048_576;
 
+    const POOL_MARKERS: [&str; 2] = ["aardvarkmarker", "bandicootmarker"];
+
+    const UNKNOWN_AGENTS: [&str; 2] = ["emumarker", "potoroomarker"];
+
+    const OTHER_MARKERS: [&str; 18] = [
+        "owletmarker",
+        "bilbymarker",
+        "cassowarymarker",
+        "DINGOMARKER",
+        "echidnamarker",
+        "galahmarker",
+        "ibismarker",
+        "jabirumarker",
+        "kookaburramarker",
+        "lyrebirdmarker",
+        "magpiemarker",
+        "mopokemarker",
+        "nightjarmarker",
+        "jerboamarker",
+        MARKER,
+        "koalamarker",
+        "numbatmarker",
+        "wallabymarker",
+    ];
+
+    const MARKED_KEYS: &str = concat!(
+        "profile = \"bilbymarker\"\n",
+        "endpoint = \"https://cassowarymarker.example/usage\"\n",
+        "usage_provider = \"anthropic-cost\"\n",
+        "usage_token_env = \"DINGOMARKER\"\n",
+        "usage_account = \"echidnamarker\"\n",
+    );
+
+    #[cfg(unix)]
+    const TRAPPED_AGENTS: [&str; 4] = ["claude-code", "copilot", "codex", "antigravity"];
+
+    #[cfg(unix)]
+    const TRAPPED_PROGRAMS: [&str; 6] = ["claude", "copilot", "codex", "agy", "git", "curl"];
+
+    #[cfg(unix)]
+    const SNAPSHOT_CHILD: &str =
+        "overview::allowance::tests::snapshot_under_trapped_programs_child";
+
+    #[cfg(unix)]
+    const REPORT_CHILD: &str = "overview::allowance::tests::report_under_trapped_programs_child";
+
     #[test]
     fn a_pools_file_with_no_pools_is_read_as_none_and_the_text_says_none_are_set_up() {
         let tree = scratch("overview-no-pools");
@@ -2049,6 +2095,167 @@ mod tests {
         assert_eq!(result, Err(WindowsFileError::Unreadable));
     }
 
+    #[test]
+    fn no_marker_is_in_any_form_and_with_names_only_the_configured_pools_names_are() {
+        let tree = scratch("overview-markers");
+        let root = tree.path().join("koalamarker");
+        let pools_path = root.join("numbatmarker").join("pools.toml");
+        let pools = [
+            table("aardvarkmarker", "claude-code", WINDOW, MARKED_KEYS),
+            table("bandicootmarker", "emumarker", WINDOW, ""),
+        ]
+        .concat();
+        write_file(&pools_path, pools.as_bytes());
+        marked_run_log(&root);
+        let windows = root.join("wallabymarker.json");
+        let stranger = unread_entry("jerboamarker", "potoroomarker", None);
+        write_file(&windows, document(1, vec![stranger]).as_bytes());
+        let options = Options {
+            repo_root: root.clone(),
+            pools_path: Some(pools_path),
+            names: false,
+            windows_file: Some(windows),
+        };
+        let hidden = taken(&options);
+        let shown = taken(&Options {
+            names: true,
+            ..options
+        });
+        let held = pools_of(&hidden).first().map(|pool| pool.left);
+        assert_eq!(held, Some(Left::UsedUp), "{hidden:?}");
+        let unmatched = WindowsFile {
+            login: Login::AssumedSame,
+            unmatched_pools: 1,
+        };
+        assert_eq!(saved_file_of(&hidden), Some(&unmatched));
+        let names: Vec<Option<&str>> = pools_of(&shown)
+            .iter()
+            .map(|pool| pool.name.as_deref())
+            .collect();
+        assert_eq!(names, POOL_MARKERS.map(Some));
+        let never = [OTHER_MARKERS.as_slice(), UNKNOWN_AGENTS.as_slice()].concat();
+        for form in every_form(&hidden) {
+            for marker in POOL_MARKERS.iter().chain(&never) {
+                assert!(!form.contains(marker), "{marker} in {form}");
+            }
+        }
+        for form in every_form(&shown) {
+            for marker in POOL_MARKERS {
+                assert!(form.contains(marker), "{marker} not in {form}");
+            }
+            for marker in &never {
+                assert!(!form.contains(marker), "{marker} in {form}");
+            }
+        }
+    }
+
+    #[test]
+    fn taking_a_snapshot_and_drawing_both_forms_changes_adds_and_touches_no_path() {
+        let tree = scratch("overview-no-writes");
+        let root = tree.path();
+        let monthly = format!("{REPORTED}monthly_allowance = 100\n");
+        let options = options_with(root, &table("spare", "claude-code", WINDOW, &monthly));
+        run_log(root, vec![spent("spare", 10.0)]);
+        store_report(&options, "spare", NOW - 3 * 3_600, 60.0, NEW_YEAR);
+        let windows = vec![json_window("five_hour", None, 30.0, SOON)];
+        let entry = entry_at("spare", "claude-code", "profile", FRESH, windows);
+        let path = root.join("windows.json");
+        let saved = saved_to(&options, &path, vec![entry]);
+        let before = listing(root);
+        let log = crate::rundir::public_dir(root, RUN).join(crate::rundir::EVENT_LOG);
+        let pools_path = options.pools_path.clone().expect("a pools file is named");
+        let written = [pools_path, report_path_of(&options, "spare"), path, log];
+        for file in &written {
+            let listed = before
+                .iter()
+                .any(|(each, bytes, _)| each == file && bytes.is_some());
+            assert!(listed, "{} is not listed", file.display());
+        }
+        let snapshot = taken(&saved);
+        let unmatched = saved_file_of(&snapshot).map(|file| file.unmatched_pools);
+        assert_eq!(unmatched, Some(0), "{snapshot:?}");
+        let (json, text) = forms(&snapshot);
+        assert!(!json.is_empty() && !text.is_empty());
+        assert_eq!(listing(root), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_starts_no_program_where_a_capacity_report_starts_one() {
+        use crate::runner::container::write_program_in_its_own_process;
+        use crate::workspace_manager::fixture::run_kill_child_within;
+
+        let tree = scratch("overview-no-program");
+        let root = tree.path();
+        let (bin, marks, home) = (root.join("bin"), root.join("marks"), root.join("home"));
+        for folder in [&bin, &marks, &home] {
+            create_dir(folder);
+        }
+        for program in TRAPPED_PROGRAMS {
+            let mark = format!("\"$UPSTROKE_TEST_MARKS/{program}.$$\"");
+            let script = format!("#!/bin/sh\n: > {mark}\nexit 0\n");
+            write_program_in_its_own_process(&bin.join(program), &script);
+        }
+        for agent in TRAPPED_AGENTS {
+            assert!(crate::agent::by_id(agent).is_some(), "{agent}");
+        }
+        let pools = TRAPPED_AGENTS
+            .map(|agent| table(agent, agent, WINDOW, ""))
+            .concat();
+        options_with(root, &pools);
+        let entries = vec![read_entry("claude-code", "claude-code", "default")];
+        write_file(&root.join("windows.json"), document(1, entries).as_bytes());
+        let env = [
+            ("PATH", bin.as_os_str()),
+            ("HOME", home.as_os_str()),
+            ("UPSTROKE_TEST_MARKS", marks.as_os_str()),
+            ("UPSTROKE_TEST_TREE", root.as_os_str()),
+        ];
+        // The snapshot goes first, so that any mark it leaves can't be the control's.
+        for (child, marked) in [(SNAPSHOT_CHILD, false), (REPORT_CHILD, true)] {
+            let bound = Duration::from_secs(120);
+            let status =
+                run_kill_child_within(child, &env, bound).expect("the child ends within its bound");
+            assert!(status.success(), "{child}: {status:?}");
+            let listed = std::fs::read_dir(&marks).expect("the marks folder lists");
+            let left = listed.count();
+            assert_eq!(left > 0, marked, "{child} left {left} marks");
+        }
+    }
+
+    /// The child of `a_snapshot_starts_no_program_where_a_capacity_report_starts_one`: a snapshot
+    /// of every built-in agent's pool and a windows file, drawn in both forms.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "started by a_snapshot_starts_no_program_where_a_capacity_report_starts_one"]
+    fn snapshot_under_trapped_programs_child() {
+        let options = trapped_options();
+        let snapshot = taken(&options);
+        let listed = pools_of(&snapshot).len();
+        assert_eq!(listed, TRAPPED_AGENTS.len(), "{snapshot:?}");
+        let unmatched = saved_file_of(&snapshot).map(|file| file.unmatched_pools);
+        assert_eq!(unmatched, Some(0), "{snapshot:?}");
+        let (json, text) = forms(&snapshot);
+        assert!(!json.is_empty() && !text.is_empty());
+    }
+
+    /// The control child of `a_snapshot_starts_no_program_where_a_capacity_report_starts_one`: a
+    /// capacity report with the built-in adapters, which probes the agents' programs.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "started by a_snapshot_starts_no_program_where_a_capacity_report_starts_one"]
+    fn report_under_trapped_programs_child() {
+        let options = trapped_options();
+        let asked = crate::capacity::CapacityOptions {
+            pools_path: options.pools_path,
+            repo_root: options.repo_root,
+            now_unix: Some(NOW),
+            ..crate::capacity::CapacityOptions::default()
+        };
+        // Only the programs it starts matter here, not what it reports.
+        let _ = crate::capacity::report(&asked, &crate::agent::BuiltinAdapters);
+    }
+
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
         format!("[pools.{name}]\nkind = \"{kind}\"\nagent = \"{agent}\"\n{more}")
     }
@@ -2596,5 +2803,99 @@ mod tests {
         warnings.extend(gathered.report_notes.into_values().flatten());
         warnings.extend(estimates.into_iter().flat_map(|estimate| estimate.notes));
         warnings
+    }
+
+    /// Writes the run log of `RUN` under `root` with a made-up marker in every free-text field: its
+    /// paths, its branch, both task ids, the attempt's profile and model, and the limit's detail.
+    fn marked_run_log(root: &Path) {
+        let EventBody::RunStarted { mut data } = run_started() else {
+            panic!("a run starts with run_started");
+        };
+        data.branch = "upstroke/galahmarker".to_owned();
+        data.plan_path = "docs/ibismarker.md".to_owned();
+        data.private_dir = "/var/lib/jabirumarker".to_owned();
+        data.config_path = Some("kookaburramarker.toml".into());
+        let limit = EventBody::PoolExhausted {
+            task: "t-lyrebirdmarker".to_owned(),
+            data: PoolExhausted {
+                pool: "aardvarkmarker".to_owned(),
+                agent: "claude-code".to_owned(),
+                reset_at: Some("2026-12-22T17:00:00Z".to_owned()),
+                detail: "magpiemarker".to_owned(),
+            },
+        };
+        let EventBody::AttemptFinished {
+            attempt,
+            rung,
+            data: mut record,
+            parking,
+            transition,
+            prepared_commit,
+            ..
+        } = spent("bandicootmarker", 1.0)
+        else {
+            panic!("spent finishes an attempt");
+        };
+        record.model = "mopokemarker".to_owned();
+        let attempt = EventBody::AttemptFinished {
+            task: "t-nightjarmarker".to_owned(),
+            attempt,
+            rung,
+            profile: "owletmarker".to_owned(),
+            data: record,
+            parking,
+            transition,
+            prepared_commit,
+        };
+        let mut bytes = Vec::new();
+        for body in [EventBody::RunStarted { data }, limit, attempt] {
+            let event = Event {
+                ts: STAMPED.to_owned(),
+                body,
+            };
+            bytes.extend(serde_json::to_vec(&event).expect("the event serializes"));
+            bytes.push(b'\n');
+        }
+        let log = crate::rundir::public_dir(root, RUN).join(crate::rundir::EVENT_LOG);
+        write_file(&log, &bytes);
+    }
+
+    /// The snapshot's JSON, its text and its `Debug` form.
+    fn every_form(snapshot: &Snapshot) -> [String; 3] {
+        let (json, text) = forms(snapshot);
+        [json, text, format!("{snapshot:?}")]
+    }
+
+    /// Every path under `root`, `root` too, with a file's bytes and each path's modification time.
+    fn listing(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let metadata = std::fs::symlink_metadata(&path).expect("the path's metadata reads");
+            let modified = metadata.modified().expect("the modification time reads");
+            let bytes = if metadata.is_dir() {
+                let entries = std::fs::read_dir(&path).expect("the folder lists");
+                pending.extend(entries.map(|entry| entry.expect("the entry reads").path()));
+                None
+            } else {
+                Some(std::fs::read(&path).expect("the file reads"))
+            };
+            found.push((path, bytes, modified));
+        }
+        found.sort();
+        found
+    }
+
+    /// The options of the tree the parent named, with its pools file and its windows file.
+    #[cfg(unix)]
+    fn trapped_options() -> Options {
+        let tree = std::env::var_os("UPSTROKE_TEST_TREE").expect("the parent names the tree");
+        let root = std::path::PathBuf::from(tree);
+        Options {
+            repo_root: root.clone(),
+            pools_path: Some(root.join("machine").join("pools.toml")),
+            names: true,
+            windows_file: Some(root.join("windows.json")),
+        }
     }
 }
