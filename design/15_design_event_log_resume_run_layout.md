@@ -385,6 +385,20 @@ some other time nor records one, and rerere state is no longer an input to it; a
 changes the repository's format; and a command that needs an object a partial clone lacks fails,
 naming it, until the operator fetches it.
 
+**A repository inside a worker's worktree.** The engine's own Git runs on the host under either
+runner, over the files a role left behind. A repository among them is more than data, because Git
+started inside one obeys that repository's configuration, which can name programs. So a schema 4
+capture never lets Git enter one. Before it stages anything, it asks, with commands that neither
+look inside a repository nor run a filter, whether the slot's index records a repository (a
+submodule), whether one stands in the worktree where Git does not ignore it, in a tracked file's
+place included, and whether a clean or smudge filter covers a path it could stage. If so, it stages
+nothing. It reads the index again after staging a repair's declared resolutions, and the
+review-input read looks for a submodule in the captured tree and in the index before it runs
+`git status`. A repository that Git ignores is neither recorded nor entered. A container is given a
+copy of the index (§26) and is gone before the capture starts, so a worker there cannot change the
+answer. On the host runner a process that outlives its worker can still write between the question
+and the staging; it already runs as the user, and that runner is no boundary against it.
+
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
 run cannot move its private root, so such a run is finished by a binary whose names fit, or

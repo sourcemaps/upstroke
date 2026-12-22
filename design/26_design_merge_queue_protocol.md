@@ -365,9 +365,10 @@ unmerged ones. The manifest does not outlive a capture that completes with it
 to govern removes it unread, as the last step of its staging — so a
 declaration is applied once, by the capture of the attempt that wrote it, and
 a later attempt declares afresh what it revises; what it does not name is
-captured as any path is. Two captures leave the manifest standing: one that
-refuses it, which stages nothing, and one that does not reach the removal — a
-Git error at staging, a held index lock, the process killed — which leaves
+captured as any path is. Three captures leave the manifest standing: one that
+refuses the worktree before it looks for the manifest, and one that refuses the
+manifest, each of which stages nothing, and one that does not reach the removal
+— a Git error at staging, a held index lock, the process killed — which leaves
 whatever it had staged in the index. A further capture of that worktree would
 read the manifest again, and the driver makes none: a refusal fails the
 attempt as the worker's, with feedback naming the entries and spelling the
@@ -376,7 +377,15 @@ settlement, and the next resume's recovery settles it interrupted; either
 closes the generation, so the next attempt is dispatched into a fresh
 generation and worktree whose worker resolves and declares afresh, and the
 closed generation's worktree, manifest included, is reclaimed like any closed
-generation's. Correcting a refused manifest in place, in a retained retry, is
+generation's. A capture also refuses a worktree whose index records a
+repository, one that holds a repository Git does not ignore, and one with a path
+under a clean or smudge filter (§15). It then stages nothing and reads no
+conflict. A completed worker's attempt settles like one whose change no reviewer
+can be shown: its cost is counted, no gate or review runs, and the task parks
+with a question. A failed worker keeps its own failure. Either way the
+generation closes, so a later attempt starts in a fresh worktree. No task can
+therefore finish in a repository that has a submodule. Correcting a refused
+manifest in place, in a retained retry, is
 recorded as a successor (`PR249-REFUSED-MANIFEST-HANDOFF`) and not promised
 here. (Until PR #249's sixth repair round this paragraph said only a refused
 manifest stays and that the next capture reads it; that round's
