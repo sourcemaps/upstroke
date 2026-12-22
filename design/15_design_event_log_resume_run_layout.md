@@ -310,15 +310,14 @@ stays as adopted.
   resumably. Its own run's resume repairs it when Git can still list the store. When Git's listing
   dies on that entry, the resume refuses before any repair. The operator then removes that
   registration directory and the checkout it names, once no Git process is writing it, and resumes.
-- The frozen legacy engine's registry accesses do not take this access, and its coordinator discards
-  an attempt's output on any error. Both are follow-up D's
-  (`PR329-LEGACY-RUNS-IN-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`), a separate change
-  under the owner's decision that calls this access. *By the owner's ruling B-W924-R1, adopted
-  2026-10-08 (the follow-up B record's §9.25 and §9.28):* the legacy gate and review snapshots'
-  add, removal and list each run their Git command again while it dies reading another
-  registration's `commondir` at zero bytes, against a nominal ten-second deadline checked after each
-  attempt (the attempt after a sleep is admitted however late it starts, and no attempt's start or
-  completion has a hard wall-clock bound); nothing else of the legacy engine's accesses changes.
+- The frozen legacy engine's three registry accesses take this access: `switch_branch`'s
+  `git switch`, `add_gate_worktree`'s `git worktree add`, which holds the registry lock shared, and
+  `cleanup_gate_workspace`'s `git worktree remove` with the `git worktree list` that decides whether
+  it took the registration. Each is attempted again until the access's deadline and refuses there
+  as a registry refusal (`UpstrokeError::RegistryRefused`), never as Git state; a failed add
+  refuses so at once unless its destination is an empty directory it can remove. An attempt of the
+  legacy coordinator that meets such a refusal keeps its output in a kept pin instead of
+  discarding it.
 
 **A dead coordinator's Git writers and the slot its resume uses.** *In force for the topology's
 slots, as `48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md` designs them (§4, completed in §5) and its
@@ -426,8 +425,9 @@ ref there.
   environment instead. §26 states the full rule.
 - An instance a still-running earlier writer creates after terminal finalization's last sweep is
   not prevented, and no run reports it. The resource ledger's model, which only tests evaluate,
-  classes it as resumably open in its slot's row. It stays until a later finalization or resume
-  reclaims it, or the operator removes it.
+  classes it as resumably open in its slot's row only when that sweep took the at-sweep inventory;
+  without that inventory no instance crosses the final sweep. It stays until a later finalization
+  or resume reclaims it, or the operator removes it.
 - A prune the engine did not start (a host agent's, the user's, an IDE's, or Git's own maintenance
   in another checkout) is outside it: the external-prune paragraph above. The legacy engine's own
   Git commands start none, because they run with automatic maintenance off.
