@@ -1189,3 +1189,126 @@ fn a_spend_approval_after_an_interrupted_attempt_calls_its_reported_spend_a_floo
         );
     }
 }
+
+#[test]
+fn a_paid_pool_is_a_candidate_only_while_its_agent_lists_no_included_pool() {
+    use crate::capacity::{Allowance, Pool, PoolKind};
+    use crate::engine::topology::attempt::AttemptPlans;
+    use crate::engine::topology::scaffold::{AGENT, REVIEW_AGENT, ScaffoldAdapters};
+
+    type Order = ([&'static str; 4], [&'static str; 2]);
+    const ORDERS: [Order; 5] = [
+        (
+            ["paid-1", "paid-2", "included-1", "included-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["included-1", "included-2", "paid-1", "paid-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["paid-1", "included-1", "paid-2", "included-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["included-2", "paid-1", "included-1", "paid-2"],
+            ["included-2", "included-1"],
+        ),
+        (
+            ["paid-2", "included-2", "paid-1", "included-1"],
+            ["included-2", "included-1"],
+        ),
+    ];
+
+    let pool = |name: &str, kind: PoolKind, agent: &str, allowance: Allowance| {
+        let mut pool = Pool::discovered(name, kind, agent, Vec::new());
+        pool.monthly_allowance = allowance;
+        pool
+    };
+    let adapters = ScaffoldAdapters::new();
+    let paths = crate::rundir::RunPaths::from_parts(
+        std::path::PathBuf::from("public"),
+        std::path::PathBuf::from("private"),
+    );
+    let answered = |pools: &[Pool]| {
+        let plans = crate::engine::assembly::FrozenPlans {
+            adapters: &adapters,
+            paths: &paths,
+            gates: &[],
+            pools,
+            caps: &[],
+            worker_timeout: std::time::Duration::from_secs(300),
+            decisions: &[],
+        };
+        (plans.pools_for(AGENT), plans.pool_for(AGENT))
+    };
+    let expected = |names: &[&str]| {
+        (
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+            names.first().map(|name| (*name).to_owned()),
+        )
+    };
+
+    for paid_kind in [PoolKind::Credits, PoolKind::ApiKey] {
+        for allowance in [Allowance::Auto, Allowance::Units(40.0)] {
+            let paid = |name: &str| pool(name, paid_kind, AGENT, allowance);
+            for included_kind in [
+                PoolKind::SubscriptionWindow,
+                PoolKind::RequestPool,
+                PoolKind::Unmetered,
+            ] {
+                for (order, included) in ORDERS {
+                    let pools: Vec<Pool> = order
+                        .iter()
+                        .map(|name| {
+                            if name.starts_with("paid") {
+                                paid(name)
+                            } else {
+                                pool(name, included_kind, AGENT, Allowance::Auto)
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        answered(&pools),
+                        expected(&included),
+                        "{paid_kind:?} pools with allowance {allowance}, listed as {order:?} \
+                         beside {included_kind:?} ones: the agent's candidates are its included \
+                         pools in file order, and it is bound to the first of them"
+                    );
+                }
+
+                let beside_theirs = [
+                    pool("theirs", included_kind, REVIEW_AGENT, Allowance::Auto),
+                    paid("paid-1"),
+                    paid("paid-2"),
+                ];
+                assert_eq!(
+                    answered(&beside_theirs),
+                    expected(&["paid-1", "paid-2"]),
+                    "{paid_kind:?} pools with allowance {allowance} beside another agent's \
+                     {included_kind:?} pool: that pool is not this agent's, so its paid pools \
+                     stay its candidates"
+                );
+            }
+
+            for order in [["paid-1", "paid-2"], ["paid-2", "paid-1"]] {
+                let pools: Vec<Pool> = order.iter().map(|name| paid(name)).collect();
+                assert_eq!(
+                    answered(&pools),
+                    expected(&order),
+                    "{paid_kind:?} pools with allowance {allowance} alone, listed as {order:?}: \
+                     an agent with no included pool is served by its paid ones, as listed"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        answered(&[]),
+        expected(&[]),
+        "an empty table gives no candidate and binds no pool"
+    );
+}

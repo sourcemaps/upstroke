@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::{AdapterSource, AgentAdapter, TaskRun};
+use crate::capacity::{Pool, PoolKind};
 use crate::error::UpstrokeError;
 use crate::ir::{Effort, PermissionMode, Task, Tier, WorkerProfile};
 use crate::rundir::RunPaths;
@@ -139,11 +140,32 @@ pub(crate) fn implementer_profile(
     }
 }
 
+fn included(kind: PoolKind) -> bool {
+    match kind {
+        PoolKind::SubscriptionWindow | PoolKind::RequestPool | PoolKind::Unmetered => true,
+        PoolKind::Credits | PoolKind::ApiKey => false,
+    }
+}
+
+/// `agent`'s pools in file order, less every `Credits` and `ApiKey` pool, budgeted or not,
+/// while it lists a `SubscriptionWindow`, `RequestPool` or `Unmetered` one.
+pub(crate) fn candidate_pools<'a>(agent: &str, pools: &'a [Pool]) -> Vec<&'a Pool> {
+    let mut listed: Vec<&Pool> = pools.iter().filter(|pool| pool.agent == agent).collect();
+    if listed.iter().any(|pool| included(pool.kind)) {
+        listed.retain(|pool| included(pool.kind));
+    }
+    listed
+}
+
+pub(crate) fn pool_for<'a>(agent: &str, pools: &'a [Pool]) -> Option<&'a Pool> {
+    candidate_pools(agent, pools).into_iter().next()
+}
+
 pub struct FrozenPlans<'a> {
     pub adapters: &'a dyn AdapterSource,
     pub paths: &'a RunPaths,
     pub gates: &'a [crate::gates::ShellGate],
-    pub pools: &'a [crate::capacity::Pool],
+    pub pools: &'a [Pool],
     pub caps: &'a [(String, crate::agent::Caps)],
     pub worker_timeout: Duration,
     pub decisions: &'a [String],
@@ -202,13 +224,12 @@ impl FrozenPlans<'_> {
 
 impl AttemptPlans for FrozenPlans<'_> {
     fn pool_for(&self, agent: &str) -> Option<String> {
-        crate::capacity::pool_for(agent, self.pools).map(|pool| pool.name.clone())
+        pool_for(agent, self.pools).map(|pool| pool.name.clone())
     }
 
     fn pools_for(&self, agent: &str) -> Vec<String> {
-        self.pools
-            .iter()
-            .filter(|pool| pool.agent == agent)
+        candidate_pools(agent, self.pools)
+            .into_iter()
             .map(|pool| pool.name.clone())
             .collect()
     }
