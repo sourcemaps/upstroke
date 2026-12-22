@@ -250,3 +250,15 @@ fn following_waits_out_a_silent_live_run_and_stops_once_it_dies() {
 fn a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
     questions_and_answers::run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says();
 }
+
+#[test]
+fn a_kill_before_a_parked_questions_payload_write_recovers_the_question_from_the_log_without_a_file()
+ {
+    questions_and_answers::run_a_kill_before_a_parked_questions_payload_write_recovers_the_question_from_the_log_without_a_file();
+}
+
+#[test]
+fn a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log()
+ {
+    questions_and_answers::run_a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log();
+}

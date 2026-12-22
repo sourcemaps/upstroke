@@ -312,6 +312,24 @@ pub(in super::super) fn run_question_payload_kill_child() {
     );
     let run_id = rundir::latest_run(&repo).expect("the parent's run");
     let replayed = replay_of(&repo, &run_id);
+    if let crate::status::Status::Topology(_) = replayed {
+        let record = the_sole_open_question(&repo, &run_id);
+        let mut hooks = QuestionPayloadKilledAt {
+            inner: rundir::HarnessHooks::new(std::sync::Arc::new(Mutex::new(
+                crate::topology::effects::HookHarness::new(),
+            ))),
+            at,
+        };
+        let written = rundir::write_question_payload(
+            &paths_of(&repo, &run_id).questions(),
+            &crate::util::filename_component(record.question.id.as_str()),
+            &record,
+            &mut hooks,
+        );
+        panic!(
+            "the kill at `RunDir.WriteQuestionPayload` ({at}) did not take this process: {written:?}"
+        );
+    }
     let [record] = legacy_status(&replayed).state.questions.as_slice() else {
         panic!(
             "the parking settlement records one question: {:?}",
@@ -825,5 +843,265 @@ pub(super) fn run_a_schema_4_resume_reports_the_logged_question_whatever_its_pay
         names,
         [payload.file_name().expect("a file name").to_owned()],
         "the directory holds the one injected file"
+    );
+}
+
+fn a_parked_schema_4_run_killed_at_its_payload_write(
+    phase: crate::topology::effects::HookPhase,
+    tag: &str,
+) -> ParkedTopologyRun {
+    use crate::observations::{OBSERVATIONS_ENV, ObservationRecord};
+    use crate::topology::effects::{
+        EffectSiteId, EntryPhase, HookPhase, Observation, ResourceRow, ResumeAction, RunDirSite,
+    };
+
+    let site = EffectSiteId::RunDir(RunDirSite::WriteQuestionPayload);
+    let (entry, observed_phases, rows, action) = match phase {
+        HookPhase::Before => (
+            EntryPhase::Before,
+            vec![HookPhase::Before],
+            vec![],
+            ResumeAction::ResumeUnperformed,
+        ),
+        HookPhase::After => (
+            EntryPhase::After,
+            vec![HookPhase::Before, HookPhase::After],
+            vec![ResourceRow::R21],
+            ResumeAction::AdoptPerformed,
+        ),
+        HookPhase::Point { .. } => panic!("the payload's coordinates are its two phases"),
+    };
+    let run = a_parked_schema_4_run(tag);
+    fs_create_dir_all(paths_of(&run.repo, &run.run_id).questions())
+        .expect("the empty questions directory");
+    let exports = run._tree.path().join("observations");
+    fs_create_dir_all(&exports).expect("the child's export directory");
+    let coordinate = format!("{phase:?}");
+    let temporary = run._tree.path().as_os_str();
+    let Some(killed) = crate::workspace_manager::fixture::run_kill_child_within(
+        QUESTION_PAYLOAD_KILL_CHILD,
+        &[
+            ("UPSTROKE_CRASH_REPO", run.repo.as_os_str()),
+            (
+                "UPSTROKE_TEST_KILL_COORDINATE",
+                std::ffi::OsStr::new(&coordinate),
+            ),
+            ("TMPDIR", temporary),
+            ("TMP", temporary),
+            ("TEMP", temporary),
+            (OBSERVATIONS_ENV, exports.as_os_str()),
+        ],
+        KILL_CHILD_BOUND,
+    ) else {
+        panic!(
+            "{tag}: the payload writer armed at the {phase} phase did not end within \
+             {KILL_CHILD_BOUND:?}, and was killed and reaped"
+        );
+    };
+    assert!(
+        crate::workspace_manager::fixture::died_by_abort(&killed),
+        "{tag}: the payload writer must die at the {phase} phase: {killed:?}"
+    );
+
+    let exported: Vec<PathBuf> = fs::read_dir(&exports)
+        .expect("the child's export directory")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    let [export] = exported.as_slice() else {
+        panic!("{tag}: the child exported exactly one file: {exported:?}");
+    };
+    let record: ObservationRecord =
+        serde_json::from_slice(&fs::read(export).expect("the export's bytes"))
+            .expect("the export is an observation record");
+    assert_eq!(
+        record.test, QUESTION_PAYLOAD_KILL_CHILD,
+        "{tag}: the export names the child"
+    );
+    let at_the_site: Vec<&Observation> = record
+        .observed
+        .iter()
+        .filter(|seen| seen.site == site)
+        .collect();
+    let expected: Vec<Observation> = observed_phases
+        .into_iter()
+        .map(|phase| Observation {
+            site,
+            phase,
+            count: 1,
+        })
+        .collect();
+    assert_eq!(
+        at_the_site,
+        expected.iter().collect::<Vec<_>>(),
+        "{tag}: the child reached `{site}` up to the {phase} phase, once each"
+    );
+    if let Ok(suite) = std::env::var(OBSERVATIONS_ENV) {
+        fs_copy(
+            export,
+            Path::new(&suite).join(export.file_name().expect("the export's file name")),
+        )
+        .expect("the export joins the suite's observations");
+    }
+
+    let semantics = site.semantics(entry);
+    assert_eq!(
+        semantics.rows, rows,
+        "{tag}: the rows the authority tables for `{site}` ({phase})"
+    );
+    assert_eq!(
+        semantics.action, action,
+        "{tag}: the action the authority tables for `{site}` ({phase})"
+    );
+
+    assert_eq!(
+        fs::read(paths_of(&run.repo, &run.run_id).events()).expect("the log"),
+        run.log,
+        "{tag}: the killed payload write appended nothing to the log"
+    );
+    until_released(&run.repo, &run.run_id);
+    assert!(
+        !rundir::is_running(&paths_of(&run.repo, &run.run_id).public),
+        "{tag}: nothing holds the run"
+    );
+    run
+}
+
+fn a_resume_parks_on_the_logged_question_again(run: &ParkedTopologyRun, tag: &str) {
+    let mut resume = resume_options(&run.repo, &run.run_id);
+    resume.private_root = None;
+    resume.interaction = Some(interaction::InteractionMode::Never);
+    let resumed = resume_with(&resume, &run.source).expect("the resume runs");
+    until_released(&run.repo, &run.run_id);
+    assert_eq!(
+        resumed.outcome(),
+        RunOutcome::Parked,
+        "{tag}: the logged question is still open, so the run parks again: {resumed:#?}"
+    );
+    assert_eq!(
+        resumed.questions.as_slice(),
+        std::slice::from_ref(&run.record),
+        "{tag}: the report names the question the log holds"
+    );
+    assert_eq!(
+        the_sole_open_question(&run.repo, &run.run_id),
+        run.record,
+        "{tag}: the log still holds the question open"
+    );
+    let rendered = crate::status::render(&replay_of(&run.repo, &run.run_id));
+    let answer = format!("upstroke answer {}", run.record.question.id.as_str());
+    assert!(
+        rendered.contains(&answer),
+        "{tag}: the status tells the operator to run `{answer}`: {rendered}"
+    );
+
+    let log = fs::read(paths_of(&run.repo, &run.run_id).events()).expect("the log");
+    let appended = log
+        .strip_prefix(run.log.as_slice())
+        .expect("the resume appended after the log it found");
+    let kinds: Vec<String> = String::from_utf8_lossy(appended)
+        .lines()
+        .map(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).expect("an event");
+            event["event"].as_str().expect("an event kind").to_owned()
+        })
+        .collect();
+    assert!(
+        kinds.iter().any(|kind| kind == "run_resumed"),
+        "{tag}: the resume recorded itself: {kinds:?}"
+    );
+    for absent in [
+        "question_raised",
+        "question_answered",
+        "task_dispatched",
+        "attempt_started",
+        "attempt_finished",
+    ] {
+        assert!(
+            !kinds.iter().any(|kind| kind == absent),
+            "{tag}: the resume appended no `{absent}`: {kinds:?}"
+        );
+    }
+    assert!(
+        !rundir::is_running(&paths_of(&run.repo, &run.run_id).public),
+        "{tag}: nothing holds the run"
+    );
+}
+
+pub(super) fn run_a_kill_before_a_parked_questions_payload_write_recovers_the_question_from_the_log_without_a_file()
+ {
+    let tag = "s4-payload-kill-before";
+    let run = a_parked_schema_4_run_killed_at_its_payload_write(
+        crate::topology::effects::HookPhase::Before,
+        tag,
+    );
+    let questions = paths_of(&run.repo, &run.run_id).questions();
+    let payload = question_payload(&run.repo, &run.run_id, &run.record);
+    assert_eq!(
+        fs::read(&payload)
+            .expect_err("the kill came before the payload was written")
+            .kind(),
+        std::io::ErrorKind::NotFound,
+        "{tag}: no payload at {}",
+        payload.display()
+    );
+    assert_eq!(
+        fs::read_dir(&questions)
+            .expect("the questions directory")
+            .count(),
+        0,
+        "{tag}: the questions directory is empty"
+    );
+
+    a_resume_parks_on_the_logged_question_again(&run, tag);
+
+    assert_eq!(
+        fs::read_dir(&questions)
+            .expect("the questions directory")
+            .count(),
+        0,
+        "{tag}: the resume made no payload file"
+    );
+}
+
+pub(super) fn run_a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log()
+ {
+    let tag = "s4-payload-kill-after";
+    let run = a_parked_schema_4_run_killed_at_its_payload_write(
+        crate::topology::effects::HookPhase::After,
+        tag,
+    );
+    let questions = paths_of(&run.repo, &run.run_id).questions();
+    let files: Vec<PathBuf> = fs::read_dir(&questions)
+        .expect("the questions directory")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    let [file] = files.as_slice() else {
+        panic!("{tag}: the killed write left one file: {files:?}");
+    };
+    let stem = crate::util::filename_component(run.record.question.id.as_str());
+    assert_eq!(
+        file.file_stem(),
+        Some(std::ffi::OsStr::new(&stem)),
+        "{tag}: the file is named for the question"
+    );
+    let left = fs::read(file).expect("the payload's bytes");
+    let written: QuestionRecord =
+        serde_json::from_slice(&left).expect("the payload is a question record");
+    assert_eq!(
+        written, run.record,
+        "{tag}: the payload holds the logged question"
+    );
+
+    a_resume_parks_on_the_logged_question_again(&run, tag);
+
+    let after: Vec<PathBuf> = fs::read_dir(&questions)
+        .expect("the questions directory")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    assert_eq!(&after, &files, "{tag}: the directory holds the one file");
+    assert_eq!(
+        fs::read(file).expect("the payload"),
+        left,
+        "{tag}: the resume left the payload's bytes alone"
     );
 }
