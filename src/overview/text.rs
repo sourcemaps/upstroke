@@ -9,8 +9,9 @@
 use std::fmt;
 
 use super::{
-    Allowance, AllowanceGap, Grants, GrantsGap, Left, LeftOutReason, Percent, Pool, Pools, Queue,
-    QueueGap, Snapshot, Source, Timestamp, UnknownReason,
+    Allowance, AllowanceGap, Covers, Grants, GrantsGap, Left, LeftOut, LeftOutReason, Login,
+    Percent, Pool, Pools, Queue, QueueGap, Snapshot, Source, Timestamp, UnknownReason, Window,
+    WindowPeriod,
 };
 use crate::util::terminal::TerminalLines;
 
@@ -86,9 +87,24 @@ fn pools_section(lines: &mut TerminalLines, pools: &Pools, taken_at: Timestamp) 
         lines.push(format_args!("  {MARGIN}"));
     }
     for pool in &pools.pools {
-        let label = pool_label(pool);
-        let state = pool_state(pool, taken_at);
-        lines.push(format_args!("  {label}: {state}"));
+        pool_lines(lines, pool, taken_at);
+    }
+    if let Some(file) = &pools.windows_file {
+        lines.push(format_args!("  {}", login_sentence(file.login)));
+    }
+}
+
+fn pool_lines(lines: &mut TerminalLines, pool: &Pool, taken_at: Timestamp) {
+    let label = pool_label(pool);
+    let state = pool_state(pool, taken_at);
+    lines.push(format_args!("  {label}: {state}"));
+    for reading in &pool.windows {
+        let window = window_line(reading, taken_at);
+        lines.push(format_args!("    {window}"));
+    }
+    for reading in &pool.left_out {
+        let left_out = left_out_line(reading);
+        lines.push(format_args!("    {left_out}"));
     }
 }
 
@@ -98,6 +114,14 @@ fn not_shown_section(lines: &mut TerminalLines, snapshot: &Snapshot) {
         Grants::NotAvailable { reason } => {
             lines.push(format_args!("  Capacity grants: {}", grants_gap(reason)));
         }
+    }
+    let entries = unmatched_entries(&snapshot.allowance);
+    if entries > 0 {
+        let noun = counted(entries, "entry", "entries");
+        let verb = if entries == 1 { "matches" } else { "match" };
+        lines.push(format_args!(
+            "  {noun} in the saved windows file {verb} no pool set up here."
+        ));
     }
     let warnings = snapshot.hidden_warnings;
     if warnings > 0 {
@@ -136,6 +160,22 @@ fn grants_gap(reason: &GrantsGap) -> &'static str {
     }
 }
 
+fn login_sentence(login: Login) -> &'static str {
+    match login {
+        Login::AssumedSame => {
+            "The saved windows file is assumed to come from the same logins as these pools."
+        }
+    }
+}
+
+fn unmatched_entries(allowance: &Allowance) -> usize {
+    let windows_file = match allowance {
+        Allowance::Read(pools) => pools.windows_file.as_ref(),
+        Allowance::NotAvailable { .. } => None,
+    };
+    windows_file.map_or(0, |file| file.unmatched_pools)
+}
+
 fn leaves_out_the_margin(pools: &[Pool]) -> bool {
     pools.iter().any(|pool| from_an_estimate(pool.source))
 }
@@ -148,7 +188,11 @@ fn from_an_estimate(source: Option<Source>) -> bool {
 }
 
 fn pool_label(pool: &Pool) -> String {
-    let label = numbered(pool.agent, pool.number);
+    let number = numbered(pool.agent, pool.number);
+    let label = match &pool.name {
+        Some(name) => format!("{number} {}", quoted(name)),
+        None => number,
+    };
     match pool.same_account_as {
         Some(first) => {
             let first = numbered(pool.agent, first);
@@ -163,6 +207,20 @@ fn numbered(agent: Option<&str>, number: usize) -> String {
         Some(agent) => format!("{agent} pool {number}"),
         None => format!("another agent, pool {number}"),
     }
+}
+
+fn quoted(value: &str) -> String {
+    let mut out = String::from("\"");
+    // `escape_debug` would also write an apostrophe as a code, though between double quotes it
+    // needs none, so the pieces between apostrophes are escaped one by one.
+    for (index, piece) in value.split('\'').enumerate() {
+        if index > 0 {
+            out.push('\'');
+        }
+        out.extend(piece.escape_debug());
+    }
+    out.push('"');
+    out
 }
 
 fn pool_state(pool: &Pool, taken_at: Timestamp) -> String {
@@ -190,19 +248,25 @@ fn share_left(percent: Percent) -> String {
 }
 
 fn origin(pool: &Pool, taken_at: Timestamp) -> String {
+    let (measured, received) = (pool.measured_at, pool.received_at);
     match pool.source {
-        Some(Source::WindowsFile) => measurement("measured", pool, taken_at),
-        Some(Source::ProviderReport) => measurement("reported", pool, taken_at),
+        Some(Source::WindowsFile) => measurement("measured", measured, received, taken_at),
+        Some(Source::ProviderReport) => measurement("reported", measured, received, taken_at),
         Some(Source::OwnSpend) => ", from this month's recorded spend".to_owned(),
         Some(Source::RunLog) | None => String::new(),
     }
 }
 
-fn measurement(verb: &str, pool: &Pool, taken_at: Timestamp) -> String {
-    if let Some(measured) = pool.measured_at {
+fn measurement(
+    verb: &str,
+    measured_at: Option<Timestamp>,
+    received_at: Option<Timestamp>,
+    taken_at: Timestamp,
+) -> String {
+    if let Some(measured) = measured_at {
         return format!(", {verb} {}", age(taken_at, measured));
     }
-    match pool.received_at {
+    match received_at {
         Some(received) => {
             let received = age(taken_at, received);
             format!(", received {received}, measurement age unknown")
@@ -250,6 +314,54 @@ fn left_out_words(reason: LeftOutReason) -> &'static str {
     }
 }
 
+fn window_line(reading: &Window, taken_at: Timestamp) -> String {
+    let place = window_name(reading.window, reading.covers);
+    let used = reading.used_percent.get();
+    let received = Some(reading.received_at);
+    let from = measurement("measured", reading.measured_at, received, taken_at);
+    let until = match reading.resets_at {
+        Some(reset) => format!(", resets {}", utc_time(reset)),
+        None => ", no reset time given".to_owned(),
+    };
+    format!("{place}: {used}% used{from}{until}")
+}
+
+fn left_out_line(reading: &LeftOut) -> String {
+    let words = left_out_words(reading.reason);
+    match reading.window.zip(reading.covers) {
+        Some((period, covers)) => {
+            let place = window_name(period, covers);
+            format!("{place} left out: {words}")
+        }
+        None => format!("left out: {words}"),
+    }
+}
+
+fn window_name(period: WindowPeriod, covers: Covers) -> String {
+    let length = period_words(period);
+    let models = covers_words(covers);
+    format!("{length} window ({models})")
+}
+
+fn period_words(period: WindowPeriod) -> &'static str {
+    match period {
+        WindowPeriod::FiveHour => "five-hour",
+        WindowPeriod::Week => "week",
+    }
+}
+
+fn covers_words(covers: Covers) -> &'static str {
+    match covers {
+        Covers::Account => "whole account",
+        Covers::GeminiModels => "Gemini models",
+        Covers::OpusModels => "Opus models",
+        Covers::SonnetModels => "Sonnet models",
+        Covers::HaikuModels => "Haiku models",
+        Covers::FableModels => "Fable models",
+        Covers::ThirdPartyModels => "third-party models",
+    }
+}
+
 fn age(taken_at: Timestamp, at: Timestamp) -> String {
     let Some(seconds) = taken_at.unix().checked_sub(at.unix()) else {
         return "at a time ahead of this clock".to_owned();
@@ -279,6 +391,7 @@ fn utc_time(at: Timestamp) -> String {
 mod tests {
     use super::*;
     use crate::capacity::PoolKind;
+    use crate::overview::WindowsFile;
 
     const TAKEN: u64 = 1_797_948_191;
 
@@ -341,6 +454,27 @@ mod tests {
         "  another agent, pool 1: unknown: this version can't use its agent",
     ];
 
+    const NAMES_LINE: &str =
+        "Names are shown: pool names, task ids and titles can identify an account.";
+
+    const WINDOW_FORMS: [&str; 6] = [
+        "ALLOWANCE LEFT, at most, after each pool's reserve",
+        concat!(
+            "  claude-code pool 1 \"work\": at most 62% left, measured 2 min ago, ",
+            "resets 2026-12-25 09:00:00 UTC",
+        ),
+        concat!(
+            "    week window (whole account): 18% used, measured 2 min ago, ",
+            "resets 2026-12-25 09:00:00 UTC",
+        ),
+        concat!(
+            "    week window (Opus models): 40% used, received 2 min ago, ",
+            "measurement age unknown, no reset time given",
+        ),
+        "    five-hour window (whole account) left out: its window has reset since the reading",
+        "  The saved windows file is assumed to come from the same logins as these pools.",
+    ];
+
     fn missing_halves(queue: QueueGap, names_shown: bool, hidden_warnings: usize) -> Snapshot {
         Snapshot {
             schema: crate::overview::SCHEMA,
@@ -367,6 +501,19 @@ mod tests {
         snapshot.allowance = Allowance::Read(Pools {
             pools,
             windows_file: None,
+        });
+        snapshot
+    }
+
+    fn named_with_file(pools: Vec<Pool>, unmatched_pools: usize) -> Snapshot {
+        let mut snapshot = missing_halves(QueueGap::NotReadByThisVersion, true, 2);
+        let windows_file = WindowsFile {
+            login: Login::AssumedSame,
+            unmatched_pools,
+        };
+        snapshot.allowance = Allowance::Read(Pools {
+            pools,
+            windows_file: Some(windows_file),
         });
         snapshot
     }
@@ -572,5 +719,139 @@ mod tests {
         }
         let ahead = Timestamp::from_unix(TAKEN + 1);
         assert_eq!(age(taken, ahead), "at a time ahead of this clock");
+    }
+
+    #[test]
+    fn a_named_pool_with_windows_and_a_saved_file_reads_exactly_as_the_format_says() {
+        let later = Some(Timestamp::from_unix(LATER_RESET));
+        let account = Window {
+            window: WindowPeriod::Week,
+            covers: Covers::Account,
+            used_percent: Percent::rounded_up(1_800),
+            resets_at: later,
+            measured_at: Some(ago(120)),
+            received_at: ago(60),
+        };
+        let opus = Window {
+            window: WindowPeriod::Week,
+            covers: Covers::OpusModels,
+            used_percent: Percent::rounded_up(4_000),
+            resets_at: None,
+            measured_at: None,
+            received_at: ago(120),
+        };
+        let reset_passed = LeftOut {
+            window: Some(WindowPeriod::FiveHour),
+            covers: Some(Covers::Account),
+            reason: LeftOutReason::WindowResetPassed,
+        };
+        let work = Pool {
+            name: Some("work".to_owned()),
+            reserve_percent: Percent::rounded_up(2_000),
+            resets_at: later,
+            source: Some(Source::WindowsFile),
+            measured_at: Some(ago(120)),
+            received_at: Some(ago(60)),
+            windows: vec![account, opus],
+            left_out: vec![reset_passed],
+            ..pool(Some("claude-code"), 1, at_most(6_200))
+        };
+        let mut whole = MISSING_HALVES.to_vec();
+        whole.retain(|line| !line.ends_with("add --names."));
+        whole.insert(2, NAMES_LINE);
+        let names_shown = joined(&whole);
+        assert!(names_shown.contains(ALLOWANCE_MISSING), "{names_shown}");
+        let section = joined(&WINDOW_FORMS);
+        let expected = names_shown.replacen(ALLOWANCE_MISSING, &section, 1);
+        assert_eq!(named_with_file(vec![work], 0).to_text(), expected);
+    }
+
+    #[test]
+    fn each_model_family_is_named_and_a_left_out_reading_with_no_window_says_only_why() {
+        let families = [
+            (Covers::Account, "whole account"),
+            (Covers::GeminiModels, "Gemini models"),
+            (Covers::OpusModels, "Opus models"),
+            (Covers::SonnetModels, "Sonnet models"),
+            (Covers::HaikuModels, "Haiku models"),
+            (Covers::FableModels, "Fable models"),
+            (Covers::ThirdPartyModels, "third-party models"),
+        ];
+        for (covers, words) in families {
+            let left_out = LeftOut {
+                window: Some(WindowPeriod::Week),
+                covers: Some(covers),
+                reason: LeftOutReason::ReadingNotUsable,
+            };
+            let expected = format!("week window ({words}) left out: its reading can't be used");
+            assert_eq!(left_out_line(&left_out), expected);
+        }
+        let no_window = LeftOut {
+            window: None,
+            covers: None,
+            reason: LeftOutReason::PoolNotRead,
+        };
+        let unread = Pool {
+            left_out: vec![no_window],
+            ..pool(Some("codex"), 1, unknown(UnknownReason::NotMeasured))
+        };
+        let text = with_pools(vec![unread]).to_text();
+        let lines = [
+            "  codex pool 1: unknown: nothing has measured it",
+            "    left out: the saved windows file has no reading for it",
+        ];
+        assert!(text.contains(&joined(&lines)), "{text}");
+    }
+
+    #[test]
+    fn no_control_invisible_separator_quote_or_backslash_in_a_name_reaches_the_text_raw() {
+        let name = "a\u{1b}b\u{7}c\nd\u{202e}e\u{200b}f\u{2028}g\"h\\i";
+        let codes = r#""a\u{1b}b\u{7}c\nd\u{202e}e\u{200b}f\u{2028}g\"h\\i""#;
+        assert_eq!(quoted(name), codes);
+        let named = Pool {
+            name: Some(name.to_owned()),
+            ..pool(Some("codex"), 1, Left::NoLimit)
+        };
+        let plain = Pool {
+            name: Some("plain".to_owned()),
+            ..named.clone()
+        };
+        let text = named_with_file(vec![named], 0).to_text();
+        let line = format!("  codex pool 1 {codes}: no limit");
+        assert!(text.lines().any(|each| each == line), "{text}");
+        for raw in ['\u{1b}', '\u{7}', '\u{202e}', '\u{200b}', '\u{2028}'] {
+            assert!(!text.contains(raw), "{raw:?} reached {text:?}");
+        }
+        let plain_text = named_with_file(vec![plain], 0).to_text();
+        assert_eq!(text.lines().count(), plain_text.lines().count());
+    }
+
+    #[test]
+    fn apostrophes_accents_and_curly_quotes_in_a_name_stand_unchanged_between_its_quotes() {
+        let name = "na\u{ef}ve \u{2013} caf\u{e9}\u{2019}s \u{201c}x\u{201d} isn't";
+        assert_eq!(quoted(name), format!("\"{name}\""));
+        assert_eq!(quoted("'twas'"), "\"'twas'\"");
+        let named = Pool {
+            name: Some(name.to_owned()),
+            ..pool(Some("codex"), 1, Left::NoLimit)
+        };
+        let text = named_with_file(vec![named], 0).to_text();
+        let line = format!("  codex pool 1 \"{name}\": no limit\n");
+        assert!(text.contains(&line), "{text}");
+    }
+
+    #[test]
+    fn entries_of_the_saved_file_that_match_no_pool_are_counted_under_not_shown() {
+        let grants = "  Capacity grants: no run asks the capacity handler yet.\n";
+        let none = named_with_file(Vec::new(), 0).to_text();
+        assert!(none.contains(grants), "{none}");
+        assert!(!none.contains("no pool set up here"), "{none}");
+        let one = "  1 entry in the saved windows file matches no pool set up here.";
+        let two = "  2 entries in the saved windows file match no pool set up here.";
+        for (unmatched, line) in [(1, one), (2, two)] {
+            let expected = none.replacen(grants, &format!("{grants}{line}\n"), 1);
+            let text = named_with_file(Vec::new(), unmatched).to_text();
+            assert_eq!(text, expected);
+        }
     }
 }
