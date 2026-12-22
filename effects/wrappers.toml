@@ -2368,13 +2368,13 @@ funnel = []
 # `install_console_stop` registers a process-wide console handler that makes
 # Ctrl-C, Ctrl-Break, a console close and a shutdown stop that signal, and is
 # denied by path the same way. `is_stopped` waits 0 ms on the event, which only
-# reads its state. `open_serve_dir` opens the serve directory, and with `create`
-# set first creates it, and the ancestors it is missing, when nothing is at its
-# path: the directory it creates is owned by the user and has a protected
-# access list that admits the user alone, so only the user can open it. It then
-# reads the directory's attributes, its owner and its access list through one
-# handle and the process token, and keeps the handle open in the `ServeDir` it
-# returns; it is denied by path the same way. `ServeDir::path` and
+# reads its state. `open_serve_dir` opens the serve directory, and with
+# `make_missing` set first creates it, and the ancestors it is missing, when
+# nothing is at its path: the directory it creates is owned by the user and has
+# a protected access list that admits the user alone, so only the user can open
+# it. It then reads the directory's attributes, its owner and its access list
+# through one handle and the process token, and keeps the handle open in the
+# `ServeDir` it returns; it is denied by path the same way. `ServeDir::path` and
 # `ServeDir::endpoint` only return what the open stored.
 # `PipeConnection::receive_line` reads a connected pipe and
 # `PipeConnection::send_line` writes to it, each by overlapped Win32 I/O under a

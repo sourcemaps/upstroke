@@ -1099,11 +1099,11 @@ impl ServeDir {
     }
 }
 
-/// Opens the serve directory at `path`, creating it first when `create` is
-/// true, checks it, and names its pipe.
+/// Opens the serve directory at `path`, creating it first when `make_missing`
+/// is true, checks it, and names its pipe.
 ///
-/// With `create`, the ancestors the path is missing are created, and then the
-/// directory itself, owned by the current user and with a protected access
+/// With `make_missing`, the ancestors the path is missing are created, and then
+/// the directory itself, owned by the current user and with a protected access
 /// list that admits the user alone, which it has from the moment it exists.
 /// Whatever is already at the path is left as it is, its access list too.
 ///
@@ -1123,14 +1123,14 @@ impl ServeDir {
 /// a link, a junction, a mount point or anything that is not a directory, and
 /// for a directory whose owner or access list the check refuses;
 /// [`PipeError::NotFound`] when the directory or its parent is missing and
-/// `create` is false; or the error a Win32 call, or the creation of an
+/// `make_missing` is false; or the error a Win32 call, or the creation of an
 /// ancestor, failed with.
-pub fn open_serve_dir(path: &Path, create: bool) -> Result<ServeDir, PipeError> {
+pub fn open_serve_dir(path: &Path, make_missing: bool) -> Result<ServeDir, PipeError> {
     #[cfg(windows)]
     {
         let wide = WidePath::checked(path)?;
         let user = current_user()?;
-        if create {
+        if make_missing {
             create_serve_dir(path, &wide, &user)?;
         }
         let directory = open_directory(&wide)?;
@@ -1149,20 +1149,20 @@ pub fn open_serve_dir(path: &Path, create: bool) -> Result<ServeDir, PipeError> 
     {
         // Off Windows there is no directory to create or handle to check the
         // path through.
-        let _ = (path, create);
+        let _ = (path, make_missing);
         Err(PipeError::Unsupported)
     }
 }
 
 /// A limit on how long a call may take, counted from when it began.
 ///
-/// It keeps the start and the limit and compares the time elapsed since the
-/// start with the limit. It never adds the limit to the start, because a long
-/// enough limit makes that `Instant` overflow.
+/// It keeps the moment the call began and the limit, and compares the time
+/// elapsed since that moment with the limit. It never adds the limit to that
+/// moment, because a long enough limit makes that `Instant` overflow.
 #[cfg(windows)]
 struct Deadline {
     /// When the call began.
-    start: Instant,
+    began: Instant,
     /// How long the call may take.
     limit: std::time::Duration,
 }
@@ -1172,7 +1172,7 @@ impl Deadline {
     /// A deadline `limit` from now.
     fn from_now(limit: std::time::Duration) -> Self {
         Self {
-            start: Instant::now(),
+            began: Instant::now(),
             limit,
         }
     }
@@ -1182,7 +1182,7 @@ impl Deadline {
     fn remaining_ms(&self) -> u128 {
         const NANOS_PER_MS: u128 = 1_000_000;
         self.limit
-            .saturating_sub(self.start.elapsed())
+            .saturating_sub(self.began.elapsed())
             .as_nanos()
             .div_ceil(NANOS_PER_MS)
     }
@@ -1882,13 +1882,13 @@ mod tests {
             matches!(install_console_stop(&signal), Err(PipeError::Unsupported)),
             "the console guard is refused off Windows"
         );
-        for create in [false, true] {
+        for make_missing in [false, true] {
             assert!(
                 matches!(
-                    open_serve_dir(Path::new("/"), create),
+                    open_serve_dir(Path::new("/"), make_missing),
                     Err(PipeError::Unsupported)
                 ),
-                "a serve directory is refused off Windows, with create {create}"
+                "a serve directory is refused off Windows, with make_missing {make_missing}"
             );
         }
         let endpoint = PipeEndpoint::parse_local(r"\\.\pipe\upstroke-capacity-serve-test")
@@ -2287,17 +2287,18 @@ mod tests {
             "its access list has one entry, which allows the user"
         );
 
-        let reopened = open_serve_dir(&dir, false).expect("the directory opens without create");
-        let recreated = open_serve_dir(&dir, true).expect("the directory opens with create");
+        let reopened =
+            open_serve_dir(&dir, false).expect("the directory opens without make_missing");
+        let recreated = open_serve_dir(&dir, true).expect("the directory opens with make_missing");
         assert_eq!(
             reopened.endpoint(),
             served.endpoint(),
-            "an open without create names the same pipe"
+            "an open without make_missing names the same pipe"
         );
         assert_eq!(
             recreated.endpoint(),
             served.endpoint(),
-            "an open with create names the same pipe"
+            "an open with make_missing names the same pipe"
         );
     }
 
@@ -2339,13 +2340,13 @@ mod tests {
             expected,
             "the directory admits the user and everyone"
         );
-        for create in [true, false] {
+        for make_missing in [true, false] {
             assert!(
                 matches!(
-                    open_serve_dir(&dir, create),
+                    open_serve_dir(&dir, make_missing),
                     Err(PipeError::Insecure { .. })
                 ),
-                "a directory open to everyone is refused, with create {create}"
+                "a directory open to everyone is refused, with make_missing {make_missing}"
             );
         }
         assert_eq!(
