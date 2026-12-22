@@ -17,7 +17,7 @@ A v0.1 role reads the replaced graph over a snapshot the v0.1 workspace wrote fr
 producer and the role disagree, where the role names its Git directory in a spelling that the filesystem equates
 and the conditions do not match. In a component that holds a byte outside ASCII each run of such bytes, with the
 ASCII character before it unless that is a dot, is matched by a wildcard; every other character
-of the path is matched as itself, a letter in either case where its directory folds case. Three kinds of spelling
+of the path is matched as itself, a letter in either case where its directory folds case. Four kinds of spelling
 are left:
 
 1. a character matched as itself, written as a look-alike: the Kelvin sign for `k`, the long s for `s`, `ß` for
@@ -25,7 +25,9 @@ are left:
 2. a letter matched as itself that joins the character before it: `ß` for `ſs`, where the wildcard covers `ſ` and
    not the `s`;
 3. a run whose only character outside ASCII the filesystem reads as an ASCII one, U+037E as `;`, U+1FEF as the
-   grave accent and, where it equates compatibility forms, `²` as `2`, or ignores, such as a zero-width joiner.
+   grave accent and, where it equates compatibility forms, `²` as `2`, or ignores, such as a zero-width joiner;
+4. a character the filesystem ignores, such as a zero-width joiner, that the role's spelling adds where no wildcard
+   takes it up: inside `repo`, or between the two dots of `..é`. The directory's own name need not hold one.
 
 The test `a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_every_spelling` witnesses the
 spellings that are matched.
@@ -33,12 +35,13 @@ spellings that are matched.
 ## Measurement
 
 With an entirely ASCII repository path on a case-folding ext4 mount (`mkfs.ext4 -O casefold`, a `chattr +F`
-directory), `worKtrees` (the Kelvin sign, U+212A, for `k`) and `worktreeſ` (the long s, U+017F, for the last `s`)
+directory), `worktrees` with the Kelvin sign, U+212A, for its `k`, and with the long s, U+017F, for its last `s`,
 name the same directory as `worktrees`, and a linked worktree's Git directory named through either read the
 replacing blob at `6acf1216` and at `c453705f`, on Git 2.41.0 and 2.43.0 (plain Git over each constructor's
-conditions, `git --git-dir=<spelling> cat-file -p`; `WORKTREES` read the recorded one at `6acf1216`). The second
-and third kinds follow from the pattern and from Unicode's folding and normalization; no filesystem was tried for
-them.
+conditions, `git --git-dir=<spelling> cat-file -p`; `WORKTREES` read the recorded one at `6acf1216`). The other
+kinds follow from the pattern and from Unicode's folding and normalization; no filesystem was mounted for them. For
+the fourth, ext4's own comparison (`libext2fs`) equates `repo` and `..é` with the same names holding an added
+U+200D, and on both versions of Git the conditions match neither of those spellings.
 
 ## Cause
 
@@ -50,10 +53,10 @@ runs of bytes outside ASCII.
 
 ## Reachability
 
-It needs live replacements in the managed repository, a filesystem that folds those characters onto ASCII letters
-(measured on case-folding ext4 only), and a role, its tools or its gate command that names the Git directory
-explicitly in such a spelling, through `--git-dir`, `GIT_DIR` or a path built from input. A gate that let Git find
-the repository from its working directory read the recorded bytes in every run.
+It needs live replacements in the managed repository, a filesystem that folds those characters onto ASCII ones or
+ignores them (measured on case-folding ext4 only), and a role, its tools or its gate command that names the Git
+directory explicitly in such a spelling, through `--git-dir`, `GIT_DIR` or a path built from input. A gate that let
+Git find the repository from its working directory read the recorded bytes in every run.
 
 ## Provenance
 
@@ -72,13 +75,15 @@ ignores case, because `worktrees` itself holds a `k` and an `s`.
 
 The same holds for `ß`, which no conversion makes from `ss` or `ſs`. The third kind can come about unmeant:
 normalization itself turns U+037E and U+1FEF into ASCII, and a tool may drop a character the filesystem ignores.
-The directory's name has to hold such a character first.
+The directory's name has to hold such a character first. The fourth asks nothing of the directory's name, but no
+case or Unicode conversion adds a character the filesystem ignores: a role writes it, or copies a path that holds
+it.
 
 Decided on the owner's behalf on 2026-12-22 by ruling r449, continuation 1 (Claude Opus 5.6 at max), under the
 owner's words of 2026-12-22T00:21:08Z: 'for all decisions use opus on max, or astra on max'. Ruling r443 of the
 same day, under the same words, extends this to the all-ASCII components of a path that also holds other ones.
-Ruling r444 of the same day, under the same words, extends it to all three kinds, and its continuation 1 to the
-compatibility forms of the third.
+Ruling r444 of the same day, under the same words, extends it to the first three kinds, and its continuation 1 to
+the compatibility forms of the third and, by its rule for a spelling found after it, to the fourth.
 This does not record that the owner read or accepted this item.
 
 It is an exception to the rules in `MAINTAINING.md` step 5 and `findings/PROCESS.md` that a reproduced finding is

@@ -512,11 +512,12 @@ pairs, so in the managed repository's main worktree and in every linked one, the
 included, that setting comes last wherever Git names the Git directory in a spelling those
 conditions match. What they still miss, where the filesystem equates it, is another spelling of a
 character they match as itself, such as the Kelvin sign for `k`, the long s for `s` or `ß` for
-`ss`, and a run whose only character outside ASCII stands for an ASCII one or for nothing: a role
-that names the Git directory so reads the replaced graph, and a gate over an untouched snapshot
-then fails
+`ss`, a run whose only character outside ASCII stands for an ASCII one or for nothing, and a
+character the filesystem ignores, such as a zero-width joiner, added where no wildcard takes it
+up: a role that names the Git directory so reads the replaced graph, and a gate over an untouched
+snapshot then fails
 (`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, an accepted
-risk: its record lists the three kinds and gives the reasons). A repository
+risk: its record lists the four kinds and gives the reasons). A repository
 a role creates for itself anywhere else matches neither condition and keeps its replacements. So
 does a repository whose path differs from the managed one's only in the case of all-ASCII components
 held by directories that keep case, unless such a directory also holds

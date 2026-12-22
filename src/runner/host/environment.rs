@@ -147,8 +147,8 @@ impl ManagedRepository {
         // A filesystem may find a name outside ASCII under spellings its bytes do not match:
         // another case, another Unicode normalisation. In such a name each run of bytes outside
         // ASCII, with the ASCII byte before it, as an accent may be a character of its own after
-        // its letter, is `*[! -~]*`: text with a byte outside printable ASCII, which neither an
-        // all-ASCII neighbour nor an empty name has. A run that may be all ASCII in another case,
+        // its letter, is `*[! -~]*`: text with a byte outside printable ASCII, which no neighbour
+        // in printable ASCII and no empty name has. A run that may be all ASCII in another case,
         // as `ß` may be `SS`, is `?*`, or `[!.]*` where it starts the name, so it is never `.` or
         // `..`. A dot, wherever it stands, stays out of any run, so the pattern still asks for
         // it. The cost: a repository whose path differs from this one only in names that fit
