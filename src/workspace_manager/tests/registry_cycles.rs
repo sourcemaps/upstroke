@@ -870,7 +870,7 @@ fn the_final_sweeps_removal_waits_through_the_hooks_it_is_handed() {
 }
 
 /// The switch set (§2.2, §5.2, §5.3), pinned in both builders: every Git
-/// child the manager starts carries the six command-scope switches and the
+/// child the manager starts carries the seven command-scope switches and the
 /// three bindings, with the replacement pair, before its own arguments.
 #[test]
 fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
@@ -882,6 +882,7 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
         "maintenance.autoDetach=false",
         "rerere.enabled=false",
         "worktree.useRelativePaths=false",
+        "core.fsync=committed,reference",
     ] {
         assert!(
             ENGINE_GIT_SWITCHES
@@ -939,6 +940,67 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
             ("GIT_TERMINAL_PROMPT", "0"),
         ]
     );
+}
+
+/// `ENGINE-GIT-WRITES-NOT-DURABLE`: an engine command syncs the object it
+/// writes, and the ref it creates, before it returns. Git names every sync it
+/// makes in its event trace, as an event of the category `fsync`, and a command
+/// that syncs nothing has no such event. So each trace here holds one only if
+/// that write was synced: neither is under Git's own default, except the object
+/// under Git for Windows. The events' other fields differ between Git versions
+/// and platforms, and nothing here reads them or prints the trace, which can
+/// hold what a user's own trace settings add to it.
+#[test]
+fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
+    let fixture = Fixture::created("engine-sync");
+    let content = fixture.root.join("new-object");
+    write_file(&content, b"no object of the fixture holds these bytes\n");
+    let writes: [(&str, Vec<OsString>); 2] = [
+        (
+            "object",
+            vec![
+                "hash-object".into(),
+                "-w".into(),
+                "--no-filters".into(),
+                "--".into(),
+                content.into_os_string(),
+            ],
+        ),
+        (
+            "ref",
+            vec![
+                "update-ref".into(),
+                "refs/heads/engine-sync".into(),
+                fixture.head.clone().into(),
+            ],
+        ),
+    ];
+    for (written, args) in writes {
+        let trace = fixture.root.join(format!("{written}.trace"));
+        assert!(
+            trace.is_absolute(),
+            "Git writes an event trace only to an absolute path: {trace:?}"
+        );
+        let mut command = fixture.manager.command(&fixture.base, &args);
+        command.env("GIT_TRACE2_EVENT", &trace);
+        let output = crate::agent::proc::test_support::run_with_timeout(
+            command,
+            "",
+            std::time::Duration::from_secs(60),
+        )
+        .expect("the engine's command runs");
+        assert_eq!(output.code, Some(0), "the new {written}: {output:?}");
+        let events = std::fs::read(&trace).expect("the event trace");
+        let synced = String::from_utf8_lossy(&events).lines().any(|line| {
+            let event: serde_json::Value =
+                serde_json::from_str(line).expect("each line of the trace is one JSON event");
+            event["category"] == "fsync"
+        });
+        assert!(
+            synced,
+            "the command returned with the new {written} not synced: its trace has no `fsync` event"
+        );
+    }
 }
 
 /// FUC-D5-WINPATHBYTES: Git for Windows refuses a `$GIT_DIR` longer than

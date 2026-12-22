@@ -477,11 +477,15 @@ pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 /// - `worktree.useRelativePaths=false`: an engine add never upgrades the
 ///   repository's format in the common config, which Git 2.48 and later do for
 ///   a first add under the user's `worktree.useRelativePaths=true`, and which
-///   Gits older than 2.48 then refuse; older Gits ignore the key.
+///   Gits older than 2.48 then refuse; older Gits ignore the key;
+/// - `core.fsync=committed,reference`: every object and ref an engine command
+///   writes is synced before the command returns, and so before any event the
+///   engine appends after it. Git's own default syncs neither a ref nor,
+///   outside Windows, a loose object (`ENGINE-GIT-WRITES-NOT-DURABLE`).
 ///
 /// Command scope outranks every configuration file, and Git hands each value
 /// to every Git child through `GIT_CONFIG_PARAMETERS`.
-pub(super) const ENGINE_GIT_SWITCHES: [&str; 12] = [
+pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
     "-c",
     "maintenance.auto=false",
     "-c",
@@ -494,6 +498,8 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 12] = [
     "rerere.enabled=false",
     "-c",
     "worktree.useRelativePaths=false",
+    "-c",
+    "core.fsync=committed,reference",
 ];
 
 /// The environment bindings every Git child the manager starts is given, in
