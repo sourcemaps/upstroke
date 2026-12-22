@@ -15,7 +15,7 @@ pub(super) mod checks {
     };
     use crate::effects::{
         CLASSIFIED_MODULES, CLIPPY_TOML, OwnerHeader, OwnerScope, RUSTC_WHITESPACE, WRAPPERS_TOML,
-        blank_comments_and_strings, externally_reachable_fns, production_code,
+        blank_comments_and_strings, externally_reachable_fns, is_rustc_whitespace, production_code,
         reachable_fn_multiplicity, reachable_fn_owners,
     };
 
@@ -1051,6 +1051,661 @@ pub(super) mod checks {
                 effects.contains(item),
                 "{CLIPPY_TOML} denies `{path}` and {WRAPPERS_TOML} does not classify \
                  `{item}` an effect"
+            );
+        }
+    }
+
+    const WINDOWS_SYS: &str = "windows_sys";
+
+    /// Every path below `windows_sys::` that `text`, its comments and strings
+    /// blanked, names, without that prefix: plain paths in code, single imports,
+    /// and groups nested to any depth over any white space. `self` in a group
+    /// names the module before it, and `X as Y` names `X`.
+    ///
+    /// The reading refuses where it cannot be sure, naming the path, and one
+    /// refusal makes the whole reading one. A path that ends at a namespace is
+    /// refused, the items reached through it being out of sight: the crate
+    /// itself, `Win32`, `Wdk` and the areas directly under them, a path the text
+    /// continues with `::` elsewhere, a name a `use` binds followed by `::`, and
+    /// a `::` or a group followed by no item. So is a last part without a capital
+    /// that the text neither calls nor continues as a path to a function, a glob,
+    /// and a group that never closes.
+    fn windows_sys_paths(text: &str) -> Result<BTreeSet<String>, String> {
+        let mut trees = UseTrees::default();
+        for at in word_starts(text, WINDOWS_SYS) {
+            let in_use = in_a_use(text.get(..at).unwrap_or_default());
+            let mut cursor = Cursor {
+                text,
+                at: at + WINDOWS_SYS.len(),
+            };
+            let read = if cursor.eat("::") {
+                trees.tree(&mut cursor, Vec::new(), in_use)
+            } else {
+                Err(ends_at_a_namespace(&[]))
+            };
+            if let Err(error) = read {
+                push_once(&mut trees.errors, error);
+            }
+        }
+        trees.finish(text)
+    }
+
+    /// A path a reading named and, in a `use`, the name it binds there.
+    struct Named {
+        path: Vec<String>,
+        binding: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct UseTrees {
+        named: Vec<Named>,
+        namespaces: BTreeSet<Vec<String>>,
+        errors: Vec<String>,
+    }
+
+    impl UseTrees {
+        /// Reads on from just after a `::` that follows `path`.
+        fn tree(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            mut path: Vec<String>,
+            in_use: bool,
+        ) -> Result<(), String> {
+            loop {
+                self.namespaces.insert(path.clone());
+                if cursor.eat("*") {
+                    return Err(format!(
+                        "`{}::*` is a glob import, so the items it brings in cannot be seen",
+                        spelled(&path)
+                    ));
+                }
+                if cursor.eat("{") {
+                    return self.group(cursor, &path, in_use);
+                }
+                let Some(part) = cursor.ident() else {
+                    return Err(ends_at_a_namespace(&path));
+                };
+                path.push(part.to_owned());
+                let mut ahead = *cursor;
+                if !ahead.eat("::") || ahead.next_is("<") {
+                    return self.leaf(cursor, path, in_use);
+                }
+                *cursor = ahead;
+            }
+        }
+
+        /// Reads on from just after the `{` that follows `prefix::`.
+        fn group(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            prefix: &[String],
+            in_use: bool,
+        ) -> Result<(), String> {
+            let never_closes =
+                || format!("`{}::{{` opens a group that never closes", spelled(prefix));
+            let mut empty = true;
+            loop {
+                if cursor.at_end() || cursor.next_is(";") {
+                    return Err(never_closes());
+                }
+                if cursor.eat("}") {
+                    return if empty {
+                        Err(ends_at_a_namespace(prefix))
+                    } else {
+                        Ok(())
+                    };
+                }
+                if cursor.eat_word("self") {
+                    let module = prefix.last().map_or(WINDOWS_SYS, String::as_str);
+                    let binding = renamed(cursor, prefix, module, in_use)?;
+                    self.named.push(Named {
+                        path: prefix.to_vec(),
+                        binding,
+                    });
+                } else {
+                    self.tree(cursor, prefix.to_vec(), in_use)?;
+                }
+                empty = false;
+                if !cursor.eat(",") && !cursor.next_is("}") {
+                    return Err(never_closes());
+                }
+            }
+        }
+
+        /// Reads what follows the last part of `path`.
+        fn leaf(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            path: Vec<String>,
+            in_use: bool,
+        ) -> Result<(), String> {
+            let a_function = continues_as_a_function(*cursor);
+            let last = path.last().map_or("", String::as_str);
+            let capital = last.starts_with(char::is_uppercase);
+            let binding = renamed(cursor, &path, last, in_use)?;
+            if capital || a_function {
+                self.named.push(Named { path, binding });
+            } else {
+                push_once(
+                    &mut self.errors,
+                    format!(
+                        "`{}` ends at a name in lower case that the text neither calls nor \
+                         continues as a path to a function, so it cannot be told from a module",
+                        spelled(&path)
+                    ),
+                );
+            }
+            Ok(())
+        }
+
+        fn finish(self, text: &str) -> Result<BTreeSet<String>, String> {
+            let Self {
+                named,
+                namespaces,
+                mut errors,
+            } = self;
+            let mut paths = BTreeSet::new();
+            for Named { path, binding } in named {
+                let a_namespace = path.is_empty()
+                    || namespaces.contains(&path)
+                    || is_an_area(&path)
+                    || binding.is_some_and(|name| heads_a_path(text, &name));
+                if a_namespace {
+                    push_once(&mut errors, ends_at_a_namespace(&path));
+                } else {
+                    paths.insert(path.join("::"));
+                }
+            }
+            if errors.is_empty() {
+                Ok(paths)
+            } else {
+                Err(errors.join("\n"))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Cursor<'t> {
+        text: &'t str,
+        at: usize,
+    }
+
+    impl<'t> Cursor<'t> {
+        fn rest(&self) -> &'t str {
+            self.text.get(self.at..).unwrap_or_default()
+        }
+
+        fn skip_space(&mut self) {
+            let rest = self.rest();
+            self.at += rest.len() - rest.trim_start_matches(is_rustc_whitespace).len();
+        }
+
+        fn at_end(mut self) -> bool {
+            self.skip_space();
+            self.rest().is_empty()
+        }
+
+        /// After any white space, `token` if it comes next.
+        fn eat(&mut self, token: &str) -> bool {
+            self.skip_space();
+            let found = self.rest().starts_with(token);
+            if found {
+                self.at += token.len();
+            }
+            found
+        }
+
+        fn next_is(mut self, token: &str) -> bool {
+            self.eat(token)
+        }
+
+        fn ident(&mut self) -> Option<&'t str> {
+            self.skip_space();
+            let rest = self.rest();
+            let length = rest
+                .find(|character: char| !is_ident_char(character))
+                .unwrap_or(rest.len());
+            let word = rest.get(..length).filter(|word| {
+                word.starts_with(|character: char| character.is_alphabetic() || character == '_')
+            })?;
+            self.at += length;
+            Some(word)
+        }
+
+        fn eat_word(&mut self, word: &str) -> bool {
+            let mut ahead = *self;
+            let found = ahead.ident() == Some(word);
+            if found {
+                *self = ahead;
+            }
+            found
+        }
+    }
+
+    fn is_ident_char(character: char) -> bool {
+        character.is_alphanumeric() || character == '_'
+    }
+
+    /// Where `word` stands in `text` as a whole name, and not as a part of a longer one.
+    fn word_starts(text: &str, word: &str) -> impl Iterator<Item = usize> {
+        text.match_indices(word)
+            .map(|(at, _)| at)
+            .filter(move |&at| {
+                let before = text.get(..at).and_then(|head| head.chars().next_back());
+                let after = text
+                    .get(at + word.len()..)
+                    .and_then(|tail| tail.chars().next());
+                !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+            })
+    }
+
+    /// Whether the text `before` an occurrence ends in a `use` declaration that
+    /// holds it: walking back over what a use tree can hold reaches the keyword.
+    /// Outside one, `as` is a cast and binds nothing.
+    fn in_a_use(before: &str) -> bool {
+        let in_a_tree = |character: char| {
+            is_ident_char(character)
+                || is_rustc_whitespace(character)
+                || matches!(character, ':' | '{' | '}' | ',' | '*')
+        };
+        let outside = before.trim_end_matches(in_a_tree).len();
+        before
+            .get(outside..)
+            .unwrap_or_default()
+            .split(|character: char| !is_ident_char(character))
+            .any(|word| word == "use")
+    }
+
+    /// The name a `use` binds: `name`, or what `as` renames it to; nothing for
+    /// `as _`, or outside a `use`, where `as` is a cast the caller does not read.
+    fn renamed(
+        cursor: &mut Cursor<'_>,
+        path: &[String],
+        name: &str,
+        in_use: bool,
+    ) -> Result<Option<String>, String> {
+        if !in_use {
+            return Ok(None);
+        }
+        if !cursor.eat_word("as") {
+            return Ok(Some(name.to_owned()));
+        }
+        match cursor.ident() {
+            Some("_") => Ok(None),
+            Some(alias) => Ok(Some(alias.to_owned())),
+            None => Err(format!(
+                "`{}` is renamed by an `as` that names nothing",
+                spelled(path)
+            )),
+        }
+    }
+
+    /// Whether what follows a last part shows a function or a macro, which no
+    /// module is: a call, a `!` that is no `!=`, or the `::<` of a path to a
+    /// generic function.
+    fn continues_as_a_function(cursor: Cursor<'_>) -> bool {
+        let rest = cursor.rest().trim_start_matches(is_rustc_whitespace);
+        rest.starts_with('(')
+            || rest
+                .strip_prefix('!')
+                .is_some_and(|tail| !tail.starts_with('='))
+            || rest.strip_prefix("::").is_some_and(|tail| {
+                tail.trim_start_matches(is_rustc_whitespace)
+                    .starts_with('<')
+            })
+    }
+
+    /// Whether `name` is followed by a `::` that is no turbofish anywhere in
+    /// `text`, as a module a `use` bound would be: at the head of a path or after
+    /// `self::`, `super::`, `crate::` or any other, since a module bound in one
+    /// place is reached through the paths of others.
+    fn heads_a_path(text: &str, name: &str) -> bool {
+        word_starts(text, name).any(|at| {
+            text.get(at + name.len()..)
+                .unwrap_or_default()
+                .trim_start_matches(is_rustc_whitespace)
+                .strip_prefix("::")
+                .is_some_and(|tail| {
+                    !tail
+                        .trim_start_matches(is_rustc_whitespace)
+                        .starts_with('<')
+                })
+        })
+    }
+
+    /// windows-sys mirrors the metadata namespaces `Windows.Win32.<Area>` and
+    /// `Windows.Wdk.<Area>` and declares every item in an area or below one, so
+    /// `Win32`, `Wdk` and each path one part below them is a namespace.
+    fn is_an_area(path: &[String]) -> bool {
+        matches!(path, [root] | [root, _] if root == "Win32" || root == "Wdk")
+    }
+
+    fn spelled(path: &[String]) -> String {
+        std::iter::once(WINDOWS_SYS)
+            .chain(path.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    fn ends_at_a_namespace(path: &[String]) -> String {
+        format!(
+            "`{}` ends at a namespace, so the items reached through it cannot be seen",
+            spelled(path)
+        )
+    }
+
+    fn push_once(errors: &mut Vec<String>, error: String) {
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+    }
+
+    pub(in crate::effects::tests) fn windows_sys_use_trees_are_read() {
+        let paths = |names: &[&str]| -> Result<BTreeSet<String>, String> {
+            Ok(names.iter().map(|name| (*name).to_owned()).collect())
+        };
+        let namespace = |path: &str| {
+            format!("`{path}` ends at a namespace, so the items reached through it cannot be seen")
+        };
+        let lower_case = |path: &str| {
+            format!(
+                "`{path}` ends at a name in lower case that the text neither calls nor continues \
+                 as a path to a function, so it cannot be told from a module"
+            )
+        };
+        let glob = |path: &str| {
+            format!("`{path}::*` is a glob import, so the items it brings in cannot be seen")
+        };
+        let never_closes = |path: &str| format!("`{path}::{{` opens a group that never closes");
+        let rows = [
+            (
+                "plain paths in code: constants, a type and a call",
+                "let access = windows_sys::Win32::Foundation::GENERIC_READ\n\
+                 \x20   | windows_sys::Win32::Foundation::GENERIC_WRITE;\n\
+                 let handle: windows_sys::Win32::Foundation::HANDLE = open(access);\n\
+                 unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::GENERIC_READ",
+                    "Win32::Foundation::GENERIC_WRITE",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "single imports, one directly under an area and one from `::`",
+                "use windows_sys::Win32::System::Threading::OpenProcess;\n\
+                 use windows_sys::Win32::Security::ACL;\n\
+                 use ::windows_sys::core::PCWSTR;\n",
+                paths(&[
+                    "Win32::Security::ACL",
+                    "Win32::System::Threading::OpenProcess",
+                    "core::PCWSTR",
+                ]),
+            ),
+            (
+                "a grouped import",
+                "use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "groups nested to any depth",
+                "use windows_sys::{\
+                 Win32::{Foundation::{CloseHandle, HANDLE}, \
+                 Storage::{FileSystem::{CreateFileW, OPEN_EXISTING}}, System::IO::OVERLAPPED}, \
+                 core::PCWSTR};\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Storage::FileSystem::CreateFileW",
+                    "Win32::Storage::FileSystem::OPEN_EXISTING",
+                    "Win32::System::IO::OVERLAPPED",
+                    "core::PCWSTR",
+                ]),
+            ),
+            (
+                "groups over several lines, with trailing commas",
+                "#[cfg(windows)]\n\
+                 use windows_sys::Win32::Storage::FileSystem::{\n\
+                 \x20   CreateFileW, FILE_SHARE_READ,\n\
+                 \x20   OPEN_EXISTING,\n\
+                 };\n\
+                 use windows_sys::Win32::{\n\
+                 \x20   Foundation::{HANDLE,},\n\
+                 \x20   System::IO::OVERLAPPED,\n\
+                 };\n",
+                paths(&[
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Storage::FileSystem::CreateFileW",
+                    "Win32::Storage::FileSystem::FILE_SHARE_READ",
+                    "Win32::Storage::FileSystem::OPEN_EXISTING",
+                    "Win32::System::IO::OVERLAPPED",
+                ]),
+            ),
+            (
+                "any white space rustc reads, between every token",
+                "use windows_sys :: Win32\n\t::  Foundation::\u{000B}{ CloseHandle ,\u{2029}\n \
+                 HANDLE , } ;\n\
+                 let code = windows_sys\n    ::Win32 ::Foundation:: GetLastError ();\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::GetLastError",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "`self` in a group names the module before it, which is a namespace",
+                "use windows_sys::Win32::Storage::FileSystem::{self, CreateFileW};\n",
+                Err(namespace("windows_sys::Win32::Storage::FileSystem")),
+            ),
+            (
+                "`self` in a nested group, renamed",
+                "use windows_sys::Win32::System::{IO::{self as io}, Threading::OpenProcess};\n",
+                Err(namespace("windows_sys::Win32::System::IO")),
+            ),
+            (
+                "`X as Y` names `X`, and `as _` too",
+                "use windows_sys::Win32::Foundation::{CloseHandle as close_handle, \
+                 HANDLE as RawHandle};\n\
+                 use windows_sys::Win32::System::IO::OVERLAPPED as _;\n\
+                 let raw: RawHandle = 0 as RawHandle;\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                    "Win32::System::IO::OVERLAPPED",
+                ]),
+            ),
+            (
+                "an `as` in code is a cast, and binds no name",
+                "let raw = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as usize;\n\
+                 let limit = usize::MAX;\n",
+                paths(&["Win32::Foundation::INVALID_HANDLE_VALUE"]),
+            ),
+            (
+                "a path that ends at an area, followed by no item",
+                "use windows_sys::Win32::Foundation;\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "the crate itself",
+                "extern crate windows_sys;\nuse windows_sys as sys;\n",
+                Err(namespace("windows_sys")),
+            ),
+            (
+                "a path the text continues elsewhere",
+                "use windows_sys::Win32::Storage::FileSystem;\n\
+                 let file = unsafe { windows_sys::Win32::Storage::FileSystem::CreateFileW(name) };\n",
+                Err(namespace("windows_sys::Win32::Storage::FileSystem")),
+            ),
+            (
+                "a name a `use` binds, heading a path",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let connected = unsafe { Pipes::ConnectNamedPipe(pipe, overlapped) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through `super::`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let created = unsafe { super::Pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through `self::`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let connected = unsafe { self::Pipes::ConnectNamedPipe(pipe, overlapped) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, imported from through `self::`",
+                "pub(crate) use windows_sys::Win32::System::Pipes;\n\
+                 use self::Pipes::WaitNamedPipeW;\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through another module's path",
+                "pub(crate) use windows_sys::Win32::System::Pipes;\n\
+                 let called = unsafe { crate::capacity_serve::Pipes::CallNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "the name an `as` binds, heading a path",
+                "use windows_sys::Win32::System::Pipes as pipes;\n\
+                 let created = unsafe { pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a `::` followed by no item",
+                "macro_rules! code {\n\
+                 \x20   ($name:ident) => {\n\
+                 \x20       windows_sys::Win32::Foundation::$name\n\
+                 \x20   };\n\
+                 }\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that holds no item",
+                "use windows_sys::Win32::Foundation::{};\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a last part in lower case, called as a function and as a macro",
+                "let closed = unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };\n\
+                 let name = windows_sys::core::w!(\"pipe\");\n",
+                paths(&["Win32::Networking::WinSock::closesocket", "core::w"]),
+            ),
+            (
+                "a last part in lower case, continued as a path to a function",
+                "let block = unsafe { windows_sys::Win32::System::Memory::local_block::<u8>(n) };\n",
+                paths(&["Win32::System::Memory::local_block"]),
+            ),
+            (
+                "a last part in lower case that a `use` imports",
+                "use windows_sys::Win32::Networking::WinSock::closesocket;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a last part in lower case that code names and does not call",
+                "let close = windows_sys::Win32::Networking::WinSock::closesocket;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a last part in lower case compared, a `!=` being no macro",
+                "let same = windows_sys::Win32::Networking::WinSock::closesocket != close;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a module in lower case",
+                "use windows_sys::core;\n",
+                Err(lower_case("windows_sys::core")),
+            ),
+            (
+                "a glob import",
+                "use windows_sys::Win32::Foundation::*;\n",
+                Err(glob("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a glob in a nested group",
+                "use windows_sys::Win32::{Foundation::HANDLE, System::IO::*};\n",
+                Err(glob("windows_sys::Win32::System::IO")),
+            ),
+            (
+                "a glob of the crate",
+                "use windows_sys::*;\n",
+                Err(glob("windows_sys")),
+            ),
+            (
+                "a group that never closes",
+                "use windows_sys::Win32::Foundation::{CloseHandle, HANDLE",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that never closes, after a trailing comma",
+                "use windows_sys::Win32::Foundation::{CloseHandle,\n",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that reaches the end of its `use` unclosed",
+                "use windows_sys::Win32::Foundation::{CloseHandle,;\nfn main() {}\n",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "an outer group that never closes, its inner group closed",
+                "use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE};\nfn main() {}\n",
+                Err(never_closes("windows_sys::Win32")),
+            ),
+            (
+                "an `as` that names nothing",
+                "use windows_sys::Win32::Foundation::HANDLE as;\n",
+                Err(
+                    "`windows_sys::Win32::Foundation::HANDLE` is renamed by an `as` that names \
+                     nothing"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "each error names its path, and a path read beside one is not returned",
+                "use windows_sys::Win32::Foundation::{self, HANDLE};\n\
+                 use windows_sys::Win32::System::IO::*;\n\
+                 use windows_sys::core;\n",
+                Err([
+                    glob("windows_sys::Win32::System::IO"),
+                    lower_case("windows_sys::core"),
+                    namespace("windows_sys::Win32::Foundation"),
+                ]
+                .join("\n")),
+            ),
+            (
+                "a longer name that only ends in `windows_sys`",
+                "use my_windows_sys::Win32::Foundation::{self, HANDLE};\n\
+                 let closed = crate::my_windows_sys::Win32::Foundation::CloseHandle(handle);\n",
+                paths(&[]),
+            ),
+            (
+                "a longer name that only begins with it",
+                "use windows_sys_ext::Win32::*;\nlet value = windows_sys2::core::w;\n",
+                paths(&[]),
+            ),
+            (
+                "comments and strings, blanked before the reading",
+                "// use windows_sys::Win32::Foundation::*;\n\
+                 let doc = \"windows_sys::core\";\n\
+                 use windows_sys::Win32::Foundation::HANDLE; /* windows_sys::Win32 */\n",
+                paths(&["Win32::Foundation::HANDLE"]),
+            ),
+        ];
+        for (rule, source, expected) in rows {
+            assert_eq!(
+                windows_sys_paths(&blank_comments_and_strings(source)),
+                expected,
+                "{rule}:\n{source}"
             );
         }
     }

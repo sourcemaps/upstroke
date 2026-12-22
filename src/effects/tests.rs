@@ -915,6 +915,11 @@ fn every_libc_item_the_tree_names_is_classified_and_the_effects_are_denied() {
     checks::libc_items_are_classified_and_denied();
 }
 
+#[test]
+fn the_windows_sys_reader_expands_groups_nesting_self_and_aliases() {
+    checks::windows_sys_use_trees_are_read();
+}
+
 mod artifacts;
 
 use artifacts::{SAMPLING_N, artifact_content, funnel_module_record, residue_record};
