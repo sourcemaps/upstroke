@@ -122,12 +122,16 @@ cmd = "cargo test"
   writes inside the working directory or turn off its built-in web search
   ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
-  commands it runs. Every Codex attempt names its sandbox and its approval policy itself and treats
-  the checkout as untrusted. So Codex takes nothing from the repository's `.codex/` folder and does
-  not give the model the repository's `AGENTS.md`. Put what your workers need from them in your own
-  Codex configuration: it still applies, apart from its sandbox mode and approval policy. No worker
-  gets a skip-all-permissions flag; the design's one exception is Codex under the container runner,
-  where the container is the boundary ([design/20](design/20_design_safety_and_permissions.md)).
+  commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
+  checkout as untrusted, and offers the model no skills, your own included. So on the host runner
+  Codex leaves out the settings, hooks and command rules of the repository's `.codex/` folder and
+  does not give the model the repository's `AGENTS.md`;
+  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
+  Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
+  included. Put what your workers need in your own Codex configuration: it still applies to
+  everything the attempt does not set, the details of the sandbox included. No worker gets a
+  skip-all-permissions flag; the design's one exception is Codex under the container runner, where
+  the container is the boundary ([design/20](design/20_design_safety_and_permissions.md)).
 - **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
   A task that ran on the reviewer's own underlying model — matched by canonical model identity
   across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or

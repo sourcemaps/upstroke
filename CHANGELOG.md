@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-- A Codex attempt's confinement no longer depends on Codex's own files. Every attempt, fresh or
-  resumed, names its sandbox, the approval policy `never`, and its checkout as untrusted. A resumed
-  attempt used to take its sandbox from Codex's configuration, and a repository the user's Codex
-  trusts could widen any attempt through its `.codex/` folder, a reviewer's included. That folder
-  now does nothing in an attempt, and the model no longer gets the repository's `AGENTS.md`; put
-  what workers need from them in your own Codex configuration. An attempt whose checkout path is
-  not valid UTF-8 is refused.
+- A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
+  checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
+  to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
+  widen any attempt through its `.codex/` folder, a reviewer's included. On the host runner that
+  folder's settings, hooks and command rules now do nothing in an attempt, and the model is no
+  longer given the repository's `AGENTS.md`; put what workers need from them in your own Codex
+  configuration. Codex still adds a skill's text when the prompt names it as `$name`, a
+  repository's skill included. Not covered: the container runner, where the checkout has another
+  path and the container is the boundary, and a run from an older build (schema 1 to 3) resumed
+  with its private directory behind a symbolic link. An attempt whose checkout path is not valid
+  UTF-8 is refused.
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
   support multi-candidate cross-adapter requests. On the wire, `request` replaces single
