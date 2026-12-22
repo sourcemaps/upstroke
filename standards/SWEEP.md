@@ -62,7 +62,7 @@ Queue row 11 is `src/workspace_manager.rs` and the primitives split from it sinc
 every call site of that file's children, records improvements it notices in them under "Second pass
 owed", and takes what earlier sweeps left to it:
 
-- the open findings whose guard names queue row 11;
+- the open findings whose file names queue row 11 anywhere, in the guard or in the text;
 - one type for `ObjectId`, the ref primitives and the engine's `CommitSha`;
 - typed object ids and a typed tree difference for `Quiescence` and `VerifyFailure`;
 - a record of why a region became repo-wide, and the lossy `branch` attribute that
