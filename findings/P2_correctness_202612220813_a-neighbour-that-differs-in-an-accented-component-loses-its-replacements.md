@@ -19,7 +19,8 @@ The managed repository is the folder `repo` inside a folder `café`, and a role 
 ones. Before pull request 781 the condition held the name's own bytes, and the second one kept its replacements. The
 same happens to every name that keeps the same ASCII characters around at least one byte outside printable ASCII; to
 any other name that holds such a byte, where the managed name is wholly outside ASCII, such as `проект`; and to any
-text of one character or more in the place of a run such as `ß`, `strange` beside `straße`. Where the managed Git
+text of one character or more in the place of a run such as `ß`, `strange` beside `straße`, so that beside a
+folder named `ß` alone it happens to every name that does not start with a dot, `lib` among them. Where the managed Git
 directory is a separate one with such a name, an ordinary checkout named `worktrees` in a folder whose name fits is
 matched too. A path whose other components differ, or that has another number of components, is not affected.
 
