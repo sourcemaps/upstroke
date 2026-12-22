@@ -70,9 +70,7 @@ fn is_absent(error: &io::Error) -> bool {
 /// pass every Linux test and refuse nothing a Windows operator can build.
 #[cfg(windows)]
 pub(super) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    metadata.file_type().is_symlink()
 }
 
 /// See the Windows half for why the two differ.
