@@ -1,14 +1,14 @@
 ---
 id: PR330-A-DEAD-COORDINATORS-WINDOWS-REF-WRITE-CAN-LAND-AFTER-ITS-RESUME-RECLAIMED-THE-LOCK
 severity: P2
-disposition: deferred
+disposition: accepted-risk
 category: crash-consistency
 pr: 330
 reviewed_sha: a0464f432f3d93134360f5d5a88e60b653cd6fb4
 location: src/workspace_manager/refs.rs:352
 provenance: pre_existing
 first_bad: predates PR11; the Windows ref-lock reclaim has rested on the ambient job's kill-on-close since it landed (design/26_design_merge_queue_protocol.md:398); named R-REF in #330's design round 3 and regraded in its round 4 (48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md, section 4.8)
-guard: before G6, a native Windows execution of a terminated update-ref against a reclaimed ref lock decides its ceiling, or the owner accepts the Windows residual as master has it; the change to the Windows ref-lock reclaim takes it up
+guard: a Windows run whose branch or run ref is found behind its log, or the next change to the Windows lock reclaim. The native measurement is not retried.
 ---
 
 ## Failure sequence
@@ -100,3 +100,9 @@ of 2026-10-11, and filed as this finding.
 2026-10-02T21:04:01Z; no result of it is claimed or implied, and nothing of it is reproduced or rerouted. (c1), a
 Windows hold, is not commissioned. The acceptance becomes effective for G6 once #330's repair round 9 has passed its
 review and #330 has merged: #330's record §5.5 asks for a reviewed acceptance.
+
+## Accepted on today's terms (2026-12-22)
+
+Accepted on today's terms: every new run has used this engine since 2026-11-02 (`4f335baa`), on Windows too. Nothing new was measured.
+
+Decided on the owner's behalf on 2026-12-22 by ruling r448 (Claude Opus 5.6 at max), under the owner's words of 2026-12-22T00:21:08Z: "for all decisions use opus on max, or astra on max". This does not record that the owner read or accepted this item.
