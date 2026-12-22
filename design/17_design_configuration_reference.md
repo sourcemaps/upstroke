@@ -76,11 +76,13 @@ pools, and `connect` itself on its next run — and it has this shape:
 **What `profile` does.** A pool's `profile` is the directory handed to the pool's agent as its
 credential location: `CLAUDE_CONFIG_DIR` for Claude Code, so the CLI runs on the account logged
 in there, and the engine handles no token. The host runner sets it. A worker runs under the
-profile of its attempt's pool: the first pool in the file naming the attempt's agent that the
-run's signals do not hold exhausted (with every one held, the first whose recorded reset is two
-minutes past, or else the first; a retry that resumes its session keeps its pool). Review and
-probe processes run under the profile of their agent's first pool in the file, whatever pool an
-attempt is bound to. A gate gets no credential location. The value is used as written, with no
+profile of its attempt's pool: the first candidate pool of the attempt's agent, in file order,
+that the run's signals do not hold exhausted (with every candidate held, the first whose
+recorded reset is two minutes past, or else the first; a retry that resumes its session keeps its
+pool). A `credits` or `api-key` pool is a candidate only while the file lists no other kind of
+pool for its agent (§19). A review process runs under the profile of its agent's first candidate,
+and a probe that names no account under that of its agent's first pool in the file, whatever pool
+an attempt is bound to. A gate gets no credential location. The value is used as written, with no
 `~` expansion, so it must be an absolute path. A profile is supported for Claude Code on the host
 runner only. Before any agent CLI is started, the engine refuses a profile on the container runner,
 a profile for another agent, a relative path (`~/…` among them), or one whose directory is missing
