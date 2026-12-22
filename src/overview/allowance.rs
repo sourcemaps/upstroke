@@ -718,6 +718,8 @@ mod tests {
 
     const NEW_YEAR: u64 = DEC_22 + 10 * 86_400;
 
+    const MIB: usize = 1_048_576;
+
     #[test]
     fn a_pools_file_with_no_pools_is_read_as_none_and_the_text_says_none_are_set_up() {
         let tree = scratch("overview-no-pools");
@@ -1869,6 +1871,184 @@ mod tests {
         assert!(text.contains(line), "{text}");
     }
 
+    #[test]
+    fn each_limit_holds_to_the_second_with_a_measurement_time_and_without_one() {
+        let tree = scratch("overview-exact-limits");
+        let options = options_with(tree.path(), &table("home", "claude-code", WINDOW, ""));
+        let configured = configured_of(&options);
+        let (old, too_old) = (NOW - 900, NOW - 901);
+        let (ahead, too_far) = (NOW + 300, NOW + 301);
+        let future = Some(LeftOutReason::ReadingFromTheFuture);
+        let stale = Some(LeftOutReason::ReadingTooOld);
+        let passed = Some(LeftOutReason::WindowResetPassed);
+        let cases = [
+            (Some(old), old, SOON, None),
+            (Some(too_old), too_old, SOON, stale),
+            (Some(ahead), NOW, SOON, None),
+            (Some(too_far), NOW, SOON, future),
+            (Some(NOW), ahead, SOON, None),
+            (Some(NOW), too_far, SOON, future),
+            (Some(MEASURED), RECEIVED, MEASURED, passed),
+            (Some(MEASURED), RECEIVED, NOW, passed),
+            (Some(MEASURED), RECEIVED, NOW + 1, None),
+            (Some(NOW + 60), NOW, NOW, passed),
+            (Some(NOW + 60), NOW, NOW + 60, passed),
+            (Some(NOW + 60), NOW, NOW + 61, None),
+            (None, old, SOON, None),
+            (None, too_old, SOON, stale),
+            (None, ahead, SOON, None),
+            (None, too_far, SOON, future),
+            (None, RECEIVED, RECEIVED, passed),
+            (None, RECEIVED, NOW, passed),
+            (None, RECEIVED, NOW + 1, None),
+        ];
+        for (as_of, received, resets_at, why) in cases {
+            let windows = vec![grid_window(Some(resets_at))];
+            let times = (as_of, received);
+            let entry = entry_at("home", "claude-code", "default", times, windows);
+            let pool = only_pool(&configured, vec![entry]);
+            let wanted = limit_pool(as_of, received, Some(resets_at), why);
+            let case = format!("case {as_of:?}, {received}, {resets_at}");
+            assert_eq!(pool, wanted, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_exactly_1_mib_is_read_and_a_larger_one_or_its_utf8_form_is_too_large() {
+        let tree = scratch("overview-windows-limit");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let text = document(1, vec![read_entry("home", "claude-code", "default")]);
+        let plain = root.join("plain.json");
+        write_file(&plain, text.as_bytes());
+        let wanted = taken(&with_windows(&options, &plain));
+        let mut padded = text.clone().into_bytes();
+        padded.resize(MIB, b' ');
+        let exact = root.join("exact.json");
+        write_file(&exact, &padded);
+        assert_eq!(taken(&with_windows(&options, &exact)), wanted);
+        padded.push(b' ');
+        let over = root.join("over.json");
+        write_file(&over, &padded);
+        let refused = take_at(&with_windows(&options, &over), || NOW);
+        assert_eq!(refused, Err(WindowsFileError::TooLarge));
+        // Each of these characters takes three bytes in UTF-8 and two in UTF-16.
+        let wide = "\u{4e00}".repeat(MIB / 3 + 1);
+        assert!(text.len() + wide.len() > MIB);
+        let utf16 = utf16_with_mark(&format!("{text}{wide}"), u16::to_le_bytes);
+        assert!(utf16.len() <= MIB, "{}", utf16.len());
+        let wide_path = root.join("utf-16.json");
+        write_file(&wide_path, &utf16);
+        let refused = take_at(&with_windows(&options, &wide_path), || NOW);
+        assert_eq!(refused, Err(WindowsFileError::TooLarge));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_whose_writer_is_a_thread_reads_like_a_plain_file() {
+        let tree = scratch("overview-windows-pipe");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let text = document(1, vec![read_entry("home", "claude-code", "default")]);
+        let plain = root.join("plain.json");
+        write_file(&plain, text.as_bytes());
+        let wanted = taken(&with_windows(&options, &plain));
+        let fifo = root.join("windows.fifo");
+        crate::workspace_manager::fixture::make_fifo(&fifo);
+        let piped = with_windows(&options, &fifo);
+        let writer = std::thread::spawn(move || write_file(&fifo, text.as_bytes()));
+        let (sent, received) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || sent.send(take_at(&piped, || NOW)).is_ok());
+        // A reader or writer that hangs fails the test here instead of holding it.
+        let read = received
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the pipe is read before the deadline");
+        assert_eq!(read, Ok(wanted));
+        writer.join().expect("the writer ends");
+        let delivered = reader.join().expect("the reader ends");
+        assert!(delivered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_zero_device_is_read_only_to_the_limit_and_is_too_large() {
+        let tree = scratch("overview-windows-zero");
+        let options = options_with(tree.path(), &table("home", "claude-code", WINDOW, ""));
+        let zero = with_windows(&options, Path::new("/dev/zero"));
+        let refused = take_at(&zero, || NOW);
+        assert_eq!(refused, Err(WindowsFileError::TooLarge));
+    }
+
+    #[test]
+    fn a_document_for_no_pool_is_only_counted_and_one_for_two_pools_uses_its_matching_entry() {
+        let tree = scratch("overview-windows-matching");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let elsewhere = read_entry("elsewhere", "claude-code", "default");
+        let path = root.join("no-pool.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![elsewhere.clone()]));
+        let unread = read_with_file(vec![windowed("claude-code", 1)], 1);
+        assert_eq!(snapshot, expected(unread, 0, false));
+        let text = snapshot.to_text();
+        let line = "\n  1 entry in the saved windows file matches no pool set up here.\n";
+        assert!(text.contains(line), "{text}");
+        let windows = vec![json_window("five_hour", None, 30.0, SOON)];
+        let home = entry_at("home", "claude-code", "default", FRESH, windows);
+        let path = root.join("two-pools.json");
+        let snapshot = taken(&saved_to(&options, &path, vec![elsewhere, home]));
+        let reading = window_at(FIVE_HOUR, ACCOUNT, 3_000, FRESH, SOON);
+        // 30% used and the reserve of 20% leave 50%.
+        let measured = Pool {
+            windows: vec![reading.clone()],
+            ..from_file(5_000, &reading, windowed("claude-code", 1))
+        };
+        let read = read_with_file(vec![measured], 1);
+        assert_eq!(snapshot, expected(read, 0, false));
+    }
+
+    #[test]
+    fn a_duplicate_entry_a_month_window_a_cut_document_and_an_empty_file_are_no_documents() {
+        let tree = scratch("overview-windows-not-documents");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let home = read_entry("home", "claude-code", "default");
+        let whole = document(1, vec![home.clone()]);
+        let duplicate = document(1, vec![home.clone(), home]);
+        let month = vec![json_window("month", None, 30.0, SOON)];
+        let monthly = entry_at("home", "claude-code", "default", FRESH, month);
+        let monthly = document(1, vec![monthly]);
+        let cut = whole.as_bytes().get(..whole.len() / 2).expect("half");
+        let cases: [(&str, &[u8]); 4] = [
+            ("duplicate.json", duplicate.as_bytes()),
+            ("month.json", monthly.as_bytes()),
+            ("cut.json", cut),
+            ("empty.json", b""),
+        ];
+        let not_a_document = Err(WindowsFileError::NotAWindowsDocument);
+        for (name, bytes) in cases {
+            let path = root.join(name);
+            write_file(&path, bytes);
+            let refused = take_at(&with_windows(&options, &path), || NOW);
+            assert_eq!(refused, not_a_document, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_missing_saved_file_is_the_answer_even_when_the_settings_are_refused() {
+        let tree = scratch("overview-windows-first");
+        let root = tree.path();
+        let settings = root.join("upstroke.toml");
+        write_file(&settings, b"[capacity]\nscope = \"galaxy\"\n");
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let settings_refused = Allowance::NotAvailable {
+            reason: AllowanceGap::SettingsRefused,
+        };
+        assert_eq!(taken(&options).allowance, settings_refused);
+        let missing = with_windows(&options, &root.join("missing.json"));
+        let result = take_at(&missing, clock_that_fails);
+        assert_eq!(result, Err(WindowsFileError::Unreadable));
+    }
+
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
         format!("[pools.{name}]\nkind = \"{kind}\"\nagent = \"{agent}\"\n{more}")
     }
@@ -2334,7 +2514,18 @@ mod tests {
 
     /// The pool a grid case gives: its window listed, or left out for the first reason that fits.
     fn grid_pool(as_of: Option<u64>, received: u64, resets_at: Option<u64>) -> Pool {
-        let Some(why) = first_reason(as_of, received, resets_at) else {
+        let why = first_reason(as_of, received, resets_at);
+        limit_pool(as_of, received, resets_at, why)
+    }
+
+    /// The pool a case gives: its window listed when `why` is `None`, else left out for `why`.
+    fn limit_pool(
+        as_of: Option<u64>,
+        received: u64,
+        resets_at: Option<u64>,
+        why: Option<LeftOutReason>,
+    ) -> Pool {
+        let Some(why) = why else {
             let reading = Window {
                 window: FIVE_HOUR,
                 covers: ACCOUNT,
