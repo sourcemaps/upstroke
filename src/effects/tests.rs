@@ -29,9 +29,7 @@ mod tokens;
 
 use ci_workflow::host_unit_complaints;
 pub(crate) use crate_under_test::{CrateUnderTest, crate_under_test};
-use crate_under_test::{
-    dependency_arg, extern_dependencies, extern_upstroke_arg, has_arg_pair, scratch_dir,
-};
+use crate_under_test::{extern_dependencies, has_arg_pair, scratch_dir};
 use denylist::FACADE_ALLOW_OF_306;
 use modules::is_the_literal_mod_tests_form;
 use records::{
@@ -1254,45 +1252,7 @@ fn crate_under_test_rustc_args_propagates_host_dirs_and_respects_cargo_root_mark
     fs::create_dir_all(&classic_host_deps).expect("host deps dir");
     fs::create_dir_all(&classic_target_deps).expect("target deps dir");
     fs::write(classic_root.join(".rustc_info.json"), "{}").expect("cargo marker");
-    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
-    let classic_args = CrateUnderTest {
-        rlib: classic_rlib.clone(),
-        dependency_dirs: vec![classic_target_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
-        "classic explicit target must emit --target: {classic_args:?}"
-    );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
-        "classic explicit target must keep target deps: {classic_args:?}"
-    );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_host_deps)),
-        "classic explicit target must emit host deps for proc-macros: {classic_args:?}"
-    );
-    assert!(has_arg_pair(
-        &classic_args,
-        "--extern",
-        extern_upstroke_arg(&classic_rlib)
-    ));
-
-    // A host dir already listed in `dependency_dirs` is not emitted twice.
-    let dedup_args = CrateUnderTest {
-        rlib: classic_rlib,
-        dependency_dirs: vec![classic_target_deps, classic_host_deps.clone()],
-    }
-    .rustc_args();
-    let host_dep_value = dependency_arg(&classic_host_deps);
-    assert_eq!(
-        dedup_args
-            .iter()
-            .filter(|arg| arg.as_os_str() == host_dep_value.as_os_str())
-            .count(),
-        1,
-        "host deps already in dependency_dirs must not be duplicated: {dedup_args:?}"
-    );
+    crate_under_test::assert_classic_target_and_host_deps(classic_target_deps, &classic_host_deps);
 
     // Real per-unit explicit-target layout with `.rustc_info.json` and host proc-macro unit `out`.
     let per_unit_root = scratch.join("per-unit-root");
@@ -1312,56 +1272,14 @@ fn crate_under_test_rustc_args_propagates_host_dirs_and_respects_cargo_root_mark
     fs::create_dir_all(&host_unit_out).expect("host unit out dir");
     fs::create_dir_all(&target_unit_out).expect("target unit out dir");
     fs::write(per_unit_root.join(".rustc_info.json"), "{}").expect("cargo marker");
-    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
-    let per_unit_args = CrateUnderTest {
-        rlib: per_unit_rlib.clone(),
-        dependency_dirs: vec![target_unit_out.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
-        "per-unit explicit target must emit --target: {per_unit_args:?}"
-    );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&target_unit_out)),
-        "per-unit explicit target must keep target unit out: {per_unit_args:?}"
-    );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&host_unit_out)),
-        "per-unit explicit target must emit host unit out for proc-macros: {per_unit_args:?}"
-    );
-    assert!(has_arg_pair(
-        &per_unit_args,
-        "--extern",
-        extern_upstroke_arg(&per_unit_rlib)
-    ));
+    crate_under_test::assert_per_unit_target_and_host_dirs(&target_unit_out, &host_unit_out);
 
     // A target root directory named like a triple that contains `.rustc_info.json` is a host root.
     let triple_named_root = scratch.join("x86_64-unknown-linux-gnu");
     let triple_root_deps = triple_named_root.join("debug").join("deps");
     fs::create_dir_all(&triple_root_deps).expect("triple-named root deps dir");
     fs::write(triple_named_root.join(".rustc_info.json"), "{}").expect("cargo marker");
-    let triple_root_rlib = triple_root_deps.join("libupstroke-abc.rlib");
-    let triple_root_args = CrateUnderTest {
-        rlib: triple_root_rlib.clone(),
-        dependency_dirs: vec![triple_root_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        !triple_root_args.iter().any(|arg| arg == "--target"),
-        "host root named like a target triple with Cargo marker must omit --target: \
-         {triple_root_args:?}"
-    );
-    assert!(has_arg_pair(
-        &triple_root_args,
-        "-L",
-        dependency_arg(&triple_root_deps)
-    ));
-    assert!(has_arg_pair(
-        &triple_root_args,
-        "--extern",
-        extern_upstroke_arg(&triple_root_rlib)
-    ));
+    crate_under_test::assert_triple_named_cargo_root_args(&triple_root_deps);
 
     // `CACHEDIR.TAG` acts identically as a Cargo target-root marker (both for custom target
     // directories beneath a root and for host roots named like a target triple).
@@ -1425,30 +1343,10 @@ fn crate_under_test_rustc_args_handles_cachedir_tag_inside_cross_triple_dir() {
     fs::write(classic_root.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY).expect("root cachedir tag");
     fs::write(classic_triple_dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY)
         .expect("triple cachedir tag");
-    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
-    let classic_args = CrateUnderTest {
-        rlib: classic_rlib.clone(),
-        dependency_dirs: vec![classic_target_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
-        "classic cross layout with CACHEDIR.TAG in triple dir must emit --target: \
-         {classic_args:?}"
+    crate_under_test::assert_classic_cross_args_with_nested_tag(
+        &classic_target_deps,
+        &classic_host_deps,
     );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
-        "classic cross layout must keep target deps: {classic_args:?}"
-    );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_host_deps)),
-        "classic cross layout must emit host deps for proc-macros: {classic_args:?}"
-    );
-    assert!(has_arg_pair(
-        &classic_args,
-        "--extern",
-        extern_upstroke_arg(&classic_rlib)
-    ));
 
     // Same Cargo marker layout for Cargo 1.100+ per-unit cross builds.
     let per_unit_root = scratch.join("per-unit-cross");
@@ -1471,30 +1369,7 @@ fn crate_under_test_rustc_args_handles_cachedir_tag_inside_cross_triple_dir() {
     fs::write(per_unit_root.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY).expect("root cachedir tag");
     fs::write(per_unit_triple_dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY)
         .expect("triple cachedir tag");
-    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
-    let per_unit_args = CrateUnderTest {
-        rlib: per_unit_rlib.clone(),
-        dependency_dirs: vec![target_unit_out.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
-        "per-unit cross layout with CACHEDIR.TAG in triple dir must emit --target: \
-         {per_unit_args:?}"
-    );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&target_unit_out)),
-        "per-unit cross layout must keep target unit out: {per_unit_args:?}"
-    );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&host_unit_out)),
-        "per-unit cross layout must emit host unit out for proc-macros: {per_unit_args:?}"
-    );
-    assert!(has_arg_pair(
-        &per_unit_args,
-        "--extern",
-        extern_upstroke_arg(&per_unit_rlib)
-    ));
+    crate_under_test::assert_per_unit_cross_args_with_nested_tag(&target_unit_out, &host_unit_out);
 }
 
 #[test]
@@ -1519,30 +1394,10 @@ fn crate_under_test_rustc_args_handles_preexisting_target_root_with_only_rustc_i
         !classic_root.join("CACHEDIR.TAG").exists(),
         "pre-existing classic target root must omit CACHEDIR.TAG"
     );
-    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
-    let classic_args = CrateUnderTest {
-        rlib: classic_rlib.clone(),
-        dependency_dirs: vec![classic_target_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
-        "classic cross layout under rustc_info-only root must emit --target: {classic_args:?}"
+    crate_under_test::assert_classic_cross_args_with_untagged_root(
+        &classic_target_deps,
+        &classic_host_deps,
     );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
-        "classic cross layout under rustc_info-only root must keep target deps: {classic_args:?}"
-    );
-    assert!(
-        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_host_deps)),
-        "classic cross layout under rustc_info-only root must emit host deps for proc-macros: \
-         {classic_args:?}"
-    );
-    assert!(has_arg_pair(
-        &classic_args,
-        "--extern",
-        extern_upstroke_arg(&classic_rlib)
-    ));
 
     // Pre-existing per-unit target root holding only `.rustc_info.json` (no `CACHEDIR.TAG`),
     // while Cargo wrote `CACHEDIR.TAG` inside `<target-root>/<triple>/`.
@@ -1569,31 +1424,10 @@ fn crate_under_test_rustc_args_handles_preexisting_target_root_with_only_rustc_i
         !per_unit_root.join("CACHEDIR.TAG").exists(),
         "pre-existing per-unit target root must omit CACHEDIR.TAG"
     );
-    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
-    let per_unit_args = CrateUnderTest {
-        rlib: per_unit_rlib.clone(),
-        dependency_dirs: vec![target_unit_out.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
-        "per-unit cross layout under rustc_info-only root must emit --target: {per_unit_args:?}"
+    crate_under_test::assert_per_unit_cross_args_with_untagged_root(
+        &target_unit_out,
+        &host_unit_out,
     );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&target_unit_out)),
-        "per-unit cross layout under rustc_info-only root must keep target unit out: \
-         {per_unit_args:?}"
-    );
-    assert!(
-        has_arg_pair(&per_unit_args, "-L", dependency_arg(&host_unit_out)),
-        "per-unit cross layout under rustc_info-only root must emit host unit out for \
-         proc-macros: {per_unit_args:?}"
-    );
-    assert!(has_arg_pair(
-        &per_unit_args,
-        "--extern",
-        extern_upstroke_arg(&per_unit_rlib)
-    ));
 
     // Negative control: a triple-named host target root holding only `.rustc_info.json`
     // (no `CACHEDIR.TAG`) must still be recognized as a host root and omit `--target`.
@@ -1605,24 +1439,5 @@ fn crate_under_test_rustc_args_handles_preexisting_target_root_with_only_rustc_i
         !host_triple_root.join("CACHEDIR.TAG").exists(),
         "triple-named host root must omit CACHEDIR.TAG"
     );
-    let host_triple_rlib = host_triple_deps.join("libupstroke-abc.rlib");
-    let host_triple_args = CrateUnderTest {
-        rlib: host_triple_rlib.clone(),
-        dependency_dirs: vec![host_triple_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        !host_triple_args.iter().any(|arg| arg == "--target"),
-        "triple-named host root holding only .rustc_info.json must omit --target: \
-         {host_triple_args:?}"
-    );
-    assert!(
-        has_arg_pair(&host_triple_args, "-L", dependency_arg(&host_triple_deps)),
-        "triple-named host root must keep host deps: {host_triple_args:?}"
-    );
-    assert!(has_arg_pair(
-        &host_triple_args,
-        "--extern",
-        extern_upstroke_arg(&host_triple_rlib)
-    ));
+    crate_under_test::assert_untagged_host_root_args(&host_triple_deps);
 }

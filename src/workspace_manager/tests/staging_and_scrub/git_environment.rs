@@ -104,3 +104,80 @@ pub(super) fn run_core_ignorecase_is_gits_effective_answer_at_every_scope() {
         );
     }
 }
+
+/// The directory a `neutral_git_config_planted_link_helper` child plants its
+/// link in, which its parent also sets as the child's `TMPDIR`.
+#[cfg(unix)]
+const PLANTED_LINK_DIRECTORY: &str = "UPSTROKE_R4_PLANTED_LINK_DIRECTORY";
+
+#[cfg(unix)]
+pub(super) fn run_the_neutral_git_config_preserves_the_target_of_a_planted_link() {
+    let tree = scratch("neutral-gitconfig-planted-link");
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "workspace_manager::tests::staging_and_scrub::neutral_git_config_planted_link_helper",
+        &[
+            ("TMPDIR", tree.path().as_os_str()),
+            (PLANTED_LINK_DIRECTORY, tree.path().as_os_str()),
+        ],
+        std::time::Duration::from_secs(180),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the planted-link child: {ended}"
+    );
+    let sentinel = tree.path().join("sentinel");
+    let held = std::fs::read(&sentinel)
+        .unwrap_or_else(|error| panic!("reading the sentinel {}: {error}", sentinel.display()));
+    assert_eq!(
+        held,
+        b"seventeen bytes!\n",
+        "the sentinel {} still holds its 17 bytes after the child",
+        sentinel.display()
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_neutral_git_config_planted_link_helper() {
+    let Some(named) = std::env::var_os(PLANTED_LINK_DIRECTORY) else {
+        return;
+    };
+    let directory = PathBuf::from(named);
+    assert_eq!(
+        std::env::temp_dir(),
+        directory,
+        "this child's temporary directory is the one its parent named"
+    );
+    let sentinel = directory.join("sentinel");
+    write_file(&sentinel, b"seventeen bytes!\n");
+    // `link_directory` makes a plain symbolic link on Unix, so its target may
+    // be a file as well as a directory.
+    let planted = directory.join(format!("upstroke-neutral-gitconfig-{}", std::process::id()));
+    super::fixture::link_directory(&sentinel, &planted);
+    let config = super::fixture::neutral_git_config();
+    let held = std::fs::read(&sentinel)
+        .unwrap_or_else(|error| panic!("reading the sentinel {}: {error}", sentinel.display()));
+    assert_eq!(
+        held,
+        b"seventeen bytes!\n",
+        "the planted link {}'s target {} was written through",
+        planted.display(),
+        sentinel.display()
+    );
+    let written = std::fs::read(config).unwrap_or_else(|error| {
+        panic!(
+            "reading the neutral Git configuration {}: {error}",
+            config.display()
+        )
+    });
+    assert!(
+        written.is_empty(),
+        "the neutral Git configuration {} is empty",
+        config.display()
+    );
+    assert_ne!(
+        config.parent(),
+        Some(directory.as_path()),
+        "the neutral Git configuration {} is not directly in the temporary directory",
+        config.display()
+    );
+}

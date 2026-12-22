@@ -1084,6 +1084,162 @@ fn plant_directory_link(target: &Path, link: &Path) {
     );
 }
 
+/// Turn `path`, an empty directory, into a reparse point whose tag is no name
+/// surrogate.
+///
+/// The tag stands for every tag that is not a name surrogate, such as dedup
+/// or cloud files, which `FileType::is_symlink` answers false for exactly as
+/// it does here. Microsoft's own tags of that kind need a privilege or an
+/// installed feature to set. A tag outside Microsoft's range, carried with a
+/// GUID, needs neither: the filesystem accepts it from any user with write
+/// access to an empty directory they own, and stores it as a real reparse
+/// point.
+#[cfg(windows)]
+fn plant_foreign_reparse_point(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // `FSCTL_SET_REPARSE_POINT`. Declared here because the `windows-sys`
+    // feature that exports it, `Win32_System_Ioctl`, is not enabled in the
+    // manifest.
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    // The top bit is clear, so this is not a Microsoft tag; bit 29, the
+    // name-surrogate bit, is clear too; and bits 16 to 27, which are
+    // reserved, are zero.
+    const TAG: u32 = 0x0000_5550;
+    // Any GUID that is not all zero.
+    const GUID: [u8; 16] = *b"upstroke-foreign";
+    const DATA: [u8; 8] = *b"no-alias";
+
+    let directory = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open {} to tag it: {error}", path.display()));
+
+    // `REPARSE_GUID_DATA_BUFFER`, laid out by hand in native byte order: the
+    // tag, the length of the data alone, two reserved zero bytes, the GUID,
+    // then the data.
+    let mut buffer = Vec::with_capacity(4 + 2 + 2 + GUID.len() + DATA.len());
+    buffer.extend_from_slice(&TAG.to_ne_bytes());
+    buffer.extend_from_slice(
+        &u16::try_from(DATA.len())
+            .expect("eight bytes of data")
+            .to_ne_bytes(),
+    );
+    buffer.extend_from_slice(&[0, 0]);
+    buffer.extend_from_slice(&GUID);
+    buffer.extend_from_slice(&DATA);
+    let length = u32::try_from(buffer.len()).expect("a small buffer");
+    let mut returned: u32 = 0;
+
+    // SAFETY: `directory` is open for the duration of the call, so its handle
+    // is valid. `buffer` is initialised and `length` is its whole length, which
+    // is all the call reads. The output buffer is null with a length of zero,
+    // which this control code allows because it returns no data. `returned` is
+    // a live `u32` the call may write the byte count to. The `OVERLAPPED`
+    // pointer is null, which is right because the handle was not opened with
+    // `FILE_FLAG_OVERLAPPED`, so the call completes before it returns.
+    let set = unsafe {
+        DeviceIoControl(
+            directory.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            length,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        set,
+        0,
+        "set a foreign reparse tag on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// `PR5-R2-WIN-NON-SURROGATE-REPARSE`. The Windows half of
+/// [`is_reparse_point`] reads `FILE_ATTRIBUTE_REPARSE_POINT` because
+/// `FileType::is_symlink` answers true only for name-surrogate tags. Every
+/// other Windows fixture plants a junction, which is a name surrogate, so
+/// reading `is_symlink` in place of the raw attribute survives every one of
+/// them. A tag that is no name surrogate does not, on the chain or at the
+/// leaf.
+#[cfg(windows)]
+#[test]
+fn a_reparse_point_that_is_no_name_surrogate_is_refused_on_the_chain_and_at_the_leaf() {
+    // The chain: the first component below the private root, as
+    // `a_junction_below_the_private_root_refuses_the_execution_root` names it.
+    let fixture = Fixture::new("foreign-tag-chain");
+    let workspaces = fixture
+        .private
+        .canonicalize()
+        .expect("the chain: canonical private root")
+        .join("workspaces");
+    fs::create_dir(&workspaces).expect("the chain: an empty directory to tag");
+    plant_foreign_reparse_point(&workspaces);
+    let file_type = fs::symlink_metadata(&workspaces)
+        .expect("the chain: the tagged directory's own metadata")
+        .file_type();
+    assert!(
+        file_type.is_dir(),
+        "the chain: premise: the tagged entry is a directory: {file_type:?}"
+    );
+    assert!(
+        !file_type.is_symlink(),
+        "the chain: premise: unlike a junction, std does not call it a symlink: {file_type:?}"
+    );
+    let error = fixture
+        .manager
+        .create_execution_root(&mut NoHooks)
+        .expect_err("the chain: a reparse point on the chain refuses");
+    let message = refusal_of(&error);
+    assert!(
+        message.contains("symlink or reparse point"),
+        "the chain: the refusal must name its reason: {message}"
+    );
+    fs::remove_dir(&workspaces).expect("the chain: remove the tagged directory");
+
+    // The leaf: the private root `derive` is handed is itself the tagged
+    // directory.
+    let fixture = Fixture::new("foreign-tag-leaf");
+    let tagged = fixture.root.join("private-tagged");
+    fs::create_dir(&tagged).expect("the leaf: an empty directory to tag");
+    plant_foreign_reparse_point(&tagged);
+    let file_type = fs::symlink_metadata(&tagged)
+        .expect("the leaf: the tagged directory's own metadata")
+        .file_type();
+    assert!(
+        file_type.is_dir(),
+        "the leaf: premise: the tagged entry is a directory: {file_type:?}"
+    );
+    assert!(
+        !file_type.is_symlink(),
+        "the leaf: premise: unlike a junction, std does not call it a symlink: {file_type:?}"
+    );
+    let error = WorkspaceManager::derive(
+        &fixture.base,
+        &tagged,
+        "01KZSWEEP00000000000000009",
+        "inc-1",
+    )
+    .expect_err("the leaf: a private root that is a reparse point refuses");
+    let message = refusal_of(&error);
+    assert!(
+        message.contains("not a real directory"),
+        "the leaf: the refusal must name its reason: {message}"
+    );
+    fs::remove_dir(&tagged).expect("the leaf: remove the tagged directory");
+}
+
 /// The **leaf** of the managed base and of the private root is a chain
 /// component too.
 ///
@@ -4273,6 +4429,30 @@ fn run_replacement_control_probe(row: &HostileEnvironment, leg: Leg) -> std::pro
         }
     }
     command.status().expect("spawn the control probe")
+}
+
+/// Run [`replacement_control_probe_helper`] in its `pinned` mode with `env`
+/// set, and return its exit status and both of its streams.
+///
+/// The neutralisation comes first, before anything `env` sets: it takes away
+/// every control the machine running the suite exports -- a real credential
+/// among them, on a box whose build wrapper exports one -- so the only controls
+/// that can reach the child's output are the ones `env` put there.
+fn refused_control_probe(env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    without_ambient_replacement_controls(&mut command);
+    command
+        .args([
+            "--exact",
+            "workspace_manager::tests::replacement_control_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(REPLACEMENT_CONTROL_PROBE, "pinned");
+    for &(key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("spawn the control probe")
 }
 
 /// `GIT_CONFIG` captures a fixture's own configuration write, and the

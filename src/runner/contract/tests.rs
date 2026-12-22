@@ -270,3 +270,37 @@ fn the_containment_coordinates_are_pinned_against_written_literals() {
         assert_eq!(decoded, *point, "{coordinate} no longer accepts {wire}");
     }
 }
+
+fn assert_harness_consults_declared_modes() {
+    // The hooks, their drop-time exporter and this test share one record. The guard
+    // reads both points together and drops before the exporter locks the harness.
+    let harness = Arc::new(Mutex::new(HookHarness::new()));
+    let mut hooks = HarnessHooks::new(Arc::clone(&harness));
+    for point in [
+        SubEffectPoint::AmbientJobJoined,
+        SubEffectPoint::CreatedSuspended,
+    ] {
+        assert_eq!(hooks.point(point), Injection::Proceed);
+    }
+    let harness = harness.lock().expect("harness");
+    assert!(harness.reached_point(
+        SPAWN_SITE,
+        SubEffectPoint::AmbientJobJoined,
+        InjectionMode::Kill
+    ));
+    assert!(harness.reached_point(
+        SPAWN_SITE,
+        SubEffectPoint::AmbientJobJoined,
+        InjectionMode::ErrorReturn
+    ));
+    assert!(harness.reached_point(
+        SPAWN_SITE,
+        SubEffectPoint::CreatedSuspended,
+        InjectionMode::Kill
+    ));
+    assert!(!harness.reached_point(
+        SPAWN_SITE,
+        SubEffectPoint::CreatedSuspended,
+        InjectionMode::ErrorReturn
+    ));
+}

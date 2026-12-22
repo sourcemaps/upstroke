@@ -637,6 +637,69 @@ fn the_neutraliser_defeats_every_ambient_control_it_enumerates() {
     );
 }
 
+/// The control diagnostic redacts every indexed key, not only the indexed
+/// values (PR #271, round 4). It printed each `GIT_CONFIG_KEY_<n>` whole, and
+/// Git accepts a key of the form `url.https://<token>@<host>/.insteadOf`, so a
+/// refused probe printed the token in that key into its panic message and into
+/// CI's log. Every token here is synthetic, and each variable has its own, so a
+/// leak names the variable it came through.
+#[test]
+fn the_control_diagnostic_prints_no_indexed_key_or_value() {
+    // Each variable that holds a token: its name, its token, and its value.
+    let carried: [(&str, &str, &str); 4] = [
+        (
+            "GIT_CONFIG_KEY_0",
+            "synthetic-key-zero-token",
+            "url.https://synthetic-key-zero-token@example.invalid/.insteadOf",
+        ),
+        (
+            "GIT_CONFIG_KEY_11",
+            "synthetic-key-eleven-token",
+            "url.https://synthetic-key-eleven-token@example.invalid/.insteadOf",
+        ),
+        (
+            "GIT_CONFIG_VALUE_0",
+            "synthetic-value-zero-token",
+            "https://synthetic-value-zero-token@example.invalid/",
+        ),
+        (
+            "GIT_CONFIG_PARAMETERS",
+            "synthetic-parameters-token",
+            "'http.extraheader'='Authorization: Bearer synthetic-parameters-token'",
+        ),
+    ];
+    let mut env = vec![("GIT_CONFIG_COUNT", "1")];
+    env.extend(carried.iter().map(|&(name, _, value)| (name, value)));
+    let output = refused_control_probe(&env);
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "the probe did not refuse its environment with a panic, so it printed no \
+         diagnostic for this test to read"
+    );
+    for &(name, token, _) in &carried {
+        assert!(
+            !text.contains(token),
+            "`{name}`'s token reached the diagnostic: the refused probe printed it \
+             into its panic message, and so into CI's log"
+        );
+    }
+    for &(name, _, value) in &carried {
+        let redacted = format!("{name}=<redacted, {} bytes>", value.len());
+        assert!(
+            text.contains(&redacted),
+            "the diagnostic does not say `{redacted}`, so it was never printed or \
+             no longer says what was set: {text}"
+        );
+    }
+}
+
 /// Where the helper tells its parent which repository to inspect.
 pub(super) const ID_UNREAD_RECORD: &str = "UPSTROKE_PR5A_ID_UNREAD_RECORD";
 
