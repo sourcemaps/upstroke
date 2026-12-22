@@ -21,3 +21,5 @@ the repair is **reverted** at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the co
 
 Recorded by the PR #128 `src/workspace_manager/residue.rs` sweep; the row is carried out of `48f2af7a:reviews/FINDINGS.md` in the words it
 was written in.
+
+Closed by the change that carries this line: `add_state` now asks whether a git dir stands behind the pointer. Tests: `a_git_pointer_with_no_git_dir_behind_it_is_an_unpopulated_worktree`, `a_git_dir_behind_a_link_or_a_relative_pointer_is_a_populated_worktree` and `a_git_dir_the_adds_cannot_search_is_an_error_and_not_a_class`.

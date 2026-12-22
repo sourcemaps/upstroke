@@ -21,3 +21,5 @@ the repair is **reverted** at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the co
 
 Recorded by the PR #128 `src/workspace_manager/residue.rs` sweep; the row is carried out of `48f2af7a:reviews/FINDINGS.md` in the words it
 was written in.
+
+Closed by the change that carries this line: the `# Errors` sections say what the functions return, and `an_object_store_the_classifier_cannot_read_is_an_error_naming_the_store_path` holds the path the error names.

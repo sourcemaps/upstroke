@@ -21,3 +21,5 @@ the repair is **reverted** at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the co
 
 Recorded by the PR #128 `src/workspace_manager/residue.rs` sweep; the row is carried out of `48f2af7a:reviews/FINDINGS.md` in the words it
 was written in.
+
+Closed by the change that carries this line: the classifier already answers for an unwritten `commondir` on the base commit, and `a_registration_git_cannot_enumerate_classifies_as_unpopulated_and_converges` holds it.
