@@ -116,6 +116,7 @@ tfoot td{font-weight:650}
 .commands dd{margin:0;color:var(--soft)}
 .needs{margin:.9rem 0 0;padding:0 0 0 1.15rem}
 .needs li{margin-bottom:.6rem}
+.needs pre{margin-top:.5rem}
 
 .warn{margin:.6rem 0 0;padding:.6rem .9rem;background:var(--stop-bg);color:var(--ink);border-radius:.5rem}
 .warn strong{color:var(--stop)}
@@ -204,7 +205,7 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
     <ol class="steps">
       <li><h3>You write a plan</h3><p>It is a Markdown file with one section per task. Say what done means for each task, and settle the open choices while you are still there to settle them.</p></li>
       <li><h3>Each task gets its own worktree</h3><p>The agent edits files in a separate Git worktree. upstroke does the Git work, and it never pushes.</p></li>
-      <li><h3>Your own commands run on the change</h3><p>These are your build and test commands. If you list none, upstroke works them out from <code>Cargo.toml</code>, <code>go.mod</code> or a <code>package.json</code> test script. Any other repository has none, and then no command checks the work, until you add some.</p></li>
+      <li><h3>Your own commands run on the change</h3><p>These are your build and test commands. If you list none, upstroke works them out from <code>Cargo.toml</code>, <code>go.mod</code> or a <code>package.json</code> test script. Any other repository has none, and then no command checks the work, until you add some to <code>upstroke.toml</code>.</p></li>
       <li><h3>A model reviews the change</h3><p>Review is on by default, and you can turn it off. The reviewer gets the diff that upstroke captured, not the agent’s word for it. If the task ran on the reviewer’s own model, a model from another family reviews it instead. <a href="#limits">That has limits</a>.</p></li>
       <li><h3>Failed work goes back</h3><p>It returns with the test log or the reviewer’s required changes, and later goes to a stronger model. If that runs out, upstroke asks you. Tasks that do not depend on the answer keep going.</p></li>
       <li><h3>Passed work lands on its own branch</h3><p>The branch is named <code>upstroke/run-&lt;id&gt;</code>. You read it and decide what to do with it.</p></li>
@@ -233,7 +234,7 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
     <div>
       <h3>What happened next</h3>
       <p>upstroke gave the reviewer’s reasons back to the same agent session. The retry wrote the number in a form that C# accepts as a constant. It passed the build, the tests and the review, and it was committed.</p>
-      <p>The plan had two tasks. Only this one was committed before the run stopped at its budget.</p>
+      <p>The plan had two tasks. Only this one was committed before the run stopped at its budget, after $12.44.</p>
     </div>
   </div>
   <div class="split second">
@@ -266,7 +267,7 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
       <div><dt><code>cargo install --locked --path .</code></dt><dd>Run this in a checkout of <a href="https://github.com/sourcemaps/upstroke"><code>master</code></a>. It builds <code>upstroke</code> into Cargo’s <code>bin</code> directory, which must be on your <code>PATH</code>.</dd></div>
       <div><dt><code>upstroke connect</code></dt><dd>Finds the agent CLIs on your machine and writes <code>~/.upstroke/pools.toml</code>.</dd></div>
       <div><dt><code>upstroke validate plan.md</code></dt><dd>Prints the task graph, the models, your build and test commands, and the reviewers. It spends nothing.</dd></div>
-      <div><dt><code>upstroke run plan.md --budget 15</code></dt><dd>Runs the plan for real on a new branch. It needs a clean working tree.<p class="warn"><strong>This one spends money.</strong> There is no budget unless you set one, here or in your settings. A budget stops new work. Work already started, and its reviews, can go past it.</p></dd></div>
+      <div><dt><code>upstroke run plan.md --budget 15</code></dt><dd>Runs the plan for real on a new branch. It needs a clean working tree.<p class="warn"><strong>This one spends money.</strong> There is no budget unless you set one, here or in <code>upstroke.toml</code>. A budget stops new work. Work already started, and its reviews, can go past it.</p></dd></div>
     </dl>
     <div>
       <h3>You need</h3>
@@ -274,7 +275,9 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
         <li>Windows, macOS or Linux</li>
         <li>Rust 1.85 or later, and Git 2.41 or later</li>
         <li><a href="https://docs.claude.com/en/docs/claude-code/overview">Claude Code</a> on your <code>PATH</code></li>
-        <li>The Codex CLI for a default run, because the default review plan names a second reviewer from another model family. To do without it, set <code>[routing] review = { cross_family = false }</code>.</li>
+        <li>The Codex CLI for a default run, because the default review plan keeps a model from another family for work that the reviewer’s own model did. To do without it, put these two lines in <code>upstroke.toml</code>, in the root of your repository:
+          <pre tabindex="0" role="region" aria-label="Setting for a run without Codex"><code>[routing]
+review = { cross_family = false }</code></pre></li>
       </ul>
       <p>On Windows, Codex can review but cannot write the code.</p>
       <p>The <a href="https://github.com/sourcemaps/upstroke#quick-start">quick start</a> lists every command, including how to answer a question and resume a stopped run.</p>
@@ -315,7 +318,7 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
       <h3>What it costs</h3>
       <ul>
         <li>You pay for the models, through the CLIs you already use. Reviews cost money too.</li>
-        <li>The five-task plan above came to $6.04 on a small scratch repository. Your work will differ.</li>
+        <li>The FluentRoslyn run above cost $12.44 and committed one task. The five-task plan came to $6.04, on a small scratch repository. Expect real work to cost more per task than a toy example.</li>
         <li>Costs are shown at API prices, so on a subscription they are notional. A total marked <code>?</code> is missing a price that a CLI did not report.</li>
       </ul>
     </div>
