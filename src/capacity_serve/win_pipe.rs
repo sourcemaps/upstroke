@@ -30,9 +30,9 @@ use std::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_CANNOT_MAKE,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID,
-    ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_NAME, ERROR_INVALID_SECURITY_DESCR,
+    ERROR_INVALID_SID, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, GetLastError, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -50,12 +50,12 @@ use windows_sys::Win32::Security::{
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE,
-    FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_IDENTIFICATION,
-    SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_NAME_NORMALIZED,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, GetFileInformationByHandle, GetFileType,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
@@ -64,7 +64,10 @@ use windows_sys::Win32::System::Console::{
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 #[cfg(windows)]
-use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
@@ -74,9 +77,10 @@ use windows_sys::Win32::System::Threading::{
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AceKind, AceView, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES, PIPE_BUFFER_BYTES,
-    SecurityView, SidString, Waited, Win32Class, classify_win32, drive, owner_only_dir_sddl,
-    verify_dir_security, verify_pipe_security, wait_slice_ms,
+    AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
+    MAX_PIPE_INSTANCES, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString,
+    Waited, Win32Class, accept_next, classify_win32, drive, owner_only_dir_sddl,
+    owner_only_pipe_sddl, verify_dir_security, verify_pipe_security, wait_slice_ms,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -1184,17 +1188,23 @@ impl Deadline {
     }
 }
 
-/// One overlapped transfer on a pipe, with the buffer it moves bytes through.
+/// One overlapped operation on a pipe, with the buffer it moves bytes through
+/// when it moves any.
 #[cfg(windows)]
 enum Transfer<'a> {
     /// A read of at most as many bytes as the buffer holds, into it.
     Read(&'a mut [u8]),
     /// A write of at most the whole buffer, from it.
     Write(&'a [u8]),
+    /// A wait, with `ConnectNamedPipe`, for a client on a server instance,
+    /// which moves no bytes. `ERROR_PIPE_CONNECTED` and `ERROR_NO_DATA` are
+    /// failures here like any other code; [`accept_next`] gives them their
+    /// meaning.
+    Connect,
 }
 
 /// Runs `transfer` on `handle`, a pipe opened for overlapped I/O, through
-/// [`drive`], and returns the bytes it moved.
+/// [`drive`], and returns the bytes it moved, 0 for a connect.
 ///
 /// The wait ends early when `deadline` passes, if there is one, or when `stop`
 /// is stopped, if there is one; work that finished wins over a stop. The event
@@ -1257,6 +1267,14 @@ fn run_overlapped(
                 // function returns, so the buffer and the record outlive it.
                 // The count pointer is null, as an overlapped call allows.
                 unsafe { WriteFile(pipe, start, length, std::ptr::null_mut(), overlapped) }
+            }
+            Transfer::Connect => {
+                // SAFETY: `pipe` is the handle `handle` owns for the whole call,
+                // a server instance of a pipe. `overlapped` points to this
+                // frame's record, whose event is a manual-reset one, and `drive`
+                // collects a pending operation before this function returns, so
+                // the record outlives it.
+                unsafe { ConnectNamedPipe(pipe, overlapped) }
             }
         };
         if started != 0 {
@@ -1658,6 +1676,182 @@ pub fn connect(
     }
 }
 
+/// Creates one server instance of the pipe `name` names, in UTF-16 with one
+/// trailing NUL, with the descriptor that `sddl` describes, so that the
+/// instance has it from the moment it exists.
+///
+/// The instance is duplex, for overlapped I/O, in byte mode with blocking
+/// handles, and refuses clients on other machines. Every instance asks for the
+/// same limit of [`MAX_PIPE_INSTANCES`], buffers of [`PIPE_BUFFER_BYTES`] each
+/// way and the default time-out [`PIPE_DEFAULT_TIMEOUT_MS`].
+///
+/// With `first`, the call fails unless it creates the name's first instance,
+/// so a name that another server or a squatter holds is refused with
+/// [`PipeError::AccessDenied`]. Once the limit is reached the call fails with
+/// [`PipeError::Busy`].
+#[cfg(windows)]
+fn create_instance(name: &[u16], sddl: &str, first: bool) -> Result<OwnedHandle, PipeError> {
+    const OPERATION: &str = "CreateNamedPipeW";
+    if name.last() != Some(&0) {
+        return Err(os_error(OPERATION, ERROR_INVALID_NAME));
+    }
+    let descriptor = OwnerOnly::from_sddl(sddl)?;
+    let first_instance = if first {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
+    // SAFETY: `name` ends with a NUL, checked above, so Windows reads it only
+    // up to that unit, and `descriptor` lends attributes that point at its
+    // descriptor; both outlive the call, which only reads them.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first_instance,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            MAX_PIPE_INSTANCES,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            PIPE_DEFAULT_TIMEOUT_MS,
+            descriptor.attributes(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(last_error(OPERATION));
+    }
+    // SAFETY: `CreateNamedPipeW` succeeded, so `raw` is a valid handle that
+    // nothing else owns, and it is wrapped exactly once, here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// The server end of the pipe a serve directory names, which hands out one
+/// [`PipeConnection`] for each client.
+///
+/// It always keeps one instance, the anchor, that no connection has been
+/// handed out from, so the pipe's name exists from [`listen`] until the
+/// listener is dropped. Every instance it creates has the descriptor that
+/// admits the current user alone and the same instance limit.
+///
+/// When [`MAX_ACTIVE_CONNECTIONS`](super::pipe_model::MAX_ACTIVE_CONNECTIONS)
+/// (64) connections are open, [`PipeListener::accept`] returns
+/// [`PipeError::Busy`], and the caller tries again once one of them has closed
+/// on both sides. Until then new clients find the pipe busy, not missing.
+///
+/// On Windows it holds the pipe's name and its descriptor as text, not as a
+/// descriptor, so it can move to another thread as it is.
+#[derive(Debug)]
+pub struct PipeListener {
+    /// The pipe's name in UTF-16 with one trailing NUL.
+    #[cfg(windows)]
+    name: Vec<u16>,
+    /// The descriptor every instance is created with, in the security
+    /// descriptor definition language.
+    #[cfg(windows)]
+    sddl: String,
+    /// The anchor: the instance that waits for the next client.
+    #[cfg(windows)]
+    anchor: OwnedHandle,
+    /// Whether a client is connected to the anchor yet.
+    #[cfg(windows)]
+    state: Anchor,
+    /// The signal that ends a wait for a client.
+    #[cfg(windows)]
+    stop: StopSignal,
+}
+
+/// Listens on the pipe `endpoint` names, and returns the listener once the
+/// pipe's first instance exists.
+///
+/// The instance is owned by the current user and has a protected access list
+/// that admits the user alone, from the moment it exists. The pipe's name
+/// exists from here until the listener is dropped. `stop` ends a wait in
+/// [`PipeListener::accept`].
+///
+/// # Errors
+///
+/// [`PipeError::Unsupported`] off Windows. On Windows,
+/// [`PipeError::AccessDenied`] when the name is taken, by another server or by
+/// a squatter, or the error a Win32 call failed with.
+pub fn listen(endpoint: &PipeEndpoint, stop: &StopSignal) -> Result<PipeListener, PipeError> {
+    #[cfg(windows)]
+    {
+        let user = current_user()?;
+        let sddl = owner_only_pipe_sddl(&sid_text(&user)?);
+        let name = endpoint.to_wide_nul();
+        let anchor = create_instance(&name, &sddl, true)?;
+        Ok(PipeListener {
+            name,
+            sddl,
+            anchor,
+            state: Anchor::Listening,
+            stop: stop.clone(),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // Off Windows there is no pipe to listen on.
+        let _ = (endpoint, stop);
+        Err(PipeError::Unsupported)
+    }
+}
+
+impl PipeListener {
+    /// Waits for the next client and returns its connection.
+    ///
+    /// It waits on the anchor with no deadline, until a client connects or the
+    /// stop signal is stopped. A client that connected before the call, and
+    /// one that connected and has left already, count as connected; the
+    /// reader of the latter sees the end of the stream. It then creates the
+    /// next instance, which takes the anchor's place, before it returns the
+    /// old one as the connection, so the name never lacks an instance that
+    /// listens.
+    ///
+    /// After an error the listener stays usable. A client that has connected
+    /// keeps its place, and the next call creates the instance to take the
+    /// anchor's place without waiting for another.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::Unsupported`] off Windows. On Windows,
+    /// [`PipeError::Stopped`] once the stop signal is stopped,
+    /// [`PipeError::Busy`] when the instance limit leaves no room for the next
+    /// instance because
+    /// [`MAX_ACTIVE_CONNECTIONS`](super::pipe_model::MAX_ACTIVE_CONNECTIONS)
+    /// connections are open, or the error a Win32 call failed with.
+    pub fn accept(&mut self) -> Result<PipeConnection, PipeError> {
+        #[cfg(windows)]
+        {
+            if self.stop.is_stopped() {
+                return Err(PipeError::Stopped);
+            }
+            // Each closure borrows only the fields it reads, apart from the
+            // state that `accept_next` changes.
+            let wait_for_client = || {
+                run_overlapped(&self.anchor, Transfer::Connect, None, Some(&self.stop))
+                    .map(|_moved| ())
+            };
+            let create_next = || create_instance(&self.name, &self.sddl, false);
+            let accepted = accept_next(&mut self.state, wait_for_client, create_next);
+            let next = accepted.map_err(|end| match end {
+                AcceptEnd::Connect(end) => io_end_error("ConnectNamedPipe", end),
+                AcceptEnd::Create(error) => error,
+            })?;
+            // The new instance listens in the anchor's place before the old
+            // one, with its client, is handed out.
+            let connected = std::mem::replace(&mut self.anchor, next);
+            Ok(PipeConnection {
+                handle: connected,
+                lines: LineAccumulator::new(MAX_FRAME_BYTES),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            // Off Windows there is no pipe to accept a client on.
+            Err(PipeError::Unsupported)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1706,6 +1900,133 @@ mod tests {
             ),
             "a connect is refused off Windows"
         );
+        assert!(
+            matches!(listen(&endpoint, &signal), Err(PipeError::Unsupported)),
+            "a listen is refused off Windows"
+        );
+        // Off Windows a listener has no field, so a literal makes one.
+        let mut listener = PipeListener {};
+        assert!(
+            matches!(listener.accept(), Err(PipeError::Unsupported)),
+            "an accept is refused off Windows"
+        );
+    }
+
+    #[test]
+    fn a_listener_may_move_to_another_thread() {
+        // Compiles only for a type that may move to another thread, which the
+        // listener is with no `unsafe impl`.
+        fn movable<T: Send>() {}
+        movable::<PipeListener>();
+    }
+
+    /// How long one read, write or connect of a test may take.
+    #[cfg(windows)]
+    const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// A serve directory created in a scratch tree tagged `tag`, and the tree
+    /// it lives in, which must outlive it.
+    #[cfg(windows)]
+    fn fresh_serve_dir(tag: &str) -> (crate::rundir::scratch_tree::ScratchTree, ServeDir) {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), tag)
+            .expect("a scratch tree is acquired");
+        let served = open_serve_dir(&tree.path().join("serve"), true)
+            .expect("the directory is created and opened");
+        (tree, served)
+    }
+
+    /// A listener on `served`'s pipe, a client connected to it and the server's
+    /// end of that connection.
+    ///
+    /// The client connects before the accept, so the accept finds it waiting
+    /// and returns at once, with no thread.
+    #[cfg(windows)]
+    fn connected_pair(
+        served: &ServeDir,
+        stop: &StopSignal,
+    ) -> (PipeListener, PipeConnection, PipeConnection) {
+        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
+        let server = listener.accept().expect("the listener accepts the client");
+        (listener, client, server)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_line_goes_each_way_over_the_pipe() {
+        let (_tree, served) = fresh_serve_dir("pipe-line-each-way");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let (_listener, mut client, mut server) = connected_pair(&served, &stop);
+
+        client
+            .send_line(b"ping\n", TEST_DEADLINE, None)
+            .expect("the client writes a line");
+        assert_eq!(
+            server
+                .receive_line(TEST_DEADLINE, Some(&stop))
+                .expect("the server reads"),
+            ReadLine::Line(b"ping".to_vec()),
+            "the server reads the client's line"
+        );
+        server
+            .send_line(b"pong\n", TEST_DEADLINE, Some(&stop))
+            .expect("the server writes a line");
+        assert_eq!(
+            client
+                .receive_line(TEST_DEADLINE, None)
+                .expect("the client reads"),
+            ReadLine::Line(b"pong".to_vec()),
+            "the client reads the server's line"
+        );
+
+        drop(client);
+        assert_eq!(
+            server
+                .receive_line(TEST_DEADLINE, Some(&stop))
+                .expect("the server reads"),
+            ReadLine::Eof { partial: false },
+            "the server sees the client close between two lines"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_listener_on_the_same_name_is_refused() {
+        let (_tree, served) = fresh_serve_dir("pipe-listen-twice");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let first = listen(served.endpoint(), &stop).expect("the first listener is made");
+        assert!(
+            matches!(
+                listen(served.endpoint(), &stop),
+                Err(PipeError::AccessDenied)
+            ),
+            "a second listener on the same name is refused"
+        );
+
+        drop(first);
+        let _again = listen(served.endpoint(), &stop)
+            .expect("once the first listener is dropped, a new one is made");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_lines_in_one_write_are_read_one_by_one() {
+        let (_tree, served) = fresh_serve_dir("pipe-two-lines");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let (_listener, mut client, mut server) = connected_pair(&served, &stop);
+
+        client
+            .send_line(b"first\nsecond\n", TEST_DEADLINE, None)
+            .expect("the client writes two lines at once");
+        for expected in [&b"first"[..], &b"second"[..]] {
+            assert_eq!(
+                server
+                    .receive_line(TEST_DEADLINE, Some(&stop))
+                    .expect("the server reads"),
+                ReadLine::Line(expected.to_vec()),
+                "the server reads the lines in order, one at a time"
+            );
+        }
     }
 
     #[cfg(windows)]

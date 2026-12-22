@@ -1281,12 +1281,40 @@ refuses with `PipeError::Unsupported` off Windows. \
 IT IS NOT AN ENGINE PATH: `run` and `resume` never call it. \
 HANDLES: no public function returns a raw handle, a writable file or a \
 process. `StopSignal` keeps its event in a private `OwnedHandle` that its \
-clones share and the last of them closes. \
+clones share and the last of them closes; `ServeDir`, `PipeConnection` and \
+`PipeListener` keep theirs in private `OwnedHandle` fields that their drops \
+close. `PipeListener` holds its pipe's name and descriptor as text and no \
+descriptor, so it moves to another thread with no `unsafe impl`. \
 IT STARTS NO PROCESS: it names no `std::process::Command` and calls no Win32 \
 process function. \
 EVERY OBJECT IT CREATES HAS A SECURITY DESCRIPTOR THAT ADMITS ONLY THE USER, OR \
-NO NAME: the stop signal is a manual-reset event created with no name and a \
-handle no child inherits, so no other process can open it. \
+NO NAME: the stop signal and the event of each overlapped operation are \
+manual-reset events created with no name and a handle no child inherits, so \
+no other process can open them. A serve directory it creates, and every \
+instance of the pipe, is owned by the user and has a protected access list \
+that admits the user alone, from the moment it exists. Every pipe instance \
+asks for the same instance limit and refuses clients on other machines, and \
+the first one is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a name \
+another server or a squatter holds is refused. \
+THE WIN32 FUNCTIONS IT CALLS, BY PURPOSE. Errors: `GetLastError`, read \
+directly after the call that failed. Events and the stop signal: \
+`CreateEventW`, `SetEvent`, `WaitForSingleObject`, `WaitForMultipleObjects`. \
+The console: `SetConsoleCtrlHandler`. The process token and the user's \
+identifier: `GetCurrentProcess`, `OpenProcessToken`, `GetTokenInformation`, \
+`IsValidSid`, `GetLengthSid`, `ConvertSidToStringSidW`. Security descriptors, \
+made from text and read back through a handle: \
+`ConvertStringSecurityDescriptorToSecurityDescriptorW`, `GetSecurityInfo`, \
+`GetSecurityDescriptorControl`, `GetAclInformation`, `GetAce`, and \
+`LocalFree` for the blocks Windows allocates. The serve directory: \
+`CreateDirectoryW`, `CreateFileW`, `GetFileInformationByHandle`, \
+`GetFinalPathNameByHandleW`. The pipe's server end: `CreateNamedPipeW`, \
+`ConnectNamedPipe`. The pipe's client end: `CreateFileW`, `WaitNamedPipeW`, \
+`GetFileType`. Overlapped I/O: `ReadFile`, `WriteFile`, `CancelIoEx`, \
+`GetOverlappedResult`. Handles close through `OwnedHandle`'s drop. \
+WHAT IT NEVER CALLS: `FlushFileBuffers`, which waits until the other end has \
+read everything and so can block for ever; `DisconnectNamedPipe`, which \
+throws away the bytes the other end has not read yet; and \
+`ImpersonateNamedPipeClient`, so the server never acts as its client. \
 WHY IT NEEDS THE ALLOWANCE: its calls are denied elsewhere by path. \
 `StopSignal::create` and `StopSignal::stop` are effectful rows of \
 `effects/wrappers.toml` and entries of `clippy.toml`, so a module that states \
