@@ -181,6 +181,151 @@ pub(super) fn run_legacy_status_still_refuses_a_mismatched_self_reported_plan_ha
     assert!(error.contains("different-plan"), "{error}");
 }
 
+/// The source hash the hand-written run freezes and records at its start.
+const LEGACY_SOURCE_HASH: &str = "legacy-source-hash";
+
+/// The frozen plan the hand-written run writes: one task, under the source
+/// hash [`LEGACY_SOURCE_HASH`].
+const LEGACY_PLAN: &str = "{\"source\":{\"adapter\":\"markdown\",\"hash\":\"legacy-source-hash\"},\
+     \"tasks\":[{\"id\":\"t1\",\"kind\":\"implement\",\"title\":\"Read the old run\",\
+     \"body\":\"Read it as it was written.\",\"depends_on\":[],\"acceptance\":[],\
+     \"path_hints\":[],\"suggested_tier\":null,\"min_tier\":null,\"artifacts_in\":[],\
+     \"artifacts_out\":[]}],\"artifacts\":[]}\n";
+
+/// The digest of [`LEGACY_PLAN`]'s bytes, written out so that a change of the
+/// digest function cannot pass unseen.
+const LEGACY_PLAN_DIGEST: &str =
+    "sha256:959121c262b5847ca45ae0a509b8d624089e9ddc264377307f712d490b7b8a54";
+
+/// The digest of [`LEGACY_PLAN`] with its title `Read the old run` replaced by
+/// `a title never frozen`.
+const RETITLED_PLAN_DIGEST: &str =
+    "sha256:601148f9dbd7519621da5287487b508d497fe4b2ff65495dea3da69187dc632b";
+
+/// Writes a legacy run of `schema` by hand: the public run directory, a frozen
+/// plan with one task, and a log whose only event is `run_started`. The bytes
+/// are spelled out so the readers are held to the format on disk rather than
+/// to the old writer. Schema 3 binds the exact plan bytes and records the
+/// review identity it demands; schema 2 records neither.
+fn hand_written_legacy_run(repo: &Path, run_id: &str, schema: u32) -> RunPaths {
+    let paths = paths_of(repo, run_id);
+    fs_create_dir_all(&paths.public).expect("the legacy run's public directory");
+    fs_write(paths.plan_json(), LEGACY_PLAN).expect("the legacy run's frozen plan");
+    let identity = if schema >= 3 {
+        format!(
+            ",\"normalized_plan_digest\":\"{LEGACY_PLAN_DIGEST}\",\"reviews\":{{\"enabled\":false,\
+             \"alternative_available\":false,\"pass_timeout_secs\":600,\"second_opinion\":[]}}"
+        )
+    } else {
+        String::new()
+    };
+    // Export pairs every frozen task with one chain, so `t1` has one.
+    fs_write(
+        paths.events(),
+        format!(
+            "{{\"ts\":\"2026-08-20T00:00:00Z\",\"event\":\"run_started\",\
+             \"data\":{{\"schema\":{schema},\"upstroke_version\":\"0.0-old\",\
+             \"run_id\":\"{run_id}\",\"branch\":\"upstroke/run-legacy\",\"base_sha\":\"abc\",\
+             \"plan_path\":\"plan.md\",\"config_path\":null,\"plan_hash\":\"{LEGACY_SOURCE_HASH}\",\
+             \"private_dir\":\"/not/read\",\"gates\":[],\"gates_from_config\":false,\
+             \"interaction_mode\":\"never\",\
+             \"chains\":[{{\"task\":\"t1\",\"tiers\":[\"small\"],\"attempts_per\":1}}]{identity}}}}}\n"
+        ),
+    )
+    .expect("the legacy run's committed first line");
+    paths
+}
+
+fn legacy_readers_accept(repo: &Path, run_id: &str, schema: u32) {
+    let status = crate::status::load(repo, Some(run_id)).expect("status reads the legacy run");
+    let run = legacy_status(&status);
+    assert_eq!(
+        run.started.schema, schema,
+        "status reads the schema as written"
+    );
+    let tasks: Vec<&TaskId> = run.plan.tasks.iter().map(|task| &task.id).collect();
+    assert_eq!(
+        tasks,
+        [&TaskId::from("t1")],
+        "status names the run's one task"
+    );
+    if let Err(error) = crate::export::load(repo, run_id) {
+        panic!("export reads the legacy run: {error}");
+    }
+}
+
+fn legacy_readers_refuse(repo: &Path, run_id: &str) -> [String; 2] {
+    let status = match crate::status::load(repo, Some(run_id)) {
+        Ok(_) => panic!("status must refuse a frozen plan the run did not record"),
+        Err(error) => error.to_string(),
+    };
+    let export = match crate::export::load(repo, run_id) {
+        Ok(_) => panic!("export must refuse a frozen plan the run did not record"),
+        Err(error) => error.to_string(),
+    };
+    [status, export]
+}
+
+pub(super) fn run_legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_retitled_one() {
+    let (_tree, repo) = temp_engine_repo("readers-s3");
+    let run_id = "01LEGACYREADERS";
+    let paths = hand_written_legacy_run(&repo, run_id, 3);
+    let log = fs::read(paths.events()).expect("the legacy log");
+    let original = fs::read(paths.plan_json()).expect("the frozen plan");
+    legacy_readers_accept(&repo, run_id, 3);
+
+    let retitled = LEGACY_PLAN.replace("Read the old run", "a title never frozen");
+    fs_write(paths.plan_json(), &retitled).expect("retitle the frozen plan");
+    for error in legacy_readers_refuse(&repo, run_id) {
+        assert!(error.contains("normalized plan digest"), "{error}");
+        assert!(error.contains(RETITLED_PLAN_DIGEST), "{error}");
+        assert!(error.contains(LEGACY_PLAN_DIGEST), "{error}");
+    }
+
+    fs_write(paths.plan_json(), &original).expect("restore the frozen plan");
+    legacy_readers_accept(&repo, run_id, 3);
+    assert_eq!(
+        fs::read(paths.events()).expect("the legacy log"),
+        log,
+        "the readers never write the log"
+    );
+}
+
+pub(super) fn run_legacy_readers_accept_an_authentic_schema_2_plan_and_refuse_another_source_hash()
+{
+    let (_tree, repo) = temp_engine_repo("readers-s2");
+    let run_id = "01LEGACYREADERS";
+    let paths = hand_written_legacy_run(&repo, run_id, 2);
+    let log = fs::read(paths.events()).expect("the legacy log");
+    let original = fs::read(paths.plan_json()).expect("the frozen plan");
+    legacy_readers_accept(&repo, run_id, 2);
+
+    let mut plan: serde_json::Value =
+        serde_json::from_slice(&original).expect("the frozen plan is JSON");
+    plan["source"]["hash"] = serde_json::Value::String("different-plan".to_owned());
+    fs_write(
+        paths.plan_json(),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&plan).expect("serialize plan")
+        ),
+    )
+    .expect("replace the source hash");
+    for error in legacy_readers_refuse(&repo, run_id) {
+        assert!(error.contains("frozen plan hash"), "{error}");
+        assert!(error.contains("different-plan"), "{error}");
+        assert!(error.contains(LEGACY_SOURCE_HASH), "{error}");
+    }
+
+    fs_write(paths.plan_json(), &original).expect("restore the frozen plan");
+    legacy_readers_accept(&repo, run_id, 2);
+    assert_eq!(
+        fs::read(paths.events()).expect("the legacy log"),
+        log,
+        "the readers never write the log"
+    );
+}
+
 pub(super) fn run_legacy_upgrade_never_blesses_a_modified_normalized_snapshot() {
     let (_tree, repo, run_id) = parked_run("legacy-plan-upgrade-tamper");
     let paths = paths_of(&repo, &run_id);

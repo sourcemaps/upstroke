@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::capacity::{Pool, pool_for};
+use crate::capacity::Pool;
 use crate::runner::{
     CallParts, ExecutionRole, InvocationId, ProbeTarget, RunFuture, Runner, RunnerCall,
     RunnerRequest,
@@ -12,18 +12,26 @@ use crate::workspace_manager::ComposedCommonDir;
 use super::identity::PreflightIdentities;
 
 pub(super) fn profiled(inner: Arc<dyn Runner>, pools: &[Pool]) -> Arc<dyn Runner> {
-    let profiles = profiles(pools);
-    if profiles.is_empty() {
+    let probed = profiles(pools, crate::capacity::pool_for);
+    let reviewed = profiles(pools, crate::engine::assembly::pool_for);
+    if probed.is_empty() && reviewed.is_empty() {
         return inner;
     }
-    Arc::new(Profiled { inner, profiles })
+    Arc::new(Profiled {
+        inner,
+        probed,
+        reviewed,
+    })
 }
 
-fn profiles(pools: &[Pool]) -> BTreeMap<String, PathBuf> {
+fn profiles<'a>(
+    pools: &'a [Pool],
+    bound_by: fn(&str, &'a [Pool]) -> Option<&'a Pool>,
+) -> BTreeMap<String, PathBuf> {
     pools
         .iter()
         .filter_map(|pool| {
-            let bound = pool_for(&pool.agent, pools)?;
+            let bound = bound_by(&pool.agent, pools)?;
             let profile = bound.profile.as_ref()?;
             Some((bound.agent.clone(), PathBuf::from(profile)))
         })
@@ -32,7 +40,10 @@ fn profiles(pools: &[Pool]) -> BTreeMap<String, PathBuf> {
 
 struct Profiled {
     inner: Arc<dyn Runner>,
-    profiles: BTreeMap<String, PathBuf>,
+    /// By each agent's first listed pool, as `capacity::pool_for` answers: a probe's.
+    probed: BTreeMap<String, PathBuf>,
+    /// By each agent's first candidate pool, as `assembly::pool_for` answers: a reviewer's.
+    reviewed: BTreeMap<String, PathBuf>,
 }
 
 impl Profiled {
@@ -44,7 +55,11 @@ impl Profiled {
             return None;
         }
         let agent = request.agent.as_ref()?;
-        let profile = self.profiles.get(agent.as_str())?;
+        let profiles = match request.invocation {
+            InvocationId::Probe { .. } => &self.probed,
+            InvocationId::Attempt { .. } | InvocationId::Sequence { .. } => &self.reviewed,
+        };
+        let profile = profiles.get(agent.as_str())?;
         Some(request.clone().with_credential_profile(profile.clone()))
     }
 }
@@ -108,9 +123,10 @@ mod tests {
         AgentId, CommandSpec, InvocationId, RunFuture, Runner, RunnerCall, RunnerError,
         RunnerRequest, gate_request, review_request, worker_request,
     };
-    use crate::topology::events::{AttemptNumber, GenerationId};
+    use crate::topology::events::{AttemptNumber, GenerationId, SequenceId};
     use crate::topology::registry::TaskKey;
 
+    use super::super::identity::SequenceIdentities;
     use super::{PreflightIdentities, profiled};
 
     #[derive(Debug, Default)]
@@ -462,5 +478,62 @@ mod tests {
             "the configuration has no `~/` expansion helper, so the profile is \
              passed as written; pre-flight is where it is checked"
         );
+    }
+
+    #[test]
+    fn a_reviewer_takes_the_included_pools_profile_and_the_adapters_probe_the_first_listed_pools() {
+        const PAID: &str = "/profiles/paid";
+        const INCLUDED: &str = "/profiles/included";
+
+        let integration_reviewer = review_request(
+            CommandSpec::new("claude-code").arg("--review"),
+            PathBuf::from("/tmp/ws"),
+            AgentId::new("claude-code"),
+            Duration::from_secs(30),
+            SequenceIdentities::new(SequenceId(0)).review_pass(0, 0),
+        );
+        let probe = |ordinal: u32| {
+            crate::agent::probe_request(
+                "claude-code",
+                CommandSpec::new("claude").arg("--version"),
+                ordinal,
+                Duration::from_secs(30),
+            )
+            .expect("a probe request")
+        };
+
+        for paid_kind in [PoolKind::Credits, PoolKind::ApiKey] {
+            for (paid_profile, included_profile) in [
+                (Some(PAID), Some(INCLUDED)),
+                (Some(PAID), None),
+                (None, Some(INCLUDED)),
+            ] {
+                let mut paid = Pool::discovered("paid", paid_kind, "claude-code", Vec::new());
+                paid.profile = paid_profile.map(str::to_owned);
+                let pools = [paid, pool("max", "claude-code", included_profile)];
+                let case = format!(
+                    "a {paid_kind:?} pool with profile {paid_profile:?} listed first, and a \
+                     subscription pool with {included_profile:?} second"
+                );
+
+                for request in [reviewer("claude-code"), integration_reviewer.clone()] {
+                    assert_eq!(
+                        through(&pools, &request).credential_profile,
+                        included_profile.map(PathBuf::from),
+                        "{case}: a reviewer, here {:?}, runs under the profile of the pool it was \
+                         planned on, its agent's included one, and never the paid pool's",
+                        request.invocation
+                    );
+                }
+                for ordinal in [0, 1, 2] {
+                    assert_eq!(
+                        through(&pools, &probe(ordinal)).credential_profile,
+                        paid_profile.map(PathBuf::from),
+                        "{case}: an unprofiled probe, ordinal {ordinal}, is asked about its \
+                         agent's first listed pool, as pre-flight's checks are"
+                    );
+                }
+            }
+        }
     }
 }
