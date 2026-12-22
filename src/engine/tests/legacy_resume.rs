@@ -284,3 +284,14 @@ fn a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_t
 fn a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file() {
     questions_and_answers::run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file();
 }
+
+#[test]
+#[ignore = "spawned by the schema 4 question witnesses"]
+fn schema_4_parking_settlement_kill_child() {
+    questions_and_answers::run_schema_4_parking_settlement_kill_child();
+}
+
+#[test]
+fn a_schema_4_run_killed_once_its_question_is_durable_parks_on_it_again_when_resumed() {
+    questions_and_answers::run_a_schema_4_run_killed_once_its_question_is_durable_parks_on_it_again_when_resumed();
+}

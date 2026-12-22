@@ -212,6 +212,9 @@ const PARKING_SETTLEMENT_KILL_CHILD: &str = "engine::tests::parking_settlement_k
 
 const QUESTION_PAYLOAD_KILL_CHILD: &str = "engine::tests::question_payload_kill_child";
 
+const SCHEMA_4_PARKING_SETTLEMENT_KILL_CHILD: &str =
+    "engine::tests::legacy_resume::schema_4_parking_settlement_kill_child";
+
 const KILL_CHILD_BOUND: Duration = Duration::from_secs(120);
 
 const ASKING_PLAN: &str =
@@ -775,6 +778,169 @@ fn a_parked_schema_4_run(tag: &str) -> ParkedTopologyRun {
     }
 }
 
+/// The events of a log, each line read as JSON.
+fn events_in(log: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(log)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an event"))
+        .collect()
+}
+
+/// The `event` of the last line of the repository's latest run's log, or
+/// `None` when the run, the log or that line cannot be read.
+fn last_event_of_the_latest_run(repo: &Path) -> Option<String> {
+    let run_id = rundir::latest_run(repo)?;
+    let log = fs::read_to_string(paths_of(repo, &run_id).events()).ok()?;
+    let last: serde_json::Value = serde_json::from_str(log.lines().last()?).ok()?;
+    last["event"].as_str().map(str::to_owned)
+}
+
+/// An unattended answer source whose poll aborts the process once the log ends
+/// at `attempt_finished`. The schema 4 loop polls each open question at the
+/// head of every step, so its first poll for the parked question comes after
+/// the parking settlement is durable and before `run_finished` is written.
+struct AbortOnceTheQuestionIsDurable {
+    repo: PathBuf,
+}
+
+impl AnswerSource for AbortOnceTheQuestionIsDurable {
+    fn id(&self) -> &'static str {
+        "unattended"
+    }
+
+    fn resolve(&self, _question: &Question) -> Result<Answer, UpstrokeError> {
+        Ok(Answer::Unanswered)
+    }
+
+    fn poll(&self, _question: &Question) -> Result<Answer, UpstrokeError> {
+        // A failed read answers as the unattended source does, without the
+        // abort: the parent checks the cause of death and the log itself.
+        if last_event_of_the_latest_run(&self.repo).as_deref() == Some("attempt_finished") {
+            std::process::abort();
+        }
+        Ok(Answer::Unanswered)
+    }
+}
+
+pub(super) fn run_schema_4_parking_settlement_kill_child() {
+    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+        return;
+    };
+    let repo = PathBuf::from(repo);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let answers = AbortOnceTheQuestionIsDurable { repo: repo.clone() };
+    let outcome = run_harness(
+        &topology_options(&repo),
+        &Harness {
+            adapters: &source,
+            answers: Some(&answers),
+            sleeper: None,
+        },
+    )
+    .map(|report| report.outcome());
+    panic!("the run went on past its durable question: {outcome:?}");
+}
+
+/// A schema 4 run whose coordinator, in a child process, aborted once its
+/// question was durable: the log ends at the parking `attempt_finished`, with
+/// no `run_finished` and no payload directory.
+fn a_schema_4_run_killed_once_its_parking_settlement_is_durable(tag: &str) -> ParkedTopologyRun {
+    let (tree, repo) = temp_engine_repo(tag);
+    let temporary = tree.path().as_os_str();
+    let Some(killed) = crate::workspace_manager::fixture::run_kill_child_within(
+        SCHEMA_4_PARKING_SETTLEMENT_KILL_CHILD,
+        &[
+            ("UPSTROKE_CRASH_REPO", repo.as_os_str()),
+            ("TMPDIR", temporary),
+            ("TMP", temporary),
+            ("TEMP", temporary),
+        ],
+        KILL_CHILD_BOUND,
+    ) else {
+        panic!(
+            "{tag}: the schema 4 parking run did not end within {KILL_CHILD_BOUND:?}, and was \
+             killed and reaped"
+        );
+    };
+    assert!(
+        crate::workspace_manager::fixture::died_by_abort(&killed),
+        "{tag}: the run must die once its question is durable: {killed:?}"
+    );
+    let run_id = rundir::latest_run(&repo).expect("the child started a run");
+    assert_eq!(
+        first_line_of_the_log(&repo, &run_id)["data"]["schema"],
+        4,
+        "{tag}: the run wrote schema 4"
+    );
+    let paths = paths_of(&repo, &run_id);
+    let log = fs::read(paths.events()).expect("the log");
+    let events = events_in(&log);
+    let last = events.last().expect("events");
+    assert_eq!(
+        last["event"], "attempt_finished",
+        "{tag}: the log ends at the parking settlement: {last}"
+    );
+    assert!(
+        !events.iter().any(|event| event["event"] == "run_finished"),
+        "{tag}: the run died before it finished"
+    );
+    assert!(
+        !paths.questions().exists(),
+        "{tag}: a schema-4 run keeps its question in the log alone"
+    );
+    until_released(&repo, &run_id);
+    assert!(
+        !rundir::is_running(&paths.public),
+        "{tag}: nothing holds the run"
+    );
+
+    let record = the_sole_open_question(&repo, &run_id);
+    assert!(record.is_open(), "{tag}: nothing answered it: {record:?}");
+    assert_eq!(record.question.kind, QuestionKind::Clarify, "{record:?}");
+    ParkedTopologyRun {
+        repo,
+        run_id,
+        source: SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+            TOPOLOGY_STUB_EDIT,
+            0,
+        ))),
+        record,
+        log,
+        _tree: tree,
+    }
+}
+
+pub(super) fn run_a_schema_4_run_killed_once_its_question_is_durable_parks_on_it_again_when_resumed()
+ {
+    let tag = "s4-killed-parked";
+    let run = a_schema_4_run_killed_once_its_parking_settlement_is_durable(tag);
+
+    a_resume_parks_on_the_logged_question_again(&run, tag);
+
+    let paths = paths_of(&run.repo, &run.run_id);
+    let events = events_in(&fs::read(paths.events()).expect("the log"));
+    let last = events.last().expect("events");
+    assert_eq!(
+        last["event"], "run_finished",
+        "{tag}: the resume closed the run: {last}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["event"] == "run_finished")
+            .count(),
+        1,
+        "{tag}: the log finishes the run once"
+    );
+    assert!(
+        !paths.questions().exists(),
+        "{tag}: the resume made no questions directory"
+    );
+}
+
 #[cfg(windows)]
 pub(super) fn run_schema_4_ambient_job_join_error_resume() {
     use crate::topology::effects::{HookHarness, HookPhase, InjectionMode, SubEffectPoint};
@@ -941,14 +1107,18 @@ fn a_parked_schema_4_run_killed_at_its_payload_write(
     };
 
     let site = EffectSiteId::RunDir(RunDirSite::WriteQuestionPayload);
-    let (entry, observed_phases, rows, action) = match phase {
+    // The scratch tree's tag is short: the killed run keeps its temporary
+    // files under the tree, and Windows bounds the path.
+    let (tree_tag, entry, observed_phases, rows, action) = match phase {
         HookPhase::Before => (
+            "s4-kill-before",
             EntryPhase::Before,
             vec![HookPhase::Before],
             vec![],
             ResumeAction::ResumeUnperformed,
         ),
         HookPhase::After => (
+            "s4-kill-after",
             EntryPhase::After,
             vec![HookPhase::Before, HookPhase::After],
             vec![ResourceRow::R21],
@@ -956,7 +1126,7 @@ fn a_parked_schema_4_run_killed_at_its_payload_write(
         ),
         HookPhase::Point { .. } => panic!("the payload's coordinates are its two phases"),
     };
-    let run = a_parked_schema_4_run(tag);
+    let run = a_schema_4_run_killed_once_its_parking_settlement_is_durable(tree_tag);
     fs_create_dir_all(paths_of(&run.repo, &run.run_id).questions())
         .expect("the empty questions directory");
     let exports = run._tree.path().join("observations");
