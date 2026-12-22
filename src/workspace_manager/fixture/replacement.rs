@@ -134,17 +134,26 @@ pub(crate) fn environment_without_ambient_replacement_controls() -> Vec<(OsStrin
 /// Every enumerated control this process still carries, with its value, for
 /// a diagnostic that says what the environment actually was.
 ///
-/// **Two of them carry their value redacted, and that is not caution.** This
-/// box's build wrapper derives `GIT_CONFIG_COUNT=1`,
+/// **Every indexed key, every indexed value and `GIT_CONFIG_PARAMETERS` carry
+/// their value redacted, and that is not caution.** This box's build wrapper
+/// derives `GIT_CONFIG_COUNT=1`,
 /// `GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader` and a
 /// `GIT_CONFIG_VALUE_0` holding a GitHub personal access token, and exports all
 /// three into every `cargo test` it runs (measured 2026-09-12). A diagnostic
 /// that prints an enumerated control's value therefore prints that token into a
 /// failing test's output, and into CI's log, the first time one of these
-/// assertions fires. `GIT_CONFIG_PARAMETERS` is redacted for the same reason:
-/// it is how Git propagates `-c` to its own subprocesses, so it carries the
-/// same pairs. The length is kept, because "set and empty" and "set to
-/// something" are different diagnoses.
+/// assertions fires.
+///
+/// The keys are redacted with the values because a Git configuration key can
+/// hold a credential as well: Git accepts `url.<base>.insteadOf` with any URL
+/// as `<base>`, so a key of the form `url.https://<token>@<host>/.insteadOf`
+/// carries a token in its URL's user part. Every name that starts with a member
+/// of [`REPLACEMENT_CONTROL_PREFIXES`] is redacted, through that constant
+/// itself, so what is redacted here and what is enumerated as a control cannot
+/// drift apart. `GIT_CONFIG_PARAMETERS` is redacted for the same reason: it is
+/// how Git propagates `-c` to its own subprocesses, so it carries the same
+/// pairs, keys and values both. The length is kept, because "set and empty" and
+/// "set to something" are different diagnoses.
 pub(crate) fn ambient_replacement_controls() -> Vec<String> {
     let mut seen: Vec<String> = std::env::vars_os()
         .filter(|(key, _)| is_ambient_replacement_control(key))
@@ -161,11 +170,15 @@ pub(crate) fn ambient_replacement_controls() -> Vec<String> {
     seen
 }
 
-/// Whether `key`'s **value** may be a credential, and so must never reach a
-/// panic message. See [`ambient_replacement_controls`] for the measurement.
+/// Whether `key`'s **value** may be a credential -- a Git configuration key
+/// included -- and so must never reach a panic message. See
+/// [`ambient_replacement_controls`] for the measurement.
 fn carries_a_credential(key: &OsStr) -> bool {
     let name = key.to_string_lossy().to_ascii_uppercase();
-    name.starts_with("GIT_CONFIG_VALUE_") || name == "GIT_CONFIG_PARAMETERS"
+    name == "GIT_CONFIG_PARAMETERS"
+        || REPLACEMENT_CONTROL_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Refuse to measure replacement behaviour in a process that still carries an

@@ -4431,6 +4431,30 @@ fn run_replacement_control_probe(row: &HostileEnvironment, leg: Leg) -> std::pro
     command.status().expect("spawn the control probe")
 }
 
+/// Run [`replacement_control_probe_helper`] in its `pinned` mode with `env`
+/// set, and return its exit status and both of its streams.
+///
+/// The neutralisation comes first, before anything `env` sets: it takes away
+/// every control the machine running the suite exports -- a real credential
+/// among them, on a box whose build wrapper exports one -- so the only controls
+/// that can reach the child's output are the ones `env` put there.
+fn refused_control_probe(env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    without_ambient_replacement_controls(&mut command);
+    command
+        .args([
+            "--exact",
+            "workspace_manager::tests::replacement_control_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(REPLACEMENT_CONTROL_PROBE, "pinned");
+    for &(key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("spawn the control probe")
+}
+
 /// `GIT_CONFIG` captures a fixture's own configuration write, and the
 /// neutralisation takes it away before the write happens (PR #271, round 3).
 ///
