@@ -162,6 +162,9 @@ fn native_units(text: &OsStr) -> Vec<u16> {
 mod tests {
     use super::*;
     use crate::planner::prepare::state_directories;
+    use crate::workspace_manager::fixture::{
+        create_dir, link_directory, remove_dir, scratch, write_file,
+    };
 
     /// Steps 1, 3 and 4 as `prepare` runs them, with the test's own state directories.
     fn checked(typed: &Path, states: &[PathBuf]) -> Result<Target, Refusal> {
@@ -171,6 +174,46 @@ mod tests {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+
+    /// The path resolved, as the check resolves a parent. The temporary directory can itself be a
+    /// link, so every expected parent is built on the scratch tree resolved.
+    fn resolved(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).expect("the path resolves")
+    }
+
+    /// Asserts that `typed` is accepted, that the parent reported is `parent` and the output
+    /// that parent joined to the name, and that nothing is at the output after the check.
+    fn accepted(typed: &Path, states: &[PathBuf], parent: &Path) {
+        let target = match checked(typed, states) {
+            Ok(target) => target,
+            Err(refusal) => panic!("{typed:?} is refused: {refusal:?}"),
+        };
+        let name = typed.file_name().expect("the output has a name");
+        assert_eq!(target.parent, parent, "{typed:?}");
+        assert_eq!(target.output, parent.join(name), "{typed:?}");
+        let after = std::fs::symlink_metadata(&target.output).err();
+        let kind = after.map(|error| error.kind());
+        assert_eq!(kind, Some(ErrorKind::NotFound), "{typed:?}");
+    }
+
+    fn refused(typed: &Path, states: &[PathBuf], refusal: Refusal) {
+        let answer = checked(typed, states).err();
+        assert_eq!(answer, Some(refusal), "{typed:?}");
+    }
+
+    /// A real root at `root` whose `runs` is a link to `store/history`, an ordinary directory: an
+    /// output in a run's directory there is refused, and one in a directory beside it is accepted.
+    fn runs_behind_a_link(tree: &Path, root: &Path, states: &[PathBuf]) {
+        let store = tree.join("store");
+        create_dir(&store.join("history").join("01RUN"));
+        create_dir(&store.join("notes"));
+        create_dir(root);
+        link_directory(&store.join("history"), &root.join("runs"));
+        let typed = store.join("history").join("01RUN").join("plan.md");
+        refused(&typed, states, Refusal::ProtectedLocation);
+        let notes = resolved(tree).join("store").join("notes");
+        accepted(&store.join("notes").join("plan.md"), states, &notes);
     }
 
     #[test]
@@ -222,5 +265,217 @@ mod tests {
         for name in accepted.concat() {
             assert!(!windows_refuses(&wide(name)), "{name:?} is refused");
         }
+    }
+
+    #[test]
+    fn a_new_name_in_an_existing_directory_is_accepted() {
+        let tree = scratch("output-new-name");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let (plain, link) = (root.join("plain"), root.join("link"));
+        create_dir(&plain);
+        link_directory(&plain, &link);
+        let (home, project) = (root.join("home").join(STATE), root.join(STATE));
+        create_dir(&home.join("runs"));
+        create_dir(&project.join("runs"));
+        let existing = state_directories(&home, &project);
+        let absent = state_directories(&root.join("none"), &root.join("nowhere"));
+        for states in [&existing, &absent] {
+            for typed in [plain.join("plan.md"), link.join("plan.md")] {
+                accepted(&typed, states, &real.join("plain"));
+            }
+        }
+
+        // The tests run in the checkout's root, which can lie inside a `.upstroke` directory, as
+        // the engine's own checkouts do: there the bare name is refused for its place.
+        let bare = Path::new("no-such-output-of-the-output-check.md");
+        let here = resolved(Path::new("."));
+        if here.iter().any(|part| part.eq_ignore_ascii_case(STATE)) {
+            refused(bare, &absent, Refusal::ProtectedLocation);
+        } else {
+            accepted(bare, &absent, &here);
+        }
+    }
+
+    #[test]
+    fn a_relocated_home_state_directory_is_still_refused() {
+        let tree = scratch("output-relocated-home");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let moved = root.join("elsewhere").join("kept");
+        let below = moved.join("below");
+        create_dir(&below);
+        create_dir(&root.join("elsewhere").join("beside"));
+        create_dir(&root.join("home"));
+        let home = root.join("home").join(STATE);
+        link_directory(&moved, &home);
+        let states = state_directories(&home, &root.join("repo").join(STATE));
+        for typed in [moved.join("plan.md"), below.join("plan.md")] {
+            refused(&typed, &states, Refusal::ProtectedLocation);
+        }
+        let typed = root.join("elsewhere").join("beside").join("plan.md");
+        let parent = real.join("elsewhere").join("beside");
+        accepted(&typed, &states, &parent);
+    }
+
+    #[test]
+    fn a_link_into_a_state_directory_is_refused() {
+        let tree = scratch("output-link-into-state");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let project = root.join("repo").join(STATE);
+        create_dir(&project.join("drafts"));
+        create_dir(&root.join("repo").join("docs"));
+        link_directory(&project, &root.join("notes"));
+        link_directory(&project.join("drafts"), &root.join("papers"));
+        link_directory(&root.join("repo").join("docs"), &root.join("letters"));
+        let states = state_directories(&root.join("home").join(STATE), &project);
+        for link in ["notes", "papers"] {
+            let typed = root.join(link).join("plan.md");
+            refused(&typed, &states, Refusal::ProtectedLocation);
+        }
+        let docs = real.join("repo").join("docs");
+        accepted(&root.join("letters").join("plan.md"), &states, &docs);
+    }
+
+    #[test]
+    fn a_relocated_project_state_directory_is_refused() {
+        let tree = scratch("output-relocated-project");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let repo = root.join("repo");
+        create_dir(&repo.join("kept"));
+        create_dir(&repo.join("other"));
+        link_directory(&repo.join("kept"), &repo.join(STATE));
+        let states = state_directories(&root.join("home").join(STATE), &repo.join(STATE));
+        let typed = repo.join("kept").join("plan.md");
+        refused(&typed, &states, Refusal::ProtectedLocation);
+        let other = real.join("repo").join("other");
+        accepted(&repo.join("other").join("plan.md"), &states, &other);
+    }
+
+    #[test]
+    fn a_home_runs_directory_behind_a_link_is_refused() {
+        let tree = scratch("output-home-runs");
+        let home = tree.path().join("home").join(STATE);
+        let states = state_directories(&home, &tree.path().join("repo").join(STATE));
+        runs_behind_a_link(tree.path(), &home, &states);
+    }
+
+    #[test]
+    fn a_project_runs_directory_behind_a_link_is_refused() {
+        let tree = scratch("output-project-runs");
+        let project = tree.path().join("repo").join(STATE);
+        let states = state_directories(&tree.path().join("home").join(STATE), &project);
+        runs_behind_a_link(tree.path(), &project, &states);
+    }
+
+    #[test]
+    fn the_state_directory_of_a_machine_without_a_home_is_refused() {
+        let tree = scratch("output-homeless");
+        let temporary = tree.path().join("tmp");
+        let root = temporary.join("upstroke");
+        create_dir(&root);
+        let states = state_directories(&root, &tree.path().join("repo").join(STATE));
+        let typed = root.join("plan.md");
+        refused(&typed, &states, Refusal::ProtectedLocation);
+        let parent = resolved(tree.path()).join("tmp");
+        accepted(&temporary.join("plan.md"), &states, &parent);
+    }
+
+    #[test]
+    fn an_existing_name_and_a_dangling_link_are_refused() {
+        let tree = scratch("output-existing");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let out = root.join("out");
+        write_file(&out.join("file.md"), b"kept\n");
+        create_dir(&out.join("directory.md"));
+        create_dir(&root.join("gone"));
+        link_directory(&root.join("gone"), &out.join("dangling.md"));
+        remove_dir(&root.join("gone"));
+        let states = state_directories(&root.join("home"), &root.join("repo"));
+        for name in ["file.md", "directory.md", "dangling.md"] {
+            refused(&out.join(name), &states, Refusal::OutputExists);
+        }
+        accepted(&out.join("plan.md"), &states, &real.join("out"));
+    }
+
+    #[test]
+    fn a_missing_parent_and_a_file_as_parent_are_refused() {
+        let tree = scratch("output-parent");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        write_file(&root.join("file.md"), b"kept\n");
+        let states = state_directories(&root.join("home"), &root.join("repo"));
+        for parent in ["missing", "file.md"] {
+            let typed = root.join(parent).join("plan.md");
+            refused(&typed, &states, Refusal::OutputParent);
+        }
+        accepted(&root.join("plan.md"), &states, &real);
+    }
+
+    #[test]
+    fn a_state_directory_that_cannot_be_resolved_refuses_every_output() {
+        let tree = scratch("output-unresolved");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let typed = root.join("work").join("plan.md");
+        create_dir(&root.join("work"));
+        create_dir(&root.join("home"));
+        create_dir(&root.join("kept"));
+        let home = root.join("home").join(STATE);
+        let project = root.join("repo").join(STATE);
+        let linked_root = state_directories(&home, &project);
+        let linked_runs = state_directories(&root.join("kept"), &project);
+        for states in [&linked_root, &linked_runs] {
+            accepted(&typed, states, &real.join("work"));
+        }
+
+        let gone = root.join("gone");
+        for link in [home, root.join("kept").join("runs")] {
+            create_dir(&gone);
+            link_directory(&gone, &link);
+            remove_dir(&gone);
+        }
+        let kind = ErrorKind::NotFound;
+        for states in [&linked_root, &linked_runs] {
+            refused(&typed, states, Refusal::StateDirectory(kind));
+        }
+    }
+
+    #[test]
+    fn state_directories_are_compared_without_ascii_case() {
+        let tree = scratch("output-state-case");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let state = root.join("Upstroke");
+        let other = root.join("uPSTROKE");
+        let below = other.join("below");
+        create_dir(&state);
+        create_dir(&below);
+        create_dir(&root.join("Upstrokes"));
+        let states = state_directories(&state, &root.join("repo").join(STATE));
+        for typed in [other.join("plan.md"), below.join("plan.md")] {
+            refused(&typed, &states, Refusal::ProtectedLocation);
+        }
+        let typed = root.join("Upstrokes").join("plan.md");
+        accepted(&typed, &states, &real.join("Upstrokes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_that_cannot_be_searched_is_refused() {
+        use crate::workspace_manager::fixture::{ModeRestored, set_mode};
+
+        let tree = scratch("output-unsearchable");
+        let locked = tree.path().join("locked");
+        create_dir(&locked);
+        let states = state_directories(&tree.path().join("home"), &tree.path().join("repo"));
+        let typed = locked.join("plan.md");
+        {
+            let _restored = ModeRestored::of(&locked);
+            set_mode(&locked, 0o000);
+            if std::fs::read_dir(&locked).is_ok() {
+                // This process lists a directory of mode 000: it ignores permission bits, as
+                // root does, and so cannot build this case.
+                return;
+            }
+            let unreadable = Refusal::OutputUnreadable(ErrorKind::PermissionDenied);
+            refused(&typed, &states, unreadable);
+        }
+        accepted(&typed, &states, &resolved(tree.path()).join("locked"));
     }
 }
