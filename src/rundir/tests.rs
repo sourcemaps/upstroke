@@ -8587,6 +8587,9 @@ fn a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing
         git(&checkout, &["init", "-q", "-b", "main"]);
         git(&checkout, &["config", "user.email", "t@example.invalid"]);
         git(&checkout, &["config", "user.name", "t"]);
+        // Git's automatic maintenance, detached since Git 2.47, would hold a lock file in the
+        // tree that is listed below.
+        git(&checkout, &["config", "maintenance.auto", "false"]);
         fs::write(checkout.join("f"), "x").expect("file");
         git(&checkout, &["add", "f"]);
         git(&checkout, &["commit", "-q", "-m", "one"]);
