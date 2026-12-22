@@ -44,10 +44,11 @@
 //! slot to the [`EffectSiteId`](crate::topology::effects::EffectSiteId) its
 //! funnel runs under, which is effect-site vocabulary rather than naming, and
 //! `effects::tests::every_site_the_inventory_declares_has_a_funnel_that_names_
-//! it_or_is_recorded_absent` reads `src/workspace_manager.rs` **by path** for
-//! exactly those eleven variant literals. They stay in the parent, in a second
+//! it_or_is_recorded_absent` reads `src/workspace_manager.rs` and its non-test
+//! allowlisted `[[funnel]]` children — not this `#![forbid(...)]` module — for
+//! those eleven variant literals. They stay in the parent facade, in a second
 //! `impl Slot` block beside the module declaration, so that census keeps
-//! measuring what it measured before the split.
+//! measuring them alongside the funnel children.
 
 // **This child states its own lint level and inherits nothing.** A Rust lint
 // level is scoped by the module tree rather than by the file, so an out-of-line

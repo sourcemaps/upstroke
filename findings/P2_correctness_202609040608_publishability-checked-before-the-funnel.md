@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha: 9dd3a791f19dcee490ae4da006c39ed84a16f304
-location: src/workspace_manager.rs:2179
+location: src/workspace_manager/refs.rs:79
 provenance: pre_existing
 first_bad: SWEEP-WORKTREE-015
 guard: deferred to the parent's sweep (queue row 11), whose funnel this is; the call site names it

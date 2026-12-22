@@ -6,6 +6,8 @@
     reason = "terminal question delivery and the answer prompt are this module's §13 output surface"
 )]
 
+mod render;
+
 use std::cell::Cell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
@@ -14,6 +16,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use self::render::{announcement, waiting_shown};
 use crate::error::UpstrokeError;
 use crate::events::{EffectiveAttribution, QuestionAttribution, UncitedConviction, cited};
 use crate::ir::{Answer, Question, QuestionId};
@@ -196,38 +199,11 @@ fn read_answer_as<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Returns the question header, trimmed context and options numbered from one
+/// as newline-terminated terminal lines. Control characters within each line
+/// become spaces or visible escapes.
 pub fn render_question(question: &Question) -> String {
-    let header = format!(
-        "question {} [{}] — parks: {}",
-        question.id,
-        question.kind,
-        question
-            .affected_tasks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let context = question.context.trim();
-    let all = format!("{header}{context}{}", question.options.concat());
-    let typed = if all.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
-        r"\u{5c}u{"
-    } else {
-        r"\u{"
-    };
-    let mut out = util::terminal::TerminalLines::default();
-    out.push(format_args!("{}", header.replace(r"\u{", typed)));
-    for line in context.split('\n') {
-        out.push(format_args!("{}", line.replace(r"\u{", typed)));
-    }
-    for (index, option) in question.options.iter().enumerate() {
-        out.push(format_args!(
-            "  {}) {}",
-            index + 1,
-            option.replace(r"\u{", typed)
-        ));
-    }
-    out.into_string()
+    render::question(question)
 }
 
 pub trait Notifier {
@@ -244,7 +220,7 @@ impl Notifier for CliNotifier {
     }
 
     fn waiting(&self, line: &str) {
-        eprintln!("{}", waiting_shown(line));
+        let _ = writeln!(std::io::stderr(), "{}", waiting_shown(line));
     }
 
     fn ask(&self, question: &Question) -> Result<(), UpstrokeError> {
@@ -255,35 +231,6 @@ impl Notifier for CliNotifier {
             source,
         })
     }
-}
-
-fn waiting_shown(line: &str) -> String {
-    if line.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
-        util::terminal::one_line(line.replace(r"\u{", r"\u{5c}u{"))
-    } else {
-        util::terminal::one_line(line.to_owned())
-    }
-}
-
-fn announcement(question: &Question) -> String {
-    let first_line = question
-        .context
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("(no context)");
-    waiting_shown(&format!(
-        "question {} [{}]: {} — parking {}; the run continues",
-        question.id,
-        question.kind,
-        util::head(first_line, 160),
-        question
-            .affected_tasks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
 }
 
 static CLI_NOTIFIER: CliNotifier = CliNotifier;
@@ -380,12 +327,22 @@ impl<'a> EventLogAnswers<'a> {
         Self::with_poll(dir, budget, Self::DEFAULT_POLL, sleeper)
     }
 
+    /// Builds a detached answer source with an explicit poll interval.
+    ///
+    /// A zero `poll` interval is normalized to [`Self::DEFAULT_POLL`] so a
+    /// positive wait `budget` always advances toward expiry instead of looping
+    /// indefinitely.
     pub fn with_poll(
         dir: PathBuf,
         budget: Duration,
         poll: Duration,
         sleeper: &'a dyn Sleeper,
     ) -> Self {
+        let poll = if poll.is_zero() {
+            Self::DEFAULT_POLL
+        } else {
+            poll
+        };
         Self {
             dir,
             poll,
@@ -411,12 +368,18 @@ impl AnswerSource for EventLogAnswers<'_> {
         if self.remaining.get().is_zero() {
             return Ok(Answer::Unanswered);
         }
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "\n{}\nNobody is attached to this run, so it is waiting for an answer. From another \
              terminal:\n\n    upstroke answer {}\n",
             render_question(question),
             util::terminal::one_line(question.id.to_string())
-        );
+        )
+        .map_err(|source| UpstrokeError::Filesystem {
+            operation: "write",
+            path: "standard error".into(),
+            source,
+        })?;
         while !self.remaining.get().is_zero() {
             let wait = self.poll.min(self.remaining.get());
             self.sleeper.sleep(wait);
@@ -426,11 +389,17 @@ impl AnswerSource for EventLogAnswers<'_> {
                 return Ok(answer);
             }
         }
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "no answer arrived for {}; the task stays parked and `upstroke resume` will pick up \
              an answer written later",
             util::terminal::one_line(question.id.to_string())
-        );
+        )
+        .map_err(|source| UpstrokeError::Filesystem {
+            operation: "write",
+            path: "standard error".into(),
+            source,
+        })?;
         Ok(Answer::Unanswered)
     }
 }
@@ -526,13 +495,12 @@ pub fn reset_wait_until(now_unix: u64, resets_unix: impl IntoIterator<Item = u64
         .map(|reset| reset.saturating_add(RESET_WAIT_MARGIN.as_secs()))
 }
 
+/// Returns a reset notice with `pool` and `reset_at` inserted verbatim.
+/// Pass the time remaining until two minutes after the reset as `wait`.
+/// During that grace period, pass only the time left in it. The display
+/// rounds whole seconds up to minutes and shows the result in hours and minutes.
 pub fn reset_wait_line(pool: &str, reset_at: &str, wait: Duration) -> String {
-    let whole_minutes = wait.as_secs().div_ceil(60);
-    let (hours, minutes) = (whole_minutes / 60, whole_minutes % 60);
-    format!(
-        "waiting for pool {pool}'s usage limit to reset at {reset_at}: {hours}h {minutes}m, to \
-         two minutes past it"
-    )
+    render::reset_wait_line(pool, reset_at, wait)
 }
 
 #[cfg(test)]
@@ -928,6 +896,211 @@ mod tests {
             Answer::Answered {
                 text: "opaque cursors".to_owned()
             }
+        );
+    }
+
+    struct RecordingSleeper {
+        max_calls: usize,
+        sleeps: std::cell::RefCell<Vec<Duration>>,
+    }
+
+    impl RecordingSleeper {
+        fn bounded(max_calls: usize) -> Self {
+            Self {
+                max_calls,
+                sleeps: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn sleeps(&self) -> Vec<Duration> {
+            self.sleeps.borrow().clone()
+        }
+    }
+
+    impl Sleeper for RecordingSleeper {
+        fn sleep(&self, duration: Duration) {
+            let mut sleeps = self.sleeps.borrow_mut();
+            let call = sleeps.len() + 1;
+            assert!(
+                call <= self.max_calls,
+                "poll {call}, wait {duration:?}, exceeded cap {}",
+                self.max_calls
+            );
+            sleeps.push(duration);
+        }
+    }
+
+    #[test]
+    fn positive_budget_expires_with_a_zero_poll_interval() {
+        let tree = scratch("zero-poll-budget");
+        let dir = tree.path().to_path_buf();
+        let question = Question {
+            id: QuestionId::from("q-488-budget"),
+            kind: QuestionKind::Clarify,
+            affected_tasks: vec![],
+            context: "Budget check".into(),
+            options: vec![],
+        };
+        for poll in [Duration::from_nanos(1), Duration::ZERO] {
+            let sleeper = RecordingSleeper::bounded(4);
+            let source =
+                EventLogAnswers::with_poll(dir.clone(), Duration::from_nanos(1), poll, &sleeper);
+            assert_eq!(
+                source.resolve(&question).expect("read fixture"),
+                Answer::Unanswered
+            );
+            assert_eq!(
+                sleeper.sleeps(),
+                vec![Duration::from_nanos(1)],
+                "poll {poll:?} with 1ns budget should sleep 1ns once and expire"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_poll_interval_falls_back_to_default_poll_and_spends_the_budget() {
+        let tree = scratch("zero-poll-fallback");
+        let dir = tree.path().to_path_buf();
+
+        let ten_secs = RecordingSleeper::bounded(4);
+        let answers = EventLogAnswers::with_poll(
+            dir.clone(),
+            Duration::from_secs(10),
+            Duration::ZERO,
+            &ten_secs,
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 10s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            ten_secs.sleeps(),
+            vec![EventLogAnswers::DEFAULT_POLL, EventLogAnswers::DEFAULT_POLL]
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve after expiry"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            ten_secs.sleeps().len(),
+            2,
+            "spent budget stays exhausted on subsequent calls"
+        );
+
+        let seven_secs = RecordingSleeper::bounded(4);
+        let answers = EventLogAnswers::with_poll(
+            dir.clone(),
+            Duration::from_secs(7),
+            Duration::ZERO,
+            &seven_secs,
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 7s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            seven_secs.sleeps(),
+            vec![EventLogAnswers::DEFAULT_POLL, Duration::from_secs(2)]
+        );
+
+        let zero_budget = RecordingSleeper::bounded(0);
+        let answers =
+            EventLogAnswers::with_poll(dir.clone(), Duration::ZERO, Duration::ZERO, &zero_budget);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 0s"),
+            Answer::Unanswered
+        );
+        assert!(zero_budget.sleeps().is_empty());
+
+        struct RecordingArrivingSleeper {
+            dir: std::path::PathBuf,
+            id: QuestionId,
+            record: AnswerRecord,
+            after: std::cell::Cell<usize>,
+            max_calls: usize,
+            sleeps: std::cell::RefCell<Vec<Duration>>,
+        }
+
+        impl Sleeper for RecordingArrivingSleeper {
+            fn sleep(&self, duration: Duration) {
+                let mut sleeps = self.sleeps.borrow_mut();
+                let call = sleeps.len() + 1;
+                assert!(
+                    call <= self.max_calls,
+                    "poll {call}, wait {duration:?}, exceeded cap {}",
+                    self.max_calls
+                );
+                sleeps.push(duration);
+                let remaining = self.after.get();
+                if remaining == 0 {
+                    return;
+                }
+                self.after.set(remaining - 1);
+                if remaining == 1 {
+                    write_answer(&self.dir, &self.id, &self.record)
+                        .expect("publish the arriving answer");
+                }
+            }
+        }
+
+        let arriving = RecordingArrivingSleeper {
+            dir: dir.clone(),
+            id: question().id,
+            record: AnswerRecord::unattributed(Answer::Answered {
+                text: "arrived under fallback poll".to_owned(),
+            }),
+            after: std::cell::Cell::new(2),
+            max_calls: 6,
+            sleeps: std::cell::RefCell::new(Vec::new()),
+        };
+        let answers =
+            EventLogAnswers::with_poll(dir, Duration::from_secs(20), Duration::ZERO, &arriving);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve arriving"),
+            Answer::Answered {
+                text: "arrived under fallback poll".to_owned()
+            }
+        );
+        assert_eq!(
+            *arriving.sleeps.borrow(),
+            vec![EventLogAnswers::DEFAULT_POLL, EventLogAnswers::DEFAULT_POLL]
+        );
+        let unanswered = Question {
+            id: QuestionId::from("q-488-unanswered"),
+            ..question()
+        };
+        assert_eq!(
+            answers.resolve(&unanswered).expect("resolve remainder"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            *arriving.sleeps.borrow(),
+            vec![
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+            ]
+        );
+    }
+
+    #[test]
+    fn event_log_answers_new_polls_at_the_five_second_default_interval() {
+        let tree = scratch("default-poll-interval");
+        let dir = tree.path().to_path_buf();
+        let recording = RecordingSleeper::bounded(4);
+        let answers = EventLogAnswers::new(dir, Duration::from_secs(12), &recording);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 12s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            recording.sleeps(),
+            vec![
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+            ]
         );
     }
 

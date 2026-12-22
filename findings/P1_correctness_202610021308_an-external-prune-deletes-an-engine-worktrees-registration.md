@@ -5,7 +5,7 @@ disposition: accepted-risk
 category: correctness
 pr: 329
 reviewed_sha: 85f5b09b5fbb2436acd092fa77388d1bea750aef
-location: src/workspace_manager.rs:2649
+location: src/workspace_manager/worktree_ops.rs:66
 provenance: pre_existing
 first_bad: predates PR11: Git's prune decides on an entry before its `locked` exists and deletes it later without looking again, on 2.43.0, 2.50.1 and 2.55.0, so every engine `git worktree add` has both faces; executed at master 5c222ff2's add argv by PR #329's design rounds 7 to 9; prior IDs FUB-D6-PRUNE (face 1) and FUB-D7-R13 (face 2), from PR #329's design reviews 6 and 7, face 2's boundary corrected by FUB-D8-DURINGADD (review 8), and the host-agent subset PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD
 guard: accepted by the owner's RULING X-1 of 2026-10-15, verbatim and whole, as an explicit ruling on its scope per face and per starter, with closures 1 (with C1-4), 2 (O2(a), RULING P-1) and 3 (Choice A) implemented and validated in #333, F's merging change, where it takes effect (the acceptance below), closure 1's integration correction for a worktrees store linked into another repository, its reads and its removal (2cec7594), included, by the dated precisions of 2026-10-27 and 2026-10-28; G6's report cites it and states where it narrows Q1, Q2, Q4 and Q6; re-triaged at each tech-debt sweep (MAINTAINING.md)

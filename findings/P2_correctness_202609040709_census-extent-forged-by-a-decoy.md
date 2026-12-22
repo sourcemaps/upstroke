@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha: ead3573882c931f9c7eaf0846a81be3bffd404a8
-location: src/workspace_manager/tests.rs:8718
+location: src/workspace_manager/tests/sampling_commands_and_budgets.rs:372
 provenance: introduced_by_feature
 first_bad: PR136-PASS2-P1-CENSUS-EXTENT-FORGED-BY-A-LITERAL
 guard: withdrawn rather than repaired a third time, on the coordinator's narrowing ruling of 2026-09-04: a census that reads as a guarantee and can be…

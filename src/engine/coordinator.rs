@@ -281,6 +281,7 @@ pub(super) fn run_harness_inner_with_id(
         warnings,
         unanswerable: Vec::new(),
         exhausted_pools: BTreeMap::new(),
+        preserved_leftovers: false,
         #[cfg(test)]
         after_candidate_capture: opts.after_candidate_capture,
     };
@@ -357,6 +358,7 @@ pub(super) struct Run<'a> {
     pub(super) warnings: Vec<String>,
     pub(super) unanswerable: Vec<QuestionId>,
     pub(super) exhausted_pools: BTreeMap<String, Option<String>>,
+    pub(super) preserved_leftovers: bool,
     #[cfg(test)]
     pub(super) after_candidate_capture: Option<AfterCandidateCapture>,
 }
@@ -500,6 +502,7 @@ impl Run<'_> {
         };
         let stem = format!("{index:02}-{}", util::filename_component(task.id.as_str()));
 
+        let mut uncommitted_retry = false;
         loop {
             let rung_index = self.progress_of(index)?.rung;
             let Some(rung) = chain.rungs.get(rung_index) else {
@@ -512,15 +515,37 @@ impl Run<'_> {
             };
             if let Some(exceeded) = self.budget_breach(index) {
                 self.emit(EventBody::BudgetExceeded { data: exceeded })?;
-                if let Err(error) = workspace.discard_uncommitted() {
-                    self.warnings.push(format!(
-                        "the budget stopped the run, but the working tree could not be cleaned: \
-                         {error}"
-                    ));
+                if uncommitted_retry {
+                    if self.preserved_leftovers {
+                        match workspace.uncommitted_summary() {
+                            Ok(paths) if !paths.is_empty() => {
+                                self.warnings.push(format!(
+                                    "the budget stopped the run after a rejected retry while \
+                                     preserved leftovers were in the checkout, so the working \
+                                     tree was not cleaned and still holds uncommitted path(s) \
+                                     (including any rejected retry edits): {}",
+                                    paths.join(", ")
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.warnings.push(format!(
+                                    "the budget stopped the run after a rejected retry while \
+                                     preserved leftovers were in the checkout, so the working \
+                                     tree was not cleaned, and listing uncommitted paths failed: \
+                                     {error}"
+                                ));
+                            }
+                        }
+                    } else if let Err(error) = workspace.discard_uncommitted() {
+                        self.warnings.push(format!(
+                            "the budget stopped the run, but the working tree could not be cleaned: \
+                             {error}"
+                        ));
+                    }
                 }
                 return Ok(false);
             }
-
             let profile = super::assembly::implementer_profile(
                 super::assembly::ImplementerBinding::of_rung(
                     rung,
@@ -875,6 +900,7 @@ impl Run<'_> {
                 self.workspace
                     .advance_prepared_commit(&result.candidate_branch_ref, &prepared)?;
                 self.workspace.discard_uncommitted()?;
+                self.preserved_leftovers = false;
                 self.emit(EventBody::TaskCommitted {
                     task: task_id.clone(),
                     data: events::TaskCommitted {
@@ -895,8 +921,12 @@ impl Run<'_> {
             )]
             let next = next.expect("a failed attempt has a ladder decision");
 
-            if !matches!(next, Next::RetrySameRung { resume: true }) {
+            if matches!(next, Next::RetrySameRung { resume: true }) {
+                uncommitted_retry = true;
+            } else {
                 self.workspace.discard_uncommitted()?;
+                self.preserved_leftovers = false;
+                uncommitted_retry = false;
             }
 
             match next {

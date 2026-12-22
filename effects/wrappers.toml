@@ -108,90 +108,27 @@
 [[module]]
 path = "src/workspace_manager.rs"
 crate_path = "upstroke::workspace_manager"
-shared = { common_git_dir = 2, create_execution_root = 2, object_exists = 2 }
 funnel = [
     "add_site",
-    "add_worktree",
-    "candidate_commit_tree",
-    "candidate_stage",
-    "candidate_write_tree",
-    "compare_and_swap_ref",
-    "create_execution_root",
-    "create_ref_zero_old",
-    "delete_ref_expected_old",
-    "proposal_cherry_pick",
-    "remove_execution_root",
     "remove_intent_site",
     "remove_site",
-    "remove_staging_leftovers",
-    "repair_materialize",
-    "snapshot_commit_tree",
-    "verify_worktree",
     "write_intent_site",
 ]
 effectful = []
 effectful_unnameable = []
 effect_free = [
-    "acted_through",
-    "acted_through_paths",
-    "add_snapshot",
-    "argv",
-    "assert_publishable",
-    "assert_publishable_pausing",
     "base",
-    "candidate_diff",
-    "changed_paths",
-    "changed_paths_pausing",
-    "commit_parent",
-    "commit_parent_pausing",
-    "commit_tree_sha",
-    "commit_tree_sha_pausing",
     "common_git_dir",
     "composed_common_dir",
-    "core_ignorecase",
     "derive",
-    "direct_ref_target",
     "execution_root",
-    "execution_root_of",
-    "fmt",
-    "from",
     "instance_tag",
     "intent_path",
-    "intents",
-    "intents_pausing",
-    "keeps_common_dir",
-    "kept_instances",
-    "names",
-    "names_in_another_case",
-    "object_directory",
-    "object_exists",
-    "parse",
     "private_root",
-    "proposal_state",
-    "proposal_state_pausing",
-    "quiescence",
-    "reclaim_intents",
-    "refs_under",
-    "refuse_relative_repository_wide_names",
     "refuse_unexpected_refs",
-    "remove_intent",
-    "remove_snapshot",
-    "remove_worktree",
-    "remove_worktree_proving",
     "repo_key",
-    "repo_key_v1",
-    "resolution_manifest",
-    "resolved_conflicts",
-    "revalidate",
-    "revalidate_pausing",
     "row",
     "slot_path",
-    "temporary_object_files",
-    "tolerant_registry_access",
-    "unreachable_objects",
-    "unresolved_conflicts",
-    "worktree_records",
-    "write_intent",
 ]
 
 # The five production children the `m3-rundir` split gave `src/rundir.rs`, added
@@ -222,12 +159,16 @@ effect_free = [
 #
 # Both are widenings. No name that was classified before is unclassified now.
 #
-# Every one of the five is `effect_free`, and that is what the split was arranged
-# to make true: no funnel and no effect site moved. Each child DENIES all three
-# governed lints at file scope and takes no `effects/allowlist.toml` row -- the
-# whole run-directory, answer and lock funnel surface, its atomic publication
-# primitives and its platform locking stayed in the parent, which keeps the
-# allowlist identity.
+# Every one of the five is `effect_free`, and that is what the `m3-rundir` split
+# was arranged to make true: no funnel and no effect site moved in that split.
+# Each child forbids all three governed lints at file scope and takes no
+# `effects/allowlist.toml` row. (A subsequent split moved the domain funnel
+# bodies and R28 cleanup-lease probes out of `src/rundir.rs` into six reviewed
+# allowlisted children -- `publication.rs`, `report.rs`, `husks.rs`,
+# `answers.rs`, `locks.rs`, and `cleanup.rs` -- alongside two more
+# `#![forbid(...)]` pure children, `hooks.rs` and `records.rs`; `src/rundir.rs`
+# retains the shared private atomic-publication/directory helpers and
+# `hold_cleanup_lease_for_child`.)
 [[module]]
 path = "src/rundir/classify.rs"
 crate_path = "upstroke::rundir::classify"
@@ -329,7 +270,24 @@ effect_free = [
     "strip_verbatim",
 ]
 
-# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the parent supplies it, so the effect and its allowlist row stay in `src/workspace_manager.rs`. `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
+# Git environment constants, R5 schema-4 start refusals for ambient repository-wide variables and linked registries, and pure alternates/path parsing. No filesystem writes or process spawns; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/env.rs"
+crate_path = "upstroke::workspace_manager::env"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "alternate_entries",
+    "keeps_common_dir",
+    "not_absolute_alternates",
+    "refuse_linked_registry",
+    "refuse_relative_repository_wide_names",
+    "refuse_relative_repository_wide_values",
+]
+
+# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the effectful funnel modules supply it, so the effects and their allowlist rows stay in `src/workspace_manager.rs` and its five reviewed effectful funnel children (`intents.rs`, `objects.rs`, `refs.rs`, `root.rs`, `worktree_ops.rs`). `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
 [[module]]
 path = "src/workspace_manager/hooks.rs"
 crate_path = "upstroke::workspace_manager::hooks"
@@ -353,6 +311,22 @@ effect_free = [
     "recording_durability",
     "refusal_cause",
     "registry_pause",
+]
+
+# Repair materialization outcomes, conflict-resolution manifest types and parser, and proposal-state enum. Pure data model and string parsing; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/manifest.rs"
+crate_path = "upstroke::workspace_manager::manifest"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "argv",
+    "name_spelling",
+    "names",
+    "names_in_another_case",
+    "parse",
 ]
 
 # Slot and snapshot name arithmetic, the per-incarnation instance names and tags (PR11 follow-up C), and the intent record they are written into. Pure string and path work; not one of these reads or writes the filesystem. `Slot`'s five effect-site accessors are deliberately NOT here -- they stay in the parent, where the site-inventory census reads them by path.
@@ -434,6 +408,35 @@ effect_free = [
     "registration_checkout",
     "stage_record_paths",
     "trim_gitdir",
+]
+
+# Funnel primitive path/working-directory tables (`Primitive`, `ActedThrough`, `GitWorkingDirectory`) and reclaim/writer-proof value types. Pure data tables; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/primitives.rs"
+crate_path = "upstroke::workspace_manager::primitives"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "acted_through",
+    "git_working_dirs",
+]
+
+# Runtime refusal enums (`Refusal`, `NotAbsolute`), error conversions, and R18 repository-key / execution-root derivation. Pure formatting, SHA-256, and path arithmetic; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/refusal.rs"
+crate_path = "upstroke::workspace_manager::refusal"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "execution_root_of",
+    "fmt",
+    "from",
+    "refuse_unplain_run_id",
+    "repo_key_v1",
 ]
 
 # The read-only residue classifier. `residue_classified_sites` keeps the `funnel` class the parent's row gave it -- it derives its answer from the frozen site enums and is reached as part of that surface -- and every other name here observes: no object is written, no ref moved, no index touched. The Git inspections it reads through are the parent's helpers, and so is every process start.
@@ -542,102 +545,355 @@ effect_free = [
     "prunable_reason",
 ]
 
+# Read-only proposal-state, conflict, and resolution-manifest inspection. Forbids all three governed lints; reads index/worktree via the parent's Git runners and `fs::read`/`fs::symlink_metadata`.
+[[module]]
+path = "src/workspace_manager/conflicts.rs"
+crate_path = "upstroke::workspace_manager::conflicts"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "manifest_name",
+    "proposal_state",
+    "proposal_state_pausing",
+    "resolution_manifest",
+    "resolved_conflicts",
+    "staged_against_head",
+    "unmerged_records",
+    "unresolved_conflicts",
+]
+
+# Read-only repository, object, worktree, quiescence, changed-path, and diff inspections. Forbids all three governed lints; invokes only read-only Git inspections and metadata/directory reads.
+[[module]]
+path = "src/workspace_manager/inspect.rs"
+crate_path = "upstroke::workspace_manager::inspect"
+shared = { object_exists = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "candidate_diff",
+    "changed_paths",
+    "changed_paths_pausing",
+    "commit_parent",
+    "commit_parent_pausing",
+    "commit_tree_sha",
+    "commit_tree_sha_pausing",
+    "common_git_dir",
+    "head_commit",
+    "holds_name_prefixed",
+    "index_differs_from_head",
+    "instance_tags_of",
+    "kept_instances",
+    "object_directory",
+    "object_exists",
+    "quiescence",
+    "quiescence_with",
+    "quiet_object_lookup",
+    "refuse_unless_resolves_to_itself",
+    "temporary_object_files",
+    "unreachable_objects",
+    "visit_resolved_records",
+    "worktree_has_unstaged_changes",
+    "worktree_record",
+    "worktree_records",
+    "worktree_records_with",
+]
+
+# Durable slot-intent funnels (`write_intent`, `remove_intent`, `remove_staging_leftovers`) and read-only intent enumeration / reclaim delegation (`intents`, `intents_pausing`, `reclaim_intents`, and internal enumeration helpers). Private `write_synced`/`sync_file_recorded` stay non-reachable and run only inside `write_intent`'s funnel.
+[[module]]
+path = "src/workspace_manager/intents.rs"
+crate_path = "upstroke::workspace_manager::intents"
+funnel = [
+    "remove_intent",
+    "remove_staging_leftovers",
+    "write_intent",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "earlier_instances",
+    "intent_file_names",
+    "intents",
+    "intents_pausing",
+    "logical_slots",
+    "namespace_instances",
+    "reclaim_intents",
+    "registered_instances",
+    "registered_instances_once",
+]
+
+# Git object-creation funnels (`Object.*`). Every externally reachable item takes its `ObjectSite` through `funnel` or `consult`/`point`; private `clear_pick_state` runs only inside `repair_materialize`'s funnel.
+[[module]]
+path = "src/workspace_manager/objects.rs"
+crate_path = "upstroke::workspace_manager::objects"
+funnel = [
+    "candidate_commit_tree",
+    "candidate_stage",
+    "candidate_write_tree",
+    "proposal_cherry_pick",
+    "repair_materialize",
+    "snapshot_commit_tree",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# INV-17 ref transition funnels (`create_ref_zero_old`, `compare_and_swap_ref`, `delete_ref_expected_old`) and read-only ref inspection/packed-ref helpers. Private `reclaim_own_ref_lock` runs only inside those three `RefSite`-taking funnels.
+[[module]]
+path = "src/workspace_manager/refs.rs"
+crate_path = "upstroke::workspace_manager::refs"
+funnel = [
+    "compare_and_swap_ref",
+    "create_ref_zero_old",
+    "delete_ref_expected_old",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "assert_publishable",
+    "assert_publishable_pausing",
+    "core_ignorecase",
+    "direct_ref_target",
+    "packed_ref_value",
+    "refs_under",
+    "refuse_if_repacked_elsewhere",
+]
+
+# Read-only registration store inspection, closure-1 wholeness checks, staging-name grammar, and torn-registration planning (`repair_torn_registrations` delegates exclusively to the site-taking `remove_instance_proving` funnel). Forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/registration.rs"
+crate_path = "upstroke::workspace_manager::registration"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "directory_is_empty",
+    "git_dir_of",
+    "holds_anything",
+    "instance_under",
+    "is_canonical_ulid",
+    "note_marker_read_attempt",
+    "of",
+    "read",
+    "read_prefix",
+    "read_refused",
+    "refuse_git_dir_over_budget",
+    "registration_anchor",
+    "registration_for",
+    "registration_spelled",
+    "registration_still_names",
+    "registration_whole",
+    "repair_torn_registrations",
+    "revalidate_removal_proving",
+    "staging_kind",
+    "staging_name",
+    "worktree_git_dir",
+]
+
+# In-process per-repository registry RwLock and tolerant retry/backoff combinator. Pure process-local synchronisation; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/registry.rs"
+crate_path = "upstroke::workspace_manager::registry"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "note_access_start",
+    "note_contended",
+    "note_slept_pause",
+    "registry_access_deadline",
+    "registry_lock_of",
+    "registry_now",
+    "sleep_for",
+    "tolerant_registry_access",
+]
+
+# Containment revalidation, acted-through path table resolution, and registration-wholeness guards. Read-only metadata/directory walks; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/revalidation.rs"
+crate_path = "upstroke::workspace_manager::revalidation"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "acted_through_paths",
+    "answered_whole",
+    "contained",
+    "git_discovery_paths",
+    "is_manager_slot_path",
+    "refuse_hooks_entries",
+    "refused_if_pruned",
+    "revalidate",
+    "revalidate_acted_through",
+    "revalidate_acted_through_instance",
+    "revalidate_chain",
+    "revalidate_pausing",
+    "revalidate_with",
+    "slot_target",
+]
+
+# R18 execution-root creation and removal funnels (`Worktree.CreateExecutionRoot`, `Worktree.RemoveExecutionRoot`). Both `WorkspaceManager::create_execution_root` and `FreshExecutionRoot::create_execution_root` route through `WorktreeSite::CreateExecutionRoot`.
+[[module]]
+path = "src/workspace_manager/root.rs"
+crate_path = "upstroke::workspace_manager::root"
+shared = { create_execution_root = 2 }
+funnel = [
+    "create_execution_root",
+    "remove_execution_root",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# Detached linked-worktree and exact-snapshot funnels (`Worktree.{Add,AddStaging,Verify,Remove,RemoveStaging}`, `Snapshot.{Add,Remove}`). `add_snapshot`/`remove_snapshot` delegate solely to site-taking funnels; private `sync_checkout_removed`/`sync_slot_directory_absent` run only inside `remove_bound` under `slot.remove_site()`.
+[[module]]
+path = "src/workspace_manager/worktree_ops.rs"
+crate_path = "upstroke::workspace_manager::worktree_ops"
+funnel = [
+    "add_worktree",
+    "remove_instance_proving",
+    "remove_worktree",
+    "remove_worktree_proving",
+    "verify_worktree",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "add_snapshot",
+    "remove_snapshot",
+]
+
 [[module]]
 path = "src/rundir.rs"
 crate_path = "upstroke::rundir"
-shared = { acquire = 2, drop = 4, durability_ledger = 2, enter = 2, hold_cleanup_lease_for_child = 2, holder = 2, hook = 3, is_held = 2, lock_file = 2, new = 2, take = 4 }
+shared = { hold_cleanup_lease_for_child = 2 }
+funnel = []
+effectful = [
+    # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
+    # for the next child the `Command` spawns to inherit that hold (R28). Takes
+    # no site of its own: it is called by `WorkspaceManager::update_ref` in
+    # `src/workspace_manager.rs` for the Ref funnel's site-taking primitives in
+    # `src/workspace_manager/refs.rs`, for the lifetime of each `git update-ref`
+    # child, and denied to every other caller in clippy.toml.
+    "hold_cleanup_lease_for_child",
+]
+effectful_unnameable = []
+effect_free = [
+    "active_cleanup_lease_paths",
+    "answers",
+    "artifacts",
+    "default_private_root",
+    "events",
+    "from_parts",
+    "gate_worktrees",
+    "gates",
+    "lock_file",
+    "new",
+    "plan_json",
+    "public_dir",
+    "questions",
+    "report_json",
+    "reviews",
+    "runs_root",
+    "settings",
+    "transcripts",
+    "with_private_root",
+]
+
+# Observer seam and funnel protocol (`RunDirHooks`, `NoHooks`, `HarnessHooks`,
+# `apply`, `funnel`). Performs no governed effect of its own and forbids all
+# three governed lints.
+[[module]]
+path = "src/rundir/hooks.rs"
+crate_path = "upstroke::rundir::hooks"
+shared = { durability_ledger = 2, hook = 3 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "apply",
+    "durability_ledger",
+    "funnel",
+    "harness",
+    "hook",
+    "ledger",
+    "new",
+    "recording_durability",
+]
+
+# Run-creation record types, `RepoKey` derivation, and read-only post-error
+# commit-record stat. Performs no governed effect and forbids all three
+# governed lints.
+[[module]]
+path = "src/rundir/records.rs"
+crate_path = "upstroke::rundir::records"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "as_str",
+    "commit_record_after_error",
+    "fmt",
+    "for_repo",
+    "for_worktree_git_dir",
+    "from_recorded",
+    "permits_deletion",
+    "v1",
+]
+
+# Run-directory creation, atomic marker/owner/commit record publication, plan
+# writing, and question-payload funnels (`RunDir.*` excluding `WriteReport`,
+# `RemovePublicHusk`, `RemovePrivateHusk`). The twelve `funnel` items issue
+# their effects inside `RunDirSite`-taking funnels; `create_fresh` delegates to
+# private `create_fresh_hooked` (which hooks every creation), while `create`
+# delegates to `create_hooked`, which hooks `create_public_dir` and
+# `create_private_dir` and also creates the eight skeleton directories through
+# the bare `create_dir` helper in `src/rundir.rs` outside any site (reached by
+# sequential resume at `src/engine/resume.rs:436`).
+[[module]]
+path = "src/rundir/publication.rs"
+crate_path = "upstroke::rundir::publication"
 funnel = [
-    "acquire_hooked",
-    "acquire_in_hooked",
     "create_private_dir",
     "create_private_skeleton",
     "create_public_dir",
-    "ingest_answer",
-    "observe_cleanup_hold",
-    "publish_answer",
     "publish_commit_record",
     "publish_marker",
     "publish_owner_record",
-    "release",
     "remove_marker",
-    "remove_private_husk",
-    "remove_public_husk",
-    "remove_unbound_husk",
-    "stage_answer",
     "stage_commit_record",
     "stage_marker",
     "stage_owner_record",
+    "write_plan",
+    "write_question_payload",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "create",
+    # Delegates to the private site-taking fresh-creation implementation.
+    "create_fresh",
+    "create_hooked",
+]
+
+# Report publication funnels (`RunDir.WriteReport` / `Report.Write`) and
+# read-only staging-record / leftover inspection helpers.
+[[module]]
+path = "src/rundir/report.rs"
+crate_path = "upstroke::rundir::report"
+funnel = [
     # The directory barrier of `Report.Write` alone, for a finalization that
     # finds the report current: consults the report's two sites around the
     # barrier exactly as `write_report` does around the write (PR10's round 5;
     # until then it took the hooks for their ledger and reached no site).
     "sync_report_dir",
-    "write_plan",
-    "write_question_payload",
     "write_report",
 ]
-effectful = [
-    # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
-    # for the next child the `Command` spawns to inherit that hold (R28). Takes
-    # no site of its own: it is called inside the Ref funnel's site-taking
-    # primitives in src/workspace_manager.rs, for the lifetime of each
-    # `git update-ref` child, and denied to every other caller in clippy.toml.
-    "hold_cleanup_lease_for_child",
-]
-effectful_unnameable = [
-    "is_held",
-    "take",
-]
+effectful = []
+effectful_unnameable = []
 effect_free = [
-    "acquire",
-    "acquire_in",
-    "active_cleanup_lease_paths",
-    "active_paths",
-    "answers",
-    "artifacts",
-    "as_str",
-    "commit_record_after_error",
-    "create",
-    # Delegates to the private site-taking fresh-creation implementation.
-    "create_fresh",
-    "create_hooked",
-    "default_private_root",
-    "drop",
-    "durability_ledger",
-    "enter",
-    # Enters, on the calling thread and for as long as the returned guards live,
-    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
-    # boundary, so every reaper `spawn_reaper` forks there holds them
-    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
-    # only; no file, lock or process.
-    "enter_carried_cleanup_scope",
-    "enter_cleanup_scope",
-    "entries",
-    "events",
-    "fmt",
-    "for_repo",
-    "for_worktree_git_dir",
-    "from_parts",
-    "from_recorded",
-    "gate_worktrees",
-    "gates",
-    "harness",
-    "holder",
-    "hook",
-    "is_running",
-    "ledger",
-    "lock_file",
-    "new",
-    # `StagedAnswer::path`: the staged answer file's path, for a caller that
-    # inspects the residue. A path; nothing is opened.
-    "path",
-    "permits_deletion",
-    "plan_json",
-    "public_dir",
-    "questions",
     "recorded_report_staging",
-    "recording_durability",
-    "report_json",
     # Lists what the report's protocol has left staged under the public
     # directory — the staging directory and its entries: `symlink_metadata`
     # and `read_dir`, nothing created, renamed or removed. The tests' witness
@@ -645,18 +901,105 @@ effect_free = [
     # and 9).
     "report_staging_leftovers",
     "report_staging_record",
-    "reviews",
-    "runs_root",
-    "settings",
-    "transcripts",
     "unrecorded_report_staging",
-    "v1",
-    "with_private_root",
+]
+
+# Husk-removal funnels (`RunDir.RemovePublicHusk`, `RunDir.RemovePrivateHusk`)
+# and read-only directory-listing helpers shared with `ownership.rs`.
+[[module]]
+path = "src/rundir/husks.rs"
+crate_path = "upstroke::rundir::husks"
+funnel = [
+    "remove_private_husk",
+    "remove_public_husk",
+    "remove_unbound_husk",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "collect_entry_names",
+    "entries",
+    "read_dir_names",
+    "staged_marker_is_a_regular_file",
+]
+
+# Answer-group funnels (`Answer.StageWrite`, `Answer.PublishRename`,
+# `Answer.Ingest`).
+[[module]]
+path = "src/rundir/answers.rs"
+crate_path = "upstroke::rundir::answers"
+funnel = [
+    "ingest_answer",
+    "publish_answer",
+    "stage_answer",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `StagedAnswer::path`: the staged answer file's path, for a caller that
+    # inspects the residue. A path; nothing is opened.
+    "path",
+]
+
+# Lock-group funnels (`Lock.*`), liveness probe (`is_running`), and platform
+# lock primitives (`imp`). Private `imp::take` runs solely inside `Lock.AcquireRun`
+# and `Lock.AcquireWorktree`.
+[[module]]
+path = "src/rundir/locks.rs"
+crate_path = "upstroke::rundir::locks"
+shared = { acquire = 2, drop = 2, holder = 2, take = 2 }
+funnel = [
+    "acquire_hooked",
+    "acquire_in_hooked",
+    "observe_cleanup_hold",
+    "release",
+]
+effectful = []
+effectful_unnameable = [
+    "take",
+]
+effect_free = [
+    "acquire",
+    "acquire_in",
+    "drop",
+    "enter_cleanup_scope",
+    "holder",
+    "is_running",
+    "lock_file",
+    "refused",
+    "release_claim_after_file",
+    "release_file_then",
     # The physical worktree's lock-file path, joined from the worktree git dir:
     # what `WorktreeLock` takes, and what a container runner's dormant backstop
     # takes itself before it may act (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE).
     # A path; nothing is opened.
     "worktree_lock_file",
+]
+
+# Private R28 crash-cleanup lease probes (`take`, `is_held`, called solely
+# inside `locks.rs`'s `Lock.ProbeCleanupExclusive` and `Lock.ObserveCleanupHold`
+# funnels) and per-thread cleanup scope guards.
+[[module]]
+path = "src/rundir/cleanup.rs"
+crate_path = "upstroke::rundir::cleanup"
+shared = { drop = 2, enter = 2, is_held = 2, take = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = [
+    "is_held",
+    "take",
+]
+effect_free = [
+    "active_paths",
+    "cleanup_lock_file",
+    "drop",
+    "enter",
+    # Enters, on the calling thread and for as long as the returned guards live,
+    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
+    # boundary, so every reaper `spawn_reaper` forks there holds them
+    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
+    # only; no file, lock or process.
+    "enter_carried_cleanup_scope",
 ]
 
 [[module]]
@@ -954,7 +1297,7 @@ effect_free = [
 # the precedent, and `ContainerRuntime`'s inspections are classified the same
 # way beside it). Nothing here creates, writes, renames or removes a path, and
 # the spawn that follows a resolution is the parent's `HostRunner::run`, which
-# `runner::contract::tests::every_production_process_start_is_classified` accounts for
+# `runner::contract::tests::censuses::every_production_process_start_is_classified` accounts for
 # under `src/runner/host.rs`.
 [[module]]
 path = "src/runner/host/naming.rs"
@@ -991,36 +1334,13 @@ effect_free = [
 # resolution is required to call them ("resolved by read-only inspection"). They
 # do start a `docker` subprocess, and that subprocess start is accounted by
 # `src/runner/container.rs`'s row in
-# `runner::contract::tests::every_production_process_start_is_classified` rather than
+# `runner::contract::tests::censuses::every_production_process_start_is_classified` rather than
 # here.
 [[module]]
 path = "src/runner/container.rs"
 crate_path = "upstroke::runner::container"
-shared = { discard = 2, materialize = 2, new = 3, phase = 3, trace = 2 }
-funnel = [
-    "write_intent",
-    "create_container",
-    "start_container",
-    "mount_git_view",
-    "stop_container",
-    "remove_container",
-    "unmount_git_view",
-    "remove_intent",
-    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
-    # published half never landed. The frozen `ContainerSite` has eight
-    # variants and this is that same site, not a ninth.
-    "remove_staged_intent",
-    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`): `#[cfg(test)] mod uncovered`.
-    "release",
-    # `release` keeping whether the container itself was stopped and removed,
-    # for the runner's process-fate classification (the reviews of `916852c9`,
-    # regression 1); the same four sites in the same order.
-    "release_classified",
-    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
-    # public since the runner reads its `container_released` fact.
-    "cancel_reached",
-    "reclaim",
-]
+shared = { discard = 2, materialize = 2, new = 2 }
+funnel = []
 effectful = [
     "runtime::ContainerRuntime::create",
     "runtime::ContainerRuntime::start",
@@ -1031,43 +1351,198 @@ effectful = [
 ]
 effectful_unnameable = []
 effect_free = [
+    "available",
+    "closed_by_a_reaper",
+    "collect",
+    "containers_with_label",
+    "image_by_id",
+    "image_by_reference",
+    "image_environment",
+    "new",
+    "observe",
+    "orphan_window",
+    "probe",
+    "volume_present",
+]
+
+# Observer seam and funnel dispatch protocol (`ContainerHooks`, `NoHooks`,
+# `HarnessHooks`, `funnel`, `funnel_reporting_attempt`, `expect_site`). Performs
+# no governed effect of its own and forbids all three governed lints.
+[[module]]
+path = "src/runner/container/hooks.rs"
+crate_path = "upstroke::runner::container::hooks"
+shared = { phase = 3, trace = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "expect_site",
+    "funnel",
+    "funnel_reporting_attempt",
+    # `HarnessHooks`'s two accessors, the pair `src/rundir/hooks.rs`'s own
+    # `HarnessHooks` already classifies here by the same names. Both hand back a
+    # handle the caller already owns -- the shared `HookHarness`, and the
+    # `ContainerTrace` the funnel writes into. Neither reaches the daemon.
+    "harness",
+    "new",
+    "phase",
+    "recording_trace",
     # `ContainerHooks::trace`'s default body -- `ContainerTrace::off()`, what
     # production passes. In the domain since `PR6-LANEF-007`.
     "trace",
-    "available",
+]
+
+# Durable R26 container intent persistence funnels (`Container.WriteIntent`,
+# `Container.RemoveIntent`) and read-only intent directory scanners. Carries
+# `#![allow(clippy::disallowed_methods)]` and forbids `disallowed_types` and
+# `disallowed_macros`.
+[[module]]
+path = "src/runner/container/intent_store.rs"
+crate_path = "upstroke::runner::container::intent_store"
+funnel = [
+    "remove_intent",
+    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
+    # published half never landed. The frozen `ContainerSite` has eight
+    # variants and this is that same site, not a ninth.
+    "remove_staged_intent",
+    "write_intent",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "list_intents",
+    # `PR6-ACCT-007`: the staged half of the same namespace scan. A directory
+    # read and a parse, like `list_intents` beside it.
+    "list_staged_intents",
+    "read_intent",
+]
+
+# The six runtime- and view-primitive Container funnels (`Container.Create`,
+# `Container.Start`, `Container.MountGitView`, `Container.Stop`,
+# `Container.Remove`, `Container.UnmountGitView`); `create_container` also
+# checks R20 credential volumes via read-only `runtime.volume_present` before
+# entering `Container.Create`. Carries `#![allow(clippy::disallowed_methods)]`
+# and forbids `disallowed_types` and `disallowed_macros`.
+[[module]]
+path = "src/runner/container/ops.rs"
+crate_path = "upstroke::runner::container::ops"
+funnel = [
+    "create_container",
+    "mount_git_view",
+    "remove_container",
+    "start_container",
+    "stop_container",
+    "unmount_git_view",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# Container cancel, release, and reclaim orchestration over the Container
+# funnels (`cancel_reached`, `release`, `release_classified`, `reclaim`) plus
+# `CancelResidue::is_empty` and read-only `observe_terminated` (which calls
+# `ContainerRuntime::observe`, classified `effect_free` on `src/runner/container.rs`).
+# Forbids all three governed lints.
+[[module]]
+path = "src/runner/container/lifecycle.rs"
+crate_path = "upstroke::runner::container::lifecycle"
+funnel = [
+    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
+    # public since the runner reads its `container_released` fact.
+    "cancel_reached",
+    "reclaim",
+    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`):
+    # `#[cfg(test)] mod uncovered` in `src/runner/container.rs`.
+    "release",
+    # `release` keeping whether the container itself was stopped and removed,
+    # for the runner's process-fate classification (the reviews of `916852c9`,
+    # regression 1); the same four sites in the same order.
+    "release_classified",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `CancelResidue::is_empty`: whether a cancel or a release had anything
+    # to report; a read of the value it is asked about.
+    "is_empty",
+    "observe_terminated",
+]
+
+# Pure Docker CLI argument builders, `--mount` option validation/formatting,
+# and stdout/inspect/ps output parsers. Forbids all three governed lints and
+# starts no subprocesses.
+[[module]]
+path = "src/runner/container/codec.rs"
+crate_path = "upstroke::runner::container::codec"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "docker_create_arguments",
+    "exit_status_of",
+    "exit_text",
+    "image_environment_of",
+    "into_inspection",
+    "listed_state",
+    "liveness_of",
+    "mount_argument",
+    "mount_option_refusal",
+    "parse_image_inspection",
+    "parse_ps_output",
+    "spelled",
+    "unfinished",
+]
+
+# Pure daemon diagnostic classification and stop/remove settlement logic.
+# Forbids all three governed lints and starts no subprocesses.
+[[module]]
+path = "src/runner/container/diagnostics.rs"
+crate_path = "upstroke::runner::container::diagnostics"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
     # `PR6-RECOV-005`: the two halves of "could not be reached" vs "reached and
     # refused". Both read a string and return a value; neither touches the
     # machine, which is the point -- the classification is reachable, and
     # testable, without a daemon.
     "classify_docker_failure",
+    "establishes",
+    "is_absent",
     "is_unreachable_diagnostic",
-    # `CancelResidue::is_empty`: whether a cancel or a release had anything
-    # to report; a read of the value it is asked about.
-    "is_empty",
-    "closed_by_a_reaper",
-    "collect",
-    "containers_with_label",
-    # `HarnessHooks`'s two accessors, the pair `src/rundir.rs`'s own
-    # `HarnessHooks` already classifies here by the same names. Both hand back a
-    # handle the caller already owns -- the shared `HookHarness`, and the
-    # `ContainerTrace` the funnel writes into. Neither reaches the daemon.
-    "harness",
-    "image_by_id",
-    "image_by_reference",
-    "image_environment",
-    "list_intents",
-    # `PR6-ACCT-007`: the staged half of the same namespace scan. A directory
-    # read and a parse, like `list_intents` beside it.
-    "list_staged_intents",
-    "new",
-    "observe",
-    "observe_terminated",
-    "orphan_window",
-    "phase",
-    "probe",
-    "read_intent",
-    "recording_trace",
-    "volume_present",
+    "refused",
+    "removal_answer",
+    "settle_remove",
+    "settle_stop",
+    "stop_answer",
+]
+
+# Pure in-memory attached-client settlement ledger, outcome classifiers, and
+# polling/verdict helpers (`impl DockerCli` non-subprocess methods over
+# `deliveries` and `unresolved_questions`; `await_started` and
+# `answer_recording_stop` invoke caller-supplied closures). Forbids all three
+# governed lints and starts no subprocesses itself.
+[[module]]
+path = "src/runner/container/client.rs"
+crate_path = "upstroke::runner::container::client"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "answer_recording_stop",
+    "answer_within",
+    "await_started",
+    "client_record",
+    "combined_removal",
+    "delivery_verdict",
+    "describe",
+    "has_ended",
+    "keep_client_record",
+    "own_client",
+    "settle_client",
+    "settle_client_of",
+    "settle_removed_client",
+    "unanswered",
 ]
 
 [[module]]
@@ -1119,8 +1594,8 @@ effectful_unnameable = [
 # `<workspace>/.git` and `commondir`; `detached_head` reads `HEAD` and the loose
 # ref it may name. Both return values and write nothing, and a read is not an
 # effect on this denylist -- which governs creation, writing, removal, rename
-# and process start. The same answer `src/runner/container.rs` gives
-# `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
+# and process start. The same answer `src/runner/container/intent_store.rs`
+# gives `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
 # no path at all: they build and read back a `RoleGitView`'s reader projection.
 effect_free = [
     "detached_head",
@@ -1857,6 +2332,31 @@ effect_free = [
 ]
 
 [[module]]
+path = "src/capacity_serve.rs"
+crate_path = "upstroke::capacity_serve"
+funnel = []
+# Capacity handler startup storage, listener, and hardened Unix socket client
+# entry points; denied by path in `clippy.toml` for modules without an
+# allowance, and fenced for frozen legacy modules that allow
+# `clippy::disallowed_methods` by
+# `capacity_serve::tests::only_the_cli_reaches_capacity_serve`, so only
+# `upstroke capacity` CLI commands (or allowlisted tests) may invoke them.
+effectful = [
+    "ask",
+    "close",
+    "serve",
+]
+# `CleanupGuard::drop` consolidates RAII teardown for `LockClaim`, `SocketFile`,
+# `SignalHandlers`, `ConnectionSlot`, and `WorkerPool` (multiplicity 1).
+effectful_unnameable = [
+    "drop",
+]
+effect_free = [
+    "default_serve_dir",
+    "default_socket_path",
+]
+
+[[module]]
 path = "src/export.rs"
 crate_path = "upstroke::export"
 funnel = []
@@ -1874,8 +2374,14 @@ funnel = []
 effectful = []
 effectful_unnameable = []
 effect_free = [
+    # Pure Clap CLI argument parsers for `CapacityAskArgs` (`clap::Args` and
+    # `clap::FromArgMatches`), preserving interleaved candidate flag order.
+    "augment_args",
+    "augment_args_for_update",
     "establish",
     "from",
+    "from_arg_matches",
+    "update_from_arg_matches",
 ]
 
 [[module]]
@@ -1914,6 +2420,7 @@ effect_free = [
     "load_captured_with",
     "load_for_report",
     "load_limits",
+    "load_pools",
     "load_with",
     "path",
     "resolved_effort_policy",
@@ -2220,6 +2727,10 @@ not_an_effect = [
     "SIG_IGN",
     "SIG_SETMASK",
     "SIG_UNBLOCK",
+    # Socket level and peer-credential option for read-only `getsockopt`
+    # peer-UID verification in the Linux `capacity_serve` Unix socket client.
+    "SOL_SOCKET",
+    "SO_PEERCRED",
     "SRUN",
     "SSTOP",
     "STDERR_FILENO",
@@ -2229,14 +2740,24 @@ not_an_effect = [
     # policy so that every rest an owner takes answers `EINTR`
     # (`PR320-R5-MAIN-006`); the effect is `syscall`.
     "SYS_clock_nanosleep",
+    # The number of `clone`, which Linux thread-exhaustion tests pass alongside
+    # `SYS_clone3` for musl compatibility; the effect is `syscall`.
+    "SYS_clone",
     "SYS_clone3",
-    # The number of `close`, which the parked-fork isolation witness hands a seccomp
-    # policy so that one descriptor's close answers `EIO`; the effect is `syscall`.
+    # The number of `close`, which both the parked-fork isolation seccomp witness
+    # and the Linux forked-child descriptor sweep pass to `syscall`; the effect is
+    # `syscall`.
     "SYS_close",
     "SYS_close_range",
     "SYS_fcntl",
     "SYS_getdents64",
     "SYS_kill",
+    # The number of `nanosleep`, which Linux seccomp tests pass alongside
+    # `SYS_clock_nanosleep` for musl compatibility; the effect is `syscall`.
+    "SYS_nanosleep",
+    # The number of `open`, which Linux seccomp tests pass alongside
+    # `SYS_openat` for musl compatibility; the effect is `syscall`.
+    "SYS_open",
     # The number of `openat`, which the rundir tests hand a seccomp policy so
     # that every open but a directory's answers `EINTR` (`PR320-R5-MAIN-002`);
     # the effect is `syscall`.
@@ -2281,6 +2802,9 @@ not_an_effect = [
     # Reads the process's own supplementary groups and writes nothing outside
     # the buffer it is handed; the report-group test picks a second group with it.
     "getgroups",
+    # Read-only peer-UID/GID query on a connected AF_UNIX socket on macOS
+    # (`capacity_serve` client peer authentication).
+    "getpeereid",
     "getpgid",
     "getpgrp",
     # The identity of what a descriptor is open on, asked of the kernel through the
@@ -2290,6 +2814,9 @@ not_an_effect = [
     "getpid",
     "getppid",
     "getrlimit",
+    # Read-only socket option query (`SO_PEERCRED`) on a connected AF_UNIX
+    # socket on Linux (`capacity_serve` client peer authentication).
+    "getsockopt",
     "gid_t",
     "id_t",
     "nanosleep",
@@ -2313,13 +2840,18 @@ not_an_effect = [
     "sleep",
     "sock_filter",
     "sock_fprog",
+    # Buffer-length integer type passed to read-only `getsockopt` (`SO_PEERCRED`).
+    "socklen_t",
     # The struct `fstat` and `stat` write, and the `stat` of a path the identity
     # scan compares each descriptor's identity against; metadata reads.
     "stat",
     "suseconds_t",
     "sysconf",
-    "time_t",
     "timespec",
     "timeval",
+    # Output struct filled by read-only `getsockopt(SO_PEERCRED)` on Linux.
+    "ucred",
+    # User-ID integer type populated by read-only `getpeereid` on macOS.
+    "uid_t",
 ]
 

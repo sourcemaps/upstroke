@@ -688,11 +688,57 @@ pub(crate) fn child_leads_its_own_group(pid: u32) -> bool {
     observe_child_group(pid).leads_own_group()
 }
 
+/// `PROC_FLAG_INEXIT` from Darwin's `<sys/proc_info.h>` (`0x4`).
+///
+/// XNU sets `p->p_lflag |= P_LEXIT` in `exit_with_reason()` / `proc_exit()`
+/// before `proc_prepareexit()` sets `P_REF_DEAD` on `p->p_refcount`
+/// (`bsd/kern/kern_exit.c`), and `proc_pidshortbsdinfo()` exposes `P_LEXIT` in
+/// `pbsi_flags` as `PROC_FLAG_INEXIT` (`bsd/kern/proc_info.c`). Between
+/// `proc_prepareexit()` and the end of `proc_exit()`, `proc_find()` /
+/// `getpgid()` already returns `ESRCH` while `p_stat` is still `SRUN` (and
+/// `waitid(WNOHANG | WNOWAIT)` still reports not yet exited) until `proc_exit()`
+/// finally sets `p->p_stat = SZOMB`.
+#[cfg(all(unix, test))]
+pub(crate) const DARWIN_PROC_FLAG_INEXIT: u32 = 0x4;
+
+#[cfg(all(unix, test))]
+pub(crate) fn darwin_exited_record_leads_own_group(
+    pid: libc::pid_t,
+    exited_before: Result<bool, i32>,
+    exited_after: Result<bool, i32>,
+    record_pgid: u32,
+    record_is_zombie: bool,
+    record_flags: u32,
+) -> bool {
+    // `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` answers `Ok(_)` only
+    // for this process's own direct, unreaped child: `Ok(false)` while running
+    // or mid-teardown in `proc_exit()`, `Ok(true)` once `p_stat == SZOMB`, and
+    // `Err(ECHILD)` once reaped or for a stranger. Requiring both brackets to
+    // succeed and rejecting the non-monotonic `(Ok(true), Ok(false))` transition
+    // pins `pid` to the same unreaped child across `getpgid` and `proc_pidinfo`.
+    let owned_throughout = matches!(
+        (exited_before, exited_after),
+        (Ok(false), Ok(_)) | (Ok(true), Ok(true))
+    );
+    if !owned_throughout {
+        return false;
+    }
+    let Ok(expected_pgid) = u32::try_from(pid) else {
+        return false;
+    };
+    if expected_pgid == 0 {
+        return false;
+    }
+    record_pgid == expected_pgid
+        && (record_is_zombie || (record_flags & DARWIN_PROC_FLAG_INEXIT) != 0)
+}
+
 #[cfg(all(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZombieGroupAnswer {
     pub(crate) pgid: u32,
     pub(crate) status: u32,
+    pub(crate) flags: u32,
 }
 
 #[cfg(all(unix, test))]
@@ -717,13 +763,17 @@ impl GroupObservation {
 
     #[cfg(target_os = "macos")]
     fn exited_record_names_its_own_group(&self) -> bool {
-        if self.exited_before != Ok(true) {
+        let Ok(answer) = self.zombie_group else {
             return false;
-        }
-        match (u32::try_from(self.pid), self.zombie_group) {
-            (Ok(pid), Ok(answer)) => answer.pgid == pid && answer.status == libc::SZOMB,
-            _ => false,
-        }
+        };
+        darwin_exited_record_leads_own_group(
+            self.pid,
+            self.exited_before,
+            self.exited_after,
+            answer.pgid,
+            answer.status == libc::SZOMB,
+            answer.flags,
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -763,8 +813,8 @@ impl std::fmt::Display for GroupObservation {
         match self.zombie_group {
             Ok(answer) => write!(
                 f,
-                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {}",
-                answer.pgid, answer.status
+                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {} flags {:#x}",
+                answer.pgid, answer.status, answer.flags
             )?,
             Err(errno) => write!(
                 f,
@@ -846,6 +896,7 @@ fn zombie_group_answer(pid: libc::pid_t) -> Result<ZombieGroupAnswer, i32> {
     Ok(ZombieGroupAnswer {
         pgid: info.pbsi_pgid,
         status: info.pbsi_status,
+        flags: info.pbsi_flags,
     })
 }
 
@@ -1630,6 +1681,21 @@ mod termination {
     use crate::error::UpstrokeError;
     use crate::topology::effects::ProcessSite;
 
+    mod helper_ack;
+    mod helper_wait;
+
+    use self::helper_ack::{
+        AckRead, acknowledged, await_ready, describe_ready_wait, read_guard_ack,
+        read_guard_ack_blocking,
+    };
+    pub(super) use self::helper_ack::{ReadyWait, SetupFailure, SetupStep};
+    pub(super) use self::helper_wait::{
+        EndingRest, EndingRetry, HelperEnd, STILL_THERE_AT_THE_BUDGET,
+    };
+    use self::helper_wait::{HELPER_END_BUDGET, describe_helper_end, poll_for_an_ended_helper};
+    #[cfg(target_os = "linux")]
+    use self::helper_wait::{rest_between_polls, wait_status_of};
+
     static PENDING_TERMINATION: AtomicI32 = AtomicI32::new(0);
     static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
     static CONTINUE_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1661,43 +1727,10 @@ mod termination {
     const REAPER_OK: u8 = 0x84;
     const REAPER_FAIL: u8 = 0x85;
     const REAPER_CANCEL: u8 = 0x86;
-    const REAPER_RESUME_STABLE_POLLS: u8 = 50;
+    pub(super) const REAPER_RESUME_STABLE_POLLS: u8 = 50;
     const HELPER_ABORT: u8 = 0x71;
-    const SETUP_FAILURE_FRAME_LEN: usize = 7;
 
     const HELPER_READY_BUDGET: Duration = Duration::from_secs(2);
-
-    /// How long a **bounded** ending of a helper polls for it after the
-    /// `SIGKILL`, before leaving it behind. The signal is the only thing this
-    /// process can do about a helper it is abandoning; the wait after it is a
-    /// courtesy, and a courtesy that can be waited on for ever is a defect.
-    /// A helper that has not become collectable within this is one the kernel
-    /// is not ready to hand back — it is in uninterruptible I/O with the
-    /// signal pending, say — so the caller is told that and released, and the
-    /// helper is left for this process's own exit to collect. The same two
-    /// seconds `HELPER_READY_BUDGET` gives a helper to start.
-    ///
-    /// The wait after a CLEANUP or CANCEL the reaper **acknowledged** is
-    /// deliberately not bounded by this; see `ReaperEnding::AcknowledgedExit`.
-    /// The wait after a CLEANUP it did not acknowledge is, and so is every
-    /// ending of a helper that is being abandoned.
-    const HELPER_END_BUDGET: Duration = Duration::from_secs(2);
-
-    /// The pause between the polls a bounded ending makes inside
-    /// `HELPER_END_BUDGET`. A helper that ends when it is signalled is
-    /// collectable within one of these, so the common ending costs one pause
-    /// and not the budget.
-    const HELPER_END_POLL_SLICE: Duration = Duration::from_millis(1);
-
-    /// What a bounded wait answers when its budget ran out with a child of
-    /// that number still there: the zero `waitpid(pid, ..., WNOHANG)` itself
-    /// returned. It says *not collectable yet* and never *this pid*, which is
-    /// the distinction row `PR125-CLOSE-PID-IDENTITY-UNDER-A-HOST-WILDCARD-WAITER`
-    /// turns on — an embedding host's wildcard reap may already have taken the
-    /// helper and left its number to another of that host's forks, and no
-    /// `WNOHANG` zero tells the two apart. Nothing downstream may read it as
-    /// the helper.
-    const STILL_THERE_AT_THE_BUDGET: libc::pid_t = 0;
 
     #[derive(Clone, Copy)]
     struct SignalPolicy {
@@ -1748,29 +1781,29 @@ mod termination {
         }
     }
 
-    struct State {
+    pub(super) struct State {
         /// Supervisors that entered before spawn but have not yet registered a pid.
-        spawning: usize,
+        pub(super) spawning: usize,
         /// Active isolated process groups. A signal lease pins the numeric pgid
         /// until the monitor has delivered its snapshot's signal, so `finish`
         /// cannot reap the leader and expose that pgid for reuse first.
-        groups: Vec<RegisteredGroup>,
+        pub(super) groups: Vec<RegisteredGroup>,
         /// Set by the monitor before it kills groups; no later spawn may begin.
-        terminating: bool,
+        pub(super) terminating: bool,
         /// Set before a suspend snapshot and cleared only after continuation;
         /// new launches wait outside the lock for the complete transition.
-        suspending: bool,
-        guard: Guard,
+        pub(super) suspending: bool,
+        pub(super) guard: Guard,
     }
 
-    struct RegisteredGroup {
-        pgid: i32,
+    pub(super) struct RegisteredGroup {
+        pub(super) pgid: i32,
         /// Active monitor signal leases pinning `pgid` against premature removal
         /// and reaping until signal delivery completes.
-        signal_leases: usize,
+        pub(super) signal_leases: usize,
     }
 
-    struct GroupSnapshot {
+    pub(super) struct GroupSnapshot {
         state: Arc<Mutex<State>>,
         pgids: Vec<i32>,
     }
@@ -1808,12 +1841,12 @@ mod termination {
     }
 
     #[derive(Clone, Copy)]
-    struct Guard {
-        command_fd: libc::c_int,
-        ack_fd: libc::c_int,
-        _command_keepalive_fd: libc::c_int,
-        pid: libc::pid_t,
-        identity: libc::c_int,
+    pub(super) struct Guard {
+        pub(super) command_fd: libc::c_int,
+        pub(super) ack_fd: libc::c_int,
+        pub(super) _command_keepalive_fd: libc::c_int,
+        pub(super) pid: libc::pid_t,
+        pub(super) identity: libc::c_int,
     }
 
     enum Phase {
@@ -3153,79 +3186,13 @@ mod termination {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[must_use = "the end of a helper is what its kill and its wait answered; report it"]
-    struct HelperEnd {
-        kill_errno: libc::c_int,
-        waited: libc::pid_t,
-        wait_errno: libc::c_int,
-        status: Option<libc::c_int>,
-        through_identity: bool,
-    }
-
-    fn describe_helper_end(end: HelperEnd) -> String {
-        let (by, wait) = if end.through_identity {
-            (" through the helper's identity", "the wait through it")
-        } else {
-            ("", "the wait")
-        };
-        let signalled = match end.kill_errno {
-            0 => format!("SIGKILL was delivered{by}"),
-            libc::ESRCH if end.through_identity => {
-                "SIGKILL answered ESRCH through the helper's identity, so nothing it named was \
-                 there"
-                    .to_owned()
-            }
-            libc::ESRCH => "SIGKILL answered ESRCH, so nothing of that number was there".to_owned(),
-            errno => format!(
-                "SIGKILL{by} failed: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        };
-        let reaped = if end.waited > 0 {
-            match end.status {
-                None => format!("and {wait} collected it, asking for no exit status"),
-                Some(status) if libc::WIFSIGNALED(status) => format!(
-                    "and {wait} collected it, killed by signal {}",
-                    libc::WTERMSIG(status)
-                ),
-                Some(status) if libc::WIFEXITED(status) => format!(
-                    "and {wait} collected it, having already exited with status {}",
-                    libc::WEXITSTATUS(status)
-                ),
-                Some(status) => format!("and {wait} collected it with raw status {status}"),
-            }
-        } else if end.waited == STILL_THERE_AT_THE_BUDGET && end.wait_errno == 0 {
-            // A `WNOHANG` zero says *not collectable yet*. By number that is
-            // all it says, so this names what it saw rather than the helper;
-            // through an identity the descriptor does name the helper.
-            let left = if end.through_identity {
-                "the helper"
-            } else {
-                "a child of that number"
-            };
-            format!(
-                "and {wait} collected nothing within {HELPER_END_BUDGET:?}, so {left} is left for \
-                 this process's exit to collect"
-            )
-        } else if end.through_identity && end.wait_errno == 0 {
-            "and nothing was waited for, because the signal was not delivered".to_owned()
-        } else {
-            format!(
-                "and {wait} collected nothing: {}",
-                std::io::Error::from_raw_os_error(end.wait_errno)
-            )
-        };
-        format!("{signalled}, {reaped}")
-    }
-
-    const NO_HELPER_IDENTITY: libc::c_int = -1;
+    pub(super) const NO_HELPER_IDENTITY: libc::c_int = -1;
 
     #[cfg(target_os = "linux")]
-    const HELPER_IDENTITY_SWITCH: &str = "UPSTROKE_HELPER_IDENTITY";
+    pub(super) const HELPER_IDENTITY_SWITCH: &str = "UPSTROKE_HELPER_IDENTITY";
 
     #[cfg(target_os = "linux")]
-    const HELPER_IDENTITY_ON: &str = "1";
+    pub(super) const HELPER_IDENTITY_ON: &str = "1";
 
     #[cfg(target_os = "linux")]
     fn helper_identity_path_on() -> bool {
@@ -3372,330 +3339,12 @@ mod termination {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn wait_status_of(code: libc::c_int, value: libc::c_int) -> libc::c_int {
-        const EXIT_SHIFT: libc::c_int = 8;
-        const EXIT_MASK: libc::c_int = 0xff;
-        const SIGNAL_MASK: libc::c_int = 0x7f;
-        const CORE_FLAG: libc::c_int = 0x80;
-        match code {
-            libc::CLD_EXITED => (value & EXIT_MASK) << EXIT_SHIFT,
-            libc::CLD_DUMPED => (value & SIGNAL_MASK) | CORE_FLAG,
-            _ => value & SIGNAL_MASK,
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum SetupStep {
-        SignalDispositions,
-        OwnProcessGroup,
-        OpenCleanupLease,
-        LockCleanupLease,
-        ForkProbe,
-    }
-
-    impl SetupStep {
-        fn to_byte(self) -> u8 {
-            match self {
-                Self::SignalDispositions => 1,
-                Self::OwnProcessGroup => 2,
-                Self::OpenCleanupLease => 3,
-                Self::LockCleanupLease => 4,
-                Self::ForkProbe => 5,
-            }
-        }
-
-        fn from_byte(byte: u8) -> Option<Self> {
-            match byte {
-                1 => Some(Self::SignalDispositions),
-                2 => Some(Self::OwnProcessGroup),
-                3 => Some(Self::OpenCleanupLease),
-                4 => Some(Self::LockCleanupLease),
-                5 => Some(Self::ForkProbe),
-                _ => None,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct SetupFailure {
-        step: SetupStep,
-        index: u8,
-        errno: libc::c_int,
-    }
-
-    impl SetupFailure {
-        fn at(step: SetupStep, errno: libc::c_int) -> Self {
-            Self {
-                step,
-                index: 0,
-                errno,
-            }
-        }
-
-        fn encode(self) -> [u8; SETUP_FAILURE_FRAME_LEN] {
-            let [e0, e1, e2, e3] = self.errno.to_ne_bytes();
-            [
-                HELPER_ABORT,
-                self.step.to_byte(),
-                self.index,
-                e0,
-                e1,
-                e2,
-                e3,
-            ]
-        }
-
-        fn decode(frame: [u8; SETUP_FAILURE_FRAME_LEN]) -> Option<Self> {
-            let [marker, step, index, e0, e1, e2, e3] = frame;
-            if marker != HELPER_ABORT {
-                return None;
-            }
-            Some(Self {
-                step: SetupStep::from_byte(step)?,
-                index,
-                errno: libc::c_int::from_ne_bytes([e0, e1, e2, e3]),
-            })
-        }
-    }
-
     fn report_setup_failure_and_exit(ack_fd: libc::c_int, failure: SetupFailure) -> ! {
         // Best-effort by design: this process ends with status 1 whether or
         // not the frame arrives, and a parent that does not receive it reports
         // "closed with no report", which `helper_ready_failure_helper` pins.
         let _ = write_raw(ack_fd, &failure.encode());
         unsafe { libc::_exit(1) }
-    }
-
-    fn describe_setup_failure(failure: SetupFailure, lease_paths: &[std::ffi::CString]) -> String {
-        use std::os::unix::ffi::OsStrExt;
-
-        let lease = || match lease_paths.get(usize::from(failure.index)) {
-            Some(path) => std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
-                .display()
-                .to_string(),
-            None => format!("number {}", failure.index),
-        };
-        let step = match failure.step {
-            SetupStep::SignalDispositions => "installing its signal dispositions".to_owned(),
-            SetupStep::OwnProcessGroup => "moving into its own process group".to_owned(),
-            SetupStep::OpenCleanupLease => format!("opening the cleanup lease {}", lease()),
-            SetupStep::LockCleanupLease => {
-                format!("taking the shared lock on the cleanup lease {}", lease())
-            }
-            SetupStep::ForkProbe => "forking its probe".to_owned(),
-        };
-        format!(
-            "{step} failed: {}",
-            std::io::Error::from_raw_os_error(failure.errno)
-        )
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum AckRead {
-        Byte(u8),
-        EndOfFile,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Readiness {
-        Readable,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    fn read_guard_ack(fd: libc::c_int, timeout: Duration) -> AckRead {
-        let started = std::time::Instant::now();
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return AckRead::TimedOut;
-            }
-            match wait_readable(fd, remaining) {
-                Readiness::Readable => {}
-                Readiness::TimedOut => return AckRead::TimedOut,
-                Readiness::Failed(libc::EINTR) => continue,
-                Readiness::Failed(errno) => return AckRead::Failed(errno),
-            }
-            let mut ack = 0_u8;
-            // SAFETY: `fd` is the dedicated helper-to-parent pipe and `ack` is
-            // valid writable storage for exactly one byte.
-            let read = unsafe { libc::read(fd, (&mut ack as *mut u8).cast(), 1) };
-            if read == 1 {
-                return AckRead::Byte(ack);
-            }
-            if read == 0 {
-                return AckRead::EndOfFile;
-            }
-            let errno = last_errno();
-            if errno != libc::EINTR {
-                return AckRead::Failed(errno);
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn wait_readable(fd: libc::c_int, timeout: Duration) -> Readiness {
-        let timeout_ms = libc::c_int::try_from(timeout.as_millis())
-            .unwrap_or(libc::c_int::MAX)
-            .max(1);
-        let mut poll_fd = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP,
-            revents: 0,
-        };
-        // SAFETY: `poll_fd` is valid storage for exactly one entry for the
-        // duration of the call, and the timeout is finite.
-        let polled = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
-        match polled {
-            0 => Readiness::TimedOut,
-            ready if ready > 0 => Readiness::Readable,
-            _ => Readiness::Failed(last_errno()),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    unsafe extern "C" {
-        #[link_name = "select$DARWIN_EXTSN"]
-        fn select_beyond_fd_setsize(
-            nfds: libc::c_int,
-            readfds: *mut u32,
-            writefds: *mut u32,
-            errorfds: *mut u32,
-            timeout: *mut libc::timeval,
-        ) -> libc::c_int;
-    }
-
-    #[cfg(target_os = "macos")]
-    fn wait_readable(fd: libc::c_int, timeout: Duration) -> Readiness {
-        const BITS_PER_WORD: usize = 32;
-        let (Ok(slot), Some(nfds)) = (usize::try_from(fd), fd.checked_add(1)) else {
-            return Readiness::Failed(libc::EBADF);
-        };
-        let mut readfds = vec![0_u32; slot / BITS_PER_WORD + 1];
-        if let Some(word) = readfds.get_mut(slot / BITS_PER_WORD) {
-            *word |= 1_u32 << (slot % BITS_PER_WORD);
-        }
-        // `subsec_micros` is below one million, so the second conversion
-        // cannot fail; a `Duration` past `time_t` is clamped, not refused.
-        let mut remaining = libc::timeval {
-            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
-            tv_usec: libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0),
-        };
-        // SAFETY: `readfds` holds `slot / 32 + 1` words, so every bit below
-        // `nfds` lies inside it, which is the contract of the unlimited
-        // variant; the write and error sets may be null; `remaining` is valid
-        // for the call, which may write the time left back into it. The
-        // function is `select(2)` under the symbol the header binds when
-        // `_DARWIN_UNLIMITED_SELECT` is defined, with the same signature.
-        let ready = unsafe {
-            select_beyond_fd_setsize(
-                nfds,
-                readfds.as_mut_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut remaining,
-            )
-        };
-        match ready {
-            0 => Readiness::TimedOut,
-            ready if ready > 0 => Readiness::Readable,
-            _ => Readiness::Failed(last_errno()),
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ReadyWait {
-        Ready,
-        SetupFailed(SetupFailure),
-        TruncatedReport,
-        Unexpected(u8),
-        EndOfFile,
-        TimedOut,
-        Failed(libc::c_int),
-    }
-
-    fn await_ready(fd: libc::c_int, ready: u8, budget: Duration) -> ReadyWait {
-        let started = std::time::Instant::now();
-        match read_guard_ack(fd, budget) {
-            AckRead::Byte(byte) if byte == ready => ReadyWait::Ready,
-            AckRead::Byte(HELPER_ABORT) => {
-                let mut frame = [HELPER_ABORT; SETUP_FAILURE_FRAME_LEN];
-                for slot in frame.iter_mut().skip(1) {
-                    match read_guard_ack(fd, budget.saturating_sub(started.elapsed())) {
-                        AckRead::Byte(byte) => *slot = byte,
-                        AckRead::EndOfFile | AckRead::TimedOut | AckRead::Failed(_) => {
-                            return ReadyWait::TruncatedReport;
-                        }
-                    }
-                }
-                SetupFailure::decode(frame)
-                    .map_or(ReadyWait::TruncatedReport, ReadyWait::SetupFailed)
-            }
-            AckRead::Byte(other) => ReadyWait::Unexpected(other),
-            AckRead::EndOfFile => ReadyWait::EndOfFile,
-            AckRead::TimedOut => ReadyWait::TimedOut,
-            AckRead::Failed(errno) => ReadyWait::Failed(errno),
-        }
-    }
-
-    fn describe_ready_wait(
-        helper: &str,
-        wait: ReadyWait,
-        lease_paths: &[std::ffi::CString],
-    ) -> String {
-        match wait {
-            ReadyWait::Ready => format!("the {helper} said READY"),
-            ReadyWait::SetupFailed(failure) => format!(
-                "the {helper} reported that {}",
-                describe_setup_failure(failure, lease_paths)
-            ),
-            ReadyWait::TruncatedReport => format!("the {helper}'s failure report was cut short"),
-            ReadyWait::Unexpected(byte) => {
-                format!("the acknowledgement pipe carried {byte:#04x} where READY was expected")
-            }
-            ReadyWait::EndOfFile => "the acknowledgement pipe closed with no report".to_owned(),
-            ReadyWait::TimedOut => {
-                "the budget elapsed with nothing on the acknowledgement pipe".to_owned()
-            }
-            ReadyWait::Failed(errno) => format!(
-                "waiting on the acknowledgement pipe failed: {}",
-                std::io::Error::from_raw_os_error(errno)
-            ),
-        }
-    }
-
-    fn acknowledged(fd: libc::c_int, expected: u8, timeout: Duration) -> bool {
-        let started = std::time::Instant::now();
-        loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            match read_guard_ack(fd, remaining) {
-                AckRead::Byte(byte) if byte == expected => return true,
-                AckRead::Byte(_) => continue,
-                AckRead::EndOfFile | AckRead::TimedOut | AckRead::Failed(_) => return false,
-            }
-        }
-    }
-
-    fn read_guard_ack_blocking(fd: libc::c_int) -> Option<u8> {
-        loop {
-            let mut ack = 0_u8;
-            // SAFETY: `fd` is the dedicated guard-to-parent pipe and `ack` is
-            // valid writable storage for exactly one byte. This intentionally
-            // blocks for the whole user-controlled suspension interval.
-            let read = unsafe { libc::read(fd, (&mut ack as *mut u8).cast(), 1) };
-            if read == 1 {
-                return Some(ack);
-            }
-            if read == 0 {
-                return None;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return None;
-            }
-        }
     }
 
     fn write_byte(fd: libc::c_int, byte: u8) -> bool {
@@ -3884,22 +3533,6 @@ mod termination {
         AskingForNoStatus,
     }
 
-    /// How a site answers an interrupted wait, which is a per-site choice for
-    /// the same reason `EndingWait` is: these sites do not all wait alike.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum EndingRetry {
-        /// Report the first interrupted wait rather than making it again. This
-        /// is what the descriptor-configuration failure and the readiness
-        /// failure have each always done.
-        Once,
-        /// Make the wait again while it is interrupted, up to
-        /// `INTERRUPTED_WAIT_ATTEMPTS` times, because giving up on the first
-        /// `EINTR` is what would leave the killed helper unreaped. This is what
-        /// `Guard::abort_setup` has always done, now with the bound §7 requires:
-        /// a wait that is always interrupted returns instead of never returning.
-        WhileInterrupted,
-    }
-
     /// The bound on `EndingRetry::WhileInterrupted`. A wait is interrupted by a
     /// signal that arrived while it blocked, so the retry exists for a handful
     /// of deliveries, not for a stream of them; a wait that is refused this many
@@ -3915,39 +3548,28 @@ mod termination {
     /// start it again; `poll_for_an_ended_helper` is where both are kept, and
     /// `the_retry_bound_counts_interruptions_in_an_ending_and_not_calls` holds
     /// each.
-    const INTERRUPTED_WAIT_ATTEMPTS: u32 = 1024;
+    pub(super) const INTERRUPTED_WAIT_ATTEMPTS: u32 = 1024;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum EndingRest {
-        Resuming,
-        SingleAttempt,
-    }
-
-    fn rest_between_polls(rest: EndingRest) {
-        match rest {
-            EndingRest::Resuming => thread::sleep(HELPER_END_POLL_SLICE),
-            EndingRest::SingleAttempt => rest_once(HELPER_END_POLL_SLICE),
-        }
+    /// Clamps `seconds` to the representable range of a Unix `tv_sec` field
+    /// (`i64` on 64-bit Unix and time64 targets, `i32` on legacy 32-bit Unix),
+    /// letting the field's concrete integer type choose the width.
+    fn saturating_tv_sec<T>(seconds: u64) -> T
+    where
+        T: TryFrom<u64> + TryFrom<i64> + From<i32>,
+    {
+        T::try_from(seconds)
+            .or_else(|_| T::try_from(i64::MAX))
+            .unwrap_or_else(|_| T::from(i32::MAX))
     }
 
     fn rest_once(span: Duration) {
         let request = libc::timespec {
-            tv_sec: libc::time_t::try_from(span.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: saturating_tv_sec(span.as_secs()),
             tv_nsec: libc::c_long::from(span.subsec_nanos()),
         };
         // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
         // for the call, and writes nothing: the remainder pointer is null.
         let _ = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
-    }
-
-    impl EndingRetry {
-        /// How many interrupted waits a site tolerates before it reports one.
-        fn attempts(self) -> u32 {
-            match self {
-                EndingRetry::Once => 1,
-                EndingRetry::WhileInterrupted => INTERRUPTED_WAIT_ATTEMPTS,
-            }
-        }
     }
 
     fn end_unready_guard(
@@ -4021,50 +3643,6 @@ mod termination {
             let wait_errno = if waited < 0 { last_errno() } else { 0 };
             (waited, wait_errno, status)
         })
-    }
-
-    /// `wait_for_an_ended_helper`'s loop, over what each `ask` answered: the
-    /// value `waitpid` returned, the errno it left, and the status it filled.
-    /// Split from the call so the loop's two bounds can be driven with *not
-    /// yet* and `EINTR` interleaved, a sequence the stateless seccomp policies
-    /// this module's tests install cannot produce.
-    ///
-    /// A collected pid returns at once. *Not yet* is asked again after
-    /// `HELPER_END_POLL_SLICE` until `budget` has passed, and is never counted.
-    /// `EINTR` is counted, across the whole ending, and returns once the count
-    /// reaches `retry`'s attempts or `budget` has passed. Any other answer
-    /// returns as it was given.
-    fn poll_for_an_ended_helper(
-        budget: Duration,
-        retry: EndingRetry,
-        rest: EndingRest,
-        mut ask: impl FnMut() -> (libc::pid_t, libc::c_int, libc::c_int),
-    ) -> (libc::pid_t, libc::c_int, libc::c_int) {
-        let deadline = std::time::Instant::now() + budget;
-        let attempts = retry.attempts();
-        let mut interruptions = 0_u32;
-        loop {
-            let (waited, wait_errno, status) = ask();
-            if waited > 0 {
-                return (waited, 0, status);
-            }
-            if waited == STILL_THERE_AT_THE_BUDGET {
-                // Not collectable yet. Never read as the pid: see
-                // `STILL_THERE_AT_THE_BUDGET`.
-                if std::time::Instant::now() >= deadline {
-                    return (STILL_THERE_AT_THE_BUDGET, 0, 0);
-                }
-                rest_between_polls(rest);
-                continue;
-            }
-            if wait_errno != libc::EINTR {
-                return (waited, wait_errno, 0);
-            }
-            interruptions = interruptions.saturating_add(1);
-            if interruptions >= attempts || std::time::Instant::now() >= deadline {
-                return (waited, wait_errno, 0);
-            }
-        }
     }
 
     /// `wait_for_an_ended_helper` through a helper's own identity: the same
@@ -4955,12 +4533,12 @@ mod termination {
     /// cannot allocate or format argv; a `CString`'s heap buffer does not move
     /// when the owning struct moves, so the raw pointers in `ps_argv` remain
     /// valid as long as `_ps` stays alive.
-    struct ReaperContainers {
-        program: std::ffi::CString,
+    pub(super) struct ReaperContainers {
+        pub(super) program: std::ffi::CString,
         /// Backing `CString` storage kept alive for the raw pointers in `ps_argv`.
         _ps: Vec<std::ffi::CString>,
         /// NULL-terminated `argv` for `docker ps …`, pointing into `_ps`.
-        ps_argv: Vec<*const libc::c_char>,
+        pub(super) ps_argv: Vec<*const libc::c_char>,
         /// For a backstop that holds nothing while its coordinator lives
         /// ([`BackstopHold::BeforeActing`]): the exclusion it establishes at
         /// that coordinator's death before it may kill or remove anything,
@@ -5800,44 +5378,141 @@ mod termination {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use super::*;
-        use crate::agent::proc::test_support::{ISOLATED_CHILD_COLLECTION_BOUND, Isolated};
+        use crate::agent::proc::test_support::ISOLATED_CHILD_COLLECTION_BOUND;
+        #[cfg(target_os = "linux")]
+        use crate::agent::proc::tests::container_reaper::{
+            CHILD_THAT_OUTLIVES_ITS_KILL_LIFE, CONTAINER_REAPER_WAIT,
+        };
+        use crate::agent::proc::tests::container_reaper::{
+            CONTAINER_REAPER_CHILD_BOUND, CONTAINER_REAPER_PROGRAM, CONTAINER_REAPER_RUN_DIR,
+            a_container_scope, run_isolated,
+        };
+        #[cfg(target_os = "linux")]
+        use crate::agent::proc::tests::termination_seccomp::{
+            A_BOUNDED_ENDING_RETURNS_WITHIN, A_GROUP_NO_REAPER_REGISTERED,
+            AN_EXHAUSTED_ENDING_RETURNS_WITHIN, DEFAULT_TEARDOWN_WORDS, IDENTITY_CALLS,
+            THE_CARVE_OUT_IS_STILL_WAITING_AFTER, answer_a_wait_by_number_polling_for_nothing_with,
+            answer_a_wait_by_number_that_would_block_with,
+            answer_a_wait_by_number_with_a_status_pointer_with,
+            answer_a_wait_by_number_with_options_with,
+            answer_a_wait_on_a_descriptor_with_options_other_than, answer_call_with,
+            answer_either_call_with, answer_the_identity_call_with,
+            answer_the_wait_on_a_descriptor_with, fixture_variable, refuse_fcntl_on,
+            seccomp_refuse_with, seccomp_succeed_without_acting,
+        };
+        use crate::agent::proc::tests::termination_unit::{
+            ReportedEnding, assert_reaper_settled_all_rounds,
+            assert_reaper_settled_multiple_listings, assert_reaper_stopped_on_repeated_listing,
+            reported_ending, the_identity_path_is_on,
+        };
+        #[cfg(target_os = "linux")]
+        use crate::agent::proc::tests::termination_unit::{
+            assert_either_ending_and_no_other_is_accepted, assert_guard_ended,
+        };
         use std::process::{Command, Stdio};
         use std::time::Instant;
 
-        static REAPED_CHILD_STOP: AtomicBool = AtomicBool::new(false);
-
-        #[test]
-        fn a_pid_enumeration_that_failed_is_not_an_empty_process_group() {
-            const BUFFER: usize = 65_536;
-
-            assert_eq!(listed_pid_bytes(0, libc::ENOMEM, BUFFER), None);
-            assert_eq!(listed_pid_bytes(0, libc::EINVAL, BUFFER), None);
-            assert_eq!(listed_pid_bytes(0, libc::ESRCH, BUFFER), None);
-
-            assert_eq!(listed_pid_bytes(0, 0, BUFFER), Some(0));
-
-            assert_eq!(listed_pid_bytes(8, 0, BUFFER), Some(8));
-            assert_eq!(
-                listed_pid_bytes(
-                    i32::try_from(BUFFER - 4).expect("the buffer fits an i32"),
-                    libc::ENOMEM,
-                    BUFFER
-                ),
-                Some(BUFFER - 4)
-            );
-
-            assert_eq!(
-                listed_pid_bytes(
-                    i32::try_from(BUFFER).expect("the buffer fits an i32"),
-                    0,
-                    BUFFER
-                ),
-                None
-            );
-            assert_eq!(listed_pid_bytes(-1, 0, BUFFER), None);
+        // Pure (effect-free, `clippy::disallowed_*`-free) private `termination`
+        // functions forwarded to the `#![forbid(...)]` child test modules without
+        // altering `termination`'s production surface or `effects/wrappers.toml`.
+        pub(in crate::agent::proc) fn listed_pid_bytes(
+            returned: i32,
+            errno: i32,
+            buffer_bytes: usize,
+        ) -> Option<usize> {
+            super::listed_pid_bytes(returned, errno, buffer_bytes)
         }
+
+        pub(in crate::agent::proc) fn parent_has_stably_resumed(
+            stopped: Option<bool>,
+            running_polls: &mut u8,
+        ) -> bool {
+            super::parent_has_stably_resumed(stopped, running_polls)
+        }
+
+        pub(in crate::agent::proc) fn begin_suspend(
+            state: &Arc<Mutex<State>>,
+        ) -> Option<(GroupSnapshot, Guard)> {
+            super::begin_suspend(state)
+        }
+
+        pub(in crate::agent::proc) fn end_suspend(state: &Arc<Mutex<State>>) -> GroupSnapshot {
+            super::end_suspend(state)
+        }
+
+        pub(in crate::agent::proc) fn claim_launch(
+            state: &Arc<Mutex<State>>,
+        ) -> Result<(), UpstrokeError> {
+            super::claim_launch(state)
+        }
+
+        pub(in crate::agent::proc) fn release_launch(state: &Arc<Mutex<State>>) {
+            super::release_launch(state);
+        }
+
+        pub(in crate::agent::proc) fn groups_when_registered(
+            state: &Arc<Mutex<State>>,
+            terminating: bool,
+        ) -> Option<GroupSnapshot> {
+            super::groups_when_registered(state, terminating)
+        }
+
+        pub(in crate::agent::proc) fn remove_unpinned_group(state: &mut State, pgid: i32) -> bool {
+            super::remove_unpinned_group(state, pgid)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in crate::agent::proc) fn parse_linux_process_stat(stat: &str) -> Option<(i32, u8)> {
+            super::parse_linux_process_stat(stat)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in crate::agent::proc) fn parse_linux_stat_bytes(stat: &[u8]) -> Option<(i32, u8)> {
+            super::parse_linux_stat_bytes(stat)
+        }
+
+        pub(in crate::agent::proc) fn render_container_argv(
+            scope: &crate::runner::container::census::ReaperContainerScope,
+        ) -> Result<ReaperContainers, UpstrokeError> {
+            super::render_container_argv(scope)
+        }
+
+        pub(in crate::agent::proc) fn describe_helper_end(end: HelperEnd) -> String {
+            super::describe_helper_end(end)
+        }
+
+        pub(in crate::agent::proc) fn describe_ready_wait(
+            who: &str,
+            outcome: ReadyWait,
+            leases: &[std::ffi::CString],
+        ) -> String {
+            super::describe_ready_wait(who, outcome, leases)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in crate::agent::proc) fn helper_identity_path_on() -> bool {
+            super::helper_identity_path_on()
+        }
+
+        pub(in crate::agent::proc) fn poll_for_an_ended_helper(
+            budget: Duration,
+            retry: EndingRetry,
+            rest: EndingRest,
+            ask: impl FnMut() -> (libc::pid_t, libc::c_int, libc::c_int),
+        ) -> (libc::pid_t, libc::c_int, libc::c_int) {
+            super::poll_for_an_ended_helper(budget, retry, rest, ask)
+        }
+
+        pub(in crate::agent::proc) fn saturating_tv_sec<T>(seconds: u64) -> T
+        where
+            T: TryFrom<u64> + TryFrom<i64> + From<i32>,
+        {
+            super::saturating_tv_sec(seconds)
+        }
+
+        static REAPED_CHILD_STOP: AtomicBool = AtomicBool::new(false);
 
         #[test]
         fn the_reapers_cleanup_hold_is_shared_between_overlapping_invocations() {
@@ -5885,23 +5560,6 @@ mod termination {
                 errno == libc::EWOULDBLOCK || errno == libc::EAGAIN,
                 "the exclusive probe failed for an unrelated reason: {errno}"
             );
-        }
-
-        #[test]
-        fn reaper_distinguishes_a_probe_pulse_from_a_stable_parent_resume() {
-            let mut running_polls = 0;
-            for _ in 1..REAPER_RESUME_STABLE_POLLS {
-                assert!(!parent_has_stably_resumed(Some(false), &mut running_polls));
-            }
-            assert!(!parent_has_stably_resumed(Some(true), &mut running_polls));
-            assert_eq!(running_polls, 0);
-
-            for _ in 1..REAPER_RESUME_STABLE_POLLS {
-                assert!(!parent_has_stably_resumed(Some(false), &mut running_polls));
-            }
-            assert!(parent_has_stably_resumed(Some(false), &mut running_polls));
-            assert!(!parent_has_stably_resumed(None, &mut running_polls));
-            assert_eq!(running_polls, 0);
         }
 
         extern "C" fn reap_child_transitions(_: libc::c_int) {
@@ -6296,90 +5954,6 @@ mod termination {
         }
 
         #[test]
-        fn a_launch_cannot_enter_after_the_suspend_snapshot() {
-            let state = Arc::new(Mutex::new(State {
-                spawning: 0,
-                groups: vec![RegisteredGroup {
-                    pgid: 41,
-                    signal_leases: 0,
-                }],
-                terminating: false,
-                suspending: false,
-                guard: Guard {
-                    command_fd: -1,
-                    ack_fd: -1,
-                    _command_keepalive_fd: -1,
-                    pid: -1,
-                    identity: NO_HELPER_IDENTITY,
-                },
-            }));
-            let (groups, _) = begin_suspend(&state).expect("begin suspend transition");
-            assert_eq!(&*groups, &[41]);
-
-            let waiting = Arc::clone(&state);
-            let (sent, received) = std::sync::mpsc::channel();
-            let launch = thread::spawn(move || {
-                claim_launch(&waiting).expect("launch after resume");
-                sent.send(()).expect("report launch");
-                release_launch(&waiting);
-            });
-            assert!(
-                received.recv_timeout(Duration::from_millis(50)).is_err(),
-                "a launch entered while the frozen process-group snapshot was active"
-            );
-
-            let resumed = end_suspend(&state);
-            assert_eq!(&*resumed, &[41]);
-            drop(resumed);
-            drop(groups);
-            received
-                .recv_timeout(Duration::from_secs(2))
-                .expect("launch released after resume");
-            launch.join().expect("join launch");
-            let locked = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert_eq!(locked.spawning, 0);
-        }
-
-        #[test]
-        fn signal_snapshot_pins_a_group_until_delivery_finishes() {
-            let state = Arc::new(Mutex::new(State {
-                spawning: 0,
-                groups: vec![RegisteredGroup {
-                    pgid: 41,
-                    signal_leases: 0,
-                }],
-                terminating: false,
-                suspending: false,
-                guard: Guard {
-                    command_fd: -1,
-                    ack_fd: -1,
-                    _command_keepalive_fd: -1,
-                    pid: -1,
-                    identity: NO_HELPER_IDENTITY,
-                },
-            }));
-            let snapshot = groups_when_registered(&state, false).expect("group snapshot");
-            {
-                let mut locked = state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                assert_eq!(locked.groups[0].signal_leases, 1);
-                assert!(
-                    !remove_unpinned_group(&mut locked, 41),
-                    "finish exposed the group id while a signal snapshot held it"
-                );
-            }
-            drop(snapshot);
-            let mut locked = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            assert!(remove_unpinned_group(&mut locked, 41));
-            assert!(locked.groups.is_empty());
-        }
-
-        #[test]
         fn helper_pipe_descriptors_are_close_on_exec() {
             let pipe = create_cloexec_pipe().expect("atomic close-on-exec pipe");
             for fd in pipe {
@@ -6392,16 +5966,6 @@ mod termination {
                 );
                 close_fd(fd);
             }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn linux_stat_parser_handles_spaces_and_closing_parentheses_in_comm() {
-            let stat = "123 (reviewer ) helper) T 7 123 123 0 -1 0";
-            assert_eq!(parse_linux_process_stat(stat), Some((123, b'T')));
-            assert_eq!(parse_linux_stat_bytes(stat.as_bytes()), Some((123, b'T')));
-            assert_eq!(parse_linux_process_stat("malformed"), None);
-            assert_eq!(parse_linux_stat_bytes(b"malformed"), None);
         }
 
         #[cfg(target_os = "linux")]
@@ -6460,66 +6024,6 @@ mod termination {
             assert_eq!(observed, Some(false));
         }
 
-        #[test]
-        fn the_reaper_program_is_resolved_to_an_absolute_path_before_the_fork() {
-            use crate::runner::container::census::ReaperContainerScope;
-            use std::ffi::OsStr;
-            use std::os::unix::ffi::OsStrExt as _;
-            use std::path::Path;
-
-            const ROOT: &str = "/srv/upstroke-reaper-resolve/private";
-            const INCARNATION: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
-
-            fn scope(program: &str) -> ReaperContainerScope {
-                ReaperContainerScope::new(program, Path::new(ROOT), INCARNATION)
-                    .expect("a well-formed scope")
-            }
-            fn execd(rendered: &ReaperContainers) -> std::path::PathBuf {
-                std::path::PathBuf::from(OsStr::from_bytes(rendered.program.as_bytes()))
-            }
-
-            let rendered = render_container_argv(&scope("git")).expect("git is on PATH");
-            let program = execd(&rendered);
-            assert!(
-                program.is_absolute(),
-                "`execv` was handed `{}`, which it will not search `PATH` for",
-                program.display()
-            );
-            assert!(
-                program.is_file(),
-                "`{}` is not a file on this machine",
-                program.display()
-            );
-            assert_eq!(
-                program.file_name(),
-                Some(OsStr::new("git")),
-                "the resolution found something other than the program it was asked for: {}",
-                program.display()
-            );
-            let argv0 = unsafe { std::ffi::CStr::from_ptr(rendered.ps_argv[0]) };
-            assert_eq!(argv0.to_bytes(), program.as_os_str().as_bytes());
-
-            let absent = scope("upstroke-definitely-not-a-real-docker");
-            let message = match render_container_argv(&absent) {
-                Ok(_) => panic!("an unresolvable bare program was accepted"),
-                Err(error) => error.to_string(),
-            };
-            assert!(
-                message.contains("PATH")
-                    && message.contains("upstroke-definitely-not-a-real-docker"),
-                "{message}"
-            );
-            assert!(
-                set_container_reclaim_scope(Some(&absent)).is_err(),
-                "arming accepted a scope whose program cannot be executed"
-            );
-
-            let rendered = render_container_argv(&scope("/usr/bin/docker")).expect("a path");
-            assert_eq!(execd(&rendered), Path::new("/usr/bin/docker"));
-            let rendered = render_container_argv(&scope("./docker")).expect("a relative path");
-            assert_eq!(execd(&rendered), Path::new("./docker"));
-        }
-
         /// The guard comes back with the rendered argv because it owns the
         /// root the stub is under: dropping it here would delete the stub
         /// before the caller runs it. The helper here pre-cleaned a name it
@@ -6553,15 +6057,6 @@ mod termination {
             (tree, rendered)
         }
 
-        fn logged(dir: &std::path::Path, verb: &str) -> Vec<String> {
-            std::fs::read_to_string(dir.join("argv.log"))
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.split_whitespace().next() == Some(verb))
-                .map(str::to_owned)
-                .collect()
-        }
-
         #[test]
         fn the_reaper_performs_as_many_rounds_as_the_machine_needs() {
             const ROUNDS: usize = 12;
@@ -6583,28 +6078,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            let expected: std::collections::BTreeSet<String> =
-                (1..=ROUNDS).map(|n| format!("{n:064}")).collect();
-            assert_eq!(
-                killed,
-                expected,
-                "the reaper stopped early: it killed {} of {ROUNDS}",
-                killed.len()
-            );
-            assert_eq!(removed, expected, "kill and rm did not settle the same set");
-            assert!(
-                logged(dir, "ps").len() > ROUNDS,
-                "{} listings for {ROUNDS} rounds plus the empty one that ends the loop",
-                logged(dir, "ps").len()
-            );
+            assert_reaper_settled_all_rounds(dir, ROUNDS);
         }
 
         #[test]
@@ -6637,33 +6111,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            let killed: std::collections::BTreeSet<String> = logged(dir, "kill")
-                .into_iter()
-                .map(|line| line["kill ".len()..].to_owned())
-                .collect();
-            let removed: std::collections::BTreeSet<String> = logged(dir, "rm")
-                .into_iter()
-                .map(|line| line["rm --force --volumes ".len()..].to_owned())
-                .collect();
-            assert_eq!(
-                killed,
-                expected,
-                "{} of {CONTAINERS} containers were killed; the ids past the end of the first \
-                 listing were dropped rather than settled by a later round",
-                killed.len()
-            );
-            assert_eq!(removed, expected);
-            assert_eq!(
-                std::fs::read_dir(dir.join("ids"))
-                    .expect("the id set")
-                    .count(),
-                0,
-                "the stub still holds containers the reaper never removed"
-            );
-            assert!(
-                logged(dir, "ps").len() >= 3,
-                "one listing cannot hold 130 ids"
-            );
+            assert_reaper_settled_multiple_listings(dir, CONTAINERS, &expected);
         }
 
         #[test]
@@ -6684,77 +6132,7 @@ mod termination {
 
             reclaim_labeled_containers(&rendered);
 
-            assert_eq!(
-                logged(dir, "ps").len(),
-                2,
-                "a repeated listing was acted on again: {:?}",
-                logged(dir, "ps")
-            );
-            assert_eq!(logged(dir, "kill").len(), 2, "{:?}", logged(dir, "kill"));
-            assert_eq!(logged(dir, "rm").len(), 2, "{:?}", logged(dir, "rm"));
-        }
-
-        #[test]
-        fn a_helper_ending_is_described_by_what_the_kill_and_the_wait_answered() {
-            let exited_one = 1 << 8;
-            let killed_by_nine = 9;
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: 0,
-                    waited: 4321,
-                    wait_errno: 0,
-                    status: Some(exited_one),
-                    through_identity: false,
-                }),
-                "SIGKILL was delivered, and the wait collected it, having already exited with \
-                 status 1",
-                "a helper that had already failed its own setup"
-            );
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: 0,
-                    waited: 4321,
-                    wait_errno: 0,
-                    status: Some(killed_by_nine),
-                    through_identity: false,
-                }),
-                "SIGKILL was delivered, and the wait collected it, killed by signal 9",
-                "a helper that was still there when the parent gave up"
-            );
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: 0,
-                    waited: 4321,
-                    wait_errno: 0,
-                    status: None,
-                    through_identity: false,
-                }),
-                "SIGKILL was delivered, and the wait collected it, asking for no exit status",
-                "a helper collected by a wait that asked for no status"
-            );
-            let gone = describe_helper_end(HelperEnd {
-                kill_errno: libc::ESRCH,
-                waited: -1,
-                wait_errno: libc::ECHILD,
-                status: None,
-                through_identity: false,
-            });
-            assert!(
-                gone.contains("SIGKILL answered ESRCH, so nothing of that number was there")
-                    && gone.contains("the wait collected nothing"),
-                "a helper already gone and already collected elsewhere: {gone}"
-            );
-            let refused = describe_helper_end(HelperEnd {
-                kill_errno: libc::EPERM,
-                waited: -1,
-                wait_errno: libc::ECHILD,
-                status: None,
-                through_identity: false,
-            });
-            assert!(
-                refused.starts_with("SIGKILL failed:") && !refused.contains("ESRCH"),
-                "a signal the host refused is not the same as a helper that was gone: {refused}"
-            );
+            assert_reaper_stopped_on_repeated_listing(dir);
         }
 
         #[test]
@@ -7104,38 +6482,9 @@ mod termination {
             );
         }
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        enum ReportedEnding {
-            ItsOwnExit,
-            TheParentsKill,
-        }
-
-        fn reported_ending(message: &str, through_identity: bool) -> Option<ReportedEnding> {
-            let (by, wait) = if through_identity {
-                (" through the helper's identity", "the wait through it")
-            } else {
-                ("", "the wait")
-            };
-            let (_, ending) = message.rsplit_once("; ending it: ")?;
-            let delivered = format!("SIGKILL was delivered{by}, and {wait} collected it, ");
-            match ending.strip_prefix(delivered.as_str())? {
-                "having already exited with status 1" => Some(ReportedEnding::ItsOwnExit),
-                "killed by signal 9" => Some(ReportedEnding::TheParentsKill),
-                _ => None,
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        fn the_identity_path_is_on() -> bool {
-            helper_identity_path_on()
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        fn the_identity_path_is_on() -> bool {
-            false
-        }
-
-        fn a_stand_in_reaper_ended_by(ending: ReportedEnding) -> (HelperEnd, String) {
+        pub(in crate::agent::proc) fn a_stand_in_reaper_ended_by(
+            ending: ReportedEnding,
+        ) -> (HelperEnd, String) {
             let (child, identity) = fork_helper().expect("fork a stand-in reaper");
             if child == 0 {
                 match ending {
@@ -7223,115 +6572,6 @@ mod termination {
             }
         }
 
-        fn assert_either_ending_and_no_other_is_accepted(through_identity: bool) {
-            let lease = std::ffi::CString::new("/runs/01J/cleanup.lock").expect("a path");
-            let report = describe_ready_wait(
-                "reaper",
-                ReadyWait::SetupFailed(SetupFailure {
-                    step: SetupStep::LockCleanupLease,
-                    index: 0,
-                    errno: libc::EWOULDBLOCK,
-                }),
-                std::slice::from_ref(&lease),
-            );
-            let message =
-                |end: HelperEnd| format!("{report}; ending it: {}", describe_helper_end(end));
-
-            let accepted =
-                [ReportedEnding::ItsOwnExit, ReportedEnding::TheParentsKill].map(|ending| {
-                    let (end, left) = a_stand_in_reaper_ended_by(ending);
-                    assert_eq!(
-                        end.through_identity, through_identity,
-                        "the stand-in was ended on the other path{left}: {end:?}"
-                    );
-                    assert_eq!(
-                        reported_ending(&message(end), through_identity),
-                        Some(ending),
-                        "a stand-in ended by {ending:?} was not accepted{left}: {}",
-                        message(end)
-                    );
-                    end
-                });
-
-            let ended_as = |kill_errno, waited, wait_errno, status| HelperEnd {
-                kill_errno,
-                waited,
-                wait_errno,
-                status,
-                through_identity,
-            };
-            let collected: libc::pid_t = 4321;
-            let exited = |code: libc::c_int| Some(code << 8);
-            let refused = [
-                ("another exit status", ended_as(0, collected, 0, exited(7))),
-                (
-                    "an exit status that only begins with 1",
-                    ended_as(0, collected, 0, exited(17)),
-                ),
-                (
-                    "another signal",
-                    ended_as(0, collected, 0, Some(libc::SIGTERM)),
-                ),
-                (
-                    "a child that stopped rather than ended",
-                    ended_as(0, collected, 0, Some((libc::SIGSTOP << 8) | 0x7f)),
-                ),
-                (
-                    "a collection that asked for no status",
-                    ended_as(0, collected, 0, None),
-                ),
-                (
-                    "a child still there when the wait gave up",
-                    ended_as(0, STILL_THERE_AT_THE_BUDGET, 0, None),
-                ),
-                (
-                    "a wait that collected nothing",
-                    ended_as(0, -1, libc::ECHILD, None),
-                ),
-                (
-                    "a SIGKILL that answered ESRCH",
-                    ended_as(libc::ESRCH, collected, 0, exited(1)),
-                ),
-            ];
-            for (what, end) in refused {
-                assert_eq!(
-                    reported_ending(&message(end), through_identity),
-                    None,
-                    "{what} was accepted: {}",
-                    message(end)
-                );
-            }
-            for end in accepted {
-                let other = HelperEnd {
-                    through_identity: !through_identity,
-                    ..end
-                };
-                assert_eq!(
-                    reported_ending(&message(other), through_identity),
-                    None,
-                    "the other path's words were accepted: {}",
-                    message(other)
-                );
-            }
-            let [_, killed] = accepted;
-            let continued = format!("{}; and then more", message(killed));
-            assert_eq!(
-                reported_ending(&continued, through_identity),
-                None,
-                "an ending followed by more was accepted: {continued}"
-            );
-            assert_eq!(
-                reported_ending(&report, through_identity),
-                None,
-                "a message with no ending was accepted: {report}"
-            );
-        }
-
-        #[test]
-        fn a_reaper_that_reported_may_end_by_its_own_exit_or_the_parents_kill_and_nothing_else() {
-            assert_either_ending_and_no_other_is_accepted(the_identity_path_is_on());
-        }
-
         #[test]
         fn a_helper_that_never_acknowledged_reports_what_ending_it_answered() {
             use std::os::unix::process::CommandExt;
@@ -7354,13 +6594,6 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        const IDENTITY_ON: (&str, &str) = (HELPER_IDENTITY_SWITCH, HELPER_IDENTITY_ON);
-
-        #[cfg(target_os = "linux")]
-        const EXIT_BEFORE_READY_WITH_SEVEN: (&str, &str) =
-            ("UPSTROKE_TEST_HELPER_EXIT_BEFORE_READY", "7");
-
-        #[cfg(target_os = "linux")]
         fn quiet_signal_policy() -> SignalPolicy {
             SignalPolicy {
                 termination_mask: 0,
@@ -7371,7 +6604,10 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        fn run_fixture(fixture: &str, vars: &[(&str, &str)]) -> std::process::Output {
+        pub(in crate::agent::proc) fn run_fixture(
+            fixture: &str,
+            vars: &[(&str, &str)],
+        ) -> std::process::Output {
             use std::os::unix::process::CommandExt;
 
             let mut command = Command::new(std::env::current_exe().expect("test executable"));
@@ -7385,30 +6621,6 @@ mod termination {
                 .stdin(Stdio::null())
                 .output()
                 .unwrap_or_else(|error| panic!("run the {fixture} fixture: {error}"))
-        }
-
-        #[cfg(target_os = "linux")]
-        fn assert_fixture_succeeded(fixture: &str, output: &std::process::Output) {
-            use std::os::unix::process::ExitStatusExt;
-
-            assert!(
-                output.status.success(),
-                "{fixture}: status {} (code {:?}, signal {:?})\n{}\n{}",
-                output.status,
-                output.status.code(),
-                output.status.signal(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        fn fixture_variable(name: &str) -> Option<String> {
-            std::env::var_os(name).map(|value| {
-                value
-                    .into_string()
-                    .unwrap_or_else(|value| panic!("{name} is not text: {value:?}"))
-            })
         }
 
         #[cfg(target_os = "linux")]
@@ -7525,16 +6737,6 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn the_end_of_a_helper_follows_its_identity_and_not_its_number() {
-            let output = run_fixture(
-                "identity_teardown_helper",
-                &[("UPSTROKE_IDENTITY_TEARDOWN_HELPER", "1"), IDENTITY_ON],
-            );
-            assert_fixture_succeeded("identity teardown helper", &output);
-        }
-
-        #[cfg(target_os = "linux")]
         fn assert_identity_names(helper: &str, pid: libc::pid_t, identity: libc::c_int) {
             assert!(
                 identity >= 0,
@@ -7606,41 +6808,6 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn a_launched_helper_is_named_by_a_descriptor_taken_at_its_fork() {
-            let output = run_fixture(
-                "launched_helper_identity_helper",
-                &[
-                    ("UPSTROKE_LAUNCHED_HELPER_IDENTITY_HELPER", "named"),
-                    IDENTITY_ON,
-                ],
-            );
-            assert_fixture_succeeded("launched-helper identity helper (path on)", &output);
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_switch_is_on_only_when_it_holds_exactly_one() {
-            for (value, expectation) in
-                [("0", "by-number"), ("yes", "by-number"), ("", "by-number")]
-            {
-                let output = run_fixture(
-                    "launched_helper_identity_helper",
-                    &[
-                        ("UPSTROKE_LAUNCHED_HELPER_IDENTITY_HELPER", expectation),
-                        (HELPER_IDENTITY_SWITCH, value),
-                    ],
-                );
-                assert_fixture_succeeded(
-                    &format!(
-                        "launched-helper identity helper ({HELPER_IDENTITY_SWITCH}={value:?})"
-                    ),
-                    &output,
-                );
-            }
-        }
-
-        #[cfg(target_os = "linux")]
         fn identity_wait_statuses_for(
             exit_code: Option<libc::c_int>,
         ) -> (libc::c_int, libc::c_int) {
@@ -7708,16 +6875,6 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn a_wait_through_an_identity_answers_the_status_waitpid_answers() {
-            let output = run_fixture(
-                "identity_wait_status_helper",
-                &[("UPSTROKE_IDENTITY_WAIT_STATUS_HELPER", "1"), IDENTITY_ON],
-            );
-            assert_fixture_succeeded("identity wait-status helper", &output);
-        }
-
-        #[cfg(target_os = "linux")]
         fn launch_failures_before_ready() -> [(&'static str, String); 2] {
             let launches = [
                 ("Unix cleanup reaper", spawn_reaper(&[]).err()),
@@ -7768,20 +6925,6 @@ mod termination {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_helper_that_ended_before_ready_is_collected_through_its_identity() {
-            let output = run_fixture(
-                "identity_ready_failure_helper",
-                &[
-                    ("UPSTROKE_IDENTITY_READY_FAILURE_HELPER", "1"),
-                    EXIT_BEFORE_READY_WITH_SEVEN,
-                    IDENTITY_ON,
-                ],
-            );
-            assert_fixture_succeeded("identity READY-failure helper", &output);
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
         #[ignore = "subprocess helper"]
         fn reported_ending_identity_helper() {
             if fixture_variable("UPSTROKE_REPORTED_ENDING_IDENTITY_HELPER").is_none() {
@@ -7796,70 +6939,7 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        #[test]
-        fn a_reaper_that_reported_may_end_either_way_through_its_identity() {
-            let output = run_fixture(
-                "reported_ending_identity_helper",
-                &[
-                    ("UPSTROKE_REPORTED_ENDING_IDENTITY_HELPER", "1"),
-                    IDENTITY_ON,
-                ],
-            );
-            assert_fixture_succeeded("reported-ending identity helper", &output);
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_instruction(code: u32, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
-            libc::sock_filter {
-                code: u16::try_from(code).expect("a BPF instruction class fits the kernel's field"),
-                jt,
-                jf,
-                k,
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_load(offset: u32) -> libc::sock_filter {
-            seccomp_instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, offset)
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_jump_if_equal(k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-            seccomp_instruction(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, jt, jf, k)
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_return(k: u32) -> libc::sock_filter {
-            seccomp_instruction(libc::BPF_RET | libc::BPF_K, 0, 0, k)
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_refuse_with(errno: libc::c_int) -> u32 {
-            libc::SECCOMP_RET_ERRNO | u32::try_from(errno).expect("an errno fits u32")
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_syscall_number(number: libc::c_long) -> u32 {
-            u32::try_from(number).expect("a syscall number fits the kernel's field")
-        }
-
-        #[cfg(target_os = "linux")]
-        const SECCOMP_DATA_NR_OFFSET: u32 = 0;
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_argument_words(index: u32) -> (u32, u32) {
-            const SECCOMP_DATA_ARGS_OFFSET: u32 = 16;
-            const ARGUMENT_WIDTH: u32 = 8;
-            let base = SECCOMP_DATA_ARGS_OFFSET + index * ARGUMENT_WIDTH;
-            if cfg!(target_endian = "little") {
-                (base, base + 4)
-            } else {
-                (base + 4, base)
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        fn install_seccomp_policy(program: &mut [libc::sock_filter]) {
+        pub(in crate::agent::proc) fn install_seccomp_policy(program: &mut [libc::sock_filter]) {
             const NONE: libc::c_long = 0;
             const NO_NEW_PRIVS: libc::c_long = 1;
 
@@ -7911,120 +6991,6 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
-        fn answer_call_with(number: libc::c_long, action: u32) {
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(number), 0, 1),
-                seccomp_return(action),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        fn answer_the_wait_on_a_descriptor_with(action: u32) {
-            let (target_low, target_high) = seccomp_argument_words(0);
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_waitid), 0, 4),
-                seccomp_load(target_high),
-                seccomp_jump_if_equal(0, 0, 2),
-                seccomp_load(target_low),
-                seccomp_jump_if_equal(libc::P_PIDFD, 1, 0),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        /// A wait by number whose options are anything but `WNOHANG`.
-        /// The mirror of `answer_a_wait_by_number_with_options_with`, and the
-        /// policy the abandoning teardowns are held to now that their wait is
-        /// polled rather than blocked in: a wait that went back to blocking
-        /// passes `0` here and is fatal.
-        #[cfg(target_os = "linux")]
-        fn answer_a_wait_by_number_polling_for_nothing_with(action: u32) {
-            let (options_low, _) = seccomp_argument_words(2);
-            let polling = u32::try_from(libc::WNOHANG).expect("WNOHANG fits the kernel's field");
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_wait4), 0, 2),
-                seccomp_load(options_low),
-                seccomp_jump_if_equal(polling, 0, 1),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        fn seccomp_jump_if_set(k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-            seccomp_instruction(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, jt, jf, k)
-        }
-
-        #[cfg(target_os = "linux")]
-        fn answer_a_wait_by_number_that_would_block_with(action: u32) {
-            let (options_low, _) = seccomp_argument_words(2);
-            let polling = u32::try_from(libc::WNOHANG).expect("WNOHANG fits the kernel's field");
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_wait4), 0, 2),
-                seccomp_load(options_low),
-                seccomp_jump_if_set(polling, 0, 1),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        fn answer_a_wait_by_number_with_options_with(action: u32) {
-            let (options_low, _) = seccomp_argument_words(2);
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_wait4), 0, 2),
-                seccomp_load(options_low),
-                seccomp_jump_if_equal(0, 0, 1),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        fn answer_a_wait_by_number_with_a_status_pointer_with(action: u32) {
-            let (status_low, status_high) = seccomp_argument_words(1);
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_wait4), 0, 4),
-                seccomp_load(status_low),
-                seccomp_jump_if_equal(0, 0, 3),
-                seccomp_load(status_high),
-                seccomp_jump_if_equal(0, 0, 1),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        const IDENTITY_CALLS: [&str; 3] = ["clone3", "pidfd_send_signal", "waitid_on_a_descriptor"];
-
-        #[cfg(target_os = "linux")]
-        fn answer_the_identity_call_with(which: &str, action: u32) {
-            match which {
-                "clone3" => answer_call_with(libc::SYS_clone3, action),
-                "pidfd_send_signal" => answer_call_with(libc::SYS_pidfd_send_signal, action),
-                "waitid_on_a_descriptor" => answer_the_wait_on_a_descriptor_with(action),
-                other => panic!("no identity call is named {other}"),
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        const DEFAULT_TEARDOWN_WORDS: &str = "ending it: SIGKILL was delivered, and the wait \
-                                              collected it, having already exited with status 7";
-
-        #[cfg(target_os = "linux")]
         #[test]
         #[ignore = "subprocess helper"]
         fn fatal_identity_policy_helper() {
@@ -8068,28 +7034,6 @@ mod termination {
             assert_no_child_left(&format!(
                 "the {shape} shape under a policy fatal on {which}"
             ));
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_policy_fatal_on_an_identity_call_is_not_reached_with_the_path_off() {
-            for which in IDENTITY_CALLS {
-                for (shape, extra) in [
-                    ("launch", None),
-                    ("ready-failure", Some(EXIT_BEFORE_READY_WITH_SEVEN)),
-                ] {
-                    let mut vars = vec![
-                        ("UPSTROKE_FATAL_IDENTITY_POLICY_HELPER", which),
-                        ("UPSTROKE_FATAL_IDENTITY_POLICY_SHAPE", shape),
-                    ];
-                    vars.extend(extra);
-                    let output = run_fixture("fatal_identity_policy_helper", &vars);
-                    assert_fixture_succeeded(
-                        &format!("fatal-policy helper ({which}, {shape})"),
-                        &output,
-                    );
-                }
-            }
         }
 
         #[cfg(target_os = "linux")]
@@ -8141,20 +7085,6 @@ mod termination {
                     assert_no_child_left_asking_for_no_status("the aborted guard");
                 }
                 other => panic!("unknown shape {other}"),
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_default_teardown_makes_the_waits_it_always_made() {
-            for (shape, extra) in [
-                ("options", Some(EXIT_BEFORE_READY_WITH_SEVEN)),
-                ("status-pointer", None),
-            ] {
-                let mut vars = vec![("UPSTROKE_DEFAULT_WAIT_SHAPES_HELPER", shape)];
-                vars.extend(extra);
-                let output = run_fixture("default_wait_shapes_helper", &vars);
-                assert_fixture_succeeded(&format!("default wait-shapes helper ({shape})"), &output);
             }
         }
 
@@ -8254,26 +7184,14 @@ mod termination {
             let Err(message) = launch else {
                 panic!("a launch that could not take an identity started a helper anyway")
             };
+            let emfile = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
             assert!(
                 message.contains("starting Unix cleanup reaper: clone3 with CLONE_PIDFD")
-                    && message.contains("Too many open files"),
+                    && message.contains(&emfile),
                 "the failure did not name the call that had no descriptor to answer with: \
                  {message}"
             );
             assert_no_child_left("a launch refused by the descriptor shortage");
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_launch_that_cannot_name_its_helper_forks_none() {
-            let output = run_fixture(
-                "identity_descriptor_shortage_helper",
-                &[
-                    ("UPSTROKE_IDENTITY_DESCRIPTOR_SHORTAGE_HELPER", "1"),
-                    IDENTITY_ON,
-                ],
-            );
-            assert_fixture_succeeded("identity descriptor-shortage helper", &output);
         }
 
         #[cfg(target_os = "linux")]
@@ -8307,16 +7225,6 @@ mod termination {
                 );
             }
             assert_no_child_left("the refused launches");
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_host_that_refuses_clone3_fails_the_launch_with_the_path_on_and_forks_nothing() {
-            let output = run_fixture(
-                "identity_clone_refused_helper",
-                &[("UPSTROKE_IDENTITY_CLONE_REFUSED_HELPER", "1"), IDENTITY_ON],
-            );
-            assert_fixture_succeeded("identity clone-refused helper", &output);
         }
 
         #[cfg(target_os = "linux")]
@@ -8377,26 +7285,6 @@ mod termination {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_signal_the_host_refuses_through_the_identity_is_neither_retried_by_number_nor_waited_for()
-         {
-            for answer in ["EPERM", "ESRCH"] {
-                let output = run_fixture(
-                    "identity_signal_refused_helper",
-                    &[
-                        ("UPSTROKE_IDENTITY_SIGNAL_REFUSED_HELPER", answer),
-                        ("UPSTROKE_TEST_REAPER_READY_DELAY_MS", "3000"),
-                        IDENTITY_ON,
-                    ],
-                );
-                assert_fixture_succeeded(
-                    &format!("identity signal-refused helper ({answer})"),
-                    &output,
-                );
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
         #[ignore = "subprocess helper"]
         fn identity_wait_refused_helper() {
             let Some(answer) = fixture_variable("UPSTROKE_IDENTITY_WAIT_REFUSED_HELPER") else {
@@ -8410,19 +7298,23 @@ mod termination {
                 "EPERM" => (
                     libc::EPERM,
                     "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: Operation not permitted (os error 1)",
+                     through it collected nothing: Operation not permitted (os error 1)"
+                        .to_owned(),
                 ),
                 "ECHILD" => (
                     libc::ECHILD,
-                    "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: No child processes (os error 10)",
+                    format!(
+                        "ending it: SIGKILL was delivered through the helper's identity, and the \
+                         wait through it collected nothing: {}",
+                        std::io::Error::from_raw_os_error(libc::ECHILD)
+                    ),
                 ),
                 other => panic!("unknown answer {other}"),
             };
             answer_the_wait_on_a_descriptor_with(seccomp_refuse_with(errno));
             for (prefix, message) in launch_failures_before_ready() {
                 assert!(
-                    message.contains(words),
+                    message.contains(&words),
                     "the {prefix}'s refused wait was not answered where the wait was made: \
                      {message}"
                 );
@@ -8436,25 +7328,6 @@ mod termination {
                 assert!(
                     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7,
                     "the {prefix} did not end on its own terms: status {status}"
-                );
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_wait_the_host_refuses_through_the_identity_is_not_retried_by_number() {
-            for answer in ["EPERM", "ECHILD"] {
-                let output = run_fixture(
-                    "identity_wait_refused_helper",
-                    &[
-                        ("UPSTROKE_IDENTITY_WAIT_REFUSED_HELPER", answer),
-                        EXIT_BEFORE_READY_WITH_SEVEN,
-                        IDENTITY_ON,
-                    ],
-                );
-                assert_fixture_succeeded(
-                    &format!("identity wait-refused helper ({answer})"),
-                    &output,
                 );
             }
         }
@@ -8517,50 +7390,6 @@ mod termination {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn the_path_on_makes_no_wait_by_number_and_opens_no_descriptor_after_the_fork() {
-            for (shape, extra) in [
-                ("launch", None),
-                ("ready-failure", Some(EXIT_BEFORE_READY_WITH_SEVEN)),
-            ] {
-                let mut vars = vec![("UPSTROKE_IDENTITY_CALL_SET_HELPER", shape), IDENTITY_ON];
-                vars.extend(extra);
-                let output = run_fixture("identity_call_set_helper", &vars);
-                assert_fixture_succeeded(&format!("identity call-set helper ({shape})"), &output);
-            }
-        }
-
-        /// A guard ended on the ordinary path answered delivery and was
-        /// collected; anything else is printed as the calls answered it.
-        #[cfg(target_os = "linux")]
-        fn assert_guard_ended(end: HelperEnd, what: &str) {
-            assert!(
-                end.kill_errno == 0 && end.waited > 0,
-                "{what} did not end as expected: {}",
-                describe_helper_end(end)
-            );
-        }
-
-        /// Refuse `fcntl` on one descriptor number with `EPERM`, and answer
-        /// every other call as the kernel does.
-        #[cfg(target_os = "linux")]
-        fn refuse_fcntl_on(fd: libc::c_int) {
-            let (fd_low, fd_high) = seccomp_argument_words(0);
-            let fd = u32::try_from(fd).expect("a descriptor fits the argument word");
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_fcntl), 0, 4),
-                seccomp_load(fd_high),
-                seccomp_jump_if_equal(0, 0, 2),
-                seccomp_load(fd_low),
-                seccomp_jump_if_equal(fd, 1, 0),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(seccomp_refuse_with(libc::EPERM)),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
         #[ignore = "subprocess helper"]
         fn guard_abort_end_helper() {
             let Some(answer) = fixture_variable("UPSTROKE_GUARD_ABORT_END_HELPER") else {
@@ -8618,24 +7447,6 @@ mod termination {
             // refuses, and it must find no child. A fixture that reaped a
             // leftover guard itself would pass while production leaked it.
             assert_no_child_left_asking_for_no_status(&format!("the aborted guard ({answer})"));
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_end_of_an_aborted_guard_is_what_its_kill_and_its_wait_answered() {
-            for (answer, extra) in [
-                ("delivered", None),
-                ("EPERM", None),
-                ("ESRCH", None),
-                ("wait-with-status-refused", None),
-                ("wait-with-status-killed", None),
-                ("identity", Some(IDENTITY_ON)),
-            ] {
-                let mut vars = vec![("UPSTROKE_GUARD_ABORT_END_HELPER", answer)];
-                vars.extend(extra);
-                let output = run_fixture("guard_abort_end_helper", &vars);
-                assert_fixture_succeeded(&format!("guard abort-end helper ({answer})"), &output);
-            }
         }
 
         #[cfg(target_os = "linux")]
@@ -8708,50 +7519,6 @@ mod termination {
             ));
         }
 
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_guard_whose_descriptors_cannot_be_configured_reports_its_end() {
-            for (answer, extra) in [
-                ("delivered", None),
-                ("EPERM", None),
-                ("ESRCH", None),
-                ("wait-with-status-refused", None),
-                ("wait-with-status-killed", None),
-                ("identity", Some(IDENTITY_ON)),
-            ] {
-                let mut vars = vec![("UPSTROKE_GUARD_DESCRIPTOR_FAILURE_END_HELPER", answer)];
-                vars.extend(extra);
-                let output = run_fixture("guard_descriptor_failure_end_helper", &vars);
-                assert_fixture_succeeded(
-                    &format!("guard descriptor-failure end helper ({answer})"),
-                    &output,
-                );
-            }
-        }
-
-        /// The wall-clock deadline for a fixture whose every wait by number
-        /// is answered `EINTR`: a retry that lost its bound must FAIL here,
-        /// never hang CI.
-        ///
-        /// **Fixed, and deliberately not derived from
-        /// `INTERRUPTED_WAIT_ATTEMPTS`.** A deadline computed from the constant
-        /// it guards moves when that constant moves. Measured: a first version
-        /// of this took `60ms × INTERRUPTED_WAIT_ATTEMPTS`, and against a
-        /// mutation that set the bound to `u32::MAX` — round 4's shape — the
-        /// deadline grew to years while the exhausted wait ran for 301s, so
-        /// both drivers passed a tree whose retry was effectively unbounded.
-        /// Against this fixed one they fail inside a minute.
-        #[cfg(target_os = "linux")]
-        const INTERRUPTED_WAIT_DEADLINE: Duration = Duration::from_secs(60);
-
-        /// What exhausting the bound is allowed to cost, asserted inside the
-        /// fixture so a failure names the retry rather than the fixture's own
-        /// startup. `INTERRUPTED_WAIT_ATTEMPTS` refused waits cost single-digit
-        /// milliseconds; this is a fixed ceiling for the same reason the
-        /// deadline above is one.
-        #[cfg(target_os = "linux")]
-        const AN_EXHAUSTED_ENDING_RETURNS_WITHIN: Duration = Duration::from_secs(10);
-
         /// The mirror of `assert_no_child_left_asking_for_no_status`, for the
         /// one case where production leaves a child on purpose: a wait that is
         /// answered `EINTR` every time collects nothing, whether it is made
@@ -8796,7 +7563,11 @@ mod termination {
         /// carries a deadline and kills the fixture's process group when the
         /// deadline passes.
         #[cfg(target_os = "linux")]
-        fn run_fixture_within(fixture: &str, vars: &[(&str, &str)], bound: Duration) {
+        pub(in crate::agent::proc) fn run_fixture_within(
+            fixture: &str,
+            vars: &[(&str, &str)],
+            bound: Duration,
+        ) {
             use std::os::unix::process::CommandExt;
 
             let mut command = Command::new(std::env::current_exe().expect("test executable"));
@@ -8902,19 +7673,6 @@ mod termination {
             );
         }
 
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_descriptor_failure_whose_wait_is_interrupted_reports_that_and_returns() {
-            run_fixture_within(
-                "guard_descriptor_failure_interrupted_wait_helper",
-                &[(
-                    "UPSTROKE_GUARD_DESCRIPTOR_FAILURE_INTERRUPTED_WAIT_HELPER",
-                    "1",
-                )],
-                INTERRUPTED_WAIT_DEADLINE,
-            );
-        }
-
         /// `Guard::abort_setup`'s wait, with every `wait4` answered `EINTR`.
         /// That site makes the wait again while it is interrupted, so this
         /// drives the retry to its bound: the only way out of the loop here is
@@ -8970,56 +7728,6 @@ mod termination {
                 "an exhausted retry must not read as a wait that collected the guard: {described}"
             );
             assert_a_child_is_left_behind("the aborted guard's exhausted retry");
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn an_aborted_guard_whose_waits_are_all_interrupted_reports_that_and_returns() {
-            run_fixture_within(
-                "guard_abort_interrupted_wait_helper",
-                &[("UPSTROKE_GUARD_ABORT_INTERRUPTED_WAIT_HELPER", "1")],
-                INTERRUPTED_WAIT_DEADLINE,
-            );
-        }
-
-        /// What a bounded ending of a helper that will not die is allowed to
-        /// cost, asserted inside the fixture so a failure names the ending
-        /// rather than the fixture's own startup.
-        ///
-        /// **Fixed, and deliberately not derived from `HELPER_END_BUDGET`.**
-        /// A ceiling computed from the budget it guards moves when the budget
-        /// moves: a budget raised to a year would be checked against a year
-        /// and pass, which is the defect
-        /// `INTERRUPTED_WAIT_DEADLINE` records for the retry bound beside it.
-        /// Against this fixed one, a raised budget fails here.
-        #[cfg(target_os = "linux")]
-        const A_BOUNDED_ENDING_RETURNS_WITHIN: Duration = Duration::from_secs(10);
-
-        /// The wall-clock deadline for a fixture whose ending must *return*:
-        /// an ending that lost its bound must FAIL here, never hang CI. Fixed
-        /// for the same reason `INTERRUPTED_WAIT_DEADLINE` is.
-        #[cfg(target_os = "linux")]
-        const A_BOUNDED_ENDING_DEADLINE: Duration = Duration::from_secs(60);
-
-        /// How long the acknowledged-exit wait must still be blocking before
-        /// this suite will believe it is unbounded. Longer than
-        /// `HELPER_END_BUDGET` by enough that a wait which had taken that
-        /// budget would have returned several times over, and fixed rather
-        /// than computed from it so that raising the budget does not raise
-        /// this with it.
-        #[cfg(target_os = "linux")]
-        const THE_CARVE_OUT_IS_STILL_WAITING_AFTER: Duration = Duration::from_secs(6);
-
-        /// A seccomp action that answers a call **successfully without making
-        /// it**: `SECCOMP_RET_ERRNO` with a zero datum, which the kernel turns
-        /// into a return of `-0`. Applied to `kill` it is the finding's own
-        /// case and not an approximation of it — the caller reads a delivered
-        /// `SIGKILL` and the helper does not die, exactly as it does not when
-        /// it is in uninterruptible I/O with the signal pending. `EPERM` would
-        /// be a different case: there the caller has a refused signal to read.
-        #[cfg(target_os = "linux")]
-        fn seccomp_succeed_without_acting() -> u32 {
-            libc::SECCOMP_RET_ERRNO
         }
 
         /// The mirror of `assert_no_child_left_asking_for_no_status` for a
@@ -9228,7 +7936,7 @@ mod termination {
         /// stand-in's pipe closes, it ends, and `init` collects it; until then
         /// `kill(pid, 0)` answers 0 for a live process and for a zombie alike.
         #[cfg(target_os = "linux")]
-        fn assert_the_process_is_gone(pid: libc::pid_t, after: &str) {
+        pub(in crate::agent::proc) fn assert_the_process_is_gone(pid: libc::pid_t, after: &str) {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 // SAFETY: signal zero delivers nothing and only asks whether
@@ -9245,57 +7953,6 @@ mod termination {
                 );
                 thread::sleep(Duration::from_millis(10));
             }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn an_ending_returns_within_its_budget_when_the_helper_will_not_die() {
-            for shape in [
-                "ready-failure",
-                "descriptor-failure",
-                "abort-setup",
-                "reaper-abandon",
-                "identity",
-            ] {
-                run_a_stand_in_fixture(
-                    "ending_a_helper_that_will_not_die_helper",
-                    "UPSTROKE_ENDING_A_HELPER_THAT_WILL_NOT_DIE_HELPER",
-                    shape,
-                );
-            }
-        }
-
-        /// Run one shape of a fixture that leaves a live stand-in behind on
-        /// purpose, then hold the obligation that takes on: once the fixture
-        /// has exited, the stand-in it recorded is gone too. The record is
-        /// named for the fixture as well as the shape, because drivers run
-        /// side by side in one process and two fixtures share shape names.
-        #[cfg(target_os = "linux")]
-        fn run_a_stand_in_fixture(fixture: &str, variable: &str, shape: &str) {
-            let parent = std::env::temp_dir();
-            let tree = match crate::rundir::scratch_tree::acquire(&parent, "stand-in") {
-                Ok(tree) => tree,
-                Err(refusal) => panic!(
-                    "a scratch tree for `stand-in` under {}: {refusal:?}",
-                    parent.display()
-                ),
-            };
-            let record = tree.path().join(format!("{fixture}-{shape}.pid"));
-            let path = record.to_str().expect("a UTF-8 temporary path");
-            run_fixture_within(
-                fixture,
-                &[(variable, shape), ("UPSTROKE_STAND_IN_PID_PATH", path)],
-                A_BOUNDED_ENDING_DEADLINE,
-            );
-            let recorded = std::fs::read_to_string(&record)
-                .unwrap_or_else(|error| panic!("read the {shape} stand-in's pid: {error}"));
-            let stand_in: libc::pid_t = recorded
-                .trim()
-                .parse()
-                .unwrap_or_else(|error| panic!("the {shape} stand-in's pid: {error}"));
-            // The obligation the bound takes on: a helper left behind is the
-            // exiting process's to shed, not a leak into the run.
-            assert_the_process_is_gone(stand_in, &format!("the {fixture} {shape} stand-in"));
         }
 
         /// A `Reaper` handle whose pipes are this fixture's own, with the
@@ -9412,18 +8069,6 @@ mod termination {
                     assert_no_child_left("the acknowledged exits");
                 }
                 other => panic!("no witness is named {other}"),
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_acknowledged_exit_wait_after_cleanup_or_cancel_is_still_unbounded() {
-            for witness in ["shape-cleanup", "shape-cancel", "syscall"] {
-                run_fixture_within(
-                    "the_acknowledged_exit_wait_is_unbounded_helper",
-                    &[("UPSTROKE_ACKNOWLEDGED_EXIT_WAIT_HELPER", witness)],
-                    A_BOUNDED_ENDING_DEADLINE,
-                );
             }
         }
 
@@ -9574,50 +8219,6 @@ mod termination {
             assert_a_child_is_still_alive(&format!("the {shape} CLEANUP"));
         }
 
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_cleanup_the_reaper_did_not_acknowledge_returns_within_its_budget() {
-            for shape in ["no-answer", "refused", "unwritable", "identity", "finish"] {
-                run_a_stand_in_fixture(
-                    "unacknowledged_cleanup_helper",
-                    "UPSTROKE_UNACKNOWLEDGED_CLEANUP_HELPER",
-                    shape,
-                );
-            }
-        }
-
-        /// A wait on a descriptor whose options are anything but `options`.
-        /// The descriptor's twin of `answer_a_wait_by_number_with_options_with`:
-        /// a `waitid` on any other id type, and every other call, is answered
-        /// as the kernel does.
-        #[cfg(target_os = "linux")]
-        fn answer_a_wait_on_a_descriptor_with_options_other_than(
-            options: libc::c_int,
-            action: u32,
-        ) {
-            let (target_low, target_high) = seccomp_argument_words(0);
-            let (options_low, _) = seccomp_argument_words(3);
-            let options = u32::try_from(options).expect("wait options fit the kernel's field");
-            let mut program = [
-                seccomp_load(SECCOMP_DATA_NR_OFFSET),
-                seccomp_jump_if_equal(seccomp_syscall_number(libc::SYS_waitid), 0, 6),
-                seccomp_load(target_high),
-                seccomp_jump_if_equal(0, 0, 4),
-                seccomp_load(target_low),
-                seccomp_jump_if_equal(libc::P_PIDFD, 0, 2),
-                seccomp_load(options_low),
-                seccomp_jump_if_equal(options, 0, 1),
-                seccomp_return(libc::SECCOMP_RET_ALLOW),
-                seccomp_return(action),
-            ];
-            install_seccomp_policy(&mut program);
-        }
-
-        /// A process group no reaper can have registered: no pid Linux issues
-        /// is this large.
-        #[cfg(target_os = "linux")]
-        const A_GROUP_NO_REAPER_REGISTERED: libc::pid_t = libc::pid_t::MAX;
-
         /// A reaper this fixture forked and then killed, left uncollected, so
         /// a CLEANUP sent to it reads end-of-file and the wait after that
         /// collects it on its first ask whatever the scheduler does.
@@ -9758,178 +8359,6 @@ mod termination {
             assert_no_child_left_asking_for_no_status(&format!("the {shape} shape"));
         }
 
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn each_helper_wait_passes_the_options_documented_for_it() {
-            for (shape, extra) in [
-                ("acknowledged-through-identity", None),
-                ("unacknowledged-cleanup-through-identity", None),
-                (
-                    "abandoned-through-identity",
-                    Some(EXIT_BEFORE_READY_WITH_SEVEN),
-                ),
-                ("acknowledged-by-number", None),
-                ("unacknowledged-cleanup-by-number", None),
-                ("abandoned-by-number", Some(EXIT_BEFORE_READY_WITH_SEVEN)),
-            ] {
-                let mut vars = vec![("UPSTROKE_HELPER_WAIT_OPTIONS_HELPER", shape)];
-                if shape.ends_with("-through-identity") {
-                    vars.push(IDENTITY_ON);
-                }
-                vars.extend(extra);
-                run_fixture_within(
-                    "helper_wait_options_helper",
-                    &vars,
-                    A_BOUNDED_ENDING_DEADLINE,
-                );
-            }
-        }
-
-        /// `INTERRUPTED_WAIT_ATTEMPTS` counts interruptions, never calls, and
-        /// every interruption in an ending rather than only those in a row;
-        /// `Once` reports the first interruption however many answers of *not
-        /// yet* came before it. Driven through `poll_for_an_ended_helper` with
-        /// the answers scripted, since no policy this suite installs can
-        /// interleave them, and with a budget no sequence here comes near, so
-        /// that only the count can end one early.
-        ///
-        /// Each sequence fails a different miscount: counting calls ends the
-        /// first at its lone `EINTR`, counting only interruptions in a row
-        /// never ends the second before its collection, and treating `Once`
-        /// as one call ends the third at its first *not yet*.
-        #[test]
-        fn the_retry_bound_counts_interruptions_in_an_ending_and_not_calls() {
-            type Answer = (libc::pid_t, libc::c_int, libc::c_int);
-            const NOT_YET: Answer = (STILL_THERE_AT_THE_BUDGET, 0, 0);
-            const INTERRUPTED: Answer = (-1, libc::EINTR, 0);
-            const COLLECTED: Answer = (4321, 0, 9);
-            // What an ending that asks past the end of its script is told, so
-            // it returns rather than polls, and fails the comparison.
-            const PAST_THE_SCRIPT: Answer = (-1, libc::EIO, 0);
-            const OUT_OF_REACH: Duration = Duration::from_secs(60);
-
-            fn poll_over(script: &[Answer], retry: EndingRetry) -> (Answer, usize) {
-                let mut asked = 0_usize;
-                let answered =
-                    poll_for_an_ended_helper(OUT_OF_REACH, retry, EndingRest::Resuming, || {
-                        let answer = script.get(asked).copied().unwrap_or(PAST_THE_SCRIPT);
-                        asked = asked.saturating_add(1);
-                        answer
-                    });
-                (answered, asked)
-            }
-
-            let attempts =
-                usize::try_from(INTERRUPTED_WAIT_ATTEMPTS).expect("the bound fits usize");
-
-            // One answer of *not yet* fewer than there are attempts, then one
-            // interruption: the interruption is the ending's first, and the
-            // wait goes on to collect the helper.
-            let mut calls_are_not_interruptions = vec![NOT_YET; attempts.saturating_sub(1)];
-            calls_are_not_interruptions.extend([INTERRUPTED, COLLECTED]);
-            assert_eq!(
-                poll_over(&calls_are_not_interruptions, EndingRetry::WhileInterrupted),
-                (COLLECTED, attempts.saturating_add(1)),
-                "{} answers of not yet and one EINTR ended the wait before it collected the \
-                 helper; the bound counted calls",
-                attempts.saturating_sub(1)
-            );
-
-            // Every interruption apart: the count reaches the bound at the
-            // last of them, before the helper is collected.
-            let mut apart = Vec::with_capacity(attempts.saturating_mul(2));
-            for _ in 0..attempts {
-                apart.extend([NOT_YET, INTERRUPTED]);
-            }
-            apart.push(COLLECTED);
-            assert_eq!(
-                poll_over(&apart, EndingRetry::WhileInterrupted),
-                (INTERRUPTED, attempts.saturating_mul(2)),
-                "{attempts} EINTRs, each after an answer of not yet, did not exhaust the bound; \
-                 it counted only interruptions in a row"
-            );
-
-            // `Once`: the first interruption is reported, however late.
-            let mut once = vec![NOT_YET; 5];
-            once.extend([INTERRUPTED, COLLECTED]);
-            assert_eq!(
-                poll_over(&once, EndingRetry::Once),
-                (INTERRUPTED, 6),
-                "Once did not report the first interruption after five answers of not yet"
-            );
-        }
-
-        #[test]
-        fn a_helper_ending_through_its_identity_is_described_as_such() {
-            let killed_by_nine = 9;
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: 0,
-                    waited: 4321,
-                    wait_errno: 0,
-                    status: Some(killed_by_nine),
-                    through_identity: true,
-                }),
-                "SIGKILL was delivered through the helper's identity, and the wait through it \
-                 collected it, killed by signal 9",
-                "a helper that was still there when the parent gave up"
-            );
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: libc::ESRCH,
-                    waited: -1,
-                    wait_errno: 0,
-                    status: None,
-                    through_identity: true,
-                }),
-                "SIGKILL answered ESRCH through the helper's identity, so nothing it named was \
-                 there, and nothing was waited for, because the signal was not delivered",
-                "a helper already gone and already collected elsewhere"
-            );
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: libc::EPERM,
-                    waited: -1,
-                    wait_errno: 0,
-                    status: None,
-                    through_identity: true,
-                }),
-                "SIGKILL through the helper's identity failed: Operation not permitted (os error \
-                 1), and nothing was waited for, because the signal was not delivered",
-                "a signal the host refused"
-            );
-            assert_eq!(
-                describe_helper_end(HelperEnd {
-                    kill_errno: 0,
-                    waited: -1,
-                    wait_errno: libc::EPERM,
-                    status: None,
-                    through_identity: true,
-                }),
-                "SIGKILL was delivered through the helper's identity, and the wait through it \
-                 collected nothing: Operation not permitted (os error 1)",
-                "a wait the host refused"
-            );
-        }
-
-        const CONTAINER_REAPER_CHILD_BOUND: Duration = Duration::from_secs(120);
-
-        const CONTAINER_REAPER_PROGRAM: &str = "UPSTROKE_TEST_CONTAINER_REAPER_PROGRAM";
-
-        const CONTAINER_REAPER_RUN_DIR: &str = "UPSTROKE_TEST_CONTAINER_REAPER_RUN_DIR";
-
-        fn run_isolated(
-            child: &str,
-            vars: &[(&str, &std::ffi::OsStr)],
-            bound: Duration,
-        ) -> Isolated {
-            crate::agent::proc::test_support::run_test_isolated(
-                &format!("agent::proc::termination::tests::{child}"),
-                vars,
-                bound,
-            )
-        }
-
         fn waited_within(
             pid: libc::pid_t,
             options: libc::c_int,
@@ -9969,17 +8398,6 @@ mod termination {
             ));
         }
 
-        fn a_container_scope(
-            program: &std::path::Path,
-        ) -> crate::runner::container::census::ReaperContainerScope {
-            crate::runner::container::census::ReaperContainerScope::new(
-                program,
-                std::path::Path::new("/nonexistent/upstroke-container-reaper/private"),
-                "01KZFUACONTAINERREAPER0001",
-            )
-            .expect("a well-formed scope")
-        }
-
         fn arm_in_a_fresh_process(program: &std::path::Path) -> ContainerReaper {
             assert!(
                 STATE.get().is_none(),
@@ -10003,23 +8421,6 @@ mod termination {
         }
 
         #[test]
-        fn a_container_reaper_is_armed_only_at_the_terminate_site() {
-            let refused = arm_container_reaper(
-                ProcessSite::Spawn,
-                &a_container_scope(std::path::Path::new("/usr/bin/true")),
-                BackstopHold::Unleased,
-            );
-            assert!(
-                refused
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.to_string().contains("requires Process.Terminate")),
-                "a container reaper is forked only at Process.Terminate: {:?}",
-                refused.err()
-            );
-        }
-
-        #[test]
         #[ignore = "isolated caller of a_container_reaper_rests_once_between_its_ending_polls_and_a_host_reaper_as_before"]
         fn container_and_host_reaper_rests_child() {
             let container = arm_container_reaper(
@@ -10040,31 +8441,6 @@ mod termination {
         }
 
         #[test]
-        fn a_container_reaper_rests_once_between_its_ending_polls_and_a_host_reaper_as_before() {
-            let ended = run_isolated(
-                "container_and_host_reaper_rests_child",
-                &[],
-                CONTAINER_REAPER_CHILD_BOUND,
-            );
-            assert!(
-                ended.status.is_some_and(|status| status.success())
-                    && ended.stdout.contains("the host reaper is cancelled"),
-                "the isolated caller armed and dropped a container reaper, and spawned and \
-                 cancelled a host reaper: {ended}"
-            );
-            assert!(
-                ended.stdout.contains(&format!(
-                    "rests: container {:?}, host {:?}",
-                    Some(EndingRest::SingleAttempt),
-                    EndingRest::Resuming
-                )),
-                "a container reaper's bounded endings rest once between their polls, so an \
-                 interrupted rest goes back to the deadline; a host reaper's rest as they did: \
-                 {ended}"
-            );
-        }
-
-        #[test]
         #[ignore = "isolated caller of a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor"]
         fn container_reaper_whose_cancellation_fails_child() {
             let reaper = arm_in_a_fresh_process(std::path::Path::new("/usr/bin/true"));
@@ -10080,32 +8456,6 @@ mod termination {
             report("the killed reaper was collected");
             drop(reaper);
             wait_out_a_fail_closed_termination();
-        }
-
-        #[test]
-        fn a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor() {
-            use std::os::unix::process::ExitStatusExt;
-            let ended = run_isolated(
-                "container_reaper_whose_cancellation_fails_child",
-                &[],
-                CONTAINER_REAPER_CHILD_BOUND,
-            );
-            assert_eq!(
-                ended.status.and_then(|status| status.signal()),
-                Some(libc::SIGTERM),
-                "the container-only caller went on after its reaper's CANCEL failed: {ended}"
-            );
-            assert!(
-                ended
-                    .stdout
-                    .contains("signal monitor installed by arming: true"),
-                "arming the container reaper is what installed the monitor: {ended}"
-            );
-            assert!(
-                ended.stdout.contains("the killed reaper was collected"),
-                "the isolated caller collected the reaper it killed before it dropped the guard: \
-                 {ended}"
-            );
         }
 
         #[test]
@@ -10243,34 +8593,6 @@ mod termination {
             drop(lock);
         }
 
-        #[test]
-        fn an_armed_container_reaper_holds_no_cleanup_lease() {
-            let parent = std::env::temp_dir();
-            let tree = crate::rundir::scratch_tree::acquire(&parent, "container-reaper-lease")
-                .unwrap_or_else(|refusal| {
-                    panic!("a scratch tree under {}: {refusal:?}", parent.display())
-                });
-            let public = tree.path().join("run");
-            crate::workspace_manager::fixture::create_dir(&public);
-            let ended = run_isolated(
-                "container_reaper_lease_child",
-                &[(CONTAINER_REAPER_RUN_DIR, public.as_os_str())],
-                CONTAINER_REAPER_CHILD_BOUND,
-            );
-            assert!(
-                ended.status.is_some_and(|status| status.success()),
-                "the isolated caller ended: {ended}"
-            );
-            assert!(
-                ended.stdout.contains(
-                    "a host reaper held the lease: true; released after it: true; not held \
-                     while the container reaper is armed: true"
-                ),
-                "a host reaper forked inside the run's cleanup scope holds R28, and a container \
-                 reaper armed inside it holds none: {ended}"
-            );
-        }
-
         fn a_container_reaper_that_acknowledges(pid: libc::pid_t) -> ContainerReaper {
             let [command_read, command_write] =
                 create_cloexec_pipe().expect("a stand-in for the reaper's command pipe");
@@ -10326,26 +8648,6 @@ mod termination {
             );
         }
 
-        #[test]
-        fn a_container_reaper_stopped_after_acknowledging_its_cancel_does_not_wedge_its_caller() {
-            let ended = run_isolated(
-                "container_reaper_stopped_after_its_acknowledgement_child",
-                &[],
-                Duration::from_secs(60),
-            );
-            assert!(
-                ended.status.is_some_and(|status| status.success())
-                    && ended
-                        .stdout
-                        .contains("the stopped stand-in was collected: true"),
-                "a container reaper stopped between its CANCEL acknowledgement and its exit held \
-                 its caller's drop: {ended}"
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        const CONTAINER_REAPER_WAIT: &str = "UPSTROKE_TEST_CONTAINER_REAPER_WAIT";
-
         #[cfg(target_os = "linux")]
         #[test]
         #[ignore = "isolated caller of a_container_reaper_stopped_after_acknowledging_its_cancel_ends_its_caller_with_every_rest_refused"]
@@ -10377,7 +8679,11 @@ mod termination {
                 );
                 reaper.reaper.as_mut().expect("the reaper handle").identity = identity;
             }
-            answer_call_with(libc::SYS_clock_nanosleep, seccomp_refuse_with(libc::EINTR));
+            answer_either_call_with(
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                seccomp_refuse_with(libc::EINTR),
+            );
             let rest = libc::timespec {
                 tv_sec: 1,
                 tv_nsec: 0,
@@ -10391,6 +8697,23 @@ mod termination {
                     && last_errno() == libc::EINTR
                     && asked.elapsed() < Duration::from_millis(500),
                 "every rest this thread takes is refused before it has rested at all"
+            );
+            let raw_asked = Instant::now();
+            // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives for
+            // the call, and writes nothing: the remainder pointer is null.
+            let raw_answered = unsafe {
+                libc::syscall(
+                    libc::SYS_nanosleep,
+                    std::ptr::from_ref(&rest),
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+            assert!(
+                raw_answered == -1
+                    && last_errno() == libc::EINTR
+                    && raw_asked.elapsed() < Duration::from_millis(500),
+                "every direct SYS_nanosleep this thread makes is refused before it has rested at \
+                 all"
             );
             report(&format!(
                 "through the {through}, every rest refused, the reaper is dropped"
@@ -10427,41 +8750,6 @@ mod termination {
                  {exited:?}"
             );
         }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_container_reaper_stopped_after_acknowledging_its_cancel_ends_its_caller_with_every_rest_refused()
-         {
-            let mut held = Vec::new();
-            for through in ["number", "identity"] {
-                let ended = run_isolated(
-                    "container_reaper_stopped_after_its_acknowledgement_with_its_rests_refused_child",
-                    &[(CONTAINER_REAPER_WAIT, std::ffi::OsStr::new(through))],
-                    Duration::from_secs(30),
-                );
-                let returned = ended.status.is_some_and(|status| status.success())
-                    && ended.stdout.contains(&format!(
-                        "through the {through}, every rest refused, the drop returned after"
-                    ))
-                    && ended
-                        .stdout
-                        .contains("the stopped stand-in was collected: true")
-                    && ended
-                        .stdout
-                        .contains("the harness's bounded wait came back after");
-                if !returned {
-                    held.push(format!("through the {through}: {ended}"));
-                }
-            }
-            assert!(
-                held.is_empty(),
-                "a container reaper stopped between its CANCEL acknowledgement and its exit held \
-                 its caller's drop while every rest of the caller's thread was refused: {held:#?}"
-            );
-        }
-
-        #[cfg(target_os = "linux")]
-        const CHILD_THAT_OUTLIVES_ITS_KILL_LIFE: Duration = Duration::from_secs(60);
 
         #[cfg(target_os = "linux")]
         #[test]
@@ -10505,33 +8793,6 @@ mod termination {
                 "the watchdog ended its run after {} ms and {how}",
                 took.as_millis()
             ));
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn the_watchdog_fails_its_test_rather_than_wait_for_a_child_its_kill_did_not_end() {
-            let ended = run_isolated(
-                "watchdog_whose_kill_is_refused_child",
-                &[],
-                CONTAINER_REAPER_CHILD_BOUND,
-            );
-            let took = ended
-                .stdout
-                .split("the watchdog ended its run after ")
-                .nth(1)
-                .and_then(|rest| rest.split(" ms").next())
-                .and_then(|ms| ms.parse::<u64>().ok())
-                .map(Duration::from_millis);
-            assert!(
-                ended.status.is_some_and(|status| status.success()) && took.is_some(),
-                "the isolated caller ended and said when its watchdog did: {ended}"
-            );
-            assert!(
-                took.is_some_and(|took| took < CHILD_THAT_OUTLIVES_ITS_KILL_LIFE / 2)
-                    && ended.stdout.contains("still not collectable"),
-                "a watchdog whose SIGKILL did not end its child waited for the child to end by \
-                 itself instead of failing its test once its collection bound had passed: {ended}"
-            );
         }
     }
 }

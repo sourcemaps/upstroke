@@ -9,8 +9,9 @@
 //! for their own reapers instead of conservatively leasing every run active
 //! in the process.
 //!
-//! `rundir.rs` allows `clippy::disallowed_methods` and
-//! `clippy::disallowed_types`, and no macro is invoked outside a function
+//! `rundir::cleanup` (`src/rundir/cleanup.rs`) allows `clippy::disallowed_methods`
+//! (under `src/rundir.rs`, which allows `clippy::disallowed_methods` and
+//! `clippy::disallowed_types`), and no macro is invoked outside a function
 //! body in a file that does not forbid every governed lint: what a macro
 //! writes there is an item no census reads, under an allowance that lets it
 //! hold an effect. This module forbids all three, so the `thread_local!`

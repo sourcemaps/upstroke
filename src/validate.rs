@@ -2,6 +2,7 @@
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
 
+mod checks;
 pub(crate) mod graph;
 mod render;
 
@@ -16,7 +17,7 @@ use crate::gates::{self, ShellGate};
 use crate::ir::Plan;
 use crate::plan::{self, Parsed};
 use crate::review;
-use crate::route::{self, ResolvedChain};
+use crate::route::ResolvedChain;
 
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
@@ -145,28 +146,10 @@ pub fn analyze_captured(
             Ok(config) => config,
             Err(error) => return Err(error.with_warnings(all_warnings)),
         };
-    if let Err(error) = graph::check_graph(&plan, &mut all_warnings) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let default_config_path = opts.config_root.join("upstroke.toml");
-    let config_path = opts.config_path.as_deref().unwrap_or(&default_config_path);
-    if let Err(error) = check_pin_adapters(&config.pins, builtin_adapter, config_path) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let chains: Vec<ResolvedChain> = plan
-        .tasks
-        .iter()
-        .map(|t| route::resolve(t, &config))
-        .collect();
-    let fresh = matches!(
-        opts.engine_limits,
-        config::EngineLimits::Fresh | config::EngineLimits::Topology
-    );
-    if fresh {
-        if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
-            return Err(error.with_warnings(all_warnings));
-        }
-    }
+    let chains = match checks::validate_and_resolve(&plan, &config, opts, &mut all_warnings) {
+        Ok(chains) => chains,
+        Err(error) => return Err(error.with_warnings(all_warnings)),
+    };
     let gates_from_config = config.gates.is_some();
     let gates = match &config.gates {
         Some(configured) => configured
@@ -192,61 +175,6 @@ pub fn analyze_captured(
 
 pub fn builtin_adapter(agent: &str) -> bool {
     agent::by_id(agent).is_some()
-}
-
-fn adapter_list() -> String {
-    agent::ADAPTERS
-        .iter()
-        .map(|a| a.id())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn check_pin_adapters(
-    pins: &[config::Pin],
-    has_adapter: impl Fn(&str) -> bool,
-    config_path: &Path,
-) -> Result<(), UpstrokeError> {
-    for pin in pins {
-        if !has_adapter(&pin.agent) {
-            return Err(UpstrokeError::Config {
-                path: config_path.to_path_buf(),
-                message: format!(
-                    "pin for tier `{}` names agent `{}`, which has no adapter in this build \
-                     (available: {})",
-                    pin.tier,
-                    pin.agent,
-                    adapter_list()
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn check_worker_efforts(
-    plan: &Plan,
-    chains: &[ResolvedChain],
-    config: &Config,
-) -> Result<(), UpstrokeError> {
-    for (task, chain) in plan.tasks.iter().zip(chains) {
-        for rung in &chain.rungs {
-            if rung.binding.agent != agent::antigravity::ADAPTER_ID {
-                continue;
-            }
-            let model = &rung.binding.model;
-            let effort = config.implementation_effort(rung.tier);
-            agent::antigravity::validate_effort(model, Some(effort)).map_err(|refusal| {
-                UpstrokeError::Refused {
-                    message: format!(
-                        "task `{}` cannot run at tier `{}`: {refusal}",
-                        task.id, rung.tier
-                    ),
-                }
-            })?;
-        }
-    }
-    Ok(())
 }
 
 /// Validates the plan and configuration `opts` names and builds its `Report`.
@@ -338,7 +266,9 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    use super::checks::check_pin_adapters;
     use super::*;
+    use crate::route;
     use crate::rundir::scratch_tree::{ScratchTree, acquire};
     use std::env;
     use std::io;
@@ -966,8 +896,9 @@ mod tests {
         assert!(!encode.contains("second opinion"), "{encode}");
         assert_eq!(
             review_line(&rendered),
-            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks it \
-             implements itself would be reviewed by codex/gpt-6-astra instead, if installed)"
+            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks its \
+             own model implements, through any CLI, would be reviewed by codex/gpt-6-astra \
+             instead, if installed)"
         );
         let effort = rendered
             .lines()
@@ -1043,11 +974,75 @@ mod tests {
         assert_eq!(on, unset, "cross_family = true must preview as unset does");
         assert_eq!(
             review_line(&unset),
-            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks it \
-             implements itself would be reviewed by codex/gpt-6-astra instead, if installed)"
+            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks its \
+             own model implements, through any CLI, would be reviewed by codex/gpt-6-astra \
+             instead, if installed)"
         );
         assert!(!unset.contains("turned off"), "{unset}");
         assert!(!unset.contains("cross_family"), "{unset}");
+    }
+
+    #[test]
+    fn the_preview_states_any_cli_alternative_for_cross_cli_same_model_workers() {
+        let options = opts_with(
+            WIDGET_PLAN,
+            "[routing]\nimplement = { chain = [\"mid\"] }\n\n\
+             [[pins]]\ntier = \"mid\"\nagent = \"copilot\"\nmodel = \"claude-opus-5\"\n",
+        );
+
+        let analysis = analyze(&options).expect("analyze");
+        let [chain] = analysis.chains.as_slice() else {
+            panic!("expected one resolved chain: {:?}", analysis.chains);
+        };
+        let [rung] = chain.rungs.as_slice() else {
+            panic!("expected one rung: {:?}", chain.rungs);
+        };
+        let worker = &rung.binding;
+        assert_eq!(worker.agent, "copilot");
+        assert_eq!(worker.model, "claude-opus-5");
+
+        let mut plan_warnings = Vec::new();
+        let reviews = review::plan_for(
+            &analysis.plan,
+            &analysis.chains,
+            &analysis.config,
+            builtin_adapter,
+            &mut plan_warnings,
+        )
+        .expect("plan reviews");
+        assert!(plan_warnings.is_empty(), "warnings: {plan_warnings:?}");
+
+        let passes = review::passes_for(
+            review::ReviewBindings::of_plan(&reviews, 0),
+            &review::PassBinding::new(&worker.agent, &worker.model),
+        );
+        let [pass] = passes.as_slice() else {
+            panic!("expected one review pass: {passes:?}");
+        };
+        assert_eq!(pass.lens, review::Lens::Acceptance);
+        assert_eq!(
+            pass.binding,
+            review::PassBinding::new("codex", "gpt-6-astra")
+        );
+
+        let report = run(&options).expect("validate");
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let rendered = report.render();
+        let widget = rendered
+            .lines()
+            .find(|line| line.starts_with("widget"))
+            .expect("widget row");
+        assert!(widget.contains("copilot/claude-opus-5(pin)"), "{widget}");
+        assert_eq!(
+            review_line(&rendered),
+            "review: claude-code/claude-opus-5 (5400s independent timeout per pass) (tasks its own \
+             model implements, through any CLI, would be reviewed by codex/gpt-6-astra instead, \
+             if installed)"
+        );
     }
 
     #[test]

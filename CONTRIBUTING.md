@@ -14,7 +14,7 @@ lifecycle.
 
 ## Before a change is sent
 
-CI enforces all nine of these, verbatim, from the repository root:
+Run all nine baseline checks from the repository root before pushing (CI enforces the same nine gates — formatting and the five Bash gates in `lint` on Linux, and Clippy, MSRV, and the compiled test targets via build-once `cargo-nextest` archives with one process per test across Linux, macOS, and Windows — while the local baseline runs `cargo test --all-targets --all-features` in a single libtest process per target):
 
 ```bash
 cargo fmt --check
@@ -28,7 +28,7 @@ bash .github/scripts/test-docs-consistency.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
-`test-release-record.sh` needs `jq` and fails, saying so, without it;
+`test-release-record.sh` needs `jq` and `python3` and fails, saying so, without them;
 `test-pr-policy.sh` is run by path, as above: by bare name from inside `.github/scripts/` it fails.
 
 Use the pull-request template to record the exact commands, implementation provenance, reviewed

@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::ir::Tier;
+use crate::ir::{Effort, Tier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -121,6 +121,18 @@ pub const CATALOG: &[CatalogEntry] = &[
         Tier::Small,
         Family::Google,
     ),
+    entry(
+        "antigravity",
+        "claude-opus-5-5",
+        Tier::Frontier,
+        Family::Anthropic,
+    ),
+    entry(
+        "antigravity",
+        "claude-sonnet-5-5",
+        Tier::Mid,
+        Family::Anthropic,
+    ),
 ];
 
 pub fn lookup(agent: &str, model: &str) -> Option<CatalogEntry> {
@@ -173,6 +185,48 @@ pub fn missing_from(agent: &str, advertised: &[String]) -> Vec<&'static str> {
         .filter(|entry| entry.agent == agent)
         .any(|entry| seen.contains(&normalize(entry.model)));
     if overlap { missing } else { Vec::new() }
+}
+
+/// Canonical underlying model identity independent of transport adapter.
+///
+/// For `antigravity`, a catalogued base model carrying a known effort
+/// suffix (such as `claude-opus-5-5-high` or `gemini-4-neon-xhigh`)
+/// canonicalizes to its unsuffixed base model; all other names stay as
+/// given.
+#[must_use]
+pub fn canonical_model<'a>(agent: &str, model: &'a str) -> &'a str {
+    if agent != "antigravity" {
+        return model;
+    }
+    let Some((base, suffix)) = model.rsplit_once('-') else {
+        return model;
+    };
+    if lookup("antigravity", base).is_some()
+        && Effort::ALL
+            .into_iter()
+            .any(|effort| effort.to_string() == suffix)
+    {
+        base
+    } else {
+        model
+    }
+}
+
+/// Whether two `(agent, model)` bindings drive the same underlying model,
+/// independently of which transport adapter carries it (`DESIGN.md` §11.3).
+#[must_use]
+pub fn same_underlying_model(
+    left_agent: &str,
+    left_model: &str,
+    right_agent: &str,
+    right_model: &str,
+) -> bool {
+    if left_agent == right_agent && left_model == right_model {
+        return true;
+    }
+    let left = canonical_model(left_agent, left_model);
+    let right = canonical_model(right_agent, right_model);
+    !left.is_empty() && left == right
 }
 
 fn normalize(model: &str) -> String {
@@ -386,10 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn the_three_gemini_4_base_models_are_catalogued_exactly_and_change_no_pick() {
+    fn antigravity_catalogs_gemini_4_and_hosted_claude_5_5_without_moving_default_picks() {
         assert_eq!(
             known_models("antigravity"),
-            ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
         );
 
         let antigravity_only = |agent: &str| agent == "antigravity";
@@ -413,12 +473,32 @@ mod tests {
                     "the {tier} partner of a {family} primary when only antigravity is reachable"
                 );
             }
+        }
+        for (model, tier) in [
+            ("claude-opus-5-5", Tier::Frontier),
+            ("claude-sonnet-5-5", Tier::Mid),
+        ] {
             assert_eq!(
-                pick(tier, Family::Google, antigravity_only),
-                None,
-                "antigravity alone offers a google primary no {tier} partner"
+                lookup("antigravity", model).map(|e| (e.tier, e.family)),
+                Some((tier, Family::Anthropic)),
+                "antigravity/{model} is filed under its own tier and family"
             );
         }
+        assert_eq!(
+            pick(Tier::Frontier, Family::Google, antigravity_only),
+            Some(("antigravity", "claude-opus-5-5")),
+            "antigravity alone offers a google frontier primary hosted Opus 5.5"
+        );
+        assert_eq!(
+            pick(Tier::Mid, Family::Google, antigravity_only),
+            Some(("antigravity", "claude-sonnet-5-5")),
+            "antigravity alone offers a google mid primary hosted Sonnet 5.5"
+        );
+        assert_eq!(
+            pick(Tier::Small, Family::Google, antigravity_only),
+            None,
+            "antigravity alone offers a google primary no small partner"
+        );
 
         for (agent, model) in [
             ("antigravity", "gemini-4-neon-xhigh"),
@@ -426,6 +506,16 @@ mod tests {
             ("antigravity", "gemini-4-carbon-high"),
             ("antigravity", "gemini-4-hydrogen-low"),
             ("claude-code", "gemini-4-neon"),
+            ("antigravity", "claude-opus-5-5-low"),
+            ("antigravity", "claude-opus-5-5-high"),
+            ("antigravity", "claude-opus-5-5-xhigh"),
+            ("antigravity", "claude-opus-5-5-max"),
+            ("antigravity", "claude-sonnet-5-5-low"),
+            ("antigravity", "claude-sonnet-5-5-high"),
+            ("antigravity", "claude-sonnet-5-5-xhigh"),
+            ("antigravity", "claude-opus-5.5"),
+            ("antigravity", "claude-sonnet-5.5"),
+            ("claude-code", "claude-sonnet-5-5"),
         ] {
             assert!(
                 lookup(agent, model).is_none(),
@@ -461,6 +551,95 @@ mod tests {
             Some(("claude-code", "claude-opus-5")),
             "the frontier partner of an openai primary is still the default Opus"
         );
+    }
+
+    #[test]
+    fn canonical_model_and_same_underlying_model_identify_models_across_adapters() {
+        for (agent, model, expected) in [
+            ("antigravity", "claude-opus-5-5", "claude-opus-5-5"),
+            ("antigravity", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ("antigravity", "gemini-4-neon", "gemini-4-neon"),
+            ("claude-code", "claude-opus-5-5", "claude-opus-5-5"),
+            ("antigravity", "claude-opus-5-5-low", "claude-opus-5-5"),
+            ("antigravity", "claude-opus-5-5-medium", "claude-opus-5-5"),
+            ("antigravity", "claude-opus-5-5-high", "claude-opus-5-5"),
+            ("antigravity", "claude-opus-5-5-xhigh", "claude-opus-5-5"),
+            ("antigravity", "claude-opus-5-5-max", "claude-opus-5-5"),
+            ("antigravity", "claude-sonnet-5-5-high", "claude-sonnet-5-5"),
+            ("antigravity", "gemini-4-neon-xhigh", "gemini-4-neon"),
+            (
+                "claude-code",
+                "claude-opus-5-5-high",
+                "claude-opus-5-5-high",
+            ),
+            ("antigravity", "a-model-high", "a-model-high"),
+            (
+                "antigravity",
+                "claude-opus-5-5-fast",
+                "claude-opus-5-5-fast",
+            ),
+            ("antigravity", "neon", "neon"),
+        ] {
+            assert_eq!(
+                canonical_model(agent, model),
+                expected,
+                "canonical_model({agent:?}, {model:?})"
+            );
+        }
+
+        for (left, right) in [
+            (
+                ("antigravity", "claude-opus-5-5"),
+                ("claude-code", "claude-opus-5-5"),
+            ),
+            (
+                ("antigravity", "claude-opus-5-5-high"),
+                ("claude-code", "claude-opus-5-5"),
+            ),
+            (
+                ("antigravity", "claude-opus-5-5-high"),
+                ("antigravity", "claude-opus-5-5"),
+            ),
+            (
+                ("copilot", "claude-opus-5"),
+                ("claude-code", "claude-opus-5"),
+            ),
+            (
+                ("copilot", "claude-sonnet-5"),
+                ("claude-code", "claude-sonnet-5"),
+            ),
+            (("", ""), ("", "")),
+        ] {
+            assert!(
+                same_underlying_model(left.0, left.1, right.0, right.1),
+                "expected same underlying model: {left:?} vs {right:?}"
+            );
+            assert!(
+                same_underlying_model(right.0, right.1, left.0, left.1),
+                "expected symmetric same underlying model: {right:?} vs {left:?}"
+            );
+        }
+
+        for (left, right) in [
+            (
+                ("antigravity", "claude-sonnet-5-5"),
+                ("claude-code", "claude-opus-5-5"),
+            ),
+            (
+                ("antigravity", "claude-opus-5-5"),
+                ("claude-code", "claude-opus-5"),
+            ),
+            (("claude-code", ""), ("antigravity", "")),
+        ] {
+            assert!(
+                !same_underlying_model(left.0, left.1, right.0, right.1),
+                "expected distinct underlying models: {left:?} vs {right:?}"
+            );
+            assert!(
+                !same_underlying_model(right.0, right.1, left.0, left.1),
+                "expected symmetric distinct underlying models: {right:?} vs {left:?}"
+            );
+        }
     }
 
     #[test]

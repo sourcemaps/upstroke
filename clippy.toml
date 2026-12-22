@@ -164,7 +164,7 @@ disallowed-methods = [
     { path = "upstroke::util::fsync_dir", reason = "UPSTROKE-WRAPPER R21/R18: the directory half of the durability barrier; the ledger entry beside it belongs to a site-taking funnel" },
     { path = "upstroke::util::fsync_file_at", reason = "UPSTROKE-WRAPPER R21/R18: the file half of the durability barrier, named by its path; the ledger entry beside it belongs to a site-taking funnel" },
     { path = "upstroke::util::write_text", reason = "UPSTROKE-WRAPPER: wraps std::fs::write; a topology write goes through a site-taking funnel" },
-    { path = "upstroke::rundir::hold_cleanup_lease_for_child", reason = "UPSTROKE-WRAPPER R28: opens the run's cleanup lease and hands the next child a shared hold on it; only the Ref funnel's site-taking primitives in workspace_manager.rs give a child that hold" },
+    { path = "upstroke::rundir::hold_cleanup_lease_for_child", reason = "UPSTROKE-WRAPPER R28: opens the run's cleanup lease and hands the next child a shared hold on it; only WorkspaceManager::update_ref in workspace_manager.rs (called by the Ref funnel's site-taking primitives in workspace_manager/refs.rs) gives a child that hold" },
     { path = "upstroke::util::write_json", reason = "UPSTROKE-WRAPPER: the mechanism sentence's own example; wraps std::fs::write" },
     { path = "upstroke::interaction::write_question", reason = "UPSTROKE-WRAPPER: delegates to rundir::write_question_payload; call the funnel and pass the site" },
     { path = "upstroke::interaction::write_answer", reason = "UPSTROKE-WRAPPER: delegates to the Answer.StageWrite/PublishRename funnels" },
@@ -185,6 +185,9 @@ disallowed-methods = [
     { path = "upstroke::tracker::refresh", reason = "UPSTROKE-WRAPPER: the capacity tracker; asks provider usage endpoints over HTTPS through a curl subprocess and stores what they report. Never an engine path (DESIGN.md §4 invariant 2): a run reads the stored reports, it does not ask for one" },
     { path = "upstroke::tracker::publish", reason = "UPSTROKE-WRAPPER: creates the machine's usage-report directory, stages a report and renames it into place, removing the staged file if either step fails" },
     { path = "upstroke::tracker::read_windows", reason = "UPSTROKE-WRAPPER: the window reader; starts a vendor's own CLI through the Runner and asks it for its account's usage windows. Never an engine path (DESIGN.md §4 invariant 2): no run calls it" },
+    { path = "upstroke::capacity_serve::ask", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `ask` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
+    { path = "upstroke::capacity_serve::close", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `close` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
+    { path = "upstroke::capacity_serve::serve", reason = "UPSTROKE-WRAPPER: capacity serve Unix socket listener and durable replay log; invoked only by `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27)" },
     # The legacy engine's own conductors, in the classification domain since
     # #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`): `pub(super)` items of the private
     # modules `engine::{attempt,coordinator,resume}`, which every module under
@@ -225,8 +228,8 @@ disallowed-methods = [
     # and these are them: the four effectful operations of the container-runtime
     # seam and the two of the Git-view seam. Every one is a PRIMITIVE of a
     # `ContainerSite`, so its only legitimate caller is the Container funnel
-    # `src/runner/container.rs`, which is in the funnel section of
-    # `effects/allowlist.toml`.
+    # (`src/runner/container/ops.rs`, declared by `src/runner/container.rs`),
+    # which is in the funnel section of `effects/allowlist.toml`.
     #
     # Rust module privacy cannot make this a compile error: an item private to
     # `runner::container` is visible to every module a lane adds beside it

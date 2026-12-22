@@ -4,8 +4,8 @@
 //! `resolve_run_id`, `find_question`, `status`) returns Committed directories
 //! only, **whether or not a marker is present**". Every function here is one of
 //! those readers or the census surface `upstroke status` renders, and every one
-//! of them is read-only: the census *decides* here and *acts* in the parent,
-//! where the deletion sites are.
+//! of them is read-only: the census *decides* here and *acts* through
+//! `src/rundir/husks.rs`, where the deletion sites are.
 //!
 //! # What a reader here must preserve
 //!
@@ -1483,7 +1483,7 @@ mod tests {
     /// listed, as `find_question`'s doc states: it names one file. This holds
     /// that contract against #402's first repair, which returned early on such
     /// a run and was withdrawn. What a prefix or an absent id should do beside
-    /// one is left to the open finding `PR402-QUESTION-SEARCH-SWALLOWS-READ-ERRORS`.
+    /// one remains undecided (see `PR402-QUESTION-SEARCH-SWALLOWS-READ-ERRORS` at `c1931863`).
     #[test]
     fn a_full_question_id_answers_beside_runs_whose_questions_cannot_be_listed() {
         const BEFORE: &str = "01Q00000000000000000000000";

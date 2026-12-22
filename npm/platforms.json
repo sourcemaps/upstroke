@@ -1,0 +1,52 @@
+[
+  {
+    "target": "x86_64-unknown-linux-musl",
+    "packageName": "@upstroke/cli-linux-x64",
+    "packageDir": "cli-linux-x64",
+    "os": "linux",
+    "cpu": "x64",
+    "binaryName": "upstroke",
+    "archiveName": "upstroke-x86_64-unknown-linux-musl.tar.gz",
+    "archiveFormat": "tar.gz"
+  },
+  {
+    "target": "aarch64-unknown-linux-musl",
+    "packageName": "@upstroke/cli-linux-arm64",
+    "packageDir": "cli-linux-arm64",
+    "os": "linux",
+    "cpu": "arm64",
+    "binaryName": "upstroke",
+    "archiveName": "upstroke-aarch64-unknown-linux-musl.tar.gz",
+    "archiveFormat": "tar.gz"
+  },
+  {
+    "target": "aarch64-apple-darwin",
+    "packageName": "@upstroke/cli-darwin-arm64",
+    "packageDir": "cli-darwin-arm64",
+    "os": "darwin",
+    "cpu": "arm64",
+    "binaryName": "upstroke",
+    "archiveName": "upstroke-aarch64-apple-darwin.tar.gz",
+    "archiveFormat": "tar.gz"
+  },
+  {
+    "target": "x86_64-apple-darwin",
+    "packageName": "@upstroke/cli-darwin-x64",
+    "packageDir": "cli-darwin-x64",
+    "os": "darwin",
+    "cpu": "x64",
+    "binaryName": "upstroke",
+    "archiveName": "upstroke-x86_64-apple-darwin.tar.gz",
+    "archiveFormat": "tar.gz"
+  },
+  {
+    "target": "x86_64-pc-windows-msvc",
+    "packageName": "@upstroke/cli-win32-x64",
+    "packageDir": "cli-win32-x64",
+    "os": "win32",
+    "cpu": "x64",
+    "binaryName": "upstroke.exe",
+    "archiveName": "upstroke-x86_64-pc-windows-msvc.zip",
+    "archiveFormat": "zip"
+  }
+]

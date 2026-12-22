@@ -3,6 +3,7 @@ pub mod agent;
 pub mod amend;
 pub mod answer;
 pub mod capacity;
+pub mod capacity_serve;
 pub mod catalog;
 pub mod config;
 pub mod connect;

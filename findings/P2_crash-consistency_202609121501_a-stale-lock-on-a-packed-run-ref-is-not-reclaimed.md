@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 8
 reviewed_sha: 3eea2ea04e0230beb3bec33d1fd70ce918273352
-location: src/workspace_manager.rs:2743
+location: src/workspace_manager/refs.rs:79
 provenance: pre_existing
 first_bad: PR8-CRASH-002
 guard: the project owner — whether a run's refs may be packed at all

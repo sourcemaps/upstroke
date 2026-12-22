@@ -1,5 +1,6 @@
+use super::topology::{amendment_row, interrupted_record, quoted};
 use super::*;
-use crate::events::FailureRecord;
+use crate::events::{self, FailureRecord};
 use crate::ir::{Question, QuestionId, QuestionKind, TaskId};
 use crate::ladder::FailureOrigin;
 
@@ -190,29 +191,24 @@ fn report_layout_keeps_the_budget_resume_command_on_its_own_line() {
         spent_usd: 1.25,
         task: "t1".to_owned(),
     });
+    let run_note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Run))
+        .expect("a run-ceiling stop is given a config reminder note");
+    let expected =
+        format!("continue with:\n    upstroke resume run-1 --budget <usd>\n{run_note}\n");
     let rendered = report.render();
+    assert!(rendered.contains(&expected), "{rendered:?}");
     assert!(
-        rendered.contains("continue with:\n    upstroke resume run-1 --budget <usd>\n"),
+        rendered.starts_with(
+            "run: run-1\nbranch: upstroke/run-1 (return with: git switch -)\ngates: check [from config]\n"
+        ),
         "{rendered:?}"
-    );
-    assert!(rendered.starts_with("run: run-1\nbranch: upstroke/run-1 (return with: git switch -)\ngates: check [from config]\n"), "{rendered:?}");
-    assert!(
-        !rendered.lines().any(|line| line.starts_with("note:")),
-        "a run-ceiling stop's command is given no note: {rendered:?}"
     );
     let schema_4 = RunReport {
         questions_in_log: true,
         ..report
     }
     .render();
-    assert!(
-        schema_4.contains("continue with:\n    upstroke resume run-1 --budget <usd>\n"),
-        "{schema_4:?}"
-    );
-    assert!(
-        !schema_4.lines().any(|line| line.starts_with("note:")),
-        "a schema-4 run-ceiling stop's command is given no note: {schema_4:?}"
-    );
+    assert!(schema_4.contains(&expected), "{schema_4:?}");
 }
 
 #[test]
@@ -256,24 +252,115 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
     assert_eq!(RunReport::budget_stop_resume_note(None), Some(note));
     assert_eq!(
         RunReport::budget_stop_resume_note(Some(events::BudgetKind::Run)),
-        None
+        Some(
+            "note: a config given to an earlier resume is not kept by this resume; \
+             to keep it, give `--config` again on this command"
+        )
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Run)),
-        "upstroke resume run-1 --budget <usd>"
+        Some("upstroke resume run-1 --budget <usd>".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Task)),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", None),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
 }
 
 #[test]
-fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
+fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
+    let asked = QuestionRecord::open(Question {
+        id: QuestionId::from("q-1"),
+        kind: QuestionKind::Unblock,
+        affected_tasks: vec![TaskId::from("t1")],
+        context: "which widget format".to_owned(),
+        options: Vec::new(),
+    });
+    for bad_id in [
+        "review copy",
+        "01ABCZT'JR'",
+        "trial*",
+        "x\u{2028}FORGED\u{2029}y",
+    ] {
+        assert_eq!(RunReport::budget_resume_command(bad_id), None, "{bad_id:?}");
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Run)),
+            None,
+            "{bad_id:?}"
+        );
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Task)),
+            None,
+            "{bad_id:?}"
+        );
+        for budget_kind in [events::BudgetKind::Run, events::BudgetKind::Task] {
+            let report = RunReport {
+                run_id: bad_id.to_owned(),
+                questions: vec![asked.clone()],
+                budget_stop: Some(events::BudgetExceeded {
+                    budget: budget_kind,
+                    limit_usd: 0.05,
+                    spent_usd: 0.06,
+                    task: "t1".to_owned(),
+                }),
+                ..report()
+            };
+            let rendered = report.render();
+            assert!(
+                !rendered.contains('\u{2028}') && !rendered.contains('\u{2029}'),
+                "legacy report must escape Unicode line/paragraph separators for {bad_id:?}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains(&format!("upstroke resume {bad_id}")),
+                "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("on this command"),
+                "legacy report must not emit a command note when the command is suppressed for {bad_id:?}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )),
+                "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
+                "legacy report should give safe guidance for {bad_id:?}:\n{rendered}"
+            );
+
+            let schema_4_rendered = RunReport {
+                questions_in_log: true,
+                ..report
+            }
+            .render();
+            assert!(
+                !schema_4_rendered.contains('\u{2028}') && !schema_4_rendered.contains('\u{2029}'),
+                "schema-4 report must escape Unicode line/paragraph separators for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
+                "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                !schema_4_rendered.contains("on this command"),
+                "schema-4 report must not emit a command note when the command is suppressed for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                schema_4_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !schema_4_rendered.contains("quote it for your shell"),
+                "schema-4 report should explain the ULID restriction for {bad_id:?}:\n{schema_4_rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_task_ceiling_stop_is_noted_on_both_legacy_and_schema_4_reports() {
     let note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task))
         .expect("a task-ceiling stop is given a note");
     let report = RunReport {
@@ -291,16 +378,8 @@ fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
         ..report
     }
     .render();
-    assert!(
-        legacy.contains("continue with:\n    upstroke resume run-1\n"),
-        "{legacy:?}"
-    );
-    assert!(
-        !legacy.lines().any(|line| line.starts_with("note:")),
-        "a legacy report gives no note: {legacy:?}"
-    );
-    assert!(!legacy.contains(note), "{legacy:?}");
     let noted = format!("continue with:\n    upstroke resume run-1\n{note}\n");
+    assert!(legacy.contains(&noted), "{legacy:?}");
     assert!(schema_4.contains(&noted), "{schema_4:?}");
 }
 

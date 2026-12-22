@@ -5,7 +5,7 @@ disposition: deferred
 category: docs-contract
 pr: TBD
 reviewed_sha: 30e0e316acb17ed2117202f1ffe93c88e3e808ee
-location: src/engine/topology/coordinator.rs:17258
+location: src/engine/topology/coordinator/tests/hosted.rs:332
 provenance: undetermined
 first_bad:
 guard: the change that records, on Unix, the cumulative physical outcome across successive coordinator deaths, showing that what earlier deaths left is settled and does not accumulate
@@ -24,7 +24,7 @@ process groups.
     -> the accepted evidence observes one such death: one real coordinator death with three
        simple workers, whose processes disappeared. The Unix test
        `a_killed_coordinators_reapers_settle_its_pipelines_processes_under_r28_before_the_next_one_resumes_at_width_three`
-       (src/engine/topology/coordinator.rs:17258) has the same one-death shape
+       (src/engine/topology/coordinator/tests/hosted.rs:332) has the same one-death shape
     -> separate single-crash point fixtures each observe one real death, its R28 settlement and
        its recovery, and are credited case by case
     -> no record accepted for this requirement observes the physical state after a second or

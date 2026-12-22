@@ -1,0 +1,470 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use super::*;
+
+/// P12-W3, the dispatch matrix on the resume path: schemas 1 to 3 are legacy, 4 is
+/// the topology's, 5 refuses as newer before any lock, and a log whose header did
+/// not commit is no run at all.
+pub(super) fn run_a_resume_selects_its_reader_by_the_logs_header_and_refuses_before_any_lock() {
+    use crate::engine::topology::entry::route_resume;
+
+    let (_tree, repo) = temp_engine_repo("topology-dispatch-matrix");
+    let legacy = run_with(&options(&repo), &fake(Effect::EditFile)).expect("a legacy run");
+    let legacy_log = rundir::public_dir(&repo, &legacy.run_id).join("events.jsonl");
+    let original = fs::read_to_string(&legacy_log).expect("the legacy log");
+    assert!(
+        original
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("\"schema\":3")),
+        "the legacy writer wrote schema 3"
+    );
+    for schema in [1, 2, 3] {
+        let (first, rest) = original.split_once('\n').expect("a first line");
+        let mut header: serde_json::Value = serde_json::from_str(first).expect("the header");
+        header["data"]["schema"] = serde_json::json!(schema);
+        fs_write(
+            &legacy_log,
+            format!(
+                "{}\n{rest}",
+                serde_json::to_string(&header).expect("a header")
+            ),
+        )
+        .expect("a schema-{schema} header");
+        assert!(
+            route_resume(&resume_options(&repo, &legacy.run_id))
+                .expect("a legacy header routes")
+                .is_none(),
+            "schema {schema} resumes on the legacy lines"
+        );
+    }
+    fs_write(&legacy_log, &original).expect("the legacy log restored");
+
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let topology = run_with(&topology_options(&repo), &source).expect("a schema-4 run");
+    until_released(&repo, &topology.run_id);
+    let mut resume = resume_options(&repo, &topology.run_id);
+    resume.private_root = None;
+    assert!(
+        route_resume(&resume)
+            .expect("a schema-4 header routes")
+            .is_some(),
+        "schema 4 resumes on the topology's lines"
+    );
+
+    let log = rundir::public_dir(&repo, &topology.run_id).join("events.jsonl");
+    let bytes = fs::read_to_string(&log).expect("the schema-4 log");
+    let (first, rest) = bytes.split_once('\n').expect("a first line");
+    let mut header: serde_json::Value = serde_json::from_str(first).expect("the header");
+    header["data"]["schema"] = serde_json::json!(crate::topology::schema::MAX_READABLE_SCHEMA + 1);
+    let newer = format!(
+        "{}\n{rest}",
+        serde_json::to_string(&header).expect("a header")
+    );
+    fs_write(&log, &newer).expect("a newer header");
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source).expect_err("a newer schema refuses");
+    drop(held);
+    assert!(
+        refused.to_string().contains("written by a newer upstroke")
+            && !refused.to_string().contains("already driving worktree"),
+        "with the worktree lock held, the newer-schema refusal came before any lock: {refused}"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).expect("the log"),
+        newer,
+        "the refused resume wrote nothing"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+    fs_write(&log, &bytes).expect("the schema-4 log restored");
+
+    let torn_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let torn = rundir::public_dir(&repo, torn_id);
+    fs_create_dir_all(&torn).expect("a run directory");
+    fs_write(
+        torn.join("events.jsonl"),
+        "{\"ts\":\"2026-11-02T00:00:00Z\",\"ev",
+    )
+    .expect("a header that never committed");
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume_options(&repo, torn_id), &source)
+        .expect_err("a log whose header did not commit is no run");
+    drop(held);
+    assert!(
+        refused
+            .to_string()
+            .contains("never recorded a committed run_started")
+            && refused.to_string().contains(torn_id)
+            && !refused.to_string().contains("already driving worktree"),
+        "with the worktree lock held, the uncommitted-header refusal came before any lock: \
+         {refused}"
+    );
+    assert_eq!(
+        fs::read_to_string(torn.join("events.jsonl")).expect("the torn log"),
+        "{\"ts\":\"2026-11-02T00:00:00Z\",\"ev",
+        "the refused resume changed the torn log"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+}
+
+/// The resume refusals `prepare_resume` owns, and its recorded-limits warning,
+/// through `engine::resume_with` on a parked schema-4 run: a private half that is
+/// not a directory refuses and is never created; a frozen plan whose digest no
+/// longer matches the record refuses; and today's `max_parallel` that differs
+/// from the record warns while the run keeps its own.
+pub(super) fn run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_on_limits()
+ {
+    let (tree, repo) = temp_engine_repo("topology-resume-refusals");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let log = public.join("events.jsonl");
+    let before = fs::read(&log).expect("the log");
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+
+    let private = private_dir_of(&repo, &parked.run_id);
+    let away = private.with_extension("away");
+    fs_rename(&private, &away).expect("the private half moved away");
+    let refused = resume_with(&resume, &source).expect_err("no private half");
+    assert!(
+        refused
+            .to_string()
+            .contains("which is not a directory here"),
+        "{refused}"
+    );
+    assert!(
+        !private.exists(),
+        "the resume created the missing private half"
+    );
+    assert_eq!(
+        fs::read(&log).expect("the log"),
+        before,
+        "the refused resume wrote"
+    );
+    fs_rename(&away, &private).expect("the private half restored");
+
+    let plan = public.join("plan.normalized.json");
+    let frozen = fs::read(&plan).expect("the frozen plan");
+    let mut altered = frozen.clone();
+    altered.extend_from_slice(b" ");
+    fs_write(&plan, &altered).expect("an altered frozen plan");
+    let refused = resume_with(&resume, &source).expect_err("an altered frozen plan");
+    assert!(refused.to_string().contains("digests to"), "{refused}");
+    assert_eq!(
+        fs::read(&log).expect("the log"),
+        before,
+        "the refused resume wrote"
+    );
+    fs_write(&plan, &frozen).expect("the frozen plan restored");
+
+    let today = tree.path().join("today.toml");
+    fs_write(&today, "[engine]\nmax_parallel = 3\n").expect("today's config");
+    resume.config_path = Some(today);
+    let resumed = resume_with(&resume, &source).expect("the resume runs");
+    assert!(
+        resumed
+            .warnings
+            .iter()
+            .any(|warning| warning
+                .contains("`max_parallel = 3` differs from the `max_parallel = 1`")),
+        "{:?}",
+        resumed.warnings
+    );
+}
+
+/// PR12-CI-01 (P1) and, the same defect, PR12-RESUME-INCLUDE-BEFORE-RECORD-VERIFICATION
+/// (INV-15, O18): through `engine::resume_with`, a parked schema-4 run whose private half is
+/// present refuses before any private write when its owner or commit record is missing,
+/// malformed or another's, or when its public locator names another conforming root, with the
+/// include absent or changed; a provable run's resume still writes the include again.
+pub(super) fn run_a_schema_4_resume_proves_its_owner_and_commit_records_before_it_writes_its_include()
+ {
+    let (tree, repo) = temp_engine_repo("topology-resume-include-after-proof");
+    let witness = OwnerWitness {
+        stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 1),
+        private_root: private_root_for(&repo),
+        owner_at_probe: Mutex::new(Vec::new()),
+    };
+    let source = BorrowedOwnerWitness(&witness);
+    let probes = || {
+        witness
+            .owner_at_probe
+            .lock()
+            .expect("the probe witness")
+            .len()
+    };
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let home = private_root_for(&repo);
+    let private = private_dir_of(&repo, &parked.run_id);
+    let root = fs::canonicalize(&home).expect("the private root resolves");
+    assert_eq!(
+        private,
+        root.join("runs").join(&parked.run_id),
+        "the premise: the run's private half is present under the root its locator names"
+    );
+    let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let committed = fs::read(&log).expect("the parked run's log");
+    let owner_path = private.join(rundir::OWNER_RECORD);
+    let commit_path = private.join(rundir::COMMIT_RECORD);
+    let owner = fs::read(&owner_path).expect("owner.json");
+    let commit = fs::read(&commit_path).expect("committed.json");
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+
+    let with_field = |record: &[u8], field: &str, value: &str| {
+        let mut parsed: serde_json::Value = serde_json::from_slice(record).expect("a record");
+        parsed[field] = serde_json::Value::from(value);
+        serde_json::to_vec(&parsed).expect("the damaged record")
+    };
+    let mut other_runner: serde_json::Value = serde_json::from_slice(&owner).expect("a record");
+    other_runner["runner"]["kind"] = serde_json::Value::from("container");
+    let other_runner = serde_json::to_vec(&other_runner).expect("the damaged record");
+    let damages: Vec<(&str, &Path, Option<Vec<u8>>, &str)> = vec![
+        (
+            "a missing owner record",
+            &owner_path,
+            None,
+            "private half has no",
+        ),
+        (
+            "an owner record that is not JSON",
+            &owner_path,
+            Some(b"{\"run_id\":".to_vec()),
+            "is not the record this build understands",
+        ),
+        (
+            "another run's owner record",
+            &owner_path,
+            Some(with_field(&owner, "run_id", "01FOREIGNRUN00000000000000")),
+            "records run id",
+        ),
+        (
+            "another repository's owner record",
+            &owner_path,
+            Some(with_field(&owner, "repo_key", "0000000000000000")),
+            "records repo key",
+        ),
+        (
+            "another run directory's owner record",
+            &owner_path,
+            Some(with_field(
+                &owner,
+                "public_dir",
+                "/elsewhere/.upstroke/runs/01FOREIGN",
+            )),
+            "records public directory",
+        ),
+        (
+            "another incarnation's owner record",
+            &owner_path,
+            Some(with_field(
+                &owner,
+                "incarnation",
+                "01FOREIGNINC00000000000000",
+            )),
+            "records incarnation",
+        ),
+        (
+            "an owner record of another runner",
+            &owner_path,
+            Some(other_runner),
+            "records a different runner",
+        ),
+        (
+            "a missing commit record",
+            &commit_path,
+            None,
+            "private half has no",
+        ),
+        (
+            "a commit record that is not JSON",
+            &commit_path,
+            Some(b"not json".to_vec()),
+            "is not the record this build understands",
+        ),
+        (
+            "a commit record of another first line",
+            &commit_path,
+            Some(with_field(
+                &commit,
+                "run_started_sha256",
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            )),
+            "says the committed first line digests",
+        ),
+    ];
+    for state in [IncludeState::Absent, IncludeState::Changed] {
+        for (what, path, damaged, says) in &damages {
+            put_include(&home, state);
+            match damaged {
+                None => fs_remove_file(path).expect("the record, removed"),
+                Some(bytes) => fs_write(path, bytes).expect("the record, damaged"),
+            }
+            let before = private_snapshot(&home);
+            let refs = every_ref(&repo);
+            let probed = probes();
+            let refused = resume_with(&resume, &source)
+                .expect_err("a run whose records do not prove it is refused");
+            assert!(
+                refused.to_string().contains(says),
+                "{what}, include {state:?}: {refused}"
+            );
+            let moved = moved_entries(&before, &private_snapshot(&home));
+            assert!(
+                moved.is_empty(),
+                "{what}, include {state:?}: the refused resume wrote under the private root: \
+                 {moved:?}"
+            );
+            assert!(
+                fs::read(&log).expect("the log") == committed,
+                "{what}, include {state:?}: the refused resume wrote the log"
+            );
+            assert_eq!(
+                every_ref(&repo),
+                refs,
+                "{what}, include {state:?}: the refs moved"
+            );
+            assert_eq!(probes(), probed, "{what}, include {state:?}: a probe ran");
+            let original = if *path == owner_path.as_path() {
+                &owner
+            } else {
+                &commit
+            };
+            fs_write(path, original).expect("the record, restored");
+            until_released(&repo, &parked.run_id);
+        }
+    }
+
+    let foreign = tree.path().join("another-home");
+    let foreign_half = foreign.join("runs").join(&parked.run_id);
+    let first_end = committed
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .expect("a committed first line");
+    let first = std::str::from_utf8(committed.get(..first_end).expect("the first line"))
+        .expect("a UTF-8 first line");
+    let spelled = |path: &Path| {
+        format!(
+            "\"private_dir\":{}",
+            serde_json::to_string(path.to_str().expect("a UTF-8 path")).expect("a JSON string")
+        )
+    };
+    assert_eq!(
+        first.matches(&spelled(&private)).count(),
+        1,
+        "the premise: the first line spells its locator once"
+    );
+    let mut retargeted = first
+        .replacen(&spelled(&private), &spelled(&foreign_half), 1)
+        .into_bytes();
+    retargeted.extend_from_slice(committed.get(first_end..).expect("the rest of the log"));
+    for (what, copies, says) in [
+        (
+            "a conforming root holding no records",
+            false,
+            "private half has no",
+        ),
+        (
+            "a conforming root holding copies of this run's records",
+            true,
+            "says the committed first line digests",
+        ),
+    ] {
+        for state in [IncludeState::Absent, IncludeState::Changed] {
+            fs_create_dir_all(&foreign_half).expect("a conforming private half elsewhere");
+            for (name, bytes) in [
+                (rundir::OWNER_RECORD, &owner),
+                (rundir::COMMIT_RECORD, &commit),
+            ] {
+                let copy = foreign_half.join(name);
+                if copies {
+                    fs_write(&copy, bytes).expect("a copied record");
+                } else if copy.exists() {
+                    fs_remove_file(&copy).expect("no record");
+                }
+            }
+            put_include(&foreign, state);
+            fs_write(&log, &retargeted).expect("the locator, retargeted");
+            let mine = private_snapshot(&home);
+            let theirs = private_snapshot(&foreign);
+            let refs = every_ref(&repo);
+            let probed = probes();
+            let refused = resume_with(&resume, &source)
+                .expect_err("a locator naming another root is not proof of it");
+            assert!(
+                refused.to_string().contains(says),
+                "{what}, include {state:?}: {refused}"
+            );
+            for (root, snapshot) in [(&home, &mine), (&foreign, &theirs)] {
+                let moved = moved_entries(snapshot, &private_snapshot(root));
+                assert!(
+                    moved.is_empty(),
+                    "{what}, include {state:?}: the refused resume wrote under {}: {moved:?}",
+                    root.display()
+                );
+            }
+            assert!(
+                fs::read(&log).expect("the log") == retargeted,
+                "{what}, include {state:?}: the refused resume wrote the log"
+            );
+            assert_eq!(
+                every_ref(&repo),
+                refs,
+                "{what}, include {state:?}: the refs moved"
+            );
+            assert_eq!(probes(), probed, "{what}, include {state:?}: a probe ran");
+            fs_write(&log, &committed).expect("the locator, restored");
+            until_released(&repo, &parked.run_id);
+        }
+    }
+
+    for state in [IncludeState::Absent, IncludeState::Changed] {
+        put_include(&home, state);
+        let resumed_before = event_kinds(&repo, &parked.run_id)
+            .iter()
+            .filter(|kind| *kind == "run_resumed")
+            .count();
+        let probed = probes();
+        resume_with(&resume, &source).expect("a run its records prove resumes");
+        assert_eq!(
+            fs::read(include_for(&repo)).expect("the include the resume wrote again"),
+            crate::runner::host::RECORDED_OBJECTS_INCLUDE,
+            "include {state:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(home.join("git"))
+                .expect("the include's directory")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "include {state:?}: {mode:o}");
+        }
+        assert!(
+            probes() > probed,
+            "include {state:?}: the resume reached its probes after writing the include"
+        );
+        let resumed_after = event_kinds(&repo, &parked.run_id)
+            .iter()
+            .filter(|kind| *kind == "run_resumed")
+            .count();
+        assert_eq!(resumed_after, resumed_before + 1, "include {state:?}");
+        until_released(&repo, &parked.run_id);
+    }
+}

@@ -8,9 +8,25 @@ row is its permanent record (below), and it is outside this directory and the re
 sweep. `deferred` findings, `security-trust` findings, P3 `accepted-risk` findings from
 uncategorised reviews, and P2+ `accepted-risk` findings are filed here.
 
-**When a finding is resolved, delete the file.** This directory is the tracked open-finding queue
+**When a finding is resolved — or retired by an owner-directed sweep of unwitnessed,
+non-mandatory-standard-breaching P3s under `MAINTAINING.md` (*Tech debt sweeps*) — delete the
+file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and
 nothing to filter.
+
+## Looking up the December 2026 retirement
+
+On 2026-12-20 the owner retired the 253 non-`security-trust` P3s at
+`c19318639b0d57eb6501765f727a3e6a8c653cee` as accepted risk under the one-time exception in
+`MAINTAINING.md` (*Tech debt sweeps*). The six security P3s stayed open. A retired ID or
+path in an older guard, test or sweep record refers to the evidence at that snapshot.
+Retirement does not establish a repair or resolve a pending decision. To recover the original
+record, substitute the ID or filename in either command.
+
+```bash
+git grep -E '^id: <ID>$' c1931863 -- findings/
+git show c1931863:findings/<filename>
+```
 
 ## Naming
 
@@ -113,7 +129,7 @@ A deleted finding is not lost. Three things outlive it:
   its disposition, including the ones fixed before merge. That table is validated by
   `validate-pr-body.sh` and `validate-pr-ledger-evidence.sh` and is the auditable record.
 - **Git history.** `git log --diff-filter=D -- findings/ reviews/findings/` lists every finding
-  ever closed, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
+  ever closed or retired by an owner-directed P3 sweep, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
   `reviews/findings/` until 2026-09-12, so a finding closed before then was deleted from the old
   path and `-- findings/` alone cannot see it: on this history the two-prefix query names 75
   closures and the one-prefix query names 1, and the closure of

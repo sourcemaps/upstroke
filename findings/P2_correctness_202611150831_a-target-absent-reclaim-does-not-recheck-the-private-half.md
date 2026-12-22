@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 369
 reviewed_sha: 3dc3b8fceedb2ea639d7cc9015bafe6ad5ffe71c
-location: src/rundir.rs:1766
+location: src/rundir/husks.rs:128
 provenance: pre_existing
 first_bad:
 guard: the change that decides in `design/` what a target-absent reclaim re-observes immediately beside the removal, and states the window that remains

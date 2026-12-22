@@ -18,229 +18,59 @@ use super::*;
 
 // `OsStr` came from the parent's import list until the `m4-workspace` split
 // moved its last production user into a child; named here for the same reason.
+#[cfg(unix)]
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::marker::PhantomData;
 
 use crate::rundir::scratch_tree::ScratchTree;
 
+#[cfg(test)]
+mod observations;
+#[cfg(test)]
+mod parked_protocol;
+#[cfg(test)]
+mod paths;
+#[cfg(test)]
+mod replacement;
+#[cfg(test)]
+mod sampling;
+
+use self::observations::act_at;
+pub(crate) use self::observations::{
+    AccessAct, AccessPlanting, WriteMoment, at_next_write, before_registry_access,
+    note_access_start, note_marker_read_attempt, note_removal_attempt, note_slept_pause,
+    observe_marker_read_attempts, observe_removal_attempts, slept_pauses,
+};
+#[cfg(any(unix, windows))]
+pub(crate) use self::parked_protocol::rest_within;
+#[cfg(unix)]
+pub(crate) use self::parked_protocol::{
+    READY_BOUND, READY_TICK, REAP_BOUND, REPORT_LEN, read_report_within, read_report_within_by,
+    rest,
+};
+#[cfg(unix)]
+use self::parked_protocol::{
+    REPORT_CLOSE_FAILED, REPORT_PARKED, decode_report, descriptor_ceiling, encode_report,
+    listed_descriptors,
+};
+use self::paths::relative_between;
+pub(crate) use self::paths::{
+    EQUAL_DEPTH_BASE, RegistrationConstruction, as_git_writes_it, canonical, fan_out_directory,
+    manager_registration_found, refuse_git_dir_over_the_windows_budget, registration_of, scratch,
+};
+pub(crate) use self::replacement::{
+    REPLACEMENT_CONTROL_PREFIXES, REPLACEMENT_CONTROLS_REMOVED, REPLACEMENT_DISABLED_EXIT,
+    REPLACEMENT_WITNESS, ReplacementLiveness, ambient_replacement_controls,
+    assert_replacement_controls_pinned, environment_without_ambient_replacement_controls,
+    pinned_replacement_controls, replacement_liveness, run_replacement_witness_child,
+};
+pub(crate) use self::sampling::{KillBudget, died_by_abort, died_by_kill, time_git};
+
 // -----------------------------------------------------------------------
 // Fixtures
 // -----------------------------------------------------------------------
-
-// -----------------------------------------------------------------------
-// Observing the removal retry
-// -----------------------------------------------------------------------
-
-/// What to run after each of this thread's removal attempts.
-///
-/// A named alias because the raw shape trips `clippy::type_complexity`, and
-/// because the two `thread_local!` slots below read better for having it.
-type AttemptObserver = Box<dyn FnMut(u32)>;
-
-// The most attempts one call of `remove_tree_once_handles_close` has made **on
-// this thread**, and the observer to run after each attempt.
-//
-// Thread-local rather than global, and that is the whole reason it is sound:
-// the suite runs tests in parallel and several of them remove worktrees, so a
-// process-wide counter would be another test's number as often as this one's.
-// The primitive runs on the thread that called `remove_worktree`, so a
-// thread-local counts exactly the removals the observing test drove.
-//
-// `PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN` is why the parent's half of this seam
-// is declared at the bottom of `src/workspace_manager.rs` rather than beside
-// the primitive: `effects::production_region` truncates a source at its first
-// `#[cfg(test)]`, so a `#[cfg(test)]` item above the funnels would take every
-// one of them out of the census that proves the Worktree group has them.
-//
-// `//` rather than `///`: rustdoc does not document a macro invocation, and
-// `-D unused-doc-comments` says so.
-thread_local! {
-    static REMOVAL_ATTEMPTS: Cell<u32> = const { Cell::new(0) };
-    static REMOVAL_ATTEMPT_OBSERVER: RefCell<Option<AttemptObserver>> =
-        const { RefCell::new(None) };
-    static MARKER_READ_ATTEMPTS: Cell<u32> = const { Cell::new(0) };
-    static SLEPT_PAUSES: Cell<u64> = const { Cell::new(0) };
-    static MARKER_READ_ATTEMPT_OBSERVER: RefCell<Option<AttemptObserver>> =
-        const { RefCell::new(None) };
-    static ACCESS_PLANT: RefCell<Option<AccessPlant>> = const { RefCell::new(None) };
-    static WRITE_ACT: RefCell<Option<(WriteMoment, WriteAct)>> = const { RefCell::new(None) };
-}
-
-/// A live observation of this thread's removal attempts, ended by dropping it.
-///
-/// Held by the observing test for exactly as long as the observation is wanted;
-/// its `Drop` uninstalls the observer, so a test that unwinds cannot leave a
-/// closure behind for whatever runs next on this thread.
-pub(crate) struct AttemptObservation {
-    /// Not `Send`: the counter and the observer are this thread's.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl AttemptObservation {
-    /// The most attempts one removal made since the observation began. Each
-    /// call of the primitive numbers its attempts from one, and a forced
-    /// removal makes two calls — the checkout's and, since #329's targeted
-    /// removal, its registration's — so this is the larger count, never their
-    /// sum and never the later call's alone.
-    pub(crate) fn count(&self) -> u32 {
-        REMOVAL_ATTEMPTS.with(Cell::get)
-    }
-}
-
-impl Drop for AttemptObservation {
-    fn drop(&mut self) {
-        REMOVAL_ATTEMPT_OBSERVER.with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                *slot = None;
-            }
-        });
-    }
-}
-
-/// Start counting this thread's removal attempts, running `observer` after each.
-///
-/// The observer runs **on the removing thread, after the attempt has already
-/// returned**, which is the property the closing-handle control is built on: a
-/// test that releases a held handle from here knows the attempt it is releasing
-/// against has completed, rather than hoping it has. Nothing outside the loop
-/// can establish that, which is why this seam exists at all.
-pub(crate) fn observe_removal_attempts(observer: AttemptObserver) -> AttemptObservation {
-    REMOVAL_ATTEMPTS.with(|count| count.set(0));
-    REMOVAL_ATTEMPT_OBSERVER.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            *slot = Some(observer);
-        }
-    });
-    AttemptObservation {
-        _not_send: PhantomData,
-    }
-}
-
-/// Record that attempt `attempt` has completed, and run the observer.
-///
-/// Called from `super::note_removal_attempt`, the `#[cfg(test)]` half of the
-/// primitive's seam. `try_borrow_mut` rather than `borrow_mut` so that an
-/// observer which somehow removes a tree of its own is a no-op here instead of
-/// a panic inside production code.
-pub(crate) fn note_removal_attempt(attempt: u32) {
-    REMOVAL_ATTEMPTS.with(|count| count.set(count.get().max(attempt)));
-    REMOVAL_ATTEMPT_OBSERVER.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            if let Some(observer) = slot.as_mut() {
-                observer(attempt);
-            }
-        }
-    });
-}
-
-/// A live observation of this thread's registration-marker read attempts
-/// (`read_marker_once_handles_close`), ended by dropping it: the removal
-/// seam's twin for the classifier's read, kept apart from it so a control
-/// that counts one is never counting the other.
-pub(crate) struct MarkerReadObservation {
-    /// Not `Send`: the counter and the observer are this thread's.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl MarkerReadObservation {
-    /// Attempts made since the observation began.
-    pub(crate) fn count(&self) -> u32 {
-        MARKER_READ_ATTEMPTS.with(Cell::get)
-    }
-}
-
-impl Drop for MarkerReadObservation {
-    fn drop(&mut self) {
-        MARKER_READ_ATTEMPT_OBSERVER.with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                *slot = None;
-            }
-        });
-    }
-}
-
-/// Start counting this thread's marker read attempts, running `observer`
-/// after each — on the reading thread, after the attempt has returned, as
-/// [`observe_removal_attempts`] does, and for the same reason.
-pub(crate) fn observe_marker_read_attempts(observer: AttemptObserver) -> MarkerReadObservation {
-    MARKER_READ_ATTEMPTS.with(|count| count.set(0));
-    MARKER_READ_ATTEMPT_OBSERVER.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            *slot = Some(observer);
-        }
-    });
-    MarkerReadObservation {
-        _not_send: PhantomData,
-    }
-}
-
-/// Record that marker read attempt `attempt` has completed, and run the
-/// observer. Called from `super::note_marker_read_attempt`.
-pub(crate) fn note_marker_read_attempt(attempt: u32) {
-    MARKER_READ_ATTEMPTS.with(|count| count.set(attempt));
-    MARKER_READ_ATTEMPT_OBSERVER.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            if let Some(observer) = slot.as_mut() {
-                observer(attempt);
-            }
-        }
-    });
-}
-
-// -----------------------------------------------------------------------
-// Acting just before one registry access
-// -----------------------------------------------------------------------
-
-/// What a test does just before one registry access of its own thread, given
-/// the access's common git dir: plant a registration the access will meet.
-pub(crate) type AccessAct = Box<dyn FnOnce(&Path)>;
-
-/// The armed act and how many accesses on this thread are still to start
-/// before it runs (1: the next).
-struct AccessPlant {
-    skip: usize,
-    act: AccessAct,
-}
-
-/// An act armed before one registry access of this thread, disarmed by
-/// dropping it, so a test that unwinds leaves nothing for whatever runs next
-/// on this thread.
-pub(crate) struct AccessPlanting {
-    /// Not `Send`: the armed act is this thread's.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for AccessPlanting {
-    fn drop(&mut self) {
-        ACCESS_PLANT.with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                *slot = None;
-            }
-        });
-    }
-}
-
-/// Run `act` on this thread just before the `nth` registry access that starts
-/// on it from now (1: the next one), before that access's first attempt.
-///
-/// Thread-local for the reason the removal observer is: the suite runs tests
-/// in parallel, and a pipeline's accesses run on its own thread, so only the
-/// accesses of the thread that armed it are counted — the coordinator's, when
-/// a test arms it from a hook the coordinator calls.
-pub(crate) fn before_registry_access(nth: usize, act: AccessAct) -> AccessPlanting {
-    ACCESS_PLANT.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            *slot = Some(AccessPlant {
-                skip: nth.max(1),
-                act,
-            });
-        }
-    });
-    AccessPlanting {
-        _not_send: PhantomData,
-    }
-}
 
 /// Refuse the syscall `number` for this thread and every process it forks,
 /// answering `errno` instead: four seccomp instructions, installed the way
@@ -318,66 +148,150 @@ pub(crate) fn refuse_syscall_on_this_thread(number: libc::c_long, errno: libc::c
     );
 }
 
-/// One more wait of a registry access slept on this thread (`super::sleep_for`).
-/// Called from `super::note_slept_pause`.
-pub(crate) fn note_slept_pause() {
-    SLEPT_PAUSES.with(|slept| slept.set(slept.get().saturating_add(1)));
-}
-
-/// How many waits of a registry access have slept on this thread. A test reads
-/// it before and after a topology coordinator's call, on the coordinator's own
-/// thread: no difference means that no wait of an access the coordinator made
-/// slept there (the record's §9.16, I2-2).
-pub(crate) fn slept_pauses() -> u64 {
-    SLEPT_PAUSES.with(Cell::get)
-}
-
-/// A registry access over `common_git_dir` is about to make its first attempt
-/// on this thread: run the armed act when it is this access's turn. Called
-/// from `super::note_access_start`; the act runs with nothing borrowed.
-pub(crate) fn note_access_start(common_git_dir: &Path) {
-    let due = ACCESS_PLANT.with(|slot| {
-        let Ok(mut slot) = slot.try_borrow_mut() else {
-            return None;
-        };
-        match slot.as_mut() {
-            Some(plant) if plant.skip > 1 => {
-                plant.skip -= 1;
-                None
-            }
-            Some(_) => slot.take().map(|plant| plant.act),
-            None => None,
-        }
-    });
-    if let Some(act) = due {
-        act(common_git_dir);
-    }
-}
-
-/// A scratch tree for one fixture, guarded by the token that authorises its
-/// deletion.
+/// Probe raw `SYS_clone` with an invalid flag combination (`CLONE_SIGHAND`
+/// without `CLONE_VM`, `newsp = 0`, and all remaining pointer arguments zero).
 ///
-/// The helper here built `temp_dir()/upstroke-wm-<tag>-<pid>-<ordinal>` from a
-/// process-wide counter, pre-cleaned it with a discarded `remove_dir_all`
-/// before it had any claim on the name, and returned a root nothing reclaimed
-/// (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`, `PR7-SCRATCH-FIXTURE-LEAK`). The
-/// counter made two *concurrent* fixtures distinct, which is what its comment
-/// claimed, and did nothing about a second process or a second run of this one
-/// under a pid Windows recycled -- each of which starts its counter at zero
-/// again. `acquire` refuses an occupied root rather than emptying it, keys on
-/// a ULID no recycled pid can supply, and reclaims on drop.
-///
-/// **Bind the guard to a live local**: `let _ = scratch("x")` drops it at the
-/// end of that statement and deletes the fixture.
-pub(crate) fn scratch(tag: &str) -> ScratchTree {
-    let parent = std::env::temp_dir();
-    match crate::rundir::scratch_tree::acquire(&parent, tag) {
-        Ok(tree) => tree,
-        Err(refusal) => panic!(
-            "a scratch tree for `{tag}` under {}: {refusal:?}",
-            parent.display()
+/// Linux `s390x` uses `CONFIG_CLONE_BACKWARDS2` (`sys_clone(newsp,
+/// clone_flags, parent_tidptr, child_tidptr, tls)`), whereas all other Linux
+/// architectures take `(clone_flags, newsp, ...)` in the first two register
+/// arguments; this helper selects the argument order via runtime `cfg!` so the
+/// kernel always reads `CLONE_SIGHAND` without `CLONE_VM` as `clone_flags`.
+/// Without a seccomp filter, the kernel rejects the call with `EINVAL` before
+/// touching memory or creating a child or thread; under a seccomp filter
+/// intercepting `SYS_clone`, seccomp answers `-1` with its configured `errno`.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_invalid_clone_syscall() -> libc::c_long {
+    // Linux UAPI `CLONE_SIGHAND` without `CLONE_VM`.
+    const CLONE_SIGHAND_WITHOUT_VM: usize = 0x0800;
+
+    let (arg1, arg2) = if cfg!(target_arch = "s390x") {
+        (0_usize, CLONE_SIGHAND_WITHOUT_VM)
+    } else {
+        (CLONE_SIGHAND_WITHOUT_VM, 0_usize)
+    };
+    // SAFETY: Linux `sys_clone` takes `(newsp, clone_flags, parent_tidptr,
+    // child_tidptr, tls)` on `s390x` (`CONFIG_CLONE_BACKWARDS2`) and
+    // `(clone_flags, newsp, ...)` on all other Linux architectures. With
+    // `clone_flags = CLONE_SIGHAND` (without `CLONE_VM`), `newsp = 0`, and all
+    // pointer arguments zero, the kernel rejects the call with `EINVAL` before
+    // touching memory or creating a child or thread; under a seccomp filter
+    // intercepting `SYS_clone`, seccomp answers `-1` with its configured
+    // `errno`.
+    unsafe { libc::syscall(libc::SYS_clone, arg1, arg2, 0_usize, 0_usize, 0_usize) }
+}
+
+/// Refuse thread creation for this thread and every process it forks,
+/// answering `errno` instead: five seccomp instructions refusing both
+/// `SYS_clone3` (glibc) and `SYS_clone` (musl), installed through
+/// `PR_SET_NO_NEW_PRIVS` and `PR_SET_SECCOMP` like
+/// [`refuse_syscall_on_this_thread`], then immediately probing both raw
+/// syscalls to prove both paths are refused with `errno`. A policy cannot be
+/// removed, so it is for an isolated child's thread, or a thread a test starts
+/// for it, alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn refuse_thread_creation_on_this_thread(errno: libc::c_int) {
+    const NONE: libc::c_long = 0;
+    const NO_NEW_PRIVS: libc::c_long = 1;
+
+    assert_ne!(
+        errno,
+        libc::EINVAL,
+        "the post-install probes distinguish seccomp refusal from kernel EINVAL"
+    );
+
+    let instruction = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
+        code: u16::try_from(code).expect("a BPF instruction class fits the kernel's field"),
+        jt,
+        jf,
+        k,
+    };
+    let word = |value: libc::c_long| {
+        u32::try_from(value).expect("a syscall number or errno fits the kernel's field")
+    };
+    let mut program = [
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            0,
+            word(libc::SYS_clone3),
         ),
-    }
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            word(libc::SYS_clone),
+        ),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | word(libc::c_long::from(errno)),
+        ),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let filter = libc::sock_fprog {
+        len: u16::try_from(program.len()).expect("the program fits the count"),
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: `prctl` takes its five arguments by value and reads through no
+    // pointer for `PR_SET_NO_NEW_PRIVS`, which the kernel refuses unless the
+    // remaining four are 1, 0, 0 and 0.
+    let allowed = unsafe {
+        libc::syscall(
+            libc::SYS_prctl,
+            libc::c_long::from(libc::PR_SET_NO_NEW_PRIVS),
+            NO_NEW_PRIVS,
+            NONE,
+            NONE,
+            NONE,
+        )
+    };
+    assert_eq!(
+        allowed,
+        0,
+        "PR_SET_NO_NEW_PRIVS: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `PR_SET_SECCOMP` reads the `sock_fprog` behind the third
+    // argument and the instructions behind that program's own pointer; both
+    // live for the call and the kernel copies them.
+    let installed = unsafe {
+        libc::syscall(
+            libc::SYS_prctl,
+            libc::c_long::from(libc::PR_SET_SECCOMP),
+            libc::c_long::from(libc::SECCOMP_MODE_FILTER),
+            std::ptr::from_ref(&filter),
+            NONE,
+            NONE,
+        )
+    };
+    assert_eq!(
+        installed,
+        0,
+        "PR_SET_SECCOMP: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+    // dereferences memory and never spawns anything (without seccomp the
+    // kernel rejects it with `EINVAL`); under the filter above, seccomp
+    // intercepts `SYS_clone3` and answers `errno`.
+    let clone3_answered =
+        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+    let clone3_error = std::io::Error::last_os_error();
+    assert_eq!(
+        (clone3_answered, clone3_error.raw_os_error()),
+        (-1, Some(errno)),
+        "SYS_clone3 probe was not refused by seccomp with errno {errno}: answered {clone3_answered} ({clone3_error})"
+    );
+    let clone_answered = probe_invalid_clone_syscall();
+    let clone_error = std::io::Error::last_os_error();
+    assert_eq!(
+        (clone_answered, clone_error.raw_os_error()),
+        (-1, Some(errno)),
+        "SYS_clone probe was not refused by seccomp with errno {errno}: answered {clone_answered} ({clone_error})"
+    );
 }
 
 pub(crate) fn git_out(dir: &Path, args: &[&str]) -> Output {
@@ -421,17 +335,6 @@ pub(crate) fn git_os(dir: &Path, args: &[&OsStr]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// The administrative directory of the linked worktree at `worktree`, bound
-/// the way the forced removal binds it: by its `gitdir`, never by the name
-/// Git generated for it.
-pub(crate) fn registration_of(manager: &WorkspaceManager, worktree: &Path) -> PathBuf {
-    manager
-        .revalidate_removal_proving(worktree, WriterProof::Unknown)
-        .expect("the store binds the worktree")
-        .admin
-        .expect("the worktree is registered")
-}
-
 /// Tear the registration of the linked worktree at `worktree` the way a `git
 /// worktree add` killed while it writes `commondir` leaves it: `locked`
 /// holding `initializing`, which the add writes first and unlinks last, and a
@@ -448,79 +351,6 @@ pub(crate) fn tear_registration(manager: &WorkspaceManager, worktree: &Path) -> 
         .expect("the lock the add holds until it finishes");
     fs::write(admin.join("commondir"), []).expect("the file the add opened and never wrote");
     admin
-}
-
-/// `path` as Git writes it into a registration's `gitdir` and a checkout's
-/// `.git`: a plant on Windows must use Git for Windows' `/`, or Git lists it
-/// with `.git` still on (the path's own bytes elsewhere).
-pub(crate) fn as_git_writes_it(path: &Path) -> String {
-    String::from_utf8(
-        crate::runner::host::GitdirRule::native().spelling(path.as_os_str().as_encoded_bytes()),
-    )
-    .expect("a fixture's path is UTF-8")
-}
-
-/// [`WorkspaceManager::add_worktree`]'s Windows refusal of a worktree at
-/// `checkout`, asked on any platform by a test outside this module, which
-/// cannot name the private guard: `Ok` where Git for Windows' `$GIT_DIR`
-/// budget admits the path a Windows run would hand Git, and the add's own
-/// refusal where it does not. A test that builds a Windows path is judged by
-/// the refusal itself, not by a length the test computes.
-///
-/// # Errors
-///
-/// [`Refusal::GitDirOverBudget`] where the budget does not admit `checkout`,
-/// or a Git error for a path that is not UTF-8.
-pub(crate) fn refuse_git_dir_over_the_windows_budget(checkout: &Path) -> Result<(), UpstrokeError> {
-    refuse_git_dir_over_budget(checkout, crate::runner::host::GitdirRule::Windows)
-}
-
-/// One state of a checkout's worktree registration that closure 1's two
-/// readers are run over (the external-prune follow-up's T-C1-READERS): the
-/// checkout, and what the check must find there — `Ok` for a whole
-/// registration, or words the first failed condition's text holds.
-pub(crate) struct RegistrationConstruction {
-    pub(crate) label: &'static str,
-    pub(crate) checkout: PathBuf,
-    pub(crate) expected: Result<(), &'static str>,
-}
-
-/// What the manager's own reader, [`super::registration_whole`], finds of the
-/// registration of the checkout at `checkout` for a guarded child started with
-/// the `GIT_COMMON_DIR` `composed` reports: `Ok` when it is whole, or the first
-/// condition that failed. The topology twin's test compares it with its own
-/// reader on every construction.
-pub(crate) fn manager_registration_found(
-    checkout: &Path,
-    common_git_dir: &Path,
-    composed: &super::ComposedCommonDir,
-) -> Result<(), String> {
-    match super::registration_whole(checkout, common_git_dir, composed) {
-        Whole::Yes => Ok(()),
-        Whole::No(found) => Err(found),
-    }
-}
-
-/// `to`, spelt relative to the directory `from`, both canonicalized first:
-/// the form Git 2.48's `worktree.useRelativePaths` writes.
-fn relative_between(from: &Path, to: &Path) -> PathBuf {
-    let from = fs::canonicalize(from).expect("a fixture path resolves");
-    let to = fs::canonicalize(to).expect("a fixture path resolves");
-    let from: Vec<_> = from.components().collect();
-    let to: Vec<_> = to.components().collect();
-    let shared = from
-        .iter()
-        .zip(&to)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut relative = PathBuf::new();
-    for _ in shared..from.len() {
-        relative.push("..");
-    }
-    for component in to.iter().skip(shared) {
-        relative.push(component.as_os_str());
-    }
-    relative
 }
 
 /// Every construction closure 1's readers are run over, each in a task slot of
@@ -684,21 +514,6 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
 /// (`DESIGN.md` §15, "run-id = ULID"), spelt to be recognisable in a path.
 pub(crate) const RUN_ID: &str = "01KZSWEEP00000000000000001";
 
-/// Where a fixture's managed base sits below its root unless a layout says
-/// otherwise: `<root>/repo`, beside the private root `<root>/private`.
-const BASE: &str = "repo";
-
-/// Where the managed base sits in C5's layout, the proposal's "C5 equal
-/// depth" (PROP:2129): six directories below the root, as deep as every work
-/// tree the manager makes there, at
-/// `<root>/private/workspaces/<repo-key>/<run-id>/<tasks|merge|snapshots>/<component>`.
-/// One relative `GIT_COMMON_DIR` then names the same directory from the base
-/// and from each work tree, which Git's own checkout child of `git worktree
-/// add` needs before Git 2.55, since it reads the value from the new work
-/// tree. A test that uses it derives that relationship from the actual paths
-/// and asserts it, so a change to either depth fails there first.
-pub(crate) const EQUAL_DEPTH_BASE: &str = "checkouts/user/x/y/z/repo";
-
 pub(crate) struct Fixture {
     /// The guard over the root [`Fixture::with_layout`] acquired, kept for
     /// the fixture's whole life so the tree is reclaimed when it drops -- on
@@ -719,20 +534,6 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    /// A SHA-1 repository, whatever `GIT_DEFAULT_HASH` says in the
-    /// environment: the object format is part of what a test asserts about
-    /// (an object id's length, the null id's spelling), so the fixture pins
-    /// it rather than inheriting it (§12). [`Self::with_object_format`] is
-    /// the other format.
-    pub(crate) fn new(tag: &str) -> Self {
-        Self::with_object_format(tag, "sha1")
-    }
-
-    /// A repository of the given object format, `sha1` or `sha256`.
-    pub(crate) fn with_object_format(tag: &str, object_format: &str) -> Self {
-        Self::with_layout(tag, object_format, Path::new(BASE))
-    }
-
     /// [`Self::with_object_format`] with the managed base at `below` the root
     /// rather than at `<root>/repo`. The private root stays `<root>/private`,
     /// and every other step, the scratch tree's guard included, is the same.
@@ -804,98 +605,6 @@ impl Fixture {
             head,
             side,
         }
-    }
-
-    /// Re-open a fixture a **previous process** built.
-    ///
-    /// A kill child dies by `std::process::abort()`, so its `Drop` never
-    /// runs and its scratch tree survives it. The parent then has to speak
-    /// about that tree — which repository, which private root, which
-    /// commits — and re-deriving it is the only honest way: a value passed
-    /// through an environment variable would be the child's belief about
-    /// its own state, and the whole point of a kill test is that the
-    /// child's beliefs did not survive.
-    ///
-    /// The manager is derived with the **same** run id and incarnation as
-    /// [`Self::new`], because an intent records both and a reclaim that
-    /// derived a different pair would be reclaiming another run's residue.
-    pub(crate) fn adopt(root: PathBuf) -> Self {
-        Self::adopt_based(root, Path::new(BASE))
-    }
-
-    /// [`Self::adopt`] over a fixture whose managed base is `below` its root,
-    /// as [`Self::with_layout`] laid it out.
-    pub(crate) fn adopt_based(root: PathBuf, below: &Path) -> Self {
-        let base = root.join(below);
-        let private = root.join("private");
-        let head = git(&base, &["rev-parse", "main"]);
-        let seed = git(&base, &["rev-parse", "main~1"]);
-        let side = git(&base, &["rev-parse", "side"]);
-        let manager = WorkspaceManager::derive(&base, &private, RUN_ID, "inc-1")
-            .expect("derive the manager over an adopted fixture");
-        Self {
-            // The child aborted and handed no token over, so nothing this
-            // process holds authorises the root. `Drop` reclaims it the way
-            // it always did; see the note there.
-            _tree: None,
-            root,
-            base,
-            private,
-            manager,
-            seed,
-            head,
-            side,
-        }
-    }
-
-    pub(crate) fn created(tag: &str) -> Self {
-        let fixture = Self::new(tag);
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    /// [`Self::created`] with the managed base at `below` the root: C5's
-    /// layout, [`EQUAL_DEPTH_BASE`].
-    pub(crate) fn created_based(tag: &str, below: &Path) -> Self {
-        let fixture = Self::with_layout(tag, "sha1", below);
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    /// [`Self::created`] over a SHA-256 repository, for the tests that assert
-    /// something about both object formats.
-    pub(crate) fn created_sha256(tag: &str) -> Self {
-        let fixture = Self::with_object_format(tag, "sha256");
-        fixture
-            .manager
-            .create_execution_root(&mut NoHooks)
-            .expect("create the execution root");
-        fixture
-    }
-
-    pub(crate) fn task(&self, key: &str, generation: u32) -> Slot {
-        Slot::Task {
-            key: key.to_owned(),
-            generation,
-        }
-    }
-
-    /// A task worktree at `head`, intent first.
-    pub(crate) fn add_task(&self, hooks: &mut dyn EffectHooks, key: &str, generation: u32) -> Slot {
-        let slot = self.task(key, generation);
-        self.manager
-            .write_intent(hooks, &slot)
-            .expect("write the intent");
-        self.manager
-            .add_worktree(hooks, &slot, &self.head)
-            .expect("add the worktree");
-        slot
     }
 }
 
@@ -1029,17 +738,6 @@ pub(crate) fn create_dir(path: &Path) {
     fs::create_dir_all(path).expect("create a fixture directory");
 }
 
-/// `fs::canonicalize`, spelt as the manager spells the paths it derives: on
-/// Windows without the verbatim prefix (`strip_verbatim`), and elsewhere
-/// exactly as `fs::canonicalize` returns it. A test that compares a path it
-/// resolved with one the manager derived compares like spellings this way.
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    super::strip_verbatim(
-        fs::canonicalize(path)
-            .unwrap_or_else(|error| panic!("canonicalizing {}: {error}", path.display())),
-    )
-}
-
 /// Append `line` and a newline to the file at `path`, creating it: one line
 /// of the log a hosted test's Windows role stand-ins share, written as the
 /// Unix role scripts' `>>` writes it.
@@ -1153,40 +851,6 @@ impl Drop for ModeRestored {
             // reclaim reports what it cannot remove.
         }
     }
-}
-
-/// A fan-out directory the object store already holds, to construct Git's
-/// temporary object file in.
-///
-/// Git creates the fan-out directory when it is missing and writes the
-/// temporary file inside it, so any two-hexadecimal-digit name would do; one
-/// that already exists puts the file beside real objects, which is the shape
-/// the trace in
-/// [`temporary_object_files`](crate::workspace_manager::temporary_object_files)
-/// records. Shared by the three places a test constructs the element —
-/// `construct_element`, `plant_stage_residue` and the dispatch
-/// materialization test — so that none of them plants at the object root,
-/// where the arm the scan always had would see it and the fan-out arm this
-/// element is evidence for would not be exercised
-/// (`PR258-GRID-PLANTS-AT-THE-OBJECT-ROOT`).
-pub(crate) fn fan_out_directory(objects: &Path) -> PathBuf {
-    let mut names: Vec<PathBuf> = fs::read_dir(objects)
-        .expect("the object directory")
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path.file_name().is_some_and(|name| {
-                    let name = name.to_string_lossy();
-                    name.len() == 2 && name.chars().all(|character| character.is_ascii_hexdigit())
-                })
-        })
-        .collect();
-    names.sort();
-    names
-        .into_iter()
-        .next()
-        .expect("a store with objects in it has a fan-out directory")
 }
 
 /// Remove `path` if it is there. Idempotent, like every reclaim.
@@ -1325,75 +989,6 @@ pub(crate) fn spawn_ready_helper(
 }
 
 // -----------------------------------------------------------------------
-// Acting at one moment of a fixture write
-// -----------------------------------------------------------------------
-
-/// A moment of [`write_file`] or [`update_file`] at which a test can act.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WriteMoment {
-    /// `write_file` has created its file, and so emptied it, and has not
-    /// written its bytes: where a write cut short leaves its file empty.
-    Created,
-    /// `update_file` has found its path's turn taken by another update of
-    /// this process, and is about to wait for it.
-    Queued,
-}
-
-/// What a test does at that moment, given the path written or updated.
-pub(crate) type WriteAct = Box<dyn FnOnce(&Path)>;
-
-/// An act armed at the next moment of its kind on this thread, disarmed by
-/// dropping it, so a test that unwinds leaves nothing for whatever runs next
-/// on this thread.
-pub(crate) struct WritePlanting {
-    /// Not `Send`: the armed act is this thread's.
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for WritePlanting {
-    fn drop(&mut self) {
-        WRITE_ACT.with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                *slot = None;
-            }
-        });
-    }
-}
-
-/// Run `act` once, on this thread, at the next `moment` that comes on it. An
-/// act that panics cuts the write short there.
-///
-/// Thread-local for the reason the removal observer is: the suite runs tests
-/// in parallel, so only the thread that armed it is watched.
-pub(crate) fn at_next_write(moment: WriteMoment, act: WriteAct) -> WritePlanting {
-    WRITE_ACT.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            *slot = Some((moment, act));
-        }
-    });
-    WritePlanting {
-        _not_send: PhantomData,
-    }
-}
-
-/// Take this thread's act if it is armed at `moment`, and run it on `path`.
-/// Taken before it runs, so it runs once, and a fixture write it makes itself
-/// runs unwatched.
-fn act_at(moment: WriteMoment, path: &Path) {
-    let mut armed = None;
-    WRITE_ACT.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut() {
-            if slot.as_ref().is_some_and(|(at, _)| *at == moment) {
-                armed = slot.take();
-            }
-        }
-    });
-    if let Some((_, act)) = armed {
-        act(path);
-    }
-}
-
-// -----------------------------------------------------------------------
 // A run's cleanup lease, observed told apart, and made unobservable
 // -----------------------------------------------------------------------
 
@@ -1463,7 +1058,7 @@ pub(crate) fn observe_cleanup_lease(public: &Path) -> std::io::Result<bool> {
 // The file a test on this thread made unreadable, and the mode to put back,
 // until a lease wait's observation reads the lease held
 // (`a_wait_read_the_lease_held`). Thread-local for the removal observer's
-// reason above: a test's lease waits run on the thread of the test that armed
+// reason (see `observations.rs`): a test's lease waits run on the thread of the test that armed
 // it, and a process-wide slot would be another test's as often as this one's.
 #[cfg(unix)]
 thread_local! {
@@ -1626,36 +1221,6 @@ pub(crate) struct ParkedFork {
     ended: Cell<Option<std::process::ExitStatus>>,
 }
 
-/// How long [`ParkedFork::holding`] waits for the child's report before it
-/// collects the child and fails: a bound on a child that wedges before it
-/// parks, never a measure of a healthy one, which reports in microseconds.
-#[cfg(unix)]
-pub(crate) const READY_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// The tick of each read the constructor makes while it waits for the report:
-/// the handshake socket's own timeout, set once, before the fork, while both
-/// ends are open. The bound on the whole wait is [`READY_BOUND`], one deadline
-/// from the fork that no tick, interruption or short read restarts
-/// ([`read_report_within`]); the tick only bounds a single read so that the
-/// deadline is looked at.
-#[cfg(unix)]
-pub(crate) const READY_TICK: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// How long a release, or a drop, waits for the released child to exit
-/// before it kills it.
-#[cfg(unix)]
-pub(crate) const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The child's report: a tag byte and two native-endian `c_int`s -- the
-/// pid and zero after a complete sweep, the descriptor and the errno after
-/// a close that failed.
-#[cfg(unix)]
-pub(crate) const REPORT_LEN: usize = 9;
-#[cfg(unix)]
-const REPORT_PARKED: u8 = 0;
-#[cfg(unix)]
-const REPORT_CLOSE_FAILED: u8 = 1;
-
 #[cfg(unix)]
 impl ParkedFork {
     /// Park a fork that holds a copy of the cleanup lease of the run whose
@@ -1768,66 +1333,6 @@ impl ParkedFork {
         }
     }
 
-    /// The parked child's pid.
-    pub(crate) fn pid(&self) -> libc::pid_t {
-        self.pid
-    }
-
-    /// The two descriptors the child holds above stdio, by the numbers this
-    /// process opened them under, which the child's table shares: the one it
-    /// was forked to hold, then its socket end.
-    pub(crate) fn kept(&self) -> [libc::c_int; 2] {
-        [self.kept, self.socket]
-    }
-
-    /// This fork with `bound` in place of [`REAP_BOUND`] as the time a
-    /// release or a drop gives the child to exit before killing it: for a
-    /// test whose child is meant to be killed, so that it does not pay ten
-    /// seconds to see the kill.
-    pub(crate) fn reap_bound(mut self, bound: std::time::Duration) -> Self {
-        self.reap_bound = bound;
-        self
-    }
-
-    /// Whether the child has not ended, as the kernel answers it: `waitpid`
-    /// with `WNOHANG` on this child's pid reports nothing while the child
-    /// runs or is stopped, and collects it once it has ended. A child found
-    /// ended is collected here and its status kept for the release, so a
-    /// zombie never reads as alive and the pid is never waited for twice.
-    /// An observation a signal interrupted observed nothing and is made
-    /// again, after a rest of the observation tick ([`rest_within`]), within
-    /// the reap bound of this call; one that failed otherwise, or was
-    /// interrupted for the whole bound, answered neither alive nor ended,
-    /// and this panics saying so rather than answer either.
-    pub(crate) fn is_alive(&self) -> bool {
-        if self.ended.get().is_some() {
-            return false;
-        }
-        let started = std::time::Instant::now();
-        loop {
-            match self.observe() {
-                Ok(Observed::NotEnded) => return true,
-                Ok(Observed::Ended(status)) => {
-                    self.ended.set(Some(status));
-                    return false;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    assert!(
-                        started.elapsed() < self.reap_bound,
-                        "waitpid({}, WNOHANG) was interrupted at every observation for {:?}: {error}",
-                        self.pid,
-                        self.reap_bound
-                    );
-                }
-                Err(error) => panic!("waitpid({}, WNOHANG): {error}", self.pid),
-            }
-            rest_within(
-                OBSERVE_TICK,
-                self.reap_bound.saturating_sub(started.elapsed()),
-            );
-        }
-    }
-
     /// One observation of the child, `waitpid` with `WNOHANG`, as the
     /// kernel answers it: ended with its status, not ended -- running or
     /// stopped -- or the error the call answered, an interruption included.
@@ -1836,69 +1341,6 @@ impl ParkedFork {
     /// `PR320-R4-REG-002`).
     fn observe(&self) -> std::io::Result<Observed> {
         observe_child(self.pid)
-    }
-
-    /// Let the child go on to its exit, and reap it: its exit status, within
-    /// the reap bound of the release or after a kill.
-    ///
-    /// # Panics
-    ///
-    /// When the release could not be written and the child then had to be
-    /// killed -- the message says both, and the status the killed child was
-    /// collected with -- or when the child could not be observed, killed or
-    /// collected within the bounds: the message names the pid, the step and
-    /// the state the child is left in, and the release's own failure when
-    /// there was one too. Whatever the kernel allowed has been collected
-    /// before the panic.
-    pub(crate) fn release(mut self) -> std::process::ExitStatus {
-        let reaped = self.release_and_reap();
-        match (reaped.collected, reaped.released) {
-            (Ok((status, false)), _) | (Ok((status, true)), Ok(())) => status,
-            (Ok((status, true)), Err(write)) => panic!(
-                "release the parked child {}: its release could not be written: {write}; it was \
-                 killed at the end of {:?} and collected: {status}",
-                self.pid, self.reap_bound
-            ),
-            (Err(collect), Ok(())) => panic!("release the parked child {}: {collect}", self.pid),
-            (Err(collect), Err(write)) => panic!(
-                "release the parked child {}: {collect}; its release could not be written \
-                 either: {write}",
-                self.pid
-            ),
-        }
-    }
-
-    /// The release and the reap, shared by [`Self::release`] and `Drop`: the
-    /// release byte is written once ([`write_release`]) -- a write that
-    /// neither waits for the child to read it, so a stopped child does not
-    /// block it, nor is made again, so an interruption does not hold the
-    /// owner outside its bound -- this process's end of the socket is
-    /// dropped, so a child the byte did not reach reads EOF instead, and the
-    /// child is then collected within the reap bound, killed first if it is
-    /// still there at the end. Never panics, so `Drop` can run it while
-    /// unwinding. The answer keeps the collection and the write apart
-    /// ([`Reaped`]): a child killed and collected after a write that failed
-    /// is collected, and the write failed, and neither is read as the other
-    /// (`PR320-R5-MAIN-003`, `PR320-R5-REG-003`). A child that ended by
-    /// itself, before or despite a failed write, ended the way its status
-    /// says.
-    fn release_and_reap(&mut self) -> Reaped {
-        if let Some(status) = self.ended.get() {
-            return Reaped {
-                collected: Ok((status, false)),
-                released: Ok(()),
-            };
-        }
-        let released = match self.release.take() {
-            // The stream is dropped at the end of this arm: the EOF that
-            // releases a child the byte did not reach.
-            Some(mut release) => write_release(&mut release),
-            None => Ok(()),
-        };
-        Reaped {
-            collected: self.collect(self.reap_bound),
-            released,
-        }
     }
 
     /// Collect the child within `bound`, killing it first if it is still
@@ -2028,65 +1470,6 @@ impl ParkedFork {
     }
 }
 
-/// What a release and reap came to ([`ParkedFork::release_and_reap`]): the
-/// collection and the release write, each as it answered. A write that
-/// failed and a child the kill then ended and the owner collected are both
-/// facts, and neither stands in for the other (`PR320-R5-MAIN-003`,
-/// `PR320-R5-REG-003`).
-#[cfg(unix)]
-struct Reaped {
-    /// The child's status and whether the kill was needed, or the error that
-    /// names the step and the state the child is left in
-    /// ([`ParkedFork::collect`]).
-    collected: std::io::Result<(std::process::ExitStatus, bool)>,
-    /// The release write's own answer: `Ok` when the byte was written or
-    /// there was nothing left to write.
-    released: std::io::Result<()>,
-}
-
-#[cfg(unix)]
-impl Drop for ParkedFork {
-    fn drop(&mut self) {
-        // Best effort by nature: a drop has no caller to answer to, the
-        // status is `release`'s to return, and a panic here would abort a
-        // test already unwinding through it. What a drop guarantees is what
-        // `release_and_reap` does before it returns anything at all: the
-        // child is released and collected, killed first past the reap bound,
-        // every step bounded. What it could not do is said on stderr, the
-        // one channel a drop has, each state as it is (`PR320-R4-MAIN-003`):
-        // a release that could not be written, with the child killed and
-        // collected after it and its status (`PR320-R5-MAIN-003`,
-        // `PR320-R5-REG-003`); or a child left uncollected -- alive after a
-        // kill the OS refused, killed and not collected, or not observed --
-        // with the error that names the step, and the release's failure too
-        // when there was one. Said through `say_on_stderr`, which writes the
-        // descriptor itself and makes nothing again: an interrupted or
-        // refused write ends the saying and never the drop's bound, and an
-        // error is never a panic (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`).
-        // This file forbids the print macros (`PR6-LANEF-004`, the header).
-        // A stderr that cannot be written leaves a drop no channel at all.
-        let reaped = self.release_and_reap();
-        let line = match (&reaped.collected, &reaped.released) {
-            (Ok((_, false)), _) | (Ok((_, true)), Ok(())) => return,
-            (Ok((status, true)), Err(write)) => format!(
-                "[the parked child {} could not be released by its owner's drop: {write}; it was \
-                 killed at the end of {:?} and collected: {status}]\n",
-                self.pid, self.reap_bound
-            ),
-            (Err(collect), Ok(())) => format!(
-                "[the parked child {} was left uncollected by its owner's drop: {collect}]\n",
-                self.pid
-            ),
-            (Err(collect), Err(write)) => format!(
-                "[the parked child {} was left uncollected by its owner's drop: {collect}; its \
-                 release could not be written either: {write}]\n",
-                self.pid
-            ),
-        };
-        say_on_stderr(&line);
-    }
-}
-
 /// What one observation of a child answered ([`observe_child`]).
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
@@ -2165,59 +1548,22 @@ pub(crate) fn write_release(writer: &mut impl std::io::Write) -> std::io::Result
     }
 }
 
-/// Rest for `span`, once: one `nanosleep`, whatever it answers. A signal that
-/// interrupts it, or a policy that refuses it, ends the rest early, and the
-/// rest is not made again: the caller's loop, and the bound it keeps, decide
-/// what happens next. `std::thread::sleep` makes an interrupted sleep again
-/// inside itself for what it had left, and a refused one again for all of it,
-/// so an owner whose rests were refused never came back to look at its bound
-/// (`PR320-R5-MAIN-006`).
-#[cfg(unix)]
-pub(crate) fn rest(span: std::time::Duration) {
-    let request = libc::timespec {
-        tv_sec: libc::time_t::try_from(span.as_secs()).unwrap_or(libc::time_t::MAX),
-        tv_nsec: libc::c_long::from(span.subsec_nanos()),
-    };
-    // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
-    // for the call, and writes nothing: the remainder pointer is null.
-    if unsafe { libc::nanosleep(&request, std::ptr::null_mut()) } == -1 {
-        // Interrupted or refused: the rest ended early, which is all a rest
-        // can do wrong, and the caller's bound is what ends its loop.
-    }
-}
-
-/// [`rest`] on Windows: `std::thread::sleep`, which there is one wait of the
-/// span -- a high-resolution waitable timer, or `Sleep` where there is none --
-/// and nothing it makes again, no signal interrupting it and no thread policy
-/// refusing it. For the waits shared with the Unix suites
-/// (`wait_for_cleanup_hold_release_observing`, `await_signal_by`), whose rest
-/// is one attempt on every platform.
-#[cfg(windows)]
-pub(crate) fn rest(span: std::time::Duration) {
-    std::thread::sleep(span);
-}
-
-/// [`rest`] for `tick`, or for `remaining` when that is less: the rest an
-/// owner's loop takes between two turns never carries it past the bound it
-/// keeps, and one cut short costs less than the tick.
-#[cfg(any(unix, windows))]
-pub(crate) fn rest_within(tick: std::time::Duration, remaining: std::time::Duration) {
-    rest(tick.min(remaining));
-}
-
 /// Refuse every rest this thread takes, and every rest of every process it
-/// forks: a seccomp policy answering `EINTR` to `clock_nanosleep`, the call
-/// a sleep makes here, then one real `nanosleep`, which it must refuse, so
-/// that a test built on it enters the refused rest rather than assuming it.
-/// For the suites that cannot reach the rundir suite's own policies
-/// (`Refusal::Rests` is that module's): the recovery trunks' lease-wait
-/// regressions, which run it in a process of their own, a policy being its
-/// thread's for good (`PR320-R6-REG-001`).
+/// forks: a seccomp policy answering `EINTR` to both `clock_nanosleep` and
+/// `nanosleep`, then one `libc::nanosleep` and one direct `SYS_nanosleep`
+/// syscall, both of which it must refuse with `EINTR`, so that a test built on
+/// it enters the refused rest rather than assuming it. For the suites that
+/// cannot reach the rundir suite's own policies (`Refusal::Rests` is that
+/// module's): the recovery trunks' lease-wait regressions, which run it in a
+/// process of their own, a policy being its thread's for good
+/// (`PR320-R6-REG-001`). Alongside those callers,
+/// `rundir::tests::rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes`
+/// directly exercises it on a dedicated thread.
 ///
 /// # Errors
 ///
-/// The refusal is not in force: the `nanosleep` was made, or answered
-/// something other than `EINTR`.
+/// The refusal is not in force: either `libc::nanosleep` or direct
+/// `SYS_nanosleep` was made, or answered something other than `EINTR`.
 ///
 /// # Panics
 ///
@@ -2240,9 +1586,15 @@ pub(crate) fn refuse_rests_on_this_thread() -> Result<(), String> {
         instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
         instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            0,
+            word(libc::SYS_clock_nanosleep),
+        ),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
             0,
             1,
-            word(libc::SYS_clock_nanosleep),
+            word(libc::SYS_nanosleep),
         ),
         instruction(
             libc::BPF_RET | libc::BPF_K,
@@ -2303,10 +1655,31 @@ pub(crate) fn refuse_rests_on_this_thread() -> Result<(), String> {
     let answered = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
     let error = std::io::Error::last_os_error();
     match (answered, error.raw_os_error()) {
+        (-1, Some(libc::EINTR)) => {}
+        (-1, _) => return Err(format!("nanosleep answered {error}, not the refusal")),
+        _ => {
+            return Err(String::from(
+                "nanosleep was made: the refusal is not in force",
+            ));
+        }
+    }
+    // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives for the
+    // call; the remainder pointer is null.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_nanosleep,
+            std::ptr::from_ref(&request),
+            std::ptr::null_mut::<libc::timespec>(),
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    match (raw, error.raw_os_error()) {
         (-1, Some(libc::EINTR)) => Ok(()),
-        (-1, _) => Err(format!("nanosleep answered {error}, not the refusal")),
+        (-1, _) => Err(format!(
+            "syscall(SYS_nanosleep) answered {error}, not the refusal"
+        )),
         _ => Err(String::from(
-            "nanosleep was made: the refusal is not in force",
+            "syscall(SYS_nanosleep) was made: the refusal is not in force",
         )),
     }
 }
@@ -2391,54 +1764,6 @@ impl std::io::Write for StandardError {
     }
 }
 
-/// This process's descriptor table as `/dev/fd` lists it now, sorted: the
-/// numbers the child's sweep is verified against after a range close, and
-/// what the ceiling below is read from. Computed by the parent before it
-/// forks: listing a directory is not something the forked child of a
-/// threaded process may do. The listing's own directory descriptor is among
-/// the numbers and is closed again before the fork, so the child finds it
-/// closed like any other.
-///
-/// # Panics
-///
-/// When `/dev/fd` cannot be listed: the domain of the child's sweep would
-/// then be a guess, and a helper that guesses announces an isolation it did
-/// not check. Linux and macOS, the two Unix targets CI runs, both have it.
-#[cfg(unix)]
-fn listed_descriptors() -> Vec<libc::c_int> {
-    let mut listed: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")
-        .expect("list this process's descriptor table through /dev/fd")
-        .filter_map(|entry| {
-            entry
-                .expect("an entry of /dev/fd")
-                .file_name()
-                .to_string_lossy()
-                .parse::<libc::c_int>()
-                .ok()
-        })
-        .collect();
-    listed.sort_unstable();
-    listed
-}
-
-/// One past the highest number a descriptor of this process can have at a
-/// fork made now: the larger of `_SC_OPEN_MAX` -- the soft limit every open
-/// made from here on stays below -- and one past the highest number this
-/// process's own table holds as `/dev/fd` lists it (`listed`, from
-/// [`listed_descriptors`]), which is where a descriptor opened before the
-/// soft limit was lowered still sits, above what `sysconf` alone would say.
-#[cfg(unix)]
-fn descriptor_ceiling(listed: &[libc::c_int]) -> libc::c_int {
-    // SAFETY: `sysconf` reads a process limit and touches no memory.
-    let soft = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    // A limit `sysconf` cannot report (-1) contributes nothing; the listing
-    // still covers every descriptor that exists. A limit above what a
-    // `c_int` holds exists on neither supported Unix and is read the same.
-    let soft = libc::c_int::try_from(soft).unwrap_or(0).max(0);
-    let highest = listed.last().copied().unwrap_or(-1);
-    soft.max(highest.saturating_add(1))
-}
-
 /// The child of [`ParkedFork::holding`]'s fork, from its first instruction
 /// to its `_exit`: the sweep, the report, the park, the exit. `listed` is the
 /// parent's table at the fork ([`listed_descriptors`]), read here and never
@@ -2491,125 +1816,6 @@ unsafe fn park(
     unsafe { libc::_exit(0) }
 }
 
-/// The nine bytes of a report.
-#[cfg(unix)]
-fn encode_report(tag: u8, first: libc::c_int, second: libc::c_int) -> [u8; REPORT_LEN] {
-    let mut report = [0_u8; REPORT_LEN];
-    let (head, numbers) = report.split_at_mut(1);
-    let (first_bytes, second_bytes) = numbers.split_at_mut(4);
-    head.copy_from_slice(&[tag]);
-    first_bytes.copy_from_slice(&first.to_ne_bytes());
-    second_bytes.copy_from_slice(&second.to_ne_bytes());
-    report
-}
-
-/// The tag and the two numbers of a report.
-#[cfg(unix)]
-fn decode_report(report: &[u8; REPORT_LEN]) -> (u8, libc::c_int, libc::c_int) {
-    let (head, numbers) = report.split_at(1);
-    let (first_bytes, second_bytes) = numbers.split_at(4);
-    let mut first = [0_u8; 4];
-    let mut second = [0_u8; 4];
-    first.copy_from_slice(first_bytes);
-    second.copy_from_slice(second_bytes);
-    (
-        head.first().copied().unwrap_or(u8::MAX),
-        libc::c_int::from_ne_bytes(first),
-        libc::c_int::from_ne_bytes(second),
-    )
-}
-
-/// Read one report from `reader` before `deadline`: the nine bytes, or the
-/// error. One absolute deadline for the whole report, whatever the reads
-/// answer, looked at before every turn: a read that is interrupted, would
-/// block or times out -- the reader's own tick, [`READY_TICK`] on the
-/// handshake socket -- is made again against the same deadline and never a
-/// fresh one; the bytes a short read did deliver are kept and the next read
-/// is made against the same deadline too; and a report complete only after
-/// the deadline is not accepted, so progress and completion cross the one
-/// deadline exactly as interruptions do (`PR320-R4-MAIN-002`,
-/// `PR320-R4-REG-001`). `read_exact` would retry an interruption itself,
-/// each retry a fresh socket timeout, so a signal handled more often than
-/// the timeout would hold the caller for as long as the signals came
-/// (`PR320-R3-MAIN-004`). EOF before the report is the child gone before it
-/// reported: an error saying how much arrived.
-///
-/// # Errors
-///
-/// `TimedOut` once the deadline has passed, saying how many bytes had
-/// arrived and what the last read answered; `UnexpectedEof` for a reader
-/// that ended early; and any other error the reader answered, as it was.
-#[cfg(unix)]
-pub(crate) fn read_report_within(
-    reader: &mut impl std::io::Read,
-    deadline: std::time::Instant,
-) -> std::io::Result<[u8; REPORT_LEN]> {
-    read_report_within_by(reader, deadline, std::time::Instant::now)
-}
-
-/// [`read_report_within`] with `now` in place of `Instant::now`: the clock
-/// the deadline is read against, once at the top of every turn, so that a
-/// test drives what the clock answers between reads rather than arranging
-/// it with a scheduler -- the seam `readiness::await_signal_by` gives its
-/// wait, for the same reason.
-///
-/// # Errors
-///
-/// As [`read_report_within`].
-#[cfg(unix)]
-pub(crate) fn read_report_within_by(
-    reader: &mut impl std::io::Read,
-    deadline: std::time::Instant,
-    mut now: impl FnMut() -> std::time::Instant,
-) -> std::io::Result<[u8; REPORT_LEN]> {
-    let mut report = [0_u8; REPORT_LEN];
-    let mut filled = 0_usize;
-    let mut reads = 0_u32;
-    let mut last: Option<std::io::Error> = None;
-    loop {
-        if now() >= deadline {
-            let answered = match (reads, last.as_ref()) {
-                (0, _) => String::from("no read was made"),
-                (_, None) => String::from("the last read delivered bytes"),
-                (_, Some(error)) => format!("the last read answered: {error}"),
-            };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "the report deadline passed with {filled} of {REPORT_LEN} bytes read; {answered}"
-                ),
-            ));
-        }
-        let Some(rest) = report.get_mut(filled..).filter(|rest| !rest.is_empty()) else {
-            return Ok(report);
-        };
-        reads += 1;
-        match reader.read(rest) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("the child's end closed after {filled} of {REPORT_LEN} report bytes"),
-                ));
-            }
-            Ok(count) => {
-                filled += count;
-                last = None;
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::Interrupted
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                last = Some(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 /// `write` until every byte of `bytes` is written, `EINTR` retried; the
 /// errno of a write that failed otherwise.
 ///
@@ -2652,6 +1858,68 @@ struct CloseFailed {
     errno: libc::c_int,
 }
 
+/// Close one descriptor for [`close_above_stdio_except`], returning the
+/// errno when the close answers `-1` and `0` otherwise.
+///
+/// On Linux this invokes raw `SYS_close` via `libc::syscall` rather than
+/// `libc::close`: musl's `close(2)` wrapper normalises `-EINTR` to `0`, which
+/// would drop the errno when a seccomp policy refuses a close with `EINTR`
+/// while leaving the descriptor open. Calling the raw syscall remains
+/// async-signal-safe in the forked child.
+///
+/// # Safety
+///
+/// Callers must satisfy one of the following contracts so no live descriptor
+/// owned elsewhere in the process is closed out from under its owner:
+///
+/// 1. The forked child's descriptor sweep ([`close_above_stdio_except`])
+///    before the child does anything else, closing numeric descriptors it does
+///    not own in its isolated descriptor table.
+/// 2. Direct test calls passing a solely owned raw descriptor transferred out
+///    of its owner (for example via `into_raw_fd()`), a descriptor whose close
+///    is intercepted and refused by a thread-local seccomp policy while its
+///    owner keeps it alive until after the calling thread joins, or an invalid
+///    descriptor such as `-1`.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
+    // SAFETY: raw `SYS_close` takes one numeric descriptor by value and
+    // touches no memory; async-signal-safe in the forked child under this
+    // function's contract.
+    if unsafe { libc::syscall(libc::SYS_close, libc::c_long::from(descriptor)) } == -1 {
+        errno()
+    } else {
+        0
+    }
+}
+
+/// Close one descriptor for [`close_above_stdio_except`], returning the
+/// errno when the close answers `-1` and `0` otherwise.
+///
+/// # Safety
+///
+/// Callers must satisfy one of the following contracts so no live descriptor
+/// owned elsewhere in the process is closed out from under its owner:
+///
+/// 1. The forked child's descriptor sweep ([`close_above_stdio_except`])
+///    before the child does anything else, closing numeric descriptors it does
+///    not own in its isolated descriptor table.
+/// 2. Direct test calls passing a solely owned raw descriptor transferred out
+///    of its owner (for example via `into_raw_fd()`), a descriptor whose close
+///    is intercepted and refused by a thread-local seccomp policy while its
+///    owner keeps it alive until after the calling thread joins, or an invalid
+///    descriptor such as `-1`.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
+    // SAFETY: `close` takes one numeric descriptor by value and touches no
+    // memory; async-signal-safe in the forked child under this function's
+    // contract.
+    if unsafe { libc::close(descriptor) } == -1 {
+        errno()
+    } else {
+        0
+    }
+}
+
 /// Close every descriptor of the calling process from 3 up to `ceiling`,
 /// exclusive, except the two in `keep`, and say so or say which descriptor
 /// is still open. Whether a descriptor is closed is read from the kernel's
@@ -2667,9 +1935,10 @@ struct CloseFailed {
 /// `EPERM` under a seccomp policy; or anything else -- and on every other
 /// Unix, one pass by number: a number that reads `EBADF` before any close is
 /// not open and is skipped, so a closed number costs what it cost before;
-/// one that reads open is closed and asked again, `EBADF` then being the
-/// close, and any other reading a descriptor still open, reported with the
-/// close's answer -- `EIO`, `EINTR`, `EBADF` or 0 alike
+/// one that reads open is closed through [`close_descriptor_for_sweep`] (raw
+/// `SYS_close` on Linux, `libc::close` elsewhere) and asked again, `EBADF`
+/// then being the close, and any other reading a descriptor still open,
+/// reported with the close's answer -- `EIO`, `EINTR`, `EBADF` or 0 alike
 /// (`rundir::tests::a_parked_fork_whose_sweep_is_denied_a_close_with_eintr_fails_before_announcing_the_child`,
 /// `rundir::tests::a_parked_fork_whose_sweep_is_denied_a_close_with_ebadf_fails_before_announcing_the_child`).
 /// Nothing is retried: a close that did not close is a failed sweep, and the
@@ -2733,11 +2002,7 @@ unsafe fn close_above_stdio_except(
             });
         }
         // SAFETY: a numeric close in the forked child; the fn's own contract.
-        let answered = if unsafe { libc::close(descriptor) } == -1 {
-            errno()
-        } else {
-            0
-        };
+        let answered = unsafe { close_descriptor_for_sweep(descriptor) };
         // SAFETY: as above, on the number the close was just asked about,
         // which nothing in this child can have reused.
         if unsafe { libc::fcntl(descriptor, libc::F_GETFD) } == -1 && errno() == libc::EBADF {
@@ -2787,84 +2052,6 @@ unsafe fn close_ranges_except(keep: [libc::c_int; 2]) -> bool {
 // The ambient controls over `refs/replace/*`
 // -----------------------------------------------------------------------
 
-/// Removed outright from a Git child that measures replacement behaviour:
-/// each of these decides that behaviour by its **presence**, or hands the
-/// child a path or a ref namespace the fixture did not write.
-///
-/// `GIT_NO_REPLACE_OBJECTS` and `GIT_REPLACE_REF_BASE` are `git-replace(1)`'s
-/// and `git(1)`'s own; `GIT_CONFIG_PARAMETERS` is the undocumented variable
-/// Git itself uses to propagate `-c` into its subprocesses, and it reaches
-/// `core.useReplaceRefs` exactly as `-c` does; `GIT_CONFIG` redirects
-/// `git config`'s **writes**, so a fixture that pins a key with it set would
-/// pin it in the operator's file and not in its own repository.
-///
-/// `GIT_TEMPLATE_DIR` is the seventeenth mechanism, and the one that says why
-/// the enumeration is no longer what correctness rests on: it was found by a
-/// reviewer within the hour of the previous sixteen being written down.
-/// Measured on git 2.43.0, `git init` copies a template's `config` **into the
-/// new repository**, above everything `git init` itself writes there, so a
-/// template naming `[core] useReplaceRefs = false` decides the question for a
-/// repository the fixture created and never asked -- and it does it at
-/// creation, which no later environment neutralisation can undo. The same
-/// value arrives through `init.templateDir` in a global or system file
-/// (measured), and that half is closed by the two pins below.
-pub(crate) const REPLACEMENT_CONTROLS_REMOVED: &[&str] = &[
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG",
-    "GIT_TEMPLATE_DIR",
-];
-
-/// Removed by prefix: the indexed configuration pairs, every index of them.
-///
-/// **The claim this carried until round 4 was an artefact of the environment it
-/// was measured in, and is corrected rather than left standing.** It said that
-/// on git 2.43.0 a lone `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` takes effect
-/// with `GIT_CONFIG_COUNT` absent. It does not: measured 2026-09-12 with the
-/// count genuinely unset, `git config --get core.useReplaceRefs` exits `1` and
-/// prints nothing, and exits `0` printing `false` with the count at `1`. What
-/// made the earlier reading come out the other way is that this box's build
-/// wrapper exports `GIT_CONFIG_COUNT=1` and an indexed pair of its own into
-/// every `cargo test` it runs, so the "uncounted" pair was counted by an
-/// inherited count nobody had taken away. `git-config(1)` describes the
-/// documented behaviour and git 2.43.0 has it.
-///
-/// What closes the vector is the `GIT_CONFIG_COUNT=0` pin below, and these
-/// removals are a second, independent way: measured on git 2.43.0, emptying
-/// this list leaves the grid green, so it is defence in depth and not the
-/// load-bearing half. They also close the case the pin cannot -- a pair set on
-/// the `Command` itself rather than inherited, which the sweep over this
-/// process's environment would not see.
-pub(crate) const REPLACEMENT_CONTROL_PREFIXES: &[&str] = &["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
-
-/// Pinned to a fixed value rather than removed, because an absent value is
-/// not a neutral one: absent `GIT_CONFIG_GLOBAL` means *read `$HOME`'s and
-/// `$XDG_CONFIG_HOME`'s*, and absent `GIT_CONFIG_COUNT` means *read whatever
-/// indexed pairs are there*.
-///
-/// The two file variables are pinned at a file this process wrote empty, so
-/// no `[core] useReplaceRefs`, and no `include.path`/`includeIf` reaching
-/// one, survives at either level -- including at `git init`, where a global
-/// `init.templateDir` otherwise copies a `config` **into the new repository**
-/// and lands below every later `git config` (measured). With both pinned,
-/// `git config --show-scope --list` reports `command` and `local` and nothing
-/// else (measured), which is the whole claim.
-///
-/// `GIT_CONFIG_NOSYSTEM` is redundant while `GIT_CONFIG_SYSTEM` is pinned --
-/// git(1) says setting the latter means the build-time system file is not
-/// read, and the scope listing above confirms it. It is pinned anyway so that
-/// neither variable is alone in carrying the claim. The grid does go red when
-/// it is dropped, but that is `assert_replacement_controls_pinned`'s own
-/// precondition failing, not a measured vector; do not read it as evidence
-/// this one is load-bearing.
-pub(crate) const REPLACEMENT_CONTROLS_PINNED: &[&str] = &[
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_NOSYSTEM",
-];
-
 /// An empty Git configuration file, written once per test process.
 ///
 /// A file this process wrote rather than a path it expects to be absent: Git
@@ -2901,30 +2088,6 @@ pub(crate) fn neutral_git_config() -> &'static Path {
     .as_path()
 }
 
-/// [`REPLACEMENT_CONTROLS_PINNED`] with the values they are pinned to.
-pub(crate) fn pinned_replacement_controls() -> Vec<(&'static str, OsString)> {
-    let neutral = neutral_git_config().as_os_str().to_owned();
-    vec![
-        ("GIT_CONFIG_COUNT", OsString::from("0")),
-        ("GIT_CONFIG_GLOBAL", neutral.clone()),
-        ("GIT_CONFIG_SYSTEM", neutral),
-        ("GIT_CONFIG_NOSYSTEM", OsString::from("1")),
-    ]
-}
-
-/// Whether `key` is one of the enumerated ambient controls, under either
-/// name rule: Windows matches environment keys case-insensitively, so a
-/// filter that matched only the documented spelling would pass
-/// `git_no_replace_objects` straight through on that leg of the matrix.
-pub(crate) fn is_ambient_replacement_control(key: &OsStr) -> bool {
-    let name = key.to_string_lossy().to_ascii_uppercase();
-    REPLACEMENT_CONTROLS_REMOVED.contains(&name.as_str())
-        || REPLACEMENT_CONTROLS_PINNED.contains(&name.as_str())
-        || REPLACEMENT_CONTROL_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-}
-
 /// Take every ambient control over `refs/replace/*` away from `command`'s
 /// child, so what the child measures is what the code under test installs.
 ///
@@ -2933,7 +2096,7 @@ pub(crate) fn is_ambient_replacement_control(key: &OsStr) -> bool {
 /// then `core.useReplaceRefs=false`. This is the enumeration both were
 /// missing, applied in one place. It is not closed by construction, so the
 /// witnesses that could pass silently also call
-/// [`assert_replacement_refs_are_live`], which closes it by measurement.
+/// [`self::replacement::assert_replacement_refs_are_live`], which closes it by measurement.
 ///
 /// `the_neutraliser_defeats_every_ambient_control_it_enumerates` is where
 /// this function is exercised: CI exports none of these, so without that grid
@@ -2961,234 +2124,6 @@ pub(crate) fn without_ambient_replacement_controls(command: &mut Command) {
     }
     for (key, value) in pinned_replacement_controls() {
         command.env(key, value);
-    }
-}
-
-/// This process's environment as [`without_ambient_replacement_controls`]
-/// would leave it, for a boundary that takes a base rather than a `Command`.
-pub(crate) fn environment_without_ambient_replacement_controls() -> Vec<(OsString, OsString)> {
-    let mut base: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(key, _)| !is_ambient_replacement_control(key))
-        .collect();
-    for (key, value) in pinned_replacement_controls() {
-        base.push((OsString::from(key), value));
-    }
-    base
-}
-
-/// Every enumerated control this process still carries, with its value, for
-/// a diagnostic that says what the environment actually was.
-///
-/// **Two of them carry their value redacted, and that is not caution.** This
-/// box's build wrapper derives `GIT_CONFIG_COUNT=1`,
-/// `GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader` and a
-/// `GIT_CONFIG_VALUE_0` holding a GitHub personal access token, and exports all
-/// three into every `cargo test` it runs (measured 2026-09-12). A diagnostic
-/// that prints an enumerated control's value therefore prints that token into a
-/// failing test's output, and into CI's log, the first time one of these
-/// assertions fires. `GIT_CONFIG_PARAMETERS` is redacted for the same reason:
-/// it is how Git propagates `-c` to its own subprocesses, so it carries the
-/// same pairs. The length is kept, because "set and empty" and "set to
-/// something" are different diagnoses.
-pub(crate) fn ambient_replacement_controls() -> Vec<String> {
-    let mut seen: Vec<String> = std::env::vars_os()
-        .filter(|(key, _)| is_ambient_replacement_control(key))
-        .map(|(key, value)| {
-            let name = key.to_string_lossy().into_owned();
-            if carries_a_credential(&key) {
-                format!("{name}=<redacted, {} bytes>", value.len())
-            } else {
-                format!("{name}={}", value.to_string_lossy())
-            }
-        })
-        .collect();
-    seen.sort();
-    seen
-}
-
-/// Whether `key`'s **value** may be a credential, and so must never reach a
-/// panic message. See [`ambient_replacement_controls`] for the measurement.
-fn carries_a_credential(key: &OsStr) -> bool {
-    let name = key.to_string_lossy().to_ascii_uppercase();
-    name.starts_with("GIT_CONFIG_VALUE_") || name == "GIT_CONFIG_PARAMETERS"
-}
-
-/// Refuse to measure replacement behaviour in a process that still carries an
-/// ambient control over it, and then refuse again on the evidence.
-///
-/// The first half is the enumeration by name: nothing in
-/// [`REPLACEMENT_CONTROLS_REMOVED`] survived, `GIT_CONFIG_COUNT` is the `0`
-/// that closes the indexed pairs whatever indices are present, and the two
-/// configuration files are files this process can see and that are **empty**
-/// -- their *paths* are per-process, so what a child checks is what they hold
-/// and never which path the parent chose.
-///
-/// The second half is [`assert_replacement_refs_are_live`], which is the one
-/// that does not depend on the list being complete.
-pub(crate) fn assert_replacement_controls_pinned(tag: &str) {
-    for key in REPLACEMENT_CONTROLS_REMOVED {
-        assert!(
-            std::env::var_os(key).is_none(),
-            "`{tag}`: `{key}` reached this process, and the reads it governs \
-             would answer about the environment rather than about the code \
-             under test: {:?}",
-            ambient_replacement_controls()
-        );
-    }
-    assert_eq!(
-        std::env::var_os("GIT_CONFIG_COUNT").as_deref(),
-        Some(OsStr::new("0")),
-        "`{tag}`: `GIT_CONFIG_COUNT` must be pinned at `0`; absent, a lone \
-         `GIT_CONFIG_KEY_0` still takes effect (measured on git 2.43.0): {:?}",
-        ambient_replacement_controls()
-    );
-    assert!(
-        std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some(),
-        "`{tag}`: `GIT_CONFIG_NOSYSTEM` must be pinned: {:?}",
-        ambient_replacement_controls()
-    );
-    for key in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
-        let Some(path) = std::env::var_os(key) else {
-            panic!(
-                "`{tag}`: `{key}` must be pinned at an empty file, or the level \
-                 it names -- and every `include.path` reaching one -- decides \
-                 what this process measures: {:?}",
-                ambient_replacement_controls()
-            );
-        };
-        let path = PathBuf::from(path);
-        let bytes = fs::read(&path).unwrap_or_else(|error| {
-            panic!(
-                "`{tag}`: reading the pinned `{key}` at {}: {error}",
-                path.display()
-            )
-        });
-        assert!(
-            bytes.is_empty(),
-            "`{tag}`: the pinned `{key}` at {} is not empty, so it is not neutral",
-            path.display()
-        );
-    }
-    assert_replacement_refs_are_live(tag);
-}
-
-/// What a probe found when it asked whether `refs/replace/*` is honoured.
-///
-/// A verdict rather than a panic because two of its answers are *evidence* --
-/// the grid's controlled leg wants to be told that a treatment really did
-/// disable replacements -- and because the third thing that can happen, a
-/// `git` command failing outright, must never be counted as either. See
-/// [`replacement_liveness`].
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReplacementLiveness {
-    /// `git replace` wrote under `refs/replace/` and a child read through it.
-    Live,
-    /// `git replace` wrote somewhere else, so this process is not speaking
-    /// about the namespace the design and the finding name.
-    RefsElsewhere { found: String },
-    /// The refs are where they belong and a child ignored them.
-    NotHonoured { read: String },
-}
-
-/// The exit status the grid's probe helper uses for
-/// [`ReplacementLiveness::RefsElsewhere`] and
-/// [`ReplacementLiveness::NotHonoured`].
-///
-/// Distinct from `0` (live) and from the `101` a panicking `git` helper gives,
-/// so a caller can tell *the treatment disabled replacements* from *the setup
-/// never ran*. A grid that cannot tell them apart credits a malformed
-/// configuration file as evidence of replacement suppression, which is what the
-/// include-path row did with a backslash in `TMPDIR` (PR #271, round 3).
-pub(crate) const REPLACEMENT_DISABLED_EXIT: i32 = 3;
-
-/// Measure -- in **this process's** environment, over a throwaway repository
-/// -- whether a Git child still honours `refs/replace/*`.
-///
-/// The enumeration above is a list of names, and a list of names is exactly
-/// what cost this pull request three rounds: a witness sensitive to one vector
-/// and blind to the next passes silently. This is the closure that does not
-/// depend on the list being complete, and every replacement witness in the
-/// crate runs it before it measures anything, so a control nobody enumerated
-/// costs a loud failure rather than a false green.
-///
-/// The child is `read_only_git`'s and `HostEnvironment::from_process`'s own
-/// child: both inherit this process's environment, less the work-tree context a
-/// Git child or a role in a work tree the engine made sheds there, the four
-/// selectors, and with a relative `GIT_COMMON_DIR` given as the absolute path it
-/// names at the started checkout, which is why measuring this process is
-/// measuring theirs.
-///
-/// **Every `git` here runs in this process's environment, `git init`
-/// included.** That is deliberate, and it is what closes `GIT_TEMPLATE_DIR`
-/// honestly rather than by exclusion: a template writes its `config` into the
-/// repository at creation, so a probe whose own `init` were neutralised would
-/// build a clean instrument, report `Live`, and say nothing about the
-/// repositories the witness then builds. The probe pins no repository-local
-/// `core.useReplaceRefs` for the same reason -- a local pin would outrank the
-/// operator's `~/.gitconfig` and hide a control this exists to find.
-pub(crate) fn replacement_liveness(tag: &str) -> ReplacementLiveness {
-    let tree = scratch(&format!("replacement-live-{tag}"));
-    let repo = tree.path().join("repo");
-    create_dir(&repo);
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.email", "tests@upstroke.local"]);
-    git(&repo, &["config", "user.name", "upstroke tests"]);
-    git(&repo, &["config", "core.autocrlf", "false"]);
-    git(&repo, &["config", "core.eol", "lf"]);
-
-    write_file(&repo.join("probe.txt"), b"recorded\n");
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "recorded"]);
-    let recorded = git(&repo, &["rev-parse", "HEAD"]);
-
-    write_file(&repo.join("probe.txt"), b"replacing\n");
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-q", "-m", "replacing"]);
-    let replacing = git(&repo, &["rev-parse", "HEAD"]);
-    assert_ne!(recorded, replacing, "two distinct commits");
-
-    git(&repo, &["replace", &recorded, &replacing]);
-    let found = git(
-        &repo,
-        &["for-each-ref", "--format=%(refname)", "refs/replace/"],
-    );
-
-    if found == format!("refs/replace/{recorded}") {
-        let read = git(&repo, &["show", &format!("{recorded}:probe.txt")]);
-        if read == "replacing" {
-            ReplacementLiveness::Live
-        } else {
-            ReplacementLiveness::NotHonoured { read }
-        }
-    } else {
-        ReplacementLiveness::RefsElsewhere { found }
-    }
-}
-
-/// [`replacement_liveness`], as the precondition a witness states before it
-/// trusts anything it measures.
-pub(crate) fn assert_replacement_refs_are_live(tag: &str) {
-    let controls = ambient_replacement_controls();
-    match replacement_liveness(tag) {
-        ReplacementLiveness::Live => {}
-        ReplacementLiveness::RefsElsewhere { found } => panic!(
-            "`{tag}`: `git replace` wrote `{found}` rather than under \
-             `refs/replace/`, so this process is not speaking about the \
-             namespace the design and the finding name. `GIT_REPLACE_REF_BASE` \
-             moves it, and a probe that writes and reads through the same moved \
-             base would answer yes to a question it was not asked. The \
-             enumerated controls this process carries are {controls:?}"
-        ),
-        ReplacementLiveness::NotHonoured { read } => panic!(
-            "`{tag}`: this process cannot witness replacement isolation, \
-             because a Git child of it does not honour `refs/replace/*` in the \
-             first place -- it read `{read}` where the replacing object says \
-             `replacing`. The enumerated controls it carries are {controls:?}; \
-             if none of them explains this, the enumeration in \
-             `REPLACEMENT_CONTROLS_REMOVED` and `REPLACEMENT_CONTROLS_PINNED` \
-             is missing a mechanism, and closing it is the fix -- never \
-             weakening this check"
-        ),
     }
 }
 
@@ -3254,46 +2189,23 @@ pub(crate) fn write_include_path(file: &Path, included: &Path) {
     );
 }
 
-/// Where a replacement witness tells its helper to do the work.
-///
-/// Guarded by a variable because each helper is `#[ignore]`, and a run with
-/// `--include-ignored` would otherwise execute its body in a process that still
-/// carries whatever the machine exported -- which is the one environment a
-/// replacement witness must never be measured in.
-pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS";
-
-/// Run this test binary again at `test`, `--exact --ignored`, with **every**
-/// ambient control over `refs/replace/*` taken away from the child, and return
-/// its exit status.
-///
-/// [`run_kill_child`] sets variables; this one takes away the ones that would
-/// make a witness pass for the wrong reason. `Command` inherits the parent's
-/// environment, so a suite run under an exported `GIT_NO_REPLACE_OBJECTS=1` --
-/// which is what this pull request makes upstroke's own gates supply -- would
-/// hand the child the protection the child exists to prove the code installs.
-/// Round 2 removed that one variable and the reviewer reached the same silent
-/// pass through `core.useReplaceRefs=false` instead, so what is removed here is
-/// the enumeration [`without_ambient_replacement_controls`] carries, and the
-/// child measures what is left before it trusts it.
+/// The common child-launch door for replacement witnesses, with `challenge` set
+/// on the child **after** every ambient control is taken away.
 ///
 /// **Every replacement witness in the crate goes through here** (PR #271,
-/// round 4), in `src/workspace_manager/tests.rs`, `src/gates.rs` and
-/// `src/engine/tests.rs` alike. Rounds 1, 2 and 3 each shipped one witness that
-/// could pass without its fix, and each repair reached only the witness a
-/// reviewer had named; there is now one door and no witness beside it.
-pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
-    run_challenged_replacement_witness_child(test, &[])
-}
-
-/// [`run_replacement_witness_child`], with `challenge` set on the child
-/// **after** every ambient control is taken away.
+/// round 4). Rounds 1, 2 and 3 each shipped a witness that could pass without
+/// its fix, and each repair reached only the witness a reviewer had named.
 ///
-/// The door the witnesses that must beat a configured `core.useReplaceRefs =
-/// true` go through. Set before the neutralisation, a challenge is exactly
-/// what the neutralisation exists to remove, and the witness would measure
-/// an environment that never challenged it; set after, the child carries the
-/// challenge and nothing else ambient. Each such witness asserts that its
-/// challenge reached Git, at every scope it names, before it measures.
+/// Witnesses that supply extra environment variables call this launcher
+/// directly. See [`run_replacement_witness_child`] for the remaining callers
+/// and the locations of their ignored helpers.
+///
+/// For witnesses that must beat a configured `core.useReplaceRefs = true`,
+/// setting `challenge` before neutralisation would let neutralisation strip it
+/// and the witness would measure an environment that never challenged it; set
+/// after, the child carries the challenge and nothing else ambient. Each such
+/// witness asserts that its challenge reached Git, at every scope it names,
+/// before it measures.
 pub(crate) fn run_challenged_replacement_witness_child(
     test: &str,
     challenge: &[(&str, OsString)],
@@ -3497,110 +2409,6 @@ impl KillableGitChild {
         }));
         status
     }
-
-    /// Leave the child running until `aim` after its spawn or until it
-    /// exits on its own, and say which the parent saw: `Some` with how long
-    /// it ran, as the parent saw it, if a poll found it gone before the
-    /// parent read the aim passed; `None` if none did — and then **the kill
-    /// has been attempted**, straight after the last poll, which did not
-    /// find the child gone, and [`Self::fired`] says when the attempt
-    /// returned. Not finding it gone is all that poll observed: its
-    /// `try_wait` answered either that the child was still running or with
-    /// an error — `ECHILD`, say, if another reaper had collected it — and
-    /// [`Self::exited`] answers `None` to both alike. That poll came before
-    /// the clock read that found the aim passed — by however long the
-    /// parent took between the two, descheduled or not — so it fell at a
-    /// time this does not claim is the aim: `None` says the last poll did
-    /// not find the child gone, not that the child was running then, at the
-    /// aim or at the kill.
-    ///
-    /// Polled, never slept through. `sleep(aim)` then `kill` reports nothing
-    /// about the child and wakes when the scheduler pleases, so on a loaded
-    /// host the kill is late by the wake-up and the sampler cannot tell a
-    /// child it missed from one it never aimed inside. Here [`Self::exited`]
-    /// is asked once a millisecond while the aim is far and continuously
-    /// once it is within [`Self::SPIN_WITHIN`], each poll that does not find
-    /// the child gone is followed by a read of the clock, and when that read
-    /// finds the aim passed the kill is attempted at once, with no return to
-    /// the caller between that poll and the kill. What remains is the
-    /// platform's: between that poll's `try_wait` and the kill's own system
-    /// call the parent can be descheduled, and a child that exits in that
-    /// window, whether before the aim or after it, is missed by the kill and
-    /// ends on its own terms — its status is a completion, not the kill's
-    /// signature, and the samplers feed it back like any completion, as
-    /// [`Self::reaped`], the clock once [`Self::wait`] has returned that
-    /// status.
-    pub(crate) fn run_until(&mut self, aim: std::time::Duration) -> Option<std::time::Duration> {
-        let deadline = self.origin + aim;
-        loop {
-            if let Some(ran) = self.exited() {
-                return Some(ran);
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                self.kill();
-                return None;
-            }
-            if deadline - now > Self::SPIN_WITHIN {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-
-    /// How close to its aim [`Self::run_until`] stops sleeping and polls
-    /// continuously: wider than a loaded host's wake-up from a
-    /// one-millisecond sleep.
-    const SPIN_WITHIN: std::time::Duration = std::time::Duration::from_millis(4);
-
-    /// The clock once `Command::spawn` had returned, from the origin read
-    /// before it: the spawn's own latency, which [`Self::fired`],
-    /// [`Self::exited`] and [`Self::reaped`] all include. The two samplers
-    /// of this fixture aim from the origin, feed back from it and subtract
-    /// nothing. The `T-ATTEMPT` sampler (`engine::topology::attempt::tests`)
-    /// sets each rung as a delay after the spawn's return and asserts that
-    /// its kill fired no sooner than the rung, so it subtracts this from
-    /// `fired`, and from the clock `exited` read, to bring both to the
-    /// reference its rungs and its retry budget have. Read from the origin,
-    /// its `fired` counted the spawn's latency toward the rung: the ultra
-    /// review of `ec87d6ed` (finding 1) paused the spawn one second after
-    /// the origin and removed that sampler's deadline loop, and every kill,
-    /// fired the instant the spawn returned, read 1.0002 s against rungs of
-    /// 0.66–7.5 ms and passed.
-    pub(crate) fn spawned(&self) -> std::time::Duration {
-        self.spawned
-    }
-
-    /// The clock once a kill attempt at this child had returned, if one was
-    /// ever made — whatever it returned. It orders the attempt against the
-    /// child's clock and says nothing else: not that the signal was sent
-    /// ([`Self::kill_error`]), not that the child had exited
-    /// ([`Self::reaped`]).
-    pub(crate) fn fired(&self) -> Option<std::time::Duration> {
-        self.fired
-    }
-
-    /// What the kill attempt returned when it was not `Ok`: nothing was
-    /// sent, and the child ran on to an end of its own.
-    pub(crate) fn kill_error(&self) -> Option<&std::io::Error> {
-        self.kill_error.as_ref()
-    }
-
-    /// The clock once [`Self::wait`] had returned the child's status, if it
-    /// has, from the origin read before its spawn — whichever way the child
-    /// ended: killed, missed by the kill, or never reached by a failed
-    /// attempt. For a child that ended with a completion's status this is
-    /// what the samplers feed back.
-    pub(crate) fn reaped(&self) -> Option<std::time::Duration> {
-        self.reaped
-    }
-
-    /// How long after the leader's reap its whole process group was gone
-    /// ([`await_group_end`]), once [`Self::wait`] has run.
-    pub(crate) fn group_ended(&self) -> Option<std::time::Duration> {
-        self.group_ended
-    }
 }
 
 /// How long a killed process group is given to be gone after its leader's
@@ -3702,211 +2510,6 @@ pub(crate) fn group_has_a_member(pgid: i32) -> bool {
     // process of the group exists, and hands over no memory.
     !(unsafe { libc::kill(-pgid, 0) } == -1
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
-}
-
-/// Whether `status` is the death `std::process::abort()` produces.
-///
-/// **Not `!status.success()`.** A kill child that reaches its own
-/// `unreachable!` panics, and a panic also fails to succeed — so a parent
-/// that accepted any unsuccessful exit would read "the injection stopped
-/// killing" as "the injection killed", and would then go on to inspect a
-/// directory the panicking child's `Drop` had already deleted. Measured:
-/// exactly that, on a kill armed at a site the child never reached.
-///
-/// **A value per platform, as [`died_by_kill`] is.** On Unix it is `SIGABRT`,
-/// which no Rust panic raises and no exit carries. On Windows it is the exit
-/// status `std::process::abort()` ends a process with there, `0xC0000409`
-/// (`STATUS_STACK_BUFFER_OVERRUN`, the status of a fast fail). Measured on the
-/// Windows guest, through this test binary's own abort, beside exits of 1, 2
-/// and 134 and a panic, each of which ended with its own code (#292's review
-/// round 5). Until then this arm was the negation of the panic's 101, which
-/// read every one of those exits as an abort.
-/// `the_abort_oracle_separates_an_abort_from_an_exit_of_one` applies this
-/// predicate to a real abort on every run, so a Windows whose abort ended with
-/// another status would fail there.
-pub(crate) fn died_by_abort(status: &std::process::ExitStatus) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGABRT)
-    }
-    #[cfg(windows)]
-    {
-        /// `STATUS_STACK_BUFFER_OVERRUN`, the status a fast-failed process
-        /// exits with, as `ExitStatus::code` reads it.
-        const FAST_FAIL: i32 = 0xC000_0409_u32 as i32;
-        status.code() == Some(FAST_FAIL)
-    }
-}
-
-/// Whether `status` carries this platform's signature of a
-/// [`std::process::Child::kill`].
-///
-/// A **value** per platform, not `!status.success()`: a command that merely
-/// failed also fails to succeed, and reading that as a kill is how a
-/// kill-count keeps counting after the kill is gone.
-pub(crate) fn died_by_kill(status: &std::process::ExitStatus) -> bool {
-    // `Child::kill` sends `SIGKILL`, and no exit a child reaches on its own
-    // carries a signal at all.
-    #[cfg(unix)]
-    {
-        std::os::unix::process::ExitStatusExt::signal(status) == Some(libc::SIGKILL)
-    }
-    // `Child::kill` is `TerminateProcess(handle, 1)`; the sampler's probe
-    // asserts the same command exits 0 when nothing kills it, so 1 is not
-    // an end these commands reach by themselves.
-    #[cfg(windows)]
-    {
-        status.code() == Some(1)
-    }
-}
-
-/// Time one uninterrupted run of `git -C cwd <args>`.
-///
-/// The kill ladder is fractions of this duration, which is the only
-/// variance a replay can pin — see `mod tests`'s `measure_budget` for the
-/// argument, and for why the measurement runs in a **probe slot of its
-/// own** rather than in the worktree the samples will kill in.
-pub(crate) fn time_git(cwd: &Path, args: &[String]) -> std::time::Duration {
-    let start = std::time::Instant::now();
-    let output = git_out(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>());
-    let elapsed = start.elapsed();
-    assert!(
-        output.status.success(),
-        "the probe must really run: git {args:?} in {}: {}",
-        cwd.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    elapsed
-}
-
-/// A kill sampler's budget: how long an uninterrupted run of the sampled
-/// command takes on this machine, now.
-///
-/// A sampler aims its kills at fixed fractions of one duration, and every
-/// sampler in this tree that took that duration from a single measured run
-/// has been red on a hosted macOS runner with every kill landing after its
-/// child had already finished (`PR7-SAMPLER-SCHEDULES-FROM-A-COLD-PROBE`,
-/// `PR80-MACOS-WORKSPACE-SAMPLER-COLD-PROBE-RECURRENCE`,
-/// `RECOVER-CHERRY-PICK-SAMPLER-COLD-PROBE`,
-/// `G4B-O10-REPAIR-MATERIALIZE-SAMPLER-MACOS-KILL-FLOOR`). So the budget is
-/// never one number. It starts as the median of a probe's runs after a
-/// discarded warm-up, and it follows the sampled children themselves: a
-/// child that finished before its kill has measured the command under the
-/// sampler's own conditions, at that moment, and the next kill is aimed
-/// inside what it took. An inflated probe is corrected by the first child
-/// that outruns it; a host that drifts is tracked rung by rung.
-///
-/// It follows in both directions and is not capped at the probe: a host
-/// that slows after the probe needs rungs past it to reach the pick's
-/// writes, and a completion the parent saw late — woken after the exit, or
-/// a child the kill did not stop, fed back as the clock once its `wait` had
-/// returned — is followed as it was read, never as a ceiling. What the
-/// ladder follows is the median of the last [`KillBudget::RECENT`] such
-/// completions, over however many exist: the first sets the budget alone,
-/// of two the longer is taken, and from three on one late observation
-/// among three is outvoted by the other two while two are not — so a late
-/// first observation holds until two shorter completions follow it, and
-/// three late ones hold until two do ([`KillBudget::current`]).
-pub(crate) struct KillBudget {
-    probe: std::time::Duration,
-    /// The clock at which the parent established the exit of each child
-    /// that ended with a completion's status, from the origin read before
-    /// its spawn, oldest first.
-    completed: Vec<std::time::Duration>,
-}
-
-impl KillBudget {
-    /// No budget below this: a measurement that small is the clock's, not
-    /// the command's.
-    pub(crate) const FLOOR: std::time::Duration = std::time::Duration::from_micros(200);
-
-    /// How many of the most recent completions the budget follows: three,
-    /// so that once three exist one late observation among them is outvoted
-    /// by the other two, and so that the first completion replaces the probe
-    /// at once. Until three exist nothing is outvoted: one completion sets
-    /// the ladder alone, and of two the longer is taken.
-    pub(crate) const RECENT: usize = 3;
-
-    /// From a probe's uninterrupted runs, in order. The first is the
-    /// warm-up and is discarded — the first run in a fresh worktree pays
-    /// for cold caches and, on Windows, an antivirus pass — and the budget
-    /// is the median of the rest, because the failure mode of one
-    /// measurement is one outlier, which a median discards and a mean
-    /// keeps.
-    pub(crate) fn probed(runs: &[std::time::Duration]) -> Self {
-        assert!(
-            runs.len() > 1,
-            "a budget needs a warm-up run and at least one after it: {runs:?}"
-        );
-        let after_warm_up = runs.get(1..).unwrap_or_default();
-        Self {
-            probe: median(after_warm_up)
-                .unwrap_or(Self::FLOOR)
-                .max(Self::FLOOR),
-            completed: Vec::new(),
-        }
-    }
-
-    /// What the probe measured, for the record a red run carries.
-    pub(crate) fn probe(&self) -> std::time::Duration {
-        self.probe
-    }
-
-    /// The budget now: the median of the last [`Self::RECENT`] children
-    /// that finished before their kill, over however many have — one alone,
-    /// the longer of two, the middle of three — or the probe's while none
-    /// has. [`median`] takes the upper of an even count, so a late first
-    /// completion is not displaced by one shorter one; two are needed.
-    pub(crate) fn current(&self) -> std::time::Duration {
-        let recent: Vec<std::time::Duration> = self
-            .completed
-            .iter()
-            .rev()
-            .take(Self::RECENT)
-            .copied()
-            .collect();
-        median(&recent).unwrap_or(self.probe).max(Self::FLOOR)
-    }
-
-    /// Where the kill of rung `rung` (from zero) of `rungs` is aimed: the
-    /// ladder's fraction `(rung + 1) / (rungs + 1)` of the current budget,
-    /// so the rungs stay spread through the command and never reach its
-    /// measured end.
-    pub(crate) fn aim(&self, rung: u32, rungs: u32) -> std::time::Duration {
-        self.current()
-            .mul_f64(f64::from(rung + 1) / f64::from(rungs + 1))
-    }
-
-    /// A child ended with a completion's status: `clock` is the clock at
-    /// which the parent established its exit, from the origin read before
-    /// its spawn — the poll that found it gone, or, when the kill attempt
-    /// did not stop it, the return of the `wait` that reaped it. The two
-    /// differ in what the parent did, not in where the exit fell against
-    /// the aim, which the parent cannot see: on the first, no poll reached
-    /// the aim with the child running and no kill was sent — a parent
-    /// descheduled across the aim and the exit alike finds the child gone
-    /// at its next poll, whichever of the two came first; on the second, the
-    /// parent read the aim passed with no poll having found the child gone,
-    /// and attempted the kill against a child whose state at that instant it
-    /// had not observed — one that may have exited after the last poll,
-    /// before the aim or after it — and the attempt missed it, or sent
-    /// nothing ([`KillableGitChild::kill_error`]). The budget follows what
-    /// the child took either way, as the parent read it.
-    pub(crate) fn completed(&mut self, clock: std::time::Duration) {
-        self.completed.push(clock);
-    }
-
-    /// How many children have moved the budget.
-    pub(crate) fn completions(&self) -> usize {
-        self.completed.len()
-    }
-}
-
-/// The median of `durations`; `None` of none.
-pub(crate) fn median(durations: &[std::time::Duration]) -> Option<std::time::Duration> {
-    let mut sorted = durations.to_vec();
-    sorted.sort_unstable();
-    sorted.get(sorted.len() / 2).copied()
 }
 
 // -----------------------------------------------------------------------

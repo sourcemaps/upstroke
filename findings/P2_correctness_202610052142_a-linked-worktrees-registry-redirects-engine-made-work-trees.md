@@ -5,7 +5,7 @@ disposition: accepted-risk
 category: correctness
 pr:
 reviewed_sha: 5c222ff2162da28aa471433773bf4966a883a428
-location: src/workspace_manager.rs:2619
+location: src/workspace_manager/worktree_ops.rs:29
 provenance: pre_existing
 first_bad:
 guard: for part 1, the adopted schema-4 start refusal R5 adds, `refuse_linked_registry` in `src/workspace_manager.rs`, run in `WorkspaceManager::derive` once the canonical common directory is known and before any registry access: implemented; its validation is the R5 pull request's final-head baseline, native CI and fresh review, recorded in that pull request's body, and until they pass no part-1 row is claimed closed; part 2 is accepted by name by the owner (adoption `818e7675…`, `adopted.ENV.choices[4]`, 2026-10-15)
@@ -63,7 +63,7 @@ witnesses, "symlinked registry, nothing inherited" among them, are the R5 pull r
   gone. F's own runs of these rows, with nothing inherited, stay its evidence at F and ENV, and that a removal reads no
   `GIT_COMMON_DIR` remains a claim of its source.
 - **The completion coverage is reused.** C4 and C5 under topology are F's genuine host-runner rows in
-  `src/engine/topology/coordinator.rs`:
+  `src/engine/topology/coordinator/tests/hosted.rs` (`:224`, `:229`):
   `a_hosted_run_under_a_linked_registry_and_an_inherited_absolute_common_dir_completes` and
   `a_hosted_run_under_a_linked_registry_and_an_inherited_relative_common_dir_at_equal_depth_completes`, the second
   over a base as deep below the scratch root as the work trees, and over a host runner that holds the run's
