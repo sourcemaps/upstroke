@@ -153,9 +153,9 @@
 - A power cut or a kernel crash shortly after a merge no longer loses the merged work of a schema-4
   run: the engine's own Git commands now sync the objects and refs they write
   (`core.fsync=committed,reference`). This needs the repository's Git data and its `.upstroke/` on
-  one file system, and a disk that keeps what was synced (`design/19`). Not covered: a file that
-  another Git command, such as a gate's own `git add`, wrote just before the cut. The pull request
-  that adds this line has the steps for a repository that an earlier version left damaged.
+  one file system, and a disk and a file system that keep what `design/19` names. Not covered: a
+  file that another Git command, such as a gate's own `git add`, wrote just before the cut. The pull
+  request that adds this line has the steps for a repository that an earlier version left damaged.
 - A question is shown with its control characters made visible wherever `upstroke` prints it to a
   terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
   detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
