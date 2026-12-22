@@ -975,3 +975,342 @@ fn clean_unchanged_submodule_is_refused_before_gate_snapshot() {
     assert!(error.contains("nested"), "{error}");
     assert!(error.contains("mode 160000"), "{error}");
 }
+
+/// The capture's answer for an entry the index records with mode 160000.
+fn recorded_as_a_repository(path: &str) -> String {
+    format!(
+        "`{path}` is recorded as a Git repository of its own (a submodule). Upstroke captures \
+         files only, so no task can finish while it is recorded."
+    )
+}
+
+/// The capture's answer for an untracked repository Git does not ignore.
+fn an_unignored_repository(path: &str) -> String {
+    format!(
+        "`{path}` is a Git repository inside the worktree, and Upstroke's Git does not look \
+         inside one. Say in your answer that the worker must not leave a repository there, or \
+         have Git ignore that path. The next attempt starts in a fresh worktree."
+    )
+}
+
+/// The capture's answer for a repository where the index records a path.
+fn a_repository_in_a_recorded_place(path: &str) -> String {
+    format!(
+        "`{path}` is a Git repository inside the worktree, and Upstroke's Git does not look \
+         inside one. Say in your answer that the worker must not leave a repository there. The \
+         next attempt starts in a fresh worktree."
+    )
+}
+
+fn head_of(repo: &Path) -> String {
+    String::from_utf8(run_git(repo, &["rev-parse", "HEAD"]))
+        .expect("an object id is ASCII")
+        .trim()
+        .to_owned()
+}
+
+fn commit_all(repo: &Path, message: &str) {
+    run_git(repo, &["add", "-A"]);
+    run_git(
+        repo,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=test@upstroke.local",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+#[test]
+fn a_capture_names_a_repository_its_index_records_at_any_stage() {
+    let (_files_tree, files) = temp_repo("capture-files-only");
+    test_fixture::create_dir(files.join("src")).expect("a directory of files");
+    test_fixture::write_file(files.join("src").join("lib.rs"), "pub fn f() {}\n")
+        .expect("a tracked file");
+    commit_all(&files, "files only");
+    test_fixture::write_file(files.join("notes.txt"), "untracked\n").expect("an untracked file");
+    assert_eq!(
+        Workspace::open(&files)
+            .expect("open")
+            .capture_problem()
+            .expect("the capture's question"),
+        None,
+        "a worktree of files only holds nothing the capture refuses"
+    );
+
+    let (_tree, repo) = temp_repo("capture-recorded-repository");
+    let head = head_of(&repo);
+    run_git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendored"),
+        ],
+    );
+    assert!(
+        fs::symlink_metadata(repo.join("vendored")).is_err(),
+        "the index alone records the repository; nothing stands at its path"
+    );
+    assert_eq!(
+        Workspace::open(&repo)
+            .expect("open")
+            .capture_problem()
+            .expect("the capture's question"),
+        Some(recorded_as_a_repository("vendored"))
+    );
+
+    for stage in 1..=3 {
+        let (_tree, repo) = temp_repo(&format!("capture-recorded-at-stage-{stage}"));
+        let head = head_of(&repo);
+        let ws = Workspace::open(&repo).expect("open");
+        ws.git_output_with_input(
+            &["update-index", "--add", "--index-info"],
+            format!("160000 {head} {stage}\tconflicted\n").into_bytes(),
+        )
+        .expect("the entry at one conflict stage alone");
+        let listed = String::from_utf8(run_git(&repo, &["ls-files", "--stage"]))
+            .expect("the listing is UTF-8");
+        assert!(
+            listed.contains(&format!("160000 {head} {stage}\tconflicted\n"))
+                && listed.matches("\tconflicted\n").count() == 1,
+            "the index records the repository at stage {stage} and no other: {listed}"
+        );
+        assert_eq!(
+            ws.capture_problem().expect("the capture's question"),
+            Some(recorded_as_a_repository("conflicted")),
+            "an entry at stage {stage} alone is named"
+        );
+    }
+}
+
+#[test]
+fn a_capture_names_a_repository_git_does_not_ignore_and_passes_an_ignored_one() {
+    let (_tree, repo) = temp_repo("capture-unignored-repository");
+    let ws = Workspace::open(&repo).expect("open");
+    let nested = repo.join("nested");
+    test_fixture::create_dir(&nested).expect("the nested directory");
+    run_git(&nested, &["init", "-q"]);
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(an_unignored_repository("nested")),
+        "a repository without a commit is named"
+    );
+
+    test_fixture::write_file(nested.join("inner.txt"), "inner\n").expect("the nested file");
+    commit_all(&nested, "the nested commit");
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(an_unignored_repository("nested")),
+        "a repository with a commit is named"
+    );
+
+    test_fixture::write_file(repo.join(".gitignore"), "nested/\n").expect("the ignore rule");
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        None,
+        "an ignored repository is never entered, and is not named"
+    );
+
+    #[cfg(unix)]
+    {
+        wm_fixture::git_os(
+            &repo,
+            &[
+                OsStr::new("init"),
+                OsStr::new("-q"),
+                OsStr::new("line\nfeed"),
+            ],
+        );
+        let answer = ws
+            .capture_problem()
+            .expect("the capture's question")
+            .expect("the repository whose name holds a line feed is named");
+        assert_eq!(answer, an_unignored_repository("line\\nfeed"));
+        assert!(!answer.contains('\n'), "named on one line: {answer:?}");
+    }
+}
+
+#[test]
+fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_directorys() {
+    let (tree, repo) = temp_repo("capture-repository-in-a-files-place");
+    test_fixture::create_dir(repo.join("lib")).expect("a tracked directory");
+    test_fixture::write_file(repo.join("lib").join("kept.txt"), "kept\n").expect("a kept file");
+    test_fixture::write_file(repo.join("lib").join("vendor"), "a file\n").expect("a tracked file");
+    commit_all(&repo, "a tracked directory");
+    let ws = Workspace::open(&repo).expect("open");
+    let place = repo.join("lib").join("vendor");
+
+    test_fixture::remove_file(&place).expect("the tracked file deleted");
+    test_fixture::create_dir(&place).expect("a directory in its place");
+    run_git(&place, &["init", "-q"]);
+    let others = run_git(&repo, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    assert!(
+        others
+            .split(|byte| *byte == 0)
+            .all(|path| !path.starts_with(b"lib/vendor")),
+        "the untracked listing shows nothing where the index records a file, so only the \
+         filesystem can tell: {}",
+        String::from_utf8_lossy(&others)
+    );
+    let answer = ws
+        .capture_problem()
+        .expect("the capture's question")
+        .expect("a repository without a commit is named");
+    assert_eq!(answer, a_repository_in_a_recorded_place("lib/vendor"));
+    assert!(
+        !answer.contains("ignore"),
+        "an ignore rule does not change what the index records: {answer}"
+    );
+
+    test_fixture::write_file(place.join("inner.txt"), "inner\n").expect("the nested file");
+    commit_all(&place, "the nested commit");
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(a_repository_in_a_recorded_place("lib/vendor")),
+        "a repository with a commit is named"
+    );
+
+    let elsewhere = tree.path().join("elsewhere");
+    test_fixture::remove_dir_all(&place).expect("the nested repository removed");
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("init"),
+            OsStr::new("-q"),
+            OsStr::new("--separate-git-dir"),
+            elsewhere.as_os_str(),
+            OsStr::new("lib/vendor"),
+        ],
+    );
+    assert!(
+        fs::symlink_metadata(place.join(".git")).is_ok_and(|metadata| metadata.is_file()),
+        "the directory's `.git` is a file that points at the repository elsewhere"
+    );
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(a_repository_in_a_recorded_place("lib/vendor")),
+        "a `.git` file is named"
+    );
+
+    #[cfg(unix)]
+    {
+        test_fixture::remove_dir_all(&place).expect("the directory removed");
+        test_fixture::create_dir(&place).expect("a directory in the file's place");
+        test_fixture::symlink(&elsewhere, place.join(".git")).expect("a `.git` link");
+        assert_eq!(
+            ws.capture_problem().expect("the capture's question"),
+            Some(a_repository_in_a_recorded_place("lib/vendor")),
+            "a `.git` link is named"
+        );
+    }
+
+    test_fixture::remove_dir_all(&place).expect("the directory removed");
+    run_git(&repo, &["checkout", "--", "lib/vendor"]);
+    run_git(&repo.join("lib"), &["init", "-q"]);
+    assert!(
+        repo.join("lib").join(".git").is_dir(),
+        "a `.git` directory stands in the directory whose files are tracked"
+    );
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        None,
+        "`git add -A` does not treat a directory whose files are tracked as a repository"
+    );
+
+    test_fixture::remove_dir_all(repo.join("lib").join(".git")).expect("the `.git` removed");
+    test_fixture::remove_file(&place).expect("the tracked file deleted");
+    test_fixture::create_dir(&place).expect("an ordinary directory in its place");
+    test_fixture::write_file(place.join("plain.txt"), "plain\n").expect("an ordinary file");
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        None,
+        "an ordinary directory in a tracked file's place is no repository"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_capture_looks_for_a_repository_behind_no_link() {
+    let (_tree, repo) = temp_repo("capture-behind-no-link");
+    test_fixture::create_dir(repo.join("deep")).expect("a tracked directory");
+    test_fixture::write_file(repo.join("deep").join("vendor"), "a file\n")
+        .expect("a file one directory down");
+    commit_all(&repo, "a file one directory down");
+    let ws = Workspace::open(&repo).expect("open");
+
+    test_fixture::remove_dir_all(repo.join("deep")).expect("the directory removed");
+    test_fixture::symlink("deep", repo.join("deep")).expect("a link to itself");
+    assert_eq!(
+        ws.capture_problem()
+            .expect("a link to itself is no repository and no error"),
+        None
+    );
+
+    test_fixture::remove_file(repo.join("deep")).expect("the link removed");
+    test_fixture::write_file(repo.join(".gitignore"), "hidden/\n").expect("the ignore rule");
+    let hidden = repo.join("hidden").join("vendor");
+    test_fixture::create_dir_all(&hidden).expect("an ignored directory");
+    run_git(&hidden, &["init", "-q"]);
+    test_fixture::symlink("hidden", repo.join("deep")).expect("a link to the ignored directory");
+    assert!(
+        repo.join("deep").join("vendor").join(".git").is_dir(),
+        "through the link, a repository stands at the recorded name"
+    );
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        None,
+        "the walk stops at the link, as Git's does"
+    );
+}
+
+#[test]
+fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
+    let (tree, repo) = temp_repo("capture-filter");
+    let marker = tree.path().join("filter-ran");
+    #[cfg(unix)]
+    let command = "printf 'ran\\n' > ../filter-ran; cat";
+    #[cfg(not(unix))]
+    let command = "cat";
+    run_git(&repo, &["config", "filter.upstroke-capture.clean", command]);
+    run_git(&repo, &["config", "filter.upstroke-capture.smudge", "cat"]);
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "covered.txt filter=upstroke-capture\n",
+    )
+    .expect("the attribute");
+    test_fixture::write_file(repo.join("covered.txt"), "covered\n").expect("the covered file");
+    let ws = Workspace::open(&repo).expect("open");
+
+    let expected = ws
+        .worktree_filter_problem("git add")
+        .expect("the filter question")
+        .expect("the covered file is under a filter");
+    assert!(expected.contains("covered.txt"), "{expected}");
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(expected)
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(
+            !marker.exists(),
+            "asking the question ran no filter: {}",
+            marker.display()
+        );
+        run_git(&repo, &["add", "-A"]);
+        assert!(
+            marker.exists(),
+            "Git's own staging runs the filter, so the marker measures something"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = marker;
+}

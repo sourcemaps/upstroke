@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
+mod capture_check;
 mod kept_index;
 
 use std::collections::BTreeMap;

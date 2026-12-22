@@ -437,11 +437,48 @@ impl AttemptContext<'_> {
     }
 }
 
+/// The tree of the base the worktree started from: what a capture that stages
+/// nothing carries.
+fn base_tree(manager: &WorkspaceManager, site: AttemptSite<'_>) -> Result<String, UpstrokeError> {
+    manager
+        .commit_tree_sha(site.base.as_str())?
+        .ok_or_else(|| UpstrokeError::Git {
+            message: format!(
+                "the recorded base {} has no tree; a capture that stages nothing cannot name \
+                 the tree the worktree started from",
+                site.base
+            ),
+        })
+}
+
 fn capture_tree(
     manager: &WorkspaceManager,
     hooks: &mut dyn TopologyHooks,
     site: AttemptSite<'_>,
 ) -> Result<Capture, UpstrokeError> {
+    // What a capture reads first is whether a Git repository or a path under
+    // a filter stands in the worktree (`Workspace::capture_problem`); only
+    // then its conflicts, the manifest and the staging. The question comes
+    // before every other Git command because the staging's `git add -A`
+    // starts Git inside each repository it meets there, which obeys that
+    // repository's own configuration, and runs any clean filter that covers
+    // a path, on the host and after the worker is gone; the reads that open
+    // the worktree and the question's own enter no nested repository and run
+    // no filter. A hit stages nothing and reads no manifest.
+    if let Some(refusal) = super::dispatch::read_in_whole_checkout(
+        manager,
+        site.worktree,
+        "the capture's read of the repositories and filters in its worktree",
+        crate::workspace::Workspace::open_work_tree(site.worktree, manager.base())
+            .and_then(|worktree| worktree.capture_problem()),
+    )? {
+        return Ok(Capture {
+            tree: base_tree(manager, site)?,
+            parent: site.base.0.clone(),
+            unresolved: Vec::new(),
+            refused: Some(refusal),
+        });
+    }
     // What the manifest governs: the index's unmerged entries, and the
     // entries a previous capture of this generation resolved (a retained
     // retry revising one). When the index holds neither, the manifest is
@@ -449,12 +486,13 @@ fn capture_tree(
     // — nor on a later one: the staging removes the worker's manifest
     // whether or not it was read (`candidate_stage`), so that a
     // declaration is applied once, by the capture of the attempt that
-    // wrote it. A refused manifest outlives its capture (a refusal stages
-    // nothing), as does one whose capture fails before that removal; a
-    // further capture of this worktree would read either again, and the
-    // driver makes none — a refusal is not resumable and a capture error
-    // interrupts the attempt, and either closes the generation
-    // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
+    // wrote it. Three captures leave a manifest standing: one that refuses
+    // the worktree (above) before it looks for the manifest, one that
+    // refuses the manifest — neither stages anything — and one that fails
+    // before that removal; a further capture of this worktree would read the
+    // manifest again, and the driver makes none — neither refusal is
+    // resumable and a capture error interrupts the attempt, and each closes
+    // the generation (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
     let unmerged = manager.unresolved_conflicts(site.slot)?;
     let resolved = manager.resolved_conflicts(site.slot)?;
     let resolutions = if unmerged.is_empty() && resolved.is_empty() {
@@ -463,19 +501,11 @@ fn capture_tree(
         let manifest = manager.resolution_manifest(site.slot)?;
         let plan = plan_resolutions(&unmerged, &resolved, &manifest);
         if !plan.refused.is_empty() {
-            let tree = manager
-                .commit_tree_sha(site.base.as_str())?
-                .ok_or_else(|| UpstrokeError::Git {
-                    message: format!(
-                        "the recorded base {} has no tree; an unresolved capture cannot \
-                             name the tree the worktree started from",
-                        site.base
-                    ),
-                })?;
             return Ok(Capture {
-                tree,
+                tree: base_tree(manager, site)?,
                 parent: site.base.0.clone(),
                 unresolved: plan.refused,
+                refused: None,
             });
         }
         plan.staged
@@ -499,6 +529,7 @@ fn capture_tree(
         tree,
         parent: site.base.0.clone(),
         unresolved: Vec::new(),
+        refused: None,
     })
 }
 
@@ -544,6 +575,21 @@ impl Assessor<'_> {
         } else {
             crate::engine::attempt::evaluate_outcome(&outcome, &run.worker)
         };
+        // A worktree the capture refused staged nothing, so its diff is empty
+        // and says nothing: the refusal is reported in place of no failure or
+        // of the empty diff, the worker's own end stands, and neither the
+        // diff's verdicts nor the review-input read is asked of it.
+        if let Some(refusal) = &capture.refused {
+            if failure
+                .as_ref()
+                .is_none_or(|failure| failure.kind == crate::ladder::FailureKind::EmptyDiff)
+            {
+                failure = Some(crate::engine::classify::review_input_failure(
+                    refusal.clone(),
+                ));
+            }
+            return Ok(Assessment { outcome, failure });
+        }
         if failure.is_none() {
             failure = crate::engine::classify::diff_failure(
                 &outcome.diff,

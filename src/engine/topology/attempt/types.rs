@@ -149,5 +149,10 @@ pub struct AttemptRun {
 pub struct Capture {
     pub tree: String,
     pub parent: String,
+    /// The conflicted paths the worker left undeclared: why the capture
+    /// refused the conflict's resolution and staged nothing.
     pub unresolved: Vec<String>,
+    /// Why the capture staged nothing though it is not a conflict's refusal:
+    /// what it found in the worktree before its Git staged anything there.
+    pub refused: Option<String>,
 }

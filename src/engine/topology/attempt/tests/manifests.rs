@@ -1174,7 +1174,8 @@ fn a_capture_over_a_deleted_index_is_refused_at_its_first_read() {
     remove_file(&entry.join("index"));
     match super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site()) {
         Err(UpstrokeError::RegistryRefused { message }) => assert!(
-            message.contains("unresolved conflicts") && message.contains("index"),
+            message.contains("the capture's read of the repositories and filters in its worktree")
+                && message.contains("index"),
             "{message}"
         ),
         other => panic!("the capture's first read refuses: {other:?}"),
