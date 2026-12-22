@@ -429,11 +429,16 @@ impl EventLog {
     ///
     /// Returns `UpstrokeError::EventLog` naming this log when the site is not
     /// `Event.LegacyAppend`, the handle was not opened at `Event.LegacyOpenLog`, or the handle is
-    /// poisoned. It refuses the same way a `run_started` whose schema is outside 1 to
-    /// `LATEST_LEGACY_SCHEMA`, and a `run_schema_upgraded` that `check_upgrade_transition`
-    /// refuses, because the legacy reader refuses the log either would leave; that refusal names
-    /// `schema <n>` or `<from> -> <to>`, reaches no hook, writes no byte and does not poison the
-    /// handle. Past those checks, an event that does not survive its own wire format is an
+    /// poisoned. It refuses the same way a `run_started` at schema 0, because run discovery finds
+    /// a run only when its log starts at schema 1 or later; a `run_started` above
+    /// `LATEST_LEGACY_SCHEMA`, because the legacy reader reads no schema above it; a
+    /// `run_schema_upgraded` from schema 0, because no run is ever at schema 0; and any other
+    /// `run_schema_upgraded` that `check_upgrade_transition` refuses, because the legacy reader
+    /// refuses every log that holds one. That refusal names `schema <n>` or `<from> -> <to>`,
+    /// reaches no hook, writes no byte and does not poison the handle. The check looks only at
+    /// the numbers this one event carries: it does not compare an upgrade's `from` with the
+    /// schema the log is at, because the handle does not keep that schema, and a replay refuses
+    /// such a log. Past those checks, an event that does not survive its own wire format is an
     /// `UpstrokeError::EventLog`, and a failed or injected write, flush or sync poisons the
     /// handle.
     pub fn append_hooked(
@@ -714,21 +719,41 @@ fn check_topology_schema(body: &TopologyEventBody) -> Result<(), UpstrokeError> 
     })
 }
 
-/// Refuses a legacy `run_started` or `run_schema_upgraded` that leaves the log at a schema no
-/// legacy reader accepts.
+/// Refuses a legacy `run_started` or `run_schema_upgraded` that leaves a log no run can be read
+/// from.
 ///
-/// A log is refused by its reader for this number, so the writer must not commit it: the legacy
-/// reader reads schemas 1 to `LATEST_LEGACY_SCHEMA` and refuses every upgrade that
-/// `check_upgrade_transition` refuses.
+/// Each refusal names the code that would refuse the log, so the writer must not commit it:
+///
+/// - a `run_started` at schema 0, because run discovery (`header_of` in the run directory's
+///   classify module) finds a run only when its log starts at schema 1 or later, so no command
+///   would find the run that line begins;
+/// - a `run_started` above `LATEST_LEGACY_SCHEMA`, because the legacy reader reads no schema
+///   above it;
+/// - a `run_schema_upgraded` from schema 0, because no run is ever at schema 0; it is refused
+///   before `check_upgrade_transition` is asked;
+/// - any other `run_schema_upgraded` that `check_upgrade_transition` refuses, because the legacy
+///   reader refuses every log that holds one.
+///
+/// It looks only at the numbers this one event carries. It does not compare an upgrade's `from`
+/// with the schema the log is at, because the handle does not keep that schema; a replay refuses
+/// such a log.
 fn check_legacy_schema(body: &EventBody, path: &Path) -> Result<(), UpstrokeError> {
     let message = match body {
-        EventBody::RunStarted { data } if !(1..=LATEST_LEGACY_SCHEMA).contains(&data.schema) => {
-            format!(
-                "a legacy `run_started` cannot record schema {}: the legacy reader reads schemas \
-                 1 to {LATEST_LEGACY_SCHEMA}, and would refuse the log this line begins",
-                data.schema
-            )
-        }
+        EventBody::RunStarted { data } if data.schema == 0 => format!(
+            "a legacy `run_started` cannot record schema {}: a run is found only when its log \
+             starts at schema 1 or later, so no command would find the run this line begins",
+            data.schema
+        ),
+        EventBody::RunStarted { data } if data.schema > LATEST_LEGACY_SCHEMA => format!(
+            "a legacy `run_started` cannot record schema {}: the legacy reader reads no schema \
+             above {LATEST_LEGACY_SCHEMA}, and would refuse the log this line begins",
+            data.schema
+        ),
+        EventBody::RunSchemaUpgraded { data } if data.from == 0 => format!(
+            "a legacy `run_schema_upgraded` {} -> {} was not written: no run is ever at schema 0, \
+             because a run is found only when its log starts at schema 1 or later",
+            data.from, data.to
+        ),
         EventBody::RunSchemaUpgraded { data } => {
             match check_upgrade_transition(data.from, data.to) {
                 Ok(()) => return Ok(()),

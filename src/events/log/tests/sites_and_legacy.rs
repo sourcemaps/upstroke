@@ -502,8 +502,7 @@ fn legacy_accepted_read_back(words: &str, body: EventBody) -> Vec<Event> {
     );
     read
 }
-pub(super) fn a_legacy_run_start_with_a_schema_no_legacy_reader_accepts_is_refused_and_writes_nothing()
- {
+pub(super) fn a_legacy_run_start_at_a_schema_no_run_can_be_read_at_is_refused_and_writes_nothing() {
     let faults: Vec<String> = [0, 4, 5, u32::MAX]
         .into_iter()
         .flat_map(|schema| {
@@ -512,7 +511,7 @@ pub(super) fn a_legacy_run_start_with_a_schema_no_legacy_reader_accepts_is_refus
         .collect();
     assert!(
         faults.is_empty(),
-        "a legacy run_started recording a schema no legacy reader accepts was not refused \
+        "a legacy run_started recording a schema no run can be read at was not refused \
          cleanly:\n{}",
         faults.join("\n")
     );
@@ -529,17 +528,25 @@ pub(super) fn a_legacy_run_start_with_a_schema_no_legacy_reader_accepts_is_refus
         );
     }
 }
-pub(super) fn a_legacy_upgrade_to_a_schema_no_legacy_reader_accepts_is_refused_and_writes_nothing()
-{
-    let faults: Vec<String> = [(3, 4), (2, 4), (1, u32::MAX), (3, 3), (3, 2)]
-        .into_iter()
-        .flat_map(|(from, to)| {
-            legacy_refusal_faults(&format!("{from} -> {to}"), legacy_upgrade(from, to))
-        })
-        .collect();
+pub(super) fn a_legacy_upgrade_that_leaves_no_readable_run_is_refused_and_writes_nothing() {
+    let faults: Vec<String> = [
+        (3, 4),
+        (2, 4),
+        (1, u32::MAX),
+        (3, 3),
+        (3, 2),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+    ]
+    .into_iter()
+    .flat_map(|(from, to)| {
+        legacy_refusal_faults(&format!("{from} -> {to}"), legacy_upgrade(from, to))
+    })
+    .collect();
     assert!(
         faults.is_empty(),
-        "a legacy run_schema_upgraded no legacy reader accepts was not refused cleanly:\n{}",
+        "a legacy run_schema_upgraded that leaves no readable run was not refused cleanly:\n{}",
         faults.join("\n")
     );
 
@@ -555,6 +562,112 @@ pub(super) fn a_legacy_upgrade_to_a_schema_no_legacy_reader_accepts_is_refused_a
             "{words}: `read_all` returns one run_schema_upgraded {from} -> {to}: {read:?}"
         );
     }
+}
+/// The run id the reader's run directory is named for, and the one its `run_started` records.
+const READ_RUN_ID: &str = "01J8ZQKB2M7NC5PQR0TVWXYZ12";
+/// The schema numbers the writer and the readers are both asked about.
+const SCHEMA_NUMBERS: [u32; 7] = [0, 1, 2, 3, 4, 5, u32::MAX];
+/// A legacy `run_started` at `schema` that records [`READ_RUN_ID`].
+fn run_started_at(schema: u32) -> EventBody {
+    let mut body = legacy_started(schema);
+    let EventBody::RunStarted { data } = &mut body else {
+        panic!("schema {schema}: `legacy_started` builds a `run_started`");
+    };
+    data.run_id = READ_RUN_ID.to_owned();
+    body
+}
+/// The writer's answer: a fresh legacy handle on an empty file of its own accepts `body`.
+fn the_older_append_accepts(words: &str, body: EventBody) -> bool {
+    let path = log_path("legacy-schema-writer");
+    let mut warnings = Vec::new();
+    let mut log = EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings)
+        .unwrap_or_else(|error| panic!("{words}: a legacy handle: {error}"));
+    log.append(EventSite::LegacyAppend, body).is_ok()
+}
+/// The readers' answer: a run directory in a scratch tree whose event log holds `bodies` as
+/// plain lines, written here and not through the writer, is found by run discovery, and
+/// `read_all` followed by `replay` accepts what it holds.
+fn a_run_can_be_read_with(words: &str, bodies: Vec<EventBody>) -> bool {
+    let tree = scratch("legacy-schema-reader");
+    let mut lines = Vec::new();
+    for body in bodies {
+        let line = serde_json::to_string(&Event::now(body))
+            .unwrap_or_else(|error| panic!("{words}: the event serializes: {error}"));
+        lines.extend_from_slice(line.as_bytes());
+        lines.push(b'\n');
+    }
+    let planted =
+        crate::rundir::public_dir(tree.path(), READ_RUN_ID).join(crate::rundir::EVENT_LOG);
+    crate::workspace_manager::fixture::write_file(&planted, &lines);
+
+    let found = match crate::rundir::resolve_run_id(tree.path(), READ_RUN_ID) {
+        Ok(found) if found == READ_RUN_ID => found,
+        _ => return false,
+    };
+    let log = crate::rundir::public_dir(tree.path(), &found).join(crate::rundir::EVENT_LOG);
+    let mut warnings = Vec::new();
+    crate::events::read_all(&log, &mut warnings)
+        .and_then(|events| crate::events::replay(events, vec!["t1".to_owned()], &log))
+        .is_ok()
+}
+/// What the two answers about one number or pair say when they differ, and `None` when they
+/// agree.
+fn disagreement(words: &str, kind: &str, written: bool, read: bool) -> Option<String> {
+    (written != read).then(|| {
+        format!(
+            "{words}: the older append {} this `{kind}`, and a run {} be read with it",
+            if written { "accepts" } else { "refuses" },
+            if read { "can" } else { "cannot" }
+        )
+    })
+}
+pub(super) fn the_older_append_accepts_a_schema_number_exactly_when_a_run_can_be_read_with_it() {
+    let mut disagreements = Vec::new();
+    let mut readable_starts = Vec::new();
+    let mut readable_upgrades = Vec::new();
+
+    for schema in SCHEMA_NUMBERS {
+        let words = format!("schema {schema}");
+        let written = the_older_append_accepts(&words, run_started_at(schema));
+        let read = a_run_can_be_read_with(&words, vec![run_started_at(schema)]);
+        if read {
+            readable_starts.push(schema);
+        }
+        disagreements.extend(disagreement(&words, "run_started", written, read));
+    }
+    for from in SCHEMA_NUMBERS {
+        for to in SCHEMA_NUMBERS {
+            let words = format!("{from} -> {to}");
+            let written = the_older_append_accepts(&words, legacy_upgrade(from, to));
+            let read = a_run_can_be_read_with(
+                &words,
+                vec![run_started_at(from), legacy_upgrade(from, to)],
+            );
+            if read {
+                readable_upgrades.push((from, to));
+            }
+            disagreements.extend(disagreement(&words, "run_schema_upgraded", written, read));
+        }
+    }
+
+    assert_eq!(
+        readable_starts,
+        [1, 2, 3],
+        "the control: of {SCHEMA_NUMBERS:?} the readers accept a run that starts at schema 1, 2 \
+         and 3 and at no other, and they accepted starts at {readable_starts:?}"
+    );
+    assert_eq!(
+        readable_upgrades,
+        [(1, 2), (1, 3), (2, 3)],
+        "the control: of the pairs of {SCHEMA_NUMBERS:?} the readers accept the upgrades 1 -> 2, \
+         1 -> 3 and 2 -> 3 and no other, and they accepted {readable_upgrades:?}"
+    );
+    assert!(
+        disagreements.is_empty(),
+        "the older append and the readers disagree about {} number(s) or pair(s):\n{}",
+        disagreements.len(),
+        disagreements.join("\n")
+    );
 }
 pub(super) fn a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses() {
     let mut faults = Vec::new();
