@@ -719,6 +719,359 @@ mod tests {
     const HEAD: &str = "01JFZ3Q8K4M2N6P7R9S0T1V2W";
     const TAIL: &str = "1JFZ3Q8K4M2N6P7R9S0T1V2W3";
 
+    const TAKEN: u64 = 1_797_948_191;
+
+    const LATER_RESET: u64 = 1_798_189_200;
+
+    const SOON_RESET: u64 = 1_797_958_800;
+
+    const STOPPED_RUN: &str = "01KXB3M9Q2T7V5W8Y1Z4C6D0EF";
+
+    const EVERY_FIELD_JSON: &str = r#"{
+  "schema": 1,
+  "upstroke_version": "0.1.0",
+  "taken_at": "2026-12-22T14:03:11Z",
+  "names_shown": true,
+  "queue": {
+    "state": "read",
+    "runs": [
+      {
+        "run": "01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+        "state": "stopped",
+        "last_event_at": "2026-12-22T13:51:11Z",
+        "places": {
+          "limit": 2,
+          "in_use": 0
+        },
+        "tasks": {
+          "total": 6,
+          "merged": 2,
+          "failed": 0
+        },
+        "next_command": "upstroke resume 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+        "could_start": [
+          {
+            "task": 2,
+            "repair_of": null,
+            "kind": "fix",
+            "id": null,
+            "title": null,
+            "step": {
+              "kind": "merge"
+            }
+          },
+          {
+            "task": 11,
+            "repair_of": 2,
+            "kind": "fix",
+            "id": null,
+            "title": null,
+            "step": {
+              "kind": "retry",
+              "route": {
+                "agent": "codex",
+                "model": "gpt-6.2-astra",
+                "effort": "high"
+              }
+            }
+          },
+          {
+            "task": 4,
+            "repair_of": null,
+            "kind": "test",
+            "id": "t-json",
+            "title": "Write the JSON",
+            "step": {
+              "kind": "start",
+              "needs": [
+                1,
+                6
+              ],
+              "route": {
+                "agent": "claude-code",
+                "model": "claude-sonnet-5-5",
+                "effort": "medium"
+              }
+            }
+          }
+        ],
+        "running": [],
+        "waiting": [
+          {
+            "task": 5,
+            "repair_of": null,
+            "kind": "docs",
+            "id": null,
+            "title": null,
+            "reasons": [
+              {
+                "code": "needs-task",
+                "tasks": [
+                  2,
+                  3
+                ]
+              },
+              {
+                "code": "blocked",
+                "tasks": [
+                  8
+                ]
+              },
+              {
+                "code": "needs-answer",
+                "question": "q-01JFZ3Q8K4M2N6P7R9S0T1V2W3"
+              },
+              {
+                "code": "answer-not-read",
+                "question": null
+              },
+              {
+                "code": "needs-repair",
+                "tasks": [
+                  11
+                ]
+              },
+              {
+                "code": "backing-off"
+              },
+              {
+                "code": "behind-repair",
+                "tasks": [
+                  2
+                ]
+              },
+              {
+                "code": "waiting-to-merge"
+              },
+              {
+                "code": "interrupted"
+              },
+              {
+                "code": "files-in-use"
+              },
+              {
+                "code": "no-free-place"
+              },
+              {
+                "code": "run-at-budget"
+              },
+              {
+                "code": "run-halted",
+                "tasks": [
+                  9
+                ]
+              },
+              {
+                "code": "unknown"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "run": null,
+        "state": "running",
+        "last_event_at": null,
+        "places": {
+          "limit": 2,
+          "in_use": 2
+        },
+        "tasks": {
+          "total": 3,
+          "merged": 1,
+          "failed": 0
+        },
+        "next_command": null,
+        "could_start": [],
+        "running": [
+          {
+            "task": 2,
+            "repair_of": null,
+            "kind": "implement",
+            "id": null,
+            "title": null,
+            "doing": {
+              "kind": "attempt",
+              "route": {
+                "agent": "codex",
+                "model": null,
+                "effort": null
+              }
+            },
+            "since": "2026-12-22T14:01:11Z"
+          },
+          {
+            "task": 3,
+            "repair_of": null,
+            "kind": "test",
+            "id": null,
+            "title": null,
+            "doing": {
+              "kind": "merge"
+            },
+            "since": null
+          }
+        ],
+        "waiting": []
+      }
+    ],
+    "finished_runs": 12,
+    "older_format_runs": 3,
+    "unreadable_runs": [
+      "01JFZ3Q8K4M2N6P7R9S0T1V2W3",
+      null
+    ],
+    "folders_without_a_run": 1
+  },
+  "allowance": {
+    "state": "read",
+    "pools": [
+      {
+        "agent": "claude-code",
+        "number": 1,
+        "name": "work",
+        "kind": "subscription-window",
+        "same_account_as": null,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "at-most",
+          "percent": 62
+        },
+        "resets_at": "2026-12-25T09:00:00Z",
+        "source": "windows-file",
+        "measured_at": "2026-12-22T14:01:11Z",
+        "received_at": "2026-12-22T14:02:11Z",
+        "windows": [
+          {
+            "window": "week",
+            "covers": "account",
+            "used_percent": 28,
+            "resets_at": "2026-12-25T09:00:00Z",
+            "measured_at": "2026-12-22T14:01:11Z",
+            "received_at": "2026-12-22T14:02:11Z"
+          }
+        ],
+        "left_out": [
+          {
+            "window": "five-hour",
+            "covers": "account",
+            "reason": "window-reset-passed"
+          }
+        ]
+      },
+      {
+        "agent": "claude-code",
+        "number": 2,
+        "name": null,
+        "kind": "subscription-window",
+        "same_account_as": 1,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "used-up"
+        },
+        "resets_at": "2026-12-22T17:00:00Z",
+        "source": "run-log",
+        "measured_at": null,
+        "received_at": null,
+        "windows": [],
+        "left_out": []
+      },
+      {
+        "agent": "codex",
+        "number": 1,
+        "name": null,
+        "kind": "credits",
+        "same_account_as": null,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "at-most",
+          "percent": 0
+        },
+        "resets_at": null,
+        "source": "own-spend",
+        "measured_at": "2026-12-22T14:03:11Z",
+        "received_at": null,
+        "windows": [],
+        "left_out": []
+      },
+      {
+        "agent": "codex",
+        "number": 2,
+        "name": null,
+        "kind": "subscription-window",
+        "same_account_as": null,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "at-most",
+          "percent": 12
+        },
+        "resets_at": "2026-12-22T17:00:00Z",
+        "source": "provider-report",
+        "measured_at": "2026-12-22T11:03:11Z",
+        "received_at": "2026-12-22T11:03:11Z",
+        "windows": [],
+        "left_out": []
+      },
+      {
+        "agent": "copilot",
+        "number": 1,
+        "name": null,
+        "kind": "unmetered",
+        "same_account_as": null,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "no-limit"
+        },
+        "resets_at": null,
+        "source": null,
+        "measured_at": null,
+        "received_at": null,
+        "windows": [],
+        "left_out": []
+      },
+      {
+        "agent": null,
+        "number": 1,
+        "name": null,
+        "kind": "subscription-window",
+        "same_account_as": null,
+        "reserve_percent": 10,
+        "safety_margin_percent": 15,
+        "left": {
+          "state": "unknown",
+          "reason": "pool-not-read"
+        },
+        "resets_at": null,
+        "source": null,
+        "measured_at": null,
+        "received_at": null,
+        "windows": [],
+        "left_out": [
+          {
+            "window": null,
+            "covers": null,
+            "reason": "pool-not-read"
+          }
+        ]
+      }
+    ],
+    "windows_file": {
+      "login": "assumed-same",
+      "unmatched_pools": 2
+    }
+  },
+  "grants": {
+    "state": "not-available",
+    "reason": "no-run-asks-yet"
+  },
+  "hidden_warnings": 2
+}"#;
+
     #[test]
     fn a_share_left_rounds_down_and_a_share_used_rounds_up() {
         assert_eq!(Percent::rounded_down(6_245).get(), 62);
@@ -1145,6 +1498,30 @@ mod tests {
         assert_eq!(under_way, expected_running);
     }
 
+    #[test]
+    fn the_json_format_changes_only_on_purpose_so_every_field_is_written_exactly_like_this() {
+        let snapshot = every_field("Write the JSON", "work");
+        let json = snapshot.to_json().expect("the snapshot serializes");
+        assert_eq!(json, EVERY_FIELD_JSON);
+    }
+
+    #[test]
+    fn a_title_and_a_pool_name_outside_ascii_are_escaped_and_parse_back_unchanged() {
+        let title = "Caf\u{e9} \u{201c}draft\u{201d} \u{202e}txt";
+        let name = "na\u{ef}ve\u{2019}s \u{202e}pool";
+        let snapshot = every_field(title, name);
+        let json = snapshot.to_json().expect("the snapshot serializes");
+        assert!(json.is_ascii(), "{json}");
+        for code in ["\\u00e9", "\\u201c", "\\u202e", "\\u00ef", "\\u2019"] {
+            assert!(json.contains(code), "{code} in {json}");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("the JSON parses");
+        let title_at = parsed.pointer("/queue/runs/0/could_start/2/title");
+        assert_eq!(title_at.and_then(serde_json::Value::as_str), Some(title));
+        let name_at = parsed.pointer("/allowance/pools/0/name");
+        assert_eq!(name_at.and_then(serde_json::Value::as_str), Some(name));
+    }
+
     fn plain(number: u32, kind: TaskKind) -> Task {
         Task {
             number,
@@ -1152,6 +1529,242 @@ mod tests {
             kind,
             id: None,
             title: None,
+        }
+    }
+
+    fn ago(seconds: u64) -> Timestamp {
+        Timestamp::from_unix(TAKEN - seconds)
+    }
+
+    fn at_most(basis_points: u32) -> Left {
+        Left::AtMost {
+            percent: Percent::rounded_down(basis_points),
+        }
+    }
+
+    fn every_field(title: &str, name: &str) -> Snapshot {
+        let runs = Runs {
+            runs: vec![stopped_run(title), running_run()],
+            finished_runs: 12,
+            older_format_runs: 3,
+            unreadable_runs: vec![Id::run(RUN), None],
+            folders_without_a_run: 1,
+        };
+        Snapshot {
+            schema: SCHEMA,
+            upstroke_version: "0.1.0",
+            taken_at: Timestamp::from_unix(TAKEN),
+            names_shown: true,
+            queue: Queue::Read(runs),
+            allowance: Allowance::Read(every_pool(name)),
+            grants: Grants::NotAvailable {
+                reason: GrantsGap::NoRunAsksYet,
+            },
+            hidden_warnings: 2,
+        }
+    }
+
+    fn every_reason() -> Vec<WaitReason> {
+        let question = Id::question(&format!("q-{RUN}"));
+        vec![
+            WaitReason::NeedsTask { tasks: vec![2, 3] },
+            WaitReason::Blocked { tasks: vec![8] },
+            WaitReason::NeedsAnswer { question },
+            WaitReason::AnswerNotRead { question: None },
+            WaitReason::NeedsRepair { tasks: vec![11] },
+            WaitReason::BackingOff,
+            WaitReason::BehindRepair { tasks: vec![2] },
+            WaitReason::WaitingToMerge,
+            WaitReason::Interrupted,
+            WaitReason::FilesInUse,
+            WaitReason::NoFreePlace,
+            WaitReason::RunAtBudget,
+            WaitReason::RunHalted { tasks: vec![9] },
+            WaitReason::Unknown,
+        ]
+    }
+
+    fn stopped_run(title: &str) -> Run {
+        let astra = Route {
+            agent: Some("codex"),
+            model: Some("gpt-6.2-astra"),
+            effort: Some(Effort::High),
+        };
+        let sonnet = Route {
+            agent: Some("claude-code"),
+            model: Some("claude-sonnet-5-5"),
+            effort: Some(Effort::Medium),
+        };
+        let repair = Task {
+            repair_of: Some(2),
+            ..plain(11, TaskKind::Fix)
+        };
+        let named = Task {
+            id: Some("t-json".to_owned()),
+            title: Some(title.to_owned()),
+            ..plain(4, TaskKind::Test)
+        };
+        let could_start = vec![
+            Startable {
+                task: plain(2, TaskKind::Fix),
+                step: Step::Merge,
+            },
+            Startable {
+                task: repair,
+                step: Step::Retry { route: astra },
+            },
+            Startable {
+                task: named,
+                step: Step::Start {
+                    needs: vec![1, 6],
+                    route: sonnet,
+                },
+            },
+        ];
+        let waiting = Waiting {
+            task: plain(5, TaskKind::Docs),
+            reasons: every_reason(),
+        };
+        Run {
+            run: Id::run(STOPPED_RUN),
+            state: RunState::Stopped,
+            last_event_at: Some(ago(720)),
+            places: Places {
+                limit: 2,
+                in_use: 0,
+            },
+            tasks: TaskCounts {
+                total: 6,
+                merged: 2,
+                failed: 0,
+            },
+            next_command: Some(format!("upstroke resume {STOPPED_RUN}")),
+            could_start,
+            running: Vec::new(),
+            waiting: vec![waiting],
+        }
+    }
+
+    fn running_run() -> Run {
+        let unknown_model = Route {
+            agent: Some("codex"),
+            model: None,
+            effort: None,
+        };
+        let attempt = Running {
+            task: plain(2, TaskKind::Implement),
+            doing: Doing::Attempt {
+                route: unknown_model,
+            },
+            since: Some(ago(120)),
+        };
+        let merging = Running {
+            task: plain(3, TaskKind::Test),
+            doing: Doing::Merge,
+            since: None,
+        };
+        Run {
+            run: None,
+            state: RunState::Running,
+            last_event_at: None,
+            places: Places {
+                limit: 2,
+                in_use: 2,
+            },
+            tasks: TaskCounts {
+                total: 3,
+                merged: 1,
+                failed: 0,
+            },
+            next_command: None,
+            could_start: Vec::new(),
+            running: vec![attempt, merging],
+            waiting: Vec::new(),
+        }
+    }
+
+    fn pool(agent: Option<&'static str>, number: usize, kind: PoolKind, left: Left) -> Pool {
+        Pool {
+            agent,
+            number,
+            name: None,
+            kind,
+            same_account_as: None,
+            reserve_percent: Percent::rounded_up(1_000),
+            safety_margin_percent: Percent::rounded_up(1_500),
+            left,
+            resets_at: None,
+            source: None,
+            measured_at: None,
+            received_at: None,
+            windows: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
+
+    fn every_pool(name: &str) -> Pools {
+        let window = Window {
+            window: WindowPeriod::Week,
+            covers: Covers::Account,
+            used_percent: Percent::rounded_up(2_755),
+            resets_at: Some(Timestamp::from_unix(LATER_RESET)),
+            measured_at: Some(ago(120)),
+            received_at: ago(60),
+        };
+        let reset_passed = LeftOut {
+            window: Some(WindowPeriod::FiveHour),
+            covers: Some(Covers::Account),
+            reason: LeftOutReason::WindowResetPassed,
+        };
+        let not_read = LeftOut {
+            window: None,
+            covers: None,
+            reason: LeftOutReason::PoolNotRead,
+        };
+        let claude = Some("claude-code");
+        let codex = Some("codex");
+        let windowed = PoolKind::SubscriptionWindow;
+        let measured = Pool {
+            name: Some(name.to_owned()),
+            resets_at: Some(Timestamp::from_unix(LATER_RESET)),
+            source: Some(Source::WindowsFile),
+            measured_at: Some(ago(120)),
+            received_at: Some(ago(60)),
+            windows: vec![window],
+            left_out: vec![reset_passed],
+            ..pool(claude, 1, windowed, at_most(6_245))
+        };
+        let used_up = Pool {
+            same_account_as: Some(1),
+            resets_at: Some(Timestamp::from_unix(SOON_RESET)),
+            source: Some(Source::RunLog),
+            ..pool(claude, 2, windowed, Left::UsedUp)
+        };
+        let spend = Pool {
+            source: Some(Source::OwnSpend),
+            measured_at: Some(ago(0)),
+            ..pool(codex, 1, PoolKind::Credits, at_most(99))
+        };
+        let reported = Pool {
+            resets_at: Some(Timestamp::from_unix(SOON_RESET)),
+            source: Some(Source::ProviderReport),
+            measured_at: Some(ago(10_800)),
+            received_at: Some(ago(10_800)),
+            ..pool(codex, 2, windowed, at_most(1_250))
+        };
+        let unmetered = pool(Some("copilot"), 1, PoolKind::Unmetered, Left::NoLimit);
+        let reason = UnknownReason::LeftOut(LeftOutReason::PoolNotRead);
+        let unread = Pool {
+            left_out: vec![not_read],
+            ..pool(None, 1, windowed, Left::Unknown { reason })
+        };
+        let windows_file = WindowsFile {
+            login: Login::AssumedSame,
+            unmatched_pools: 2,
+        };
+        Pools {
+            pools: vec![measured, used_up, spend, reported, unmetered, unread],
+            windows_file: Some(windows_file),
         }
     }
 }

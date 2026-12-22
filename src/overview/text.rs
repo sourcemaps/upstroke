@@ -1836,4 +1836,198 @@ mod tests {
             assert!(text.contains(&joined(&lines)), "{text}");
         }
     }
+
+    #[test]
+    fn each_of_the_twelve_reasons_a_pool_is_unknown_has_its_own_sentence_and_no_percent() {
+        let own = [
+            UnknownReason::LimitWithoutReset,
+            UnknownReason::LimitResetPassed,
+            UnknownReason::AgentNotKnown,
+            UnknownReason::OnlyModelsMeasured,
+            UnknownReason::NoUsableReport,
+            UnknownReason::NotMeasured,
+        ];
+        let left_out = [
+            LeftOutReason::PoolNotRead,
+            LeftOutReason::WindowNotRead,
+            LeftOutReason::ReadingFromTheFuture,
+            LeftOutReason::ReadingTooOld,
+            LeftOutReason::WindowResetPassed,
+            LeftOutReason::ReadingNotUsable,
+        ];
+        let reasons = own.into_iter().chain(left_out.map(UnknownReason::LeftOut));
+        let pools: Vec<Pool> = reasons
+            .zip(1..)
+            .map(|(reason, number)| Pool {
+                resets_at: Some(Timestamp::from_unix(PASSED_RESET)),
+                ..pool(Some("codex"), number, unknown(reason))
+            })
+            .collect();
+        assert_eq!(pools.len(), 12);
+        let text = with_pools(pools).to_text();
+        let mut sentences: Vec<&str> = Vec::new();
+        for number in 1..=12 {
+            let prefix = format!("  codex pool {number}: ");
+            let sentence = text
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .expect("each pool has its own line");
+            assert!(!sentence.contains('%'), "{sentence}");
+            assert!(!sentences.contains(&sentence), "{sentence:?} twice");
+            sentences.push(sentence);
+        }
+    }
+
+    #[test]
+    fn both_missing_halves_say_what_is_missing_and_nothing_says_no_task_could_start() {
+        let allowance = "  Not shown: the settings can't be used. `upstroke capacity` says why.";
+        let no_folder = concat!(
+            "  No runs found here. Upstroke looks in the current directory only, ",
+            "so run this where the run was started.",
+        );
+        let gaps = [
+            (QueueGap::NoRunsFolder, no_folder),
+            (
+                QueueGap::RunsFolderUnreadable,
+                "  Not shown: the runs folder can't be read.",
+            ),
+            (
+                QueueGap::NotReadByThisVersion,
+                "  Not shown: this version doesn't read runs yet.",
+            ),
+        ];
+        for (reason, runs_line) in gaps {
+            for names_shown in [false, true] {
+                let text = missing_halves(reason.clone(), names_shown, 2).to_text();
+                let said = format!("RUNS\n{runs_line}\n\nALLOWANCE LEFT\n{allowance}\n");
+                assert!(text.contains(&said), "{text}");
+                let stated = text
+                    .lines()
+                    .filter(|line| *line == runs_line || *line == allowance)
+                    .count();
+                assert_eq!(stated, 2, "{text}");
+                let lower = text.to_lowercase();
+                for claim in ["could start", "no unfinished run", "no task is"] {
+                    assert!(!lower.contains(claim), "{claim:?} in {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_one_second_ahead_reads_as_ahead_of_this_clock_and_no_age_is_negative() {
+        let ahead = Timestamp::from_unix(TAKEN + 1);
+        let soon = Some(Timestamp::from_unix(SOON_RESET));
+        let merging = Running {
+            task: task(3, TaskKind::Test),
+            doing: Doing::Merge,
+            since: Some(ahead),
+        };
+        let run = Run {
+            last_event_at: Some(ahead),
+            running: vec![merging],
+            ..unfinished(RUNNING_RUN, RunState::Running, 0)
+        };
+        let reading = Window {
+            window: WindowPeriod::FiveHour,
+            covers: Covers::Account,
+            used_percent: Percent::rounded_up(1_000),
+            resets_at: soon,
+            measured_at: Some(ahead),
+            received_at: ahead,
+        };
+        let measured = Pool {
+            resets_at: soon,
+            source: Some(Source::WindowsFile),
+            measured_at: Some(ahead),
+            received_at: Some(ahead),
+            windows: vec![reading],
+            ..pool(Some("claude-code"), 1, at_most(6_245))
+        };
+        let received = Pool {
+            source: Some(Source::ProviderReport),
+            received_at: Some(ahead),
+            ..pool(Some("codex"), 1, at_most(1_250))
+        };
+        let mut snapshot = with_queue(vec![run], Vec::new());
+        snapshot.allowance = Allowance::Read(Pools {
+            pools: vec![measured, received],
+            windows_file: None,
+        });
+        let text = snapshot.to_text();
+        let lines = [
+            "  run 01KXC7N4R8S2V6W0Y3Z5A9B1DG: running, last event at a time ahead of this clock",
+            "    task 3 (test): merge started at a time ahead of this clock",
+            concat!(
+                "  claude-code pool 1: at most 62% left, ",
+                "measured at a time ahead of this clock, resets 2026-12-22 17:00:00 UTC",
+            ),
+            concat!(
+                "    five-hour window (whole account): 10% used, ",
+                "measured at a time ahead of this clock, resets 2026-12-22 17:00:00 UTC",
+            ),
+            concat!(
+                "  codex pool 1: at most 12% left, ",
+                "received at a time ahead of this clock, measurement age unknown",
+            ),
+        ];
+        for line in lines {
+            assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
+        }
+        for line in text.lines() {
+            let padded: Vec<char> = format!(" {line}").chars().collect();
+            let negative = padded.windows(3).any(|three| match three {
+                [before, '-', after] => !before.is_ascii_digit() && after.is_ascii_digit(),
+                _ => false,
+            });
+            assert!(!negative, "{line}");
+        }
+    }
+
+    #[test]
+    fn task_ids_and_titles_reach_the_text_only_as_codes_and_add_no_line() {
+        let id = "t-\u{1b}\u{7}\nx";
+        let title = "a\u{202e}b\u{200b}c\u{2028}d\ne";
+        let run = named_tasks(id, title);
+        let text = with_queue(vec![run], Vec::new()).to_text();
+        let plain_run = named_tasks("t-plain", "Plain");
+        let plain = with_queue(vec![plain_run], Vec::new()).to_text();
+        for raw in ['\u{1b}', '\u{7}', '\u{202e}', '\u{200b}', '\u{2028}'] {
+            assert!(!text.contains(raw), "{raw:?} reached {text:?}");
+        }
+        let names = r#"(docs, "t-\u{1b}\u{7}\nx", "a\u{202e}b\u{200b}c\u{2028}d\ne")"#;
+        let waiting = format!("    task 5 {names}: this version can't say why");
+        assert!(text.lines().any(|line| line == waiting), "{text}");
+        assert_eq!(text.matches(r#""t-\u{1b}\u{7}\nx""#).count(), 3, "{text}");
+        let title_codes = r#""a\u{202e}b\u{200b}c\u{2028}d\ne""#;
+        assert_eq!(text.matches(title_codes).count(), 3, "{text}");
+        assert_eq!(text.lines().count(), plain.lines().count());
+    }
+
+    fn named_tasks(id: &str, title: &str) -> Run {
+        let named = |number, kind| Task {
+            id: Some(id.to_owned()),
+            title: Some(title.to_owned()),
+            ..task(number, kind)
+        };
+        let start = Startable {
+            task: named(2, TaskKind::Fix),
+            step: Step::Merge,
+        };
+        let merging = Running {
+            task: named(3, TaskKind::Test),
+            doing: Doing::Merge,
+            since: None,
+        };
+        let waits = Waiting {
+            task: named(5, TaskKind::Docs),
+            reasons: vec![WaitReason::Unknown],
+        };
+        Run {
+            could_start: vec![start],
+            running: vec![merging],
+            waiting: vec![waits],
+            ..unfinished(STOPPED_RUN, RunState::Stopped, 12 * MINUTE)
+        }
+    }
 }
