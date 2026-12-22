@@ -120,7 +120,7 @@ pub(super) fn build_args_for(id: &str, resume: Option<&str>) -> Vec<String> {
     let run = transparency_run(id, resume);
     match id {
         "claude-code" => crate::agent::claude::build_args(&run),
-        "codex" => crate::agent::codex::build_args(&run),
+        "codex" => crate::agent::codex::build_args(&run).expect("valid transparency fixture"),
         "copilot" => crate::agent::copilot::build_args(&run),
         "antigravity" => {
             crate::agent::antigravity::build_args(&run).expect("valid transparency fixture")

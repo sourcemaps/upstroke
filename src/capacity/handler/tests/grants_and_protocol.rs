@@ -946,25 +946,36 @@ fn checked_pending_draw_overflow_blocks_the_bucket() {
     )];
     let tested = RoutePools::new(&pools, &standings);
     let cutoff = T1 - SETTLE_LAG_SECS;
-    for mut draw in [
-        BucketDraw {
-            open: add_draw(Some(u128::MAX), Some(1)),
-            closed: Vec::new(),
-        },
-        BucketDraw {
-            open: Some(u128::MAX),
-            closed: vec![(T1, Some(1))],
-        },
-        BucketDraw {
-            open: Some(0),
-            closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
-        },
+    for (case, mut draw) in [
+        (
+            "open sum",
+            BucketDraw {
+                open: add_draw(Some(u128::MAX), Some(1)),
+                closed: Vec::new(),
+            },
+        ),
+        (
+            "open plus closed",
+            BucketDraw {
+                open: Some(u128::MAX),
+                closed: vec![(T1, Some(1))],
+            },
+        ),
+        (
+            "closed sum",
+            BucketDraw {
+                open: Some(0),
+                closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+            },
+        ),
     ] {
         draw.sum_closed();
         assert_eq!(draw.unsettled_draw(cutoff), None);
         let (_, pool) = tested.iter().next().expect("one listed pool");
         let mut activity = RoutingActivity::default();
         activity.draws.insert((pool.slot, key), draw);
+        let open = activity.effective_open(pool.slot, key, u128::from(u64::MAX), cutoff);
+        assert_eq!(open, 0, "{case} overflow");
         assert!(matches!(
             route_fit(&pool, &[key], &activity, 1, ts(T1), None),
             RouteFit::Blocked(None)
@@ -1035,6 +1046,131 @@ fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
             })
             .collect();
         assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
+fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    let forecast = UsdMicros::new(5_000_000);
+    let prior = request_with("prior", "build", agent, model, forecast, None);
+    let mut partial = Ledger::new();
+    let granted = route(&partial, &prior, T1, &[], &[]);
+    partial.apply(&granted).expect("lower-bound grant applies");
+    let tokens = TokenUsage::new(TokenCount::new(600_000), None, None, None, None)
+        .expect("lower-bound input count");
+    let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(1_500_000), "lower bound");
+    let closed = closed_record(close, "g-0001", T1);
+    partial.apply(&closed).expect("lower-bound close applies");
+    let replayed = Ledger::replay(&[granted, closed]).expect("lower-bound history replays");
+    assert_eq!(replayed, partial, "lower bound");
+
+    let closes = [(1, Some(400_000), 100_001)];
+    let (unknown, evidence) = replay_budget_closes("claude-code", "claude-opus-5-5", &closes);
+    assert_eq!(evidence, [BurnEvidence::Unknown], "unknown burn");
+
+    let pools = [listed(agent, "early", None), listed(agent, "large", None)];
+    let [early, large] = &pools;
+    let ask = request_with("fit", "build", agent, model, None, None);
+    // `early` resets first, so it wins if it covers the need and loses to `large` one
+    // micro below it. Unknown burn gives no median, so that need is the $2 default.
+    for (case, ledger, capacity, winner) in [
+        ("lower bound", &partial, 1_500_000, early),
+        ("lower bound", &partial, 1_499_999, large),
+        ("unknown burn", &unknown, 2_000_000, early),
+        ("unknown burn", &unknown, 1_999_999, large),
+    ] {
+        let windows = [(early, capacity, T3 + 60), (large, 5_000_000, T3 + 120)];
+        let standings = windows.map(|(pool, size, reset)| {
+            let week = meter(BucketPeriod::Week, BucketScope::All, 0, size, Some(reset));
+            fresh_standing(pool, vec![week], Some(T2), T2)
+        });
+        let record = route(ledger, &ask, T3, &pools, &standings);
+        let Answer::Grant(grant) = route_answer(&record) else {
+            panic!("{case}, early capacity {capacity}: expected a grant, got {record:?}");
+        };
+        assert_eq!(
+            grant.binding.as_ref(),
+            Some(&winner.binding),
+            "{case}, early capacity {capacity}"
+        );
+    }
+
+    let week = |used_bp, size, reset| {
+        let (period, scope) = (BucketPeriod::Week, BucketScope::All);
+        meter(period, scope, used_bp, size, reset)
+    };
+    let bound_pools = ["prior", "early", "large"].map(|name| listed(agent, name, None));
+    let [bound_pool, ..] = &bound_pools;
+    let case = "lower bound on a listed pool";
+    let mut bound = Ledger::new();
+    let granted = route(&bound, &prior, T1, std::slice::from_ref(bound_pool), &[]);
+    let expected = budget_grant(bound_pool, &prior, "g-0001", T1);
+    assert_eq!(granted, expected, "{case}");
+    bound.apply(&granted).expect(case);
+    let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(1_500_000), "{case}");
+    let closed = closed_record(close, "g-0001", T2);
+    bound.apply(&closed).expect(case);
+    let replayed = Ledger::replay(&[granted, closed]).expect(case);
+    assert_eq!(replayed, bound, "{case}");
+    let used_up = vec![week(BP_SCALE, 5_000_000, None)];
+    let bound_reading = fresh_standing(bound_pool, used_up, Some(T2), T2);
+
+    let (agent, model) = ("claude-code", "claude-opus-5-5");
+    let unknown_pools = ["budget", "early", "large"].map(|name| listed(agent, name, None));
+    let [budget, ..] = &unknown_pools;
+    let unknown_reading = budget_reading(budget, 999, SUB_DOLLAR_ALLOWANCE_MICROS);
+    let unknown_ask = request_with("fit", "build", agent, model, None, None);
+
+    // Here each close also draws on its own listed pool, which is used up. The choice
+    // between the other two shows the need, and what the close draws must not enter it.
+    for (case, ledger, request, pools, reading, (now, read_at), need) in [
+        (
+            case,
+            &bound,
+            &ask,
+            &bound_pools,
+            bound_reading,
+            (T3, T2),
+            1_500_000,
+        ),
+        (
+            "unknown burn on a listed pool",
+            &unknown,
+            &unknown_ask,
+            &unknown_pools,
+            unknown_reading,
+            (1_010, 999),
+            2_000_000,
+        ),
+    ] {
+        let [_, early, large] = pools;
+        let weekly = |pool, capacity, reset| {
+            let window = week(0, capacity, Some(reset));
+            fresh_standing(pool, vec![window], Some(read_at), read_at)
+        };
+        let mut standings = [
+            reading,
+            weekly(early, need, now + 60),
+            weekly(large, 5_000_000, now + 120),
+        ];
+        for (capacity, winner) in [(need, early), (need - 1, large)] {
+            let [_, early_reading, _] = &mut standings;
+            *early_reading = weekly(early, capacity, now + 60);
+            let record = route(ledger, request, now, pools, &standings);
+            let Answer::Grant(grant) = route_answer(&record) else {
+                panic!("{case}, early capacity {capacity}: expected a grant, got {record:?}");
+            };
+            assert_eq!(
+                grant.binding.as_ref(),
+                Some(&winner.binding),
+                "{case}, early capacity {capacity}"
+            );
+        }
     }
 }
 
@@ -1757,6 +1893,291 @@ fn seed_budget_session(pool: &Listed, spec: &PoolSpec, seed: &Request) -> (Ledge
     let expected = budget_grant(pool, seed, "g-0001", T1);
     apply_and_replay_budget(&mut ledger, &mut history, initial, expected);
     (ledger, history)
+}
+
+// Skips the calibrator so that only the receipt, spend and draw decide a placement.
+fn budget_reading(pool: &Listed, receipt: u64, spend: u64) -> PoolStanding {
+    let allowance = SUB_DOLLAR_ALLOWANCE_MICROS;
+    let bucket = BucketStanding {
+        monthly_spent_micros: Some(spend),
+        ..meter(BucketPeriod::Month, BucketScope::Budget, 0, allowance, None)
+    };
+    PoolStanding {
+        policy: PoolRoutePolicy::Budgeted,
+        ..fresh_standing(pool, vec![bucket], None, receipt)
+    }
+}
+
+// Each close is a forecast, a reported cost and an input token count. The last
+// one reports the session `retained`.
+fn replay_budget_closes(
+    agent: &str,
+    model: &str,
+    closes: &[(u64, Option<u64>, u64)],
+) -> (Ledger, Vec<BurnEvidence>) {
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, 999, 0)];
+    let micros = |amount| UsdMicros::new(amount).expect("a listed amount");
+    let mut ledger = Ledger::new();
+    let mut history = Vec::new();
+    let mut evidence = Vec::new();
+    for ((seq, at), &(forecast, cost, input)) in (1..).zip((1_000..).step_by(2)).zip(closes) {
+        let id = format!("g-{seq:04}");
+        let work = format!("prior-{seq}");
+        let request = request_with(&work, "build", agent, model, Some(micros(forecast)), None);
+        let granted = route(&ledger, &request, at, &pools, &readings);
+        let expected = budget_grant(pool, &request, &id, at);
+        apply_and_replay_budget(&mut ledger, &mut history, granted, expected);
+
+        let tokens = TokenUsage::new(TokenCount::new(input), None, None, None, None)
+            .expect("a listed input count");
+        let session = (seq == closes.len()).then(|| Name::of("retained"));
+        let close = close_full(&id, Outcome::Held, cost.map(micros), Some(tokens), session);
+        evidence.push(calibrate::burn_evidence(agent, &Name::of(model), &close));
+        let closed = ledger.decide(close.render().as_bytes(), ts(at + 1), &pools);
+        let expected = closed_record(close, &id, at + 1);
+        apply_and_replay_budget(&mut ledger, &mut history, closed, expected);
+    }
+    let replayed = Ledger::replay(&history).expect("the budget history replays");
+    assert_eq!(replayed, ledger);
+    (replayed, evidence)
+}
+
+// Returns the complete records of an ordinary and a retained-session placement,
+// then the records expected.
+fn budget_placements(
+    ledger: &Ledger,
+    agent: &str,
+    model: &str,
+    (now, receipt, spend): (u64, u64, u64),
+    admitted: bool,
+) -> ([Record; 2], [Record; 2]) {
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, receipt, spend)];
+    let ask = |work, session| request_with(work, "build", agent, model, UsdMicros::new(1), session);
+    let ordinary = ask("ordinary", None);
+    let resume = ask("resume", Some(Name::of("retained")));
+    let actual = [&ordinary, &resume].map(|request| route(ledger, request, now, &pools, &readings));
+    let expected = if admitted {
+        let next = format!("g-{:04}", ledger.grants_given + 1);
+        [&ordinary, &resume].map(|request| budget_grant(pool, request, &next, now))
+    } else {
+        [
+            budget_denial(ordinary, "pools-exhausted", now),
+            budget_denial(resume, "session-pool-exhausted", now),
+        ]
+    };
+    (actual, expected)
+}
+
+fn assert_budget_placements(
+    ledger: &Ledger,
+    agent: &str,
+    model: &str,
+    (now, receipt, spend): (u64, u64, u64),
+    admitted: bool,
+) {
+    let (actual, expected) =
+        budget_placements(ledger, agent, model, (now, receipt, spend), admitted);
+    assert_eq!(
+        actual, expected,
+        "now {now}, receipt {receipt}, spend {spend}"
+    );
+}
+
+// As `assert_budget_placements`, with the case in the failure message.
+fn assert_budget_placements_case(
+    case: &str,
+    ledger: &Ledger,
+    agent: &str,
+    model: &str,
+    (now, receipt, spend): (u64, u64, u64),
+    admitted: bool,
+) {
+    let (actual, expected) =
+        budget_placements(ledger, agent, model, (now, receipt, spend), admitted);
+    assert_eq!(
+        actual, expected,
+        "{case}: now {now}, receipt {receipt}, spend {spend}"
+    );
+}
+
+#[test]
+fn an_unsettled_close_of_unknown_burn_draws_its_largest_known_amount() {
+    let (agent, model) = ("claude-code", "claude-opus-5-5");
+    // The input alone is worth 400,004 micros, more than either reported cost.
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, Some(400_000), 100_001)]);
+    assert_eq!(evidence, [BurnEvidence::Unknown]);
+    for (reading, admitted) in [
+        ((1_010, 999, 0), false),
+        ((1_303, 999, 0), false),
+        ((1_300, 1_300, 0), false),
+        ((1_301, 1_301, 400_000), false),
+        ((1_301, 1_301, 399_999), true),
+    ] {
+        assert_budget_placements(&ledger, agent, model, reading, admitted);
+    }
+
+    // This cost leaves one micro of the allowance, so only the token price can deny.
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, Some(399_999), 100_001)]);
+    assert_eq!(evidence, [BurnEvidence::Unknown]);
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 0), false);
+
+    // The forecast is the whole allowance, over the cost and the input's 100,000 micros.
+    let case = "forecast over token price and cost";
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, Some(1), 25_000)]);
+    assert_eq!(evidence, [BurnEvidence::Unknown], "{case}");
+    assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 0), false);
+}
+
+#[test]
+fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
+    // Each close must draw exactly half of the allowance. The third one's tokens
+    // are worth that much, which its evidence does not show.
+    for (case, agent, model, close, expected) in [
+        (
+            "forecast over lower bound",
+            "codex",
+            "gpt-6.2-astra",
+            (200_000, None, 40_000),
+            BurnEvidence::LowerBound(100_000),
+        ),
+        (
+            "lower bound over forecast",
+            "codex",
+            "gpt-6.2-astra",
+            (100_000, None, 80_000),
+            BurnEvidence::LowerBound(200_000),
+        ),
+        (
+            "token price over cost and forecast",
+            "claude-code",
+            "claude-opus-5-5",
+            (100_000, Some(150_000), 50_000),
+            BurnEvidence::Unknown,
+        ),
+        (
+            "forecast over token price and cost",
+            "claude-code",
+            "claude-opus-5-5",
+            (200_000, Some(1), 25_000),
+            BurnEvidence::Unknown,
+        ),
+    ] {
+        let (ledger, evidence) = replay_budget_closes(agent, model, &[close]);
+        assert_eq!(evidence, [expected], "{case}");
+        assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 199_999), true);
+        assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 200_000), false);
+    }
+
+    // An ordinary placement draws the forecast; the retained session resumes on `used_bp`.
+    let (case, agent, model) = ("subscription forecast", "codex", "gpt-6.2-astra");
+    let pools = [listed(agent, "sub", None)];
+    let [pool] = &pools;
+    let week = meter(BucketPeriod::Week, BucketScope::All, 0, 1_000_000, None);
+    let readings = [fresh_standing(pool, vec![week], Some(999), 999)];
+    let ask = |work, micros, session| request_with(work, "build", agent, model, micros, session);
+    let granted_on = |request: &Request, id: &str, at| {
+        let binding = Some(pool.binding.clone());
+        let mut grant = grant_of(request.work().as_str(), id, agent, binding, at);
+        grant.as_of = Some(ts(999));
+        grant_record(request, grant)
+    };
+    let session = Some(Name::of("sub-retained"));
+    let mut ledger = Ledger::new();
+    let prior = ask("prior", UsdMicros::new(1_000_000), None);
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    assert_eq!(granted, granted_on(&prior, "g-0001", 1_000), "{case}");
+    ledger.apply(&granted).expect(case);
+    let input = TokenUsage::new(TokenCount::new(40_000), None, None, None, None).expect(case);
+    let close = close_full("g-0001", Outcome::Held, None, Some(input), session.clone());
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::LowerBound(100_000), "{case}");
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    assert_eq!(closed, closed_record(close, "g-0001", 1_001), "{case}");
+    ledger.apply(&closed).expect(case);
+    let replayed = Ledger::replay(&[granted, closed]).expect(case);
+    assert_eq!(replayed, ledger, "{case}");
+    let ordinary = ask("ordinary", UsdMicros::new(1), None);
+    let denied = route(&ledger, &ordinary, 1_010, &pools, &readings);
+    let deny = Deny {
+        work: Some(tok("ordinary")),
+        reason: tok("pools-exhausted"),
+        at: ts(1_010),
+        as_of: Some(ts(999)),
+    };
+    assert_eq!(route_answer(&denied), &Answer::Deny(deny), "{case}");
+    let resume = ask("resume", UsdMicros::new(1), session);
+    let resumed = route(&ledger, &resume, 1_010, &pools, &readings);
+    assert_eq!(resumed, granted_on(&resume, "g-0002", 1_010), "{case}");
+}
+
+#[test]
+fn two_partial_closes_on_one_budget_each_draw_their_own_largest_amount() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    let case = "two partial closes";
+    // The first close draws its forecast and the second its lower bound, 200,000
+    // each. Taking the larger of the summed forecasts and the summed lower bounds
+    // instead would draw 300,000 and leave room.
+    let closes = [(200_000, None, 1), (100_000, None, 80_000)];
+    let (ledger, evidence) = replay_budget_closes(agent, model, &closes);
+    let expected = [
+        BurnEvidence::LowerBound(2),
+        BurnEvidence::LowerBound(200_000),
+    ];
+    assert_eq!(evidence, expected, "{case}");
+    assert_budget_placements_case(case, &ledger, agent, model, (1_010, 999, 0), false);
+}
+
+#[test]
+fn a_partial_close_draws_nothing_once_its_spend_settles() {
+    let (agent, model) = ("codex", "gpt-6.2-astra");
+    // The forecast is the whole allowance, and the close at 1,001 settles at 1,301.
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, None, 1)]);
+    assert_eq!(evidence, [BurnEvidence::LowerBound(2)], "partial close");
+    for (case, instant, admitted) in [
+        ("unsettled partial close", (1_300, 1_300, 0), false),
+        ("settled partial close", (1_301, 1_301, 399_999), true),
+        ("spend alone", (1_301, 1_301, 400_000), false),
+    ] {
+        assert_budget_placements_case(case, &ledger, agent, model, instant, admitted);
+    }
+}
+
+#[test]
+fn a_token_price_past_the_burn_cap_still_draws() {
+    let (agent, model) = ("claude-code", "claude-opus-5-5");
+    let (ledger, evidence) = replay_budget_closes(agent, model, &[(1, None, 250_000_000_001)]);
+    assert_eq!(evidence, [BurnEvidence::Unknown]);
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 0), false);
+
+    // The input is worth four micros over the cap. Clamping that price would leave
+    // room at the first allowance; adding the forecast would leave none at the second.
+    let case = "token price over the cap";
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    for (over_cap, admitted) in [(4, false), (5, true)] {
+        let allowance = calibrate::MAX_GRANT_BURN_MICROS + over_cap;
+        let bucket = BucketStanding {
+            monthly_spent_micros: Some(0),
+            ..meter(BucketPeriod::Month, BucketScope::Budget, 0, allowance, None)
+        };
+        let readings = [PoolStanding {
+            policy: PoolRoutePolicy::Budgeted,
+            ..fresh_standing(pool, vec![bucket], None, 999)
+        }];
+        // The expected records do not depend on the allowance the helper reads.
+        let (_, expected) = budget_placements(&ledger, agent, model, (1_010, 999, 0), admitted);
+        let actual = expected.each_ref().map(|record| {
+            let Record::Asked { request, .. } = record else {
+                panic!("{case}: expected a placement, got {record:?}");
+            };
+            route(&ledger, request, 1_010, &pools, &readings)
+        });
+        assert_eq!(actual, expected, "{case}: allowance {allowance}");
+    }
 }
 
 fn exercise_unknown_budget(session: Option<&str>, reason: &str) {

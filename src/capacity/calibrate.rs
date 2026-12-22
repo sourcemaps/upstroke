@@ -261,14 +261,13 @@ pub fn tokens_complete(agent: &str, tokens: &TokenUsage) -> bool {
 }
 
 /// Prices disjoint grant-local token counts at `rates` in checked `u128`
-/// integer arithmetic, returning `floor(total_nano / 1_000)` in micro-dollars.
+/// integer arithmetic, returning the uncapped `floor(total_nano / 1_000)` in
+/// micro-dollars.
 ///
 /// `reasoning_output` is an informational subset of `output` (design §27) and
-/// is never added. Returns `None` if any rate exceeds
-/// [`MAX_RATE_NANO_PER_TOKEN`], arithmetic overflows `u128`, or the derived
-/// micro-dollar price exceeds [`MAX_GRANT_BURN_MICROS`].
-#[must_use]
-pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
+/// is never added. `None` means a rate above [`MAX_RATE_NANO_PER_TOKEN`] or
+/// `u128` overflow.
+pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     if rates.input_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_write_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_read_nano > MAX_RATE_NANO_PER_TOKEN
@@ -290,7 +289,17 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
         .checked_add(cw_nano)?
         .checked_add(cr_nano)?
         .checked_add(out_nano)?;
-    let micros = total_nano.checked_div(NANO_PER_MICRO)?;
+    total_nano.checked_div(NANO_PER_MICRO)
+}
+
+/// Prices disjoint grant-local token counts at `rates` in micro-dollars, as
+/// `price_tokens_u128` does, narrowed to `u64`.
+///
+/// Returns `None` if `price_tokens_u128` does or the derived micro-dollar price
+/// exceeds [`MAX_GRANT_BURN_MICROS`].
+#[must_use]
+pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
+    let micros = price_tokens_u128(tokens, rates)?;
     narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS)
 }
 
@@ -309,15 +318,32 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
+    burn_evidence_and_rates(agent, model, close).0
+}
+
+/// Returns [`burn_evidence`] with the exact rates it looked up, for a caller that
+/// needs both. Without tokens the rates are `None`, even for a known model.
+pub(crate) fn burn_evidence_and_rates(
+    agent: &str,
+    model: &Name,
+    close: &Close,
+) -> (BurnEvidence, Option<ModelRates>) {
     if close.outcome() == Outcome::NotStarted {
-        return BurnEvidence::NotStarted;
+        return (BurnEvidence::NotStarted, None);
     }
+    // A lookup by digest hashes candidate names one by one, so skip it without tokens.
+    let rates = close
+        .tokens()
+        .and_then(|_| lookup_model_rates(agent, model));
+    (evidence_at_rates(agent, rates, close), rates)
+}
+
+fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close) -> BurnEvidence {
     let cost = close
         .cost()
         .map(UsdMicros::get)
         .filter(|&c| c <= MAX_GRANT_BURN_MICROS);
     let tokens = close.tokens();
-    let exact_rates = lookup_model_rates(agent, model);
 
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
