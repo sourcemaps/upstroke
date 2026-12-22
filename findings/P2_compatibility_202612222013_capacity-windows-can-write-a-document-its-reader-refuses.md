@@ -7,7 +7,7 @@ pr: 800
 reviewed_sha: 6411838bb357935545ac2b49bec9716c8a68b131
 location: src/tracker/windows/claude.rs:190
 provenance: pre_existing
-first_bad:
+first_bad: 3bf433da9ff34406c41c9b13f1c3f3d37c5d11e7
 guard: the next change to the writer of `upstroke capacity --windows` or to its reader
 ---
 
@@ -29,7 +29,7 @@ The writer's own test `sixteen_model_windows_are_listed_and_a_seventeenth_marks_
 expects sixteen `fable` windows in one list, so the writer means to keep repeated names. The reader
 means to refuse them.
 
-**The case is narrow.** Only one known name listed twice is refused. `model_named` knows four bare
+**The case is narrow.** Of repeated names, only a known one is refused. `model_named` knows four bare
 names (Opus, Sonnet, Haiku and Fable), with or without "Claude " in front. Every other name,
 "Opus 4" and "Opus 5" among them, is written as `unknown`, and the reader skips each `unknown`
 window (src/capacity/calibrate.rs:2698) before it looks for repeated ones. The CLI answers kept in
