@@ -424,6 +424,36 @@ fn a_guard_whose_descriptors_cannot_be_configured_reports_its_end() {
     }
 }
 
+/// A guard that is alive when it is given up on is ended by the signal
+/// and not by its pipes closing under it. With the identity path off,
+/// `abort-setup` and `descriptor-failure` ask for no exit status, so
+/// nothing could be read there, and they run with the path on only.
+/// Every shape runs, and the failures are reported together.
+#[test]
+fn a_guard_that_is_alive_when_it_is_given_up_on_is_ended_by_the_signal() {
+    let mut failures = Vec::new();
+    for (shape, extra) in [
+        ("ready-failure", None),
+        ("ready-failure", Some(IDENTITY_ON)),
+        ("abort-setup", Some(IDENTITY_ON)),
+        ("descriptor-failure", Some(IDENTITY_ON)),
+    ] {
+        let mut vars = vec![("UPSTROKE_GUARD_ENDING_ORDER_HELPER", shape)];
+        vars.extend(extra);
+        let output = run_fixture("guard_ending_order_helper", &vars);
+        if !output.status.success() {
+            let path = if extra.is_some() { "on" } else { "off" };
+            failures.push(format!(
+                "guard ending-order helper ({shape}, identity path {path}): status {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The wall-clock deadline for a fixture whose every wait by number
 /// is answered `EINTR`: a retry that lost its bound must FAIL here,
 /// never hang CI.

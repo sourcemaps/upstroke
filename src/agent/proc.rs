@@ -1715,6 +1715,19 @@ mod termination {
     #[cfg(test)]
     pub(super) static REAPER_SIGCONTS_TO_REFUSE: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
+    /// Test-only: when set, `guard_loop` holds its READY back until the
+    /// reader of its acknowledgement pipe has gone, for ten seconds at most,
+    /// so a launch gives up on a guard that is alive at its READY write. Set
+    /// before the launch; the fork carries it to the guard. Clear changes
+    /// nothing.
+    #[cfg(all(test, target_os = "linux"))]
+    static GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES: AtomicBool = AtomicBool::new(false);
+    /// Test-only: how many milliseconds `end_unready_guard` sleeps before it
+    /// does anything else, so a guard has time to act on whatever its caller
+    /// did before the call. Zero sleeps not at all.
+    #[cfg(all(test, target_os = "linux"))]
+    static GUARD_ENDING_DELAY_MS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
 
     const GUARD_READY: u8 = 0x91;
     const GUARD_ARM: u8 = 0xa1;
@@ -3181,19 +3194,17 @@ mod termination {
                 Ordering::SeqCst,
             );
             PROBE_PID.store(-1, Ordering::SeqCst);
-            for fd in [self.command_fd, self.ack_fd, self._command_keepalive_fd] {
-                close_fd(fd);
-            }
             // The same ending the descriptor-configuration failure makes, with
             // this site's own wait and this site's own answer to an interrupted
-            // one: `kill` then `waitpid` asking for no exit status, made again
-            // while it is interrupted, which is what this site has always done
-            // — now up to `INTERRUPTED_WAIT_ATTEMPTS` times rather than without
-            // a bound. Killing the guard closes its probe pipe, so the
+            // one: `kill`, then the pipes closed, then `waitpid` asking for no
+            // exit status, made again while it is interrupted — up to
+            // `INTERRUPTED_WAIT_ATTEMPTS` times rather than without a bound.
+            // Killing the guard closes its probe pipe, so the
             // descriptor-scrubbed grandchild exits as well.
             end_unready_guard(
                 self.pid,
                 self.identity,
+                [self.command_fd, self.ack_fd, self._command_keepalive_fd],
                 EndingWait::AskingForNoStatus,
                 EndingRetry::WhileInterrupted,
             )
@@ -3508,14 +3519,12 @@ mod termination {
         close_fd(probe[0]);
         close_fd(probe[1]);
         if !set_nonblocking(command[1]) {
-            for fd in [command[0], command[1], ack[0]] {
-                close_fd(fd);
-            }
             // The wait this site has always made: once, asking for no exit
             // status. An interrupted wait is reported, not made again.
             let end = describe_helper_end(end_unready_guard(
                 pid,
                 identity,
+                [command[0], command[1], ack[0]],
                 EndingWait::AskingForNoStatus,
                 EndingRetry::Once,
             ));
@@ -3543,14 +3552,12 @@ mod termination {
             } else {
                 describe_ready_wait("guard", wait, &[])
             };
-            for fd in [command[0], command[1], ack[0]] {
-                close_fd(fd);
-            }
             // The wait this site has always made: once, collecting the exit
             // status. An interrupted wait is reported, not made again.
             let end = describe_helper_end(end_unready_guard(
                 pid,
                 identity,
+                [command[0], command[1], ack[0]],
                 EndingWait::CollectingStatus,
                 EndingRetry::Once,
             ));
@@ -3609,24 +3616,46 @@ mod termination {
         let _ = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
     }
 
+    /// Ends a guard its caller is giving up on, and closes `fds`, the
+    /// command pipe's two ends and the acknowledgement pipe's read end that
+    /// the caller still holds. The signal goes first: closing those pipes
+    /// is itself enough to end a guard, so a guard alive until now would
+    /// otherwise be reported as having already exited.
     fn end_unready_guard(
         pid: libc::pid_t,
         identity: libc::c_int,
+        fds: [libc::c_int; 3],
         wait: EndingWait,
         retry: EndingRetry,
     ) -> HelperEnd {
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            let delay = GUARD_ENDING_DELAY_MS.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(u64::from(delay)));
+            }
+        }
         #[cfg(target_os = "linux")]
         if identity >= 0 {
-            return end_helper_through_identity(identity, EndingRest::Resuming);
+            // As `Reaper::abandon` does: the signal and the wait, then the
+            // pipes.
+            let end = end_helper_through_identity(identity, EndingRest::Resuming);
+            for fd in fds {
+                close_fd(fd);
+            }
+            return end;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = identity;
         // SAFETY: `pid` is the child returned by fork and has not been
         // reaped. A failed setup acknowledgement must not leave it alive.
-        // The calls and their order are master's; only their answers are
-        // kept, for the message below.
         let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
         let kill_errno = if killed == 0 { 0 } else { last_errno() };
+        // Before the wait, so a guard whose signal was refused still ends,
+        // through its closed pipes, within the wait.
+        for fd in fds {
+            close_fd(fd);
+        }
         let (waited_pid, wait_errno, status) =
             wait_for_an_ended_helper(pid, wait, retry, EndingRest::Resuming);
         HelperEnd {
@@ -3744,6 +3773,10 @@ mod termination {
     ) -> ! {
         let [first, second, third, fourth] = probe_pid.to_ne_bytes();
         let ready = [GUARD_READY, first, second, third, fourth];
+        #[cfg(all(test, target_os = "linux"))]
+        if GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES.load(Ordering::SeqCst) {
+            wait_for_the_reader_to_go(ack_fd);
+        }
         if !write_raw(ack_fd, &ready) {
             unsafe { libc::_exit(1) };
         }
@@ -3848,6 +3881,27 @@ mod termination {
                 armed = false;
                 stopping = false;
                 wake = false;
+            }
+        }
+    }
+
+    /// Test-only: poll the write end `fd` until its reader has gone, for ten
+    /// seconds at most. With no events asked for, `poll` answers only an
+    /// error condition, and a pipe's write end raises `POLLERR` once no
+    /// reader is left.
+    #[cfg(all(test, target_os = "linux"))]
+    fn wait_for_the_reader_to_go(fd: libc::c_int) {
+        for _ in 0..100 {
+            let mut write_end = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `write_end` is valid storage for the one entry named,
+            // for the duration of the call, and the timeout is finite.
+            let polled = unsafe { libc::poll(&mut write_end, 1, 100) };
+            if polled > 0 {
+                return;
             }
         }
     }
@@ -7605,6 +7659,78 @@ mod termination {
             ));
         }
 
+        /// A guard that is alive when it is given up on is ended by the
+        /// signal, at each of the three sites that give up on one. The pause
+        /// `GUARD_ENDING_DELAY_MS` puts at the start of `end_unready_guard`
+        /// gives a guard whose pipes were closed before the signal the time
+        /// to end on them, and its status then says it had already exited.
+        ///
+        /// - `ready-failure`: the guard holds READY back until its reader
+        ///   goes, so `spawn_guard`'s READY wait runs out on a live guard;
+        /// - `abort-setup`: a guard that started, given up on by
+        ///   `Guard::abort_setup`;
+        /// - `descriptor-failure`: `fcntl` refused on the command pipe's
+        ///   write end, as `guard_descriptor_failure_end_helper` does.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "subprocess helper"]
+        fn guard_ending_order_helper() {
+            const BY_THE_SIGNAL: &str = "killed by signal 9";
+
+            let Some(shape) = fixture_variable("UPSTROKE_GUARD_ENDING_ORDER_HELPER") else {
+                return;
+            };
+            GUARD_ENDING_DELAY_MS.store(500, Ordering::SeqCst);
+            match shape.as_str() {
+                "ready-failure" => {
+                    // Set before the launch, so the fork carries it to the
+                    // guard.
+                    GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES.store(true, Ordering::SeqCst);
+                    let Err(message) = spawn_guard(quiet_signal_policy()) else {
+                        panic!("a guard that held its READY back was accepted as launched")
+                    };
+                    assert!(
+                        message.contains("; ending it: ") && message.ends_with(BY_THE_SIGNAL),
+                        "the guard given up on at its READY was not ended by the signal: \
+                         {message}"
+                    );
+                }
+                "abort-setup" => {
+                    let guard = spawn_guard(quiet_signal_policy()).expect("spawn private guard");
+                    let end = describe_helper_end(guard.abort_setup());
+                    assert!(
+                        end.ends_with(BY_THE_SIGNAL),
+                        "the aborted guard was not ended by the signal: {end}"
+                    );
+                }
+                "descriptor-failure" => {
+                    // As in `guard_descriptor_failure_end_helper`: taking a
+                    // pair and giving it back learns the number of the
+                    // command pipe's write end.
+                    let [command_read, command_write] =
+                        create_cloexec_pipe().expect("a stand-in for the launch's command pipe");
+                    close_fd(command_read);
+                    close_fd(command_write);
+                    refuse_fcntl_on(command_write);
+                    let Err(message) = spawn_guard(quiet_signal_policy()) else {
+                        panic!(
+                            "a guard whose descriptors could not be configured was accepted as \
+                             launched"
+                        )
+                    };
+                    assert!(
+                        message.starts_with(
+                            "configuring Unix job-control guard descriptors; ending it: "
+                        ) && message.ends_with(BY_THE_SIGNAL),
+                        "the guard given up on at its descriptors was not ended by the signal: \
+                         {message}"
+                    );
+                }
+                other => panic!("unknown shape {other}"),
+            }
+            assert_no_child_left_asking_for_no_status(&format!("the {shape} shape"));
+        }
+
         /// The mirror of `assert_no_child_left_asking_for_no_status`, for the
         /// one case where production leaves a child on purpose: a wait that is
         /// answered `EINTR` every time collects nothing, whether it is made
@@ -7926,12 +8052,15 @@ mod termination {
                 answer_call_with(libc::SYS_kill, seccomp_succeed_without_acting());
             }
 
+            // The stand-in has no guard pipes, and `close_fd` ignores `-1`.
+            let no_pipes = [-1; 3];
             let began = Instant::now();
             let end = match shape.as_str() {
                 // `spawn_guard`'s READY failure, with that site's arguments.
                 "ready-failure" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::CollectingStatus,
                     EndingRetry::Once,
                 ),
@@ -7940,6 +8069,7 @@ mod termination {
                 "descriptor-failure" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::AskingForNoStatus,
                     EndingRetry::Once,
                 ),
@@ -7947,6 +8077,7 @@ mod termination {
                 "abort-setup" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::AskingForNoStatus,
                     EndingRetry::WhileInterrupted,
                 ),
