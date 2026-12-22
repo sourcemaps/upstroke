@@ -35,9 +35,7 @@ impl KeyCase {
     pub fn same_key(self, left: &OsStr, right: &OsStr) -> bool {
         match self {
             Self::Sensitive => left == right,
-            Self::Insensitive => left
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy()),
+            Self::Insensitive => left.eq_ignore_ascii_case(right),
         }
     }
 }
@@ -152,7 +150,7 @@ impl ManagedRepository {
         // its letter, is `*[! -~]*`: text with a byte outside printable ASCII, which neither an
         // all-ASCII neighbour nor an empty name has. A run that may be all ASCII in another case,
         // as `ß` may be `SS`, is `?*`, or `[!.]*` where it starts the name, so it is never `.` or
-        // `..`. A dot that starts the name stays out of any run, so the pattern still asks for
+        // `..`. A dot, wherever it stands, stays out of any run, so the pattern still asks for
         // it. The cost: a repository whose path differs from this one only in names that fit
         // the same pattern is matched as well.
         let written = |into: &mut Vec<u8>, spelled: &[u8], folded: bool| {
@@ -161,7 +159,9 @@ impl ManagedRepository {
             let start = into.len();
             for part in name.chunk_by(|byte, next| byte.is_ascii() || !next.is_ascii()) {
                 let ascii = part.iter().take_while(|byte| byte.is_ascii()).count();
-                let kept = ascii - usize::from(ascii > 0 && ascii < part.len());
+                let before = part.iter().take(ascii).next_back();
+                let joins = ascii < part.len() && before.is_some_and(|byte| *byte != b'.');
+                let kept = ascii - usize::from(joins);
                 let (kept, run) = part.split_at_checked(kept).unwrap_or((part, b""));
                 matched(into, kept, folded);
                 let run = String::from_utf8_lossy(run);
@@ -743,12 +743,21 @@ mod tests {
             ),
             (".x\u{e9}", false, ".*[! -~]*"),
             (".\u{e9}", false, ".*[! -~]*"),
+            ("..\u{e9}", false, "..*[! -~]*"),
+            ("a.\u{e9}", false, "a.*[! -~]*"),
             ("\u{e9}a\u{e9}", false, "*[! -~]**[! -~]*"),
             ("[\u{e9}]", false, r"*[! -~]*\]"),
             ("stra\u{df}e", false, "str?*e"),
             ("stra\u{df}e", true, "[sS][tT][rR]?*[eE]"),
             ("\u{df}", false, "[!.]*"),
             (".\u{df}", false, ".[!.]*"),
+            ("..\u{df}", false, "..?*"),
+            ("...\u{df}", false, "...?*"),
+            ("a\u{df}", false, "[!.]*"),
+            (".a\u{df}", false, ".[!.]*"),
+            ("..a\u{df}", false, "..?*"),
+            ("\u{e9}.\u{df}", false, "*[! -~]*.?*"),
+            ("\u{e9}\u{df}", false, "*[! -~]*"),
         ]
         .map(|(name, folds, pattern)| (OsString::from(name), folds, pattern));
         for (name, folding, pattern) in rows.into_iter().chain(not_utf8) {
@@ -777,8 +786,9 @@ mod tests {
                     &included
                 ),
                 "{}, its directory folding: {folding}: each run of bytes outside ASCII, with \
-                 the ASCII byte before it, is a wildcard that asks for a byte outside printable \
-                 ASCII, or for any text where its letters may all be ASCII in another case, \
+                 the ASCII byte before it unless that is a dot, is a wildcard that asks for a byte \
+                 outside printable ASCII, or for any text where its letters may all be ASCII in \
+                 another case, \
                  every other byte is written as before, and the ASCII letters a folding \
                  directory keeps carry both cases",
                 common.display()
@@ -939,6 +949,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_unicode_is_not_the_name_it_is_shown_as() {
+        #[cfg(unix)]
+        let raw = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"X\xff").to_os_string();
+        #[cfg(windows)]
+        let raw = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x58, 0xd800]);
+        let shown = raw.to_string_lossy().into_owned();
+        assert_eq!(shown, "X\u{fffd}", "both names are shown alike");
+        let base = vec![
+            (OsString::from(&shown), OsString::from("first")),
+            (raw.clone(), OsString::from("second")),
+        ];
+        let overlay = [(shown.to_ascii_lowercase(), "overlaid".to_owned())];
+        let held: Vec<(OsString, OsString)> =
+            HostEnvironment::with_base(base, KeyCase::Insensitive)
+                .compose(&ExecutionRole::Gate, None, None, &overlay)
+                .expect("compose")
+                .into_iter()
+                .filter(|(name, _)| name.to_string_lossy() == shown)
+                .collect();
+        assert_eq!(
+            held,
+            [
+                (OsString::from(&shown), OsString::from("overlaid")),
+                (raw, OsString::from("second")),
+            ],
+            "setting a name in either case leaves an entry of another name where it was, one that \
+             is not valid Unicode and only shown alike too"
+        );
     }
 
     #[test]

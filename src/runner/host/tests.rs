@@ -571,15 +571,24 @@ fn v1_accented_repository_helper() {
         dir.display(),
         read.join("; ")
     );
-    read_beside_a_name_without_ascii(tree.path(), &include);
+    for (at, name) in ["\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}", "..\u{df}"]
+        .into_iter()
+        .enumerate()
+    {
+        read_beside_a_name_without_an_ascii_letter(
+            &tree.path().join(format!("n{at}")),
+            name,
+            &include,
+        );
+    }
 }
 
-/// Scopes a runner to a repository `проект`, and another to a separate Git directory of that
-/// name, each in a folder of its own under `tree`. A name with no ASCII byte in it keeps no
-/// letter, so what matches it must hold a byte outside printable ASCII: neither `lib` beside the
-/// repository nor a checkout `other/worktrees` beside the Git directory is reached.
-fn read_beside_a_name_without_ascii(tree: &Path, include: &Path) {
-    let name = "\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}";
+/// Scopes a runner to a repository `name`, which has a linked work tree, and another to a separate
+/// Git directory of that name, each in a folder of its own under `tree`. The pattern of a name
+/// without an ASCII letter keeps none, so it must ask for what the name does hold, a byte outside
+/// printable ASCII or the dots before it: neither `lib` beside the repository nor a checkout
+/// `other/worktrees` beside the Git directory is reached.
+fn read_beside_a_name_without_an_ascii_letter(tree: &Path, name: &str, include: &Path) {
     let made = |repository: &Path| {
         std::fs::create_dir_all(repository).expect("a repository's directory");
         replaced_repository(repository)
@@ -596,12 +605,28 @@ fn read_beside_a_name_without_ascii(tree: &Path, include: &Path) {
     let dir = tree.join("c");
     let (managed, lib) = (dir.join(name), dir.join("lib"));
     let (managed_blob, lib_blob) = (made(&managed), made(&lib));
-    let (runner, named) = scoped(&managed.join(".git"));
-    assert_eq!(
-        gate_reads(&runner, &named, &managed, "-C", &managed, &managed_blob),
-        "recorded",
-        "{named}: a gate in the managed repository reads the objects it records"
+    let linked = dir.join("linked");
+    crate::workspace_manager::fixture::git_os(
+        &managed,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            OsStr::new("--detach"),
+            linked.as_os_str(),
+        ],
     );
+    let (runner, named) = scoped(&managed.join(".git"));
+    for (workspace, what) in [
+        (&managed, "the managed repository"),
+        (&linked, "its linked work tree"),
+    ] {
+        assert_eq!(
+            gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
+            "recorded",
+            "{named}: a gate in {what} reads the objects it records"
+        );
+    }
     assert_eq!(
         gate_reads(&runner, &named, &managed, "-C", &lib, &lib_blob),
         "replacing",
