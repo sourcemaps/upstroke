@@ -513,12 +513,15 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
 ///   helper, `ssh` or `upload-pack` starts, on Gits that predate the variable
 ///   above too;
 /// - `GIT_TERMINAL_PROMPT=0`: Git's credential prompts fail rather than read
-///   the terminal.
+///   the terminal;
+/// - `GIT_TEST_FSYNC=1`: an inherited `GIT_TEST_FSYNC=0`, which Git's own tests
+///   export, turns off every sync, those `core.fsync` asks for included.
 ///
 /// A command that needs an object a partial clone lacks therefore fails,
 /// naming it, and is resumable once the operator has fetched it.
-pub(super) const ENGINE_GIT_ENVIRONMENT: [(&str, &str); 3] = [
+pub(super) const ENGINE_GIT_ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", ""),
     ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_TEST_FSYNC", "1"),
 ];
