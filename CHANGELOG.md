@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A power cut or a kernel crash shortly after a merge no longer loses the merged work of a schema-4
+  run: the engine's own Git commands now sync the objects and refs they write
+  (`core.fsync=committed,reference`). The pull request that adds this line has the steps for a
+  repository that an earlier version left damaged.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
