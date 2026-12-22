@@ -1189,3 +1189,546 @@ fn a_spend_approval_after_an_interrupted_attempt_calls_its_reported_spend_a_floo
         );
     }
 }
+
+#[test]
+fn a_paid_pool_is_a_candidate_only_while_its_agent_lists_no_included_pool() {
+    use crate::capacity::{Allowance, Pool, PoolKind};
+    use crate::engine::topology::attempt::AttemptPlans;
+    use crate::engine::topology::scaffold::{AGENT, REVIEW_AGENT, ScaffoldAdapters};
+
+    type Order = ([&'static str; 4], [&'static str; 2]);
+    const ORDERS: [Order; 5] = [
+        (
+            ["paid-1", "paid-2", "included-1", "included-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["included-1", "included-2", "paid-1", "paid-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["paid-1", "included-1", "paid-2", "included-2"],
+            ["included-1", "included-2"],
+        ),
+        (
+            ["included-2", "paid-1", "included-1", "paid-2"],
+            ["included-2", "included-1"],
+        ),
+        (
+            ["paid-2", "included-2", "paid-1", "included-1"],
+            ["included-2", "included-1"],
+        ),
+    ];
+
+    let pool = |name: &str, kind: PoolKind, agent: &str, allowance: Allowance| {
+        let mut pool = Pool::discovered(name, kind, agent, Vec::new());
+        pool.monthly_allowance = allowance;
+        pool
+    };
+    let adapters = ScaffoldAdapters::new();
+    let paths = crate::rundir::RunPaths::from_parts(
+        std::path::PathBuf::from("public"),
+        std::path::PathBuf::from("private"),
+    );
+    let answered = |pools: &[Pool]| {
+        let plans = crate::engine::assembly::FrozenPlans {
+            adapters: &adapters,
+            paths: &paths,
+            gates: &[],
+            pools,
+            caps: &[],
+            worker_timeout: std::time::Duration::from_secs(300),
+            decisions: &[],
+        };
+        (plans.pools_for(AGENT), plans.pool_for(AGENT))
+    };
+    let expected = |names: &[&str]| {
+        (
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+            names.first().map(|name| (*name).to_owned()),
+        )
+    };
+
+    for paid_kind in [PoolKind::Credits, PoolKind::ApiKey] {
+        for allowance in [Allowance::Auto, Allowance::Units(40.0)] {
+            let paid = |name: &str| pool(name, paid_kind, AGENT, allowance);
+            for included_kind in [
+                PoolKind::SubscriptionWindow,
+                PoolKind::RequestPool,
+                PoolKind::Unmetered,
+            ] {
+                for (order, included) in ORDERS {
+                    let pools: Vec<Pool> = order
+                        .iter()
+                        .map(|name| {
+                            if name.starts_with("paid") {
+                                paid(name)
+                            } else {
+                                pool(name, included_kind, AGENT, Allowance::Auto)
+                            }
+                        })
+                        .collect();
+                    assert_eq!(
+                        answered(&pools),
+                        expected(&included),
+                        "{paid_kind:?} pools with allowance {allowance}, listed as {order:?} \
+                         beside {included_kind:?} ones: the agent's candidates are its included \
+                         pools in file order, and it is bound to the first of them"
+                    );
+                }
+
+                let beside_theirs = [
+                    pool("theirs", included_kind, REVIEW_AGENT, Allowance::Auto),
+                    paid("paid-1"),
+                    paid("paid-2"),
+                ];
+                assert_eq!(
+                    answered(&beside_theirs),
+                    expected(&["paid-1", "paid-2"]),
+                    "{paid_kind:?} pools with allowance {allowance} beside another agent's \
+                     {included_kind:?} pool: that pool is not this agent's, so its paid pools \
+                     stay its candidates"
+                );
+            }
+
+            for order in [["paid-1", "paid-2"], ["paid-2", "paid-1"]] {
+                let pools: Vec<Pool> = order.iter().map(|name| paid(name)).collect();
+                assert_eq!(
+                    answered(&pools),
+                    expected(&order),
+                    "{paid_kind:?} pools with allowance {allowance} alone, listed as {order:?}: \
+                     an agent with no included pool is served by its paid ones, as listed"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        answered(&[]),
+        expected(&[]),
+        "an empty table gives no candidate and binds no pool"
+    );
+}
+
+const PAID_POOL: &str = "paid";
+
+fn profiled_pool(name: &str, kind: crate::capacity::PoolKind) -> crate::capacity::Pool {
+    let mut pool = crate::capacity::Pool::discovered(
+        name,
+        kind,
+        crate::engine::topology::scaffold::AGENT,
+        Vec::new(),
+    );
+    pool.profile = Some(format!("/profiles/{name}"));
+    pool
+}
+
+fn profile_of(pool: &str) -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(format!("/profiles/{pool}")))
+}
+
+/// One step of `wide` planned by a real `FrozenPlans` over `pools`, the wide scaffold's
+/// adapters and paths, one gate and an `AGENT` that resumes sessions, on a clock that has
+/// moved on by what `sleeper` slept.
+fn stepped_on_frozen_plans(
+    wide: &mut crate::engine::topology::scaffold::Wide,
+    pools: &[crate::capacity::Pool],
+    limits: bool,
+    sleeper: &RecordingSleeper,
+    hooks: &mut dyn TopologyHooks,
+) -> Progress {
+    use crate::engine::topology::scaffold::{AGENT, ScaffoldAdapters};
+
+    let adapters = if limits {
+        ScaffoldAdapters::rate_limiting()
+    } else {
+        ScaffoldAdapters::new()
+    };
+    let gates = [crate::gates::ShellGate {
+        name: "gate".to_owned(),
+        cmd: "gate --check".to_owned(),
+        timeout: std::time::Duration::from_secs(60),
+        shell: crate::gates::ShellKind::native(),
+    }];
+    let caps = [(
+        AGENT.to_owned(),
+        crate::agent::Caps {
+            version: "9.9.9".to_owned(),
+            json_output: true,
+            session_resume: true,
+            cost_reporting: true,
+            read_only_mode: false,
+            acp: false,
+            model_list: false,
+        },
+    )];
+    let plans = crate::engine::assembly::FrozenPlans {
+        adapters: &adapters,
+        paths: &wide.env.paths,
+        gates: &gates,
+        pools,
+        caps: &caps,
+        worker_timeout: std::time::Duration::from_secs(300),
+        decisions: &[],
+    };
+    let clock = SleptClock(sleeper);
+    let seams = RunSeams {
+        clock: &clock,
+        sleeper,
+        adapters: &adapters,
+        plans: &plans,
+        ..wide.env.seams()
+    };
+    wide.run.step(&seams, hooks).expect("a step")
+}
+
+fn worker_profiles(
+    wide: &crate::engine::topology::scaffold::Wide,
+) -> Vec<Option<std::path::PathBuf>> {
+    wide.env
+        .runner
+        .ran()
+        .into_iter()
+        .filter(|ran| {
+            matches!(
+                ran.invocation,
+                crate::runner::InvocationId::Attempt {
+                    role: crate::runner::invocation::AttemptRole::Worker,
+                    ..
+                }
+            )
+        })
+        .map(|ran| ran.request.credential_profile)
+        .collect()
+}
+
+fn settlements_of(
+    wide: &crate::engine::topology::scaffold::Wide,
+    key: TaskKey,
+) -> Vec<AttemptSettlement> {
+    wide.env
+        .durable_events()
+        .into_iter()
+        .filter_map(|event| match event.body {
+            TopologyEventBody::AttemptFinished { data } if data.key == key => Some(data.settlement),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn with_every_included_pool_held_the_run_waits_past_an_earlier_paid_reset() {
+    use crate::capacity::PoolKind;
+    use crate::engine::topology::scaffold::{Wide, WidePlans, WideTask};
+
+    let tasks = [WideTask::independent("alpha")];
+    let mut wide = Wide::started_with(
+        "paid-pool-wait-past-an-earlier-paid-reset",
+        &tasks,
+        1,
+        WidePlans::default(),
+        limited_runner(
+            &tasks,
+            &[
+                (TaskKey(0), GenerationId(0), LIMIT_RESET_AT_THREE_OH_ONE),
+                (TaskKey(0), GenerationId(1), SEVEN_AM_LIMIT),
+                (TaskKey(0), GenerationId(2), FIVE_HOUR_LIMIT),
+            ],
+            &[],
+        ),
+    );
+    let paid_only = [profiled_pool(PAID_POOL, PoolKind::ApiKey)];
+    let listed = [
+        profiled_pool(PAID_POOL, PoolKind::ApiKey),
+        profiled_pool("claude-max", PoolKind::SubscriptionWindow),
+        profiled_pool("claude-max-2", PoolKind::SubscriptionWindow),
+    ];
+    let mut hooks = wide.env.hooks();
+    let sleeper = RecordingSleeper::default();
+    let mut steps = Vec::new();
+    loop {
+        assert!(
+            steps.len() < 64,
+            "the task settled no accepted attempt in 64 steps: {steps:?}"
+        );
+        let pools: &[crate::capacity::Pool] = if steps.is_empty() {
+            &paid_only
+        } else {
+            &listed
+        };
+        let limits = attempts_started(&wide, TaskKey(0)).len() < 3;
+        let progress = stepped_on_frozen_plans(&mut wide, pools, limits, &sleeper, &mut hooks);
+        let done = matches!(progress, Progress::Settled { accepted: true, .. });
+        steps.push(progress);
+        if done {
+            break;
+        }
+    }
+
+    assert_eq!(
+        pools_of_attempts(&wide),
+        [
+            Some(PAID_POOL.to_owned()),
+            Some("claude-max".to_owned()),
+            Some("claude-max-2".to_owned()),
+            Some("claude-max-2".to_owned()),
+        ],
+        "generation 0 on the paid pool, the only one listed; then `claude-max`, a move to \
+         `claude-max-2`, and after the wait `claude-max-2` again. The paid pool, whose reset is \
+         the earliest and passes during the wait, is never bound again: {steps:?}"
+    );
+    assert!(
+        matches!(
+            steps.last(),
+            Some(Progress::Settled {
+                key: TaskKey(0),
+                accepted: true,
+                ..
+            })
+        ),
+        "the last step settles the attempt as accepted: {steps:?}"
+    );
+    assert_eq!(
+        pools_exhausted(&wide),
+        [
+            (
+                PAID_POOL.to_owned(),
+                Some("2026-11-11T03:01:00Z".to_owned())
+            ),
+            (
+                "claude-max".to_owned(),
+                Some("2026-11-11T07:00:00Z".to_owned())
+            ),
+            (
+                "claude-max-2".to_owned(),
+                Some("2026-11-11T05:30:00Z".to_owned())
+            ),
+        ],
+        "each refusing pool is recorded exhausted with the reset its own limit named"
+    );
+    let settlements = settlements_of(&wide, TaskKey(0));
+    assert!(
+        matches!(
+            settlements.as_slice(),
+            [
+                AttemptSettlement::Closed {
+                    transition: SettlementTransition::Deferred { defers: 1, .. },
+                    ..
+                },
+                AttemptSettlement::Closed {
+                    transition: SettlementTransition::Retry,
+                    ..
+                },
+                AttemptSettlement::Closed {
+                    transition: SettlementTransition::Deferred { defers: 2, .. },
+                    ..
+                },
+            ]
+        ),
+        "the paid pool's refusal defers, the move between the two included pools is a retry that \
+         spends no deferral, and `claude-max-2`'s refusal defers a second time: {settlements:?}"
+    );
+    for step in &steps {
+        if let Progress::Settled {
+            accepted: false,
+            spent_attempt,
+            ..
+        } = step
+        {
+            assert!(
+                !spent_attempt,
+                "a refusal spends no attempt of its rung: {steps:?}"
+            );
+        }
+    }
+    assert_eq!(
+        defer_waits(&wide)
+            .into_iter()
+            .map(|(waited_ms, _)| waited_ms)
+            .collect::<Vec<_>>(),
+        [60_000, 9_060_000],
+        "the ordinary minute's back-off after the paid pool's refusal, then from 03:01 to 05:32, \
+         two minutes past `claude-max-2`'s reset; the paid pool's 03:01 and its margin to 03:03 \
+         neither end nor shorten the second wait: {steps:?}"
+    );
+    assert_eq!(
+        SleptClock(&sleeper).now_rfc3339(),
+        "2026-11-11T05:32:00Z",
+        "the waits take the clock from 03:00 to 05:32: {:?}",
+        sleeper.slept()
+    );
+    assert_eq!(
+        worker_profiles(&wide),
+        [
+            profile_of(PAID_POOL),
+            profile_of("claude-max"),
+            profile_of("claude-max-2"),
+            profile_of("claude-max-2"),
+        ],
+        "each worker ran under its own pool's profile"
+    );
+}
+
+#[test]
+fn a_resumed_run_moves_to_its_next_included_pool_past_a_free_paid_one_listed_first() {
+    use crate::capacity::PoolKind;
+    use crate::engine::topology::scaffold::{Wide, WidePlans, WideTask};
+
+    for (paid_kind, tag) in [
+        (PoolKind::Credits, "paid-pool-resumed-credits"),
+        (PoolKind::ApiKey, "paid-pool-resumed-api-key"),
+    ] {
+        let tasks = [WideTask::independent("alpha")];
+        let limited = [(TaskKey(0), GenerationId(0), FIVE_HOUR_LIMIT)];
+        let pools = [
+            profiled_pool(PAID_POOL, paid_kind),
+            profiled_pool("claude-max", PoolKind::SubscriptionWindow),
+            profiled_pool("claude-max-2", PoolKind::SubscriptionWindow),
+        ];
+        let sleeper = RecordingSleeper::default();
+        let mut wide = Wide::durable(
+            tag,
+            &tasks,
+            1,
+            WidePlans::default(),
+            limited_runner(&tasks, &limited, &[]),
+        );
+        let mut hooks = wide.env.hooks();
+        let refused = stepped_on_frozen_plans(&mut wide, &pools, true, &sleeper, &mut hooks);
+        assert!(
+            matches!(
+                refused,
+                Progress::Settled {
+                    key: TaskKey(0),
+                    accepted: false,
+                    ..
+                }
+            ),
+            "{tag}: generation 0 is refused: {refused:?}"
+        );
+
+        let (_, mut resumed) = wide
+            .resume(
+                "inc-2",
+                limited_runner(&tasks, &limited, &[]),
+                Ceiling::unlimited(),
+            )
+            .expect("the next process resumes the run");
+        let mut hooks = resumed.env.hooks();
+        let served = stepped_on_frozen_plans(&mut resumed, &pools, false, &sleeper, &mut hooks);
+        assert!(
+            matches!(
+                served,
+                Progress::Settled {
+                    key: TaskKey(0),
+                    accepted: true,
+                    ..
+                }
+            ),
+            "{tag}: the resumed run's first step starts generation 1 and it is accepted: \
+             {served:?}"
+        );
+
+        assert_eq!(
+            attempts_started(&resumed, TaskKey(0))
+                .iter()
+                .map(|attempt| (attempt.generation, attempt.pool.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (GenerationId(0), Some("claude-max")),
+                (GenerationId(1), Some("claude-max-2")),
+            ],
+            "{tag}: generation 0 on `claude-max`, the first included pool; the resumed run knows \
+             only from the replayed log that `claude-max` is held, and moves to `claude-max-2` \
+             though the {paid_kind:?} pool is free and listed first"
+        );
+        assert_eq!(
+            worker_profiles(&resumed),
+            [profile_of("claude-max-2")],
+            "{tag}: the resumed worker ran under `claude-max-2`'s profile"
+        );
+        assert_eq!(sleeper.slept(), [], "{tag}: nothing was slept");
+    }
+}
+
+#[test]
+fn a_retained_retry_keeps_the_paid_pool_its_session_ran_on() {
+    use crate::capacity::PoolKind;
+    use crate::engine::topology::scaffold::{Wide, WidePlans, WideTask};
+
+    let tasks = [WideTask::independent("alpha")];
+    let mut wide = Wide::started_with(
+        "paid-pool-retained-retry",
+        &tasks,
+        1,
+        WidePlans::default(),
+        limited_runner(&tasks, &[], &[(0, 1)]),
+    );
+    let paid_only = [profiled_pool(PAID_POOL, PoolKind::Credits)];
+    let listed = [
+        profiled_pool("claude-max", PoolKind::SubscriptionWindow),
+        profiled_pool(PAID_POOL, PoolKind::Credits),
+    ];
+    let mut hooks = wide.env.hooks();
+    let sleeper = RecordingSleeper::default();
+    let mut steps = Vec::new();
+    loop {
+        assert!(
+            steps.len() < 64,
+            "the task settled no accepted attempt in 64 steps: {steps:?}"
+        );
+        let pools: &[crate::capacity::Pool] = if steps.is_empty() {
+            &paid_only
+        } else {
+            &listed
+        };
+        let progress = stepped_on_frozen_plans(&mut wide, pools, false, &sleeper, &mut hooks);
+        let done = matches!(progress, Progress::Settled { accepted: true, .. });
+        steps.push(progress);
+        if done {
+            break;
+        }
+    }
+
+    let settlements = settlements_of(&wide, TaskKey(0));
+    let [
+        AttemptSettlement::Retained {
+            retained_session, ..
+        },
+    ] = settlements.as_slice()
+    else {
+        panic!("the first attempt fails its gate and its session is retained: {settlements:?}");
+    };
+    let started = attempts_started(&wide, TaskKey(0));
+    assert_eq!(
+        started
+            .iter()
+            .map(|attempt| (
+                attempt.generation,
+                attempt.attempt,
+                attempt.pool.as_deref(),
+                attempt.resume_session.as_ref(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (GenerationId(0), AttemptNumber(1), Some(PAID_POOL), None),
+            (
+                GenerationId(0),
+                AttemptNumber(2),
+                Some(PAID_POOL),
+                Some(retained_session)
+            ),
+        ],
+        "the retry resumes the first attempt's session on the paid pool it ran on, though \
+         `claude-max` is now listed before it: a session is never moved between accounts: \
+         {steps:?}"
+    );
+    assert_eq!(
+        worker_profiles(&wide),
+        [profile_of(PAID_POOL), profile_of(PAID_POOL)],
+        "both workers ran under the paid pool's profile"
+    );
+}
