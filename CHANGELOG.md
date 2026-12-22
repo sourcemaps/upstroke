@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- A power cut or a kernel crash shortly after a merge no longer loses the merged work of a schema-4
-  run: the engine's own Git commands now sync the objects and refs they write
-  (`core.fsync=committed,reference`). This needs the repository's Git data and its `.upstroke/` on
-  one file system, and a disk that keeps what was synced (`design/19`). Not covered: a file that
-  another Git command, such as a gate's own `git add`, wrote just before the cut. The pull request
-  that adds this line has the steps for a repository that an earlier version left damaged.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -155,6 +149,12 @@
   words; it could be given twice. A repository warning is no longer left out for holding its own
   file's path, or for a `[[gates]]` entry's unknown keys that, joined into one list, read like the
   machine-level entry's. No warning's wording changes.
+- A power cut or a kernel crash shortly after a merge no longer loses the merged work of a schema-4
+  run: the engine's own Git commands now sync the objects and refs they write
+  (`core.fsync=committed,reference`). This needs the repository's Git data and its `.upstroke/` on
+  one file system, and a disk that keeps what was synced (`design/19`). Not covered: a file that
+  another Git command, such as a gate's own `git add`, wrote just before the cut. The pull request
+  that adds this line has the steps for a repository that an earlier version left damaged.
 - A question is shown with its control characters made visible wherever `upstroke` prints it to a
   terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
   detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
