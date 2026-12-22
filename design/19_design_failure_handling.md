@@ -20,11 +20,14 @@
 **After a power cut or kernel crash (schema 4).** The objects and refs the engine's own Git writes
 for a merge are synced before the event that records it, so a resume finds the work its log calls
 merged. This needs a disk that keeps what was synced, and a file system that keeps an earlier rename
-or link whenever it keeps a line added to a file later. On macOS the repository's Git folder and its
-`.upstroke/` must also be on one drive, because Git there leaves the drive's own cache to the sync
-of the event log. All this was tested with simulated power cuts on ext4 only. An object that another
-Git wrote first, such as a file or a tree a worker added itself shortly before the cut, is not
-covered unless that Git syncs what it writes too (`core.fsync`).
+or link whenever it keeps a line added to a file later. The refs, the objects (also where
+`GIT_OBJECT_DIRECTORY` puts them) and the repository's `.upstroke/` must be on one such file system:
+Git syncs a file but not the name it then gives it, and on macOS it leaves the drive's own cache
+alone, so the sync of the event log has to cover both. The engine keeps the user's
+`core.fsyncMethod`; `writeout-only` leaves the drive's cache alone on every platform. All this was
+tested with simulated power cuts on ext4 only. An object that another Git wrote first, such as a
+file that a gate command staged in the worker's checkout shortly before the cut, is not covered
+unless that Git syncs what it writes too (`core.fsync`).
 
 Pipe setup failures identify the affected stream and native operation. If
 supervision fails and cleanup also fails, the original typed failure remains
