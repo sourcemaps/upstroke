@@ -2357,6 +2357,25 @@ effect_free = [
 ]
 
 [[module]]
+path = "src/capacity_serve/win_pipe.rs"
+crate_path = "upstroke::capacity_serve::win_pipe"
+funnel = []
+# The Win32 half of the Windows named-pipe transport for `upstroke capacity
+# serve`, which holds every Win32 call the transport makes. Creating the stop
+# signal creates a kernel event object, and stopping it sets that event for
+# every holder; both are denied by path in `clippy.toml`, as the serve entry
+# points above are, so only the transport and the serve loop reach them.
+# `is_stopped` waits 0 ms on the event, which only reads its state.
+effectful = [
+    "StopSignal::create",
+    "StopSignal::stop",
+]
+effectful_unnameable = []
+effect_free = [
+    "is_stopped",
+]
+
+[[module]]
 path = "src/export.rs"
 crate_path = "upstroke::export"
 funnel = []

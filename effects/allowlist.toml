@@ -1205,7 +1205,12 @@ CHILD MODULE FENCING: all six pure child modules -- `dispatch`, `framing`, \
 request builder module `src/capacity_serve/client.rs` -- are unclassified and \
 state `#![forbid(clippy::disallowed_methods, clippy::disallowed_types, \
 clippy::disallowed_macros)]` at file level, so none inherits any allowance \
-from this file. \
+from this file. `pipe_model` (`src/capacity_serve/pipe_model.rs`, the pure \
+model of the Windows named-pipe transport) is a further pure child with its \
+own full fence of the same three lints, and `win_pipe` \
+(`src/capacity_serve/win_pipe.rs`, the transport's Win32 calls) is a child \
+with its own row in this file, below, which states its own lint level rather \
+than inheriting this file's. \
 CONTAINMENT: every server filesystem effect is confined to the resolved serve \
 directory (`~/.upstroke/capacity/serve` by default or explicit `--dir`) and \
 missing ancestors created above it; `normalize_serve_dir` validates the raw \
@@ -1262,6 +1267,32 @@ a `Command`, or a socket handle; the public surface exports only plain data/cons
 items (`SOCKET_FILE_NAME`, `ServeOptions`), pure client seam re-exports from \
 `client`, and lowercase free functions (`default_serve_dir`, \
 `default_socket_path`, `serve`, `ask`, `close`)."""
+
+[[funnel]]
+path = "src/capacity_serve/win_pipe.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "none: not a module the retired packet names. Added with the Windows named-pipe transport of `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27), as CODING_STANDARDS.md §2 requires of a new effect: reviewed into this file in the change that introduces it"
+review = """
+The Win32 half of the Windows named-pipe transport of `upstroke capacity \
+serve`: this module holds every Win32 call the transport makes, and the \
+decisions those calls act on are in the pure sibling `pipe_model`, which \
+forbids all three governed lints. Every public item exists on every target and \
+refuses with `PipeError::Unsupported` off Windows. \
+IT IS NOT AN ENGINE PATH: `run` and `resume` never call it. \
+HANDLES: no public function returns a raw handle, a writable file or a \
+process. `StopSignal` keeps its event in a private `OwnedHandle` that its \
+clones share and the last of them closes. \
+IT STARTS NO PROCESS: it names no `std::process::Command` and calls no Win32 \
+process function. \
+EVERY OBJECT IT CREATES HAS A SECURITY DESCRIPTOR THAT ADMITS ONLY THE USER, OR \
+NO NAME: the stop signal is a manual-reset event created with no name and a \
+handle no child inherits, so no other process can open it. \
+WHY IT NEEDS THE ALLOWANCE: its calls are denied elsewhere by path. \
+`StopSignal::create` and `StopSignal::stop` are effectful rows of \
+`effects/wrappers.toml` and entries of `clippy.toml`, so a module that states \
+no allowance cannot call them, and this module's own code calls them. \
+`clippy::disallowed_types` and `clippy::disallowed_macros` are FORBIDDEN at \
+file level: it names no denied type and prints nothing."""
 
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5

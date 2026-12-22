@@ -25,6 +25,7 @@ mod workers;
 
 pub mod client;
 pub mod pipe_model;
+pub mod win_pipe;
 
 pub use client::{
     CapacityClient, CapacityPermit, FnClient, PermitOutcome, Unreached, acquire, settle,
