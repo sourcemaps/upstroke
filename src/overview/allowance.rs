@@ -6,19 +6,44 @@
     clippy::disallowed_macros
 )]
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 use super::{
-    Allowance, AllowanceGap, Left, Options, Percent, Pool, Pools, Source, Timestamp, UnknownReason,
+    Allowance, AllowanceGap, Left, Login, Options, Percent, Pool, Pools, Source, Timestamp,
+    UnknownReason, WindowsFile,
 };
-use crate::capacity::calibrate::{AccountSlot, BP_SCALE, PoolSpec};
+use crate::capacity::calibrate::{
+    AccountSlot, BP_SCALE, MAX_SNAPSHOT_BYTES, PoolSpec, PoolWindows, PoolWindowsState,
+    SnapshotDefect, WindowsSnapshot, decode_cli_windows_json,
+};
 use crate::capacity::machine::GatherOptions;
 use crate::capacity::usage::unix_from_rfc3339;
-use crate::capacity::{Confidence, Gathered, PoolEstimate, Remaining, Reported};
+use crate::capacity::{Confidence, Gathered, PoolEstimate, PoolKind, Remaining, Reported};
 
 /// A share this close under a whole basis point counts as that point, so that a share worked out
 /// as 0.62 and stored as 0.6199999 is still 62%.
 const SHARE_TOLERANCE: f64 = 1e-6;
+
+/// Why a saved windows file can't be used. No message names the file, quotes it or carries a
+/// source, because any of those can hold a private name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WindowsFileError {
+    /// The file can't be opened or read.
+    #[error("the saved windows file can't be read")]
+    Unreadable,
+    /// The file holds more than 1 MiB.
+    #[error("the saved windows file is larger than 1 MiB")]
+    TooLarge,
+    /// The file isn't a document saved from `upstroke capacity --windows`.
+    #[error("the saved windows file isn't a document saved from `upstroke capacity --windows`")]
+    NotAWindowsDocument,
+    /// The file is a windows document in a format this version doesn't read.
+    #[error("the saved windows file is in a format this version doesn't read")]
+    UnsupportedFormat,
+}
 
 /// What is left in one pool, where that figure comes from and when it was taken.
 struct Figure {
@@ -41,8 +66,25 @@ impl Figure {
     }
 }
 
+/// The saved windows document `path` names, read once and within the bound, or `None` when no
+/// file is named.
+pub(super) fn read_windows_file(
+    path: Option<&std::path::Path>,
+) -> Result<Option<WindowsSnapshot>, WindowsFileError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = read_bounded(path, MAX_SNAPSHOT_BYTES)?;
+    let text = as_utf8(&bytes)?;
+    decode_cli_windows_json(&text).map(Some).map_err(refusal)
+}
+
 /// The allowance half of the snapshot at `now`, and how many warnings it leaves out.
-pub(super) fn read(options: &Options, now: u64) -> (Allowance, usize) {
+pub(super) fn read(
+    options: &Options,
+    document: Option<&WindowsSnapshot>,
+    now: u64,
+) -> (Allowance, usize) {
     let mut warnings = Vec::new();
     let loaded = crate::config::load_for_report(
         None,
@@ -69,9 +111,92 @@ pub(super) fn read(options: &Options, now: u64) -> (Allowance, usize) {
     );
     let pools = Pools {
         pools: shown(&config.pools, &gathered, options.names, now),
-        windows_file: None,
+        windows_file: document.map(|saved| saved_file(saved, &config.pools)),
     };
     (Allowance::Read(pools), warnings.len())
+}
+
+/// At most `limit` bytes of the file at `path` and one more, read once from a single open. The
+/// kind of file isn't asked, so that a pipe works and nothing can change between a look and the
+/// open.
+fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, WindowsFileError> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Err(WindowsFileError::Unreadable);
+    };
+    let mut bytes = Vec::new();
+    let bound = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    if file.take(bound).read_to_end(&mut bytes).is_err() {
+        return Err(WindowsFileError::Unreadable);
+    }
+    if bytes.len() > limit {
+        return Err(WindowsFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The file's bytes as UTF-8: without a UTF-8 mark, or turned from UTF-16 with a mark in either
+/// byte order, which is what a Windows shell's `>` writes.
+fn as_utf8(bytes: &[u8]) -> Result<Cow<'_, [u8]>, WindowsFileError> {
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => Ok(Cow::Borrowed(rest)),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes).map(Cow::Owned),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes).map(Cow::Owned),
+        plain => Ok(Cow::Borrowed(plain)),
+    }
+}
+
+/// UTF-16 in the byte order `unit` reads, as UTF-8. An odd length or a broken surrogate isn't a
+/// windows document.
+fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Result<Vec<u8>, WindowsFileError> {
+    let pairs = bytes.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return Err(WindowsFileError::NotAWindowsDocument);
+    }
+    let units: Result<Vec<u16>, _> = pairs
+        .map(|pair| <[u8; 2]>::try_from(pair).map(unit))
+        .collect();
+    match units.ok().and_then(|all| String::from_utf16(&all).ok()) {
+        Some(text) => Ok(text.into_bytes()),
+        None => Err(WindowsFileError::NotAWindowsDocument),
+    }
+}
+
+fn refusal(defect: SnapshotDefect) -> WindowsFileError {
+    match defect {
+        SnapshotDefect::TooLarge => WindowsFileError::TooLarge,
+        SnapshotDefect::UnsupportedSchema { .. }
+        | SnapshotDefect::UnsupportedCalculation { .. } => WindowsFileError::UnsupportedFormat,
+        SnapshotDefect::Malformed
+        | SnapshotDefect::TooManyBuckets
+        | SnapshotDefect::TooManyAccounts => WindowsFileError::NotAWindowsDocument,
+    }
+}
+
+/// How many of the saved document's entries belong to no pool set up here.
+fn saved_file(document: &WindowsSnapshot, configured: &[crate::capacity::Pool]) -> WindowsFile {
+    let specs: Vec<PoolSpec> = configured.iter().map(pool_spec).collect();
+    let unmatched_pools = document
+        .pools
+        .iter()
+        .filter(|entry| !specs.iter().any(|spec| belongs(entry, spec)))
+        .count();
+    WindowsFile {
+        login: Login::AssumedSame,
+        unmatched_pools,
+    }
+}
+
+/// Whether an entry of the saved document belongs to the pool: the same name and agent, a pool
+/// metered by windows, and the pool's account kind, which an entry that wasn't read doesn't have.
+fn belongs(entry: &PoolWindows, spec: &PoolSpec) -> bool {
+    let same_account = match entry.state {
+        PoolWindowsState::Read => entry.account == Some(spec.account_kind()),
+        PoolWindowsState::Unavailable | PoolWindowsState::NotAsked => true,
+    };
+    entry.pool == spec.name
+        && entry.agent == spec.agent
+        && spec.kind == PoolKind::SubscriptionWindow
+        && same_account
 }
 
 fn shown(
@@ -273,10 +398,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::capacity::PoolKind;
     use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, RunStarted};
     use crate::overview::{Grants, GrantsGap, Queue, QueueGap, Snapshot, take_at};
-    use crate::workspace_manager::fixture::{scratch, write_file};
+    use crate::workspace_manager::fixture::{create_dir, scratch, write_file};
 
     const NOW: u64 = 1_797_948_191;
 
@@ -303,6 +427,31 @@ mod tests {
     const ALIAS_LINES: [&str; 2] = [
         "  claude-code pool 3 (same account as claude-code pool 2): unknown",
         "  codex pool 3 (same account as codex pool 1): unknown",
+    ];
+
+    const ASKED: &str = "2026-12-22T14:00:00Z";
+
+    const MARKER: &str = "quokkamarker";
+
+    const UTF8_MARK: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+    const MESSAGES: [(WindowsFileError, &str); 4] = [
+        (
+            WindowsFileError::Unreadable,
+            "the saved windows file can't be read",
+        ),
+        (
+            WindowsFileError::TooLarge,
+            "the saved windows file is larger than 1 MiB",
+        ),
+        (
+            WindowsFileError::NotAWindowsDocument,
+            "the saved windows file isn't a document saved from `upstroke capacity --windows`",
+        ),
+        (
+            WindowsFileError::UnsupportedFormat,
+            "the saved windows file is in a format this version doesn't read",
+        ),
     ];
 
     #[test]
@@ -555,6 +704,142 @@ mod tests {
         assert_eq!(percents, [62, 62, 61, 0, 100, 100, 0, 0]);
     }
 
+    #[test]
+    fn a_plain_file_one_with_a_utf8_mark_and_utf16_in_either_byte_order_give_one_snapshot() {
+        let tree = scratch("overview-windows-forms");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let entries = vec![
+            read_entry("home", "claude-code", "default"),
+            unread_entry("spare", "codex", None),
+        ];
+        let text = document(1, entries);
+        let marked = [UTF8_MARK.as_slice(), text.as_bytes()].concat();
+        let forms = [
+            ("plain", text.as_bytes().to_vec()),
+            ("utf-8-mark", marked),
+            ("utf-16le", utf16_with_mark(&text, u16::to_le_bytes)),
+            ("utf-16be", utf16_with_mark(&text, u16::to_be_bytes)),
+        ];
+        let home = unmeasured(Some("claude-code"), 1, PoolKind::SubscriptionWindow);
+        let pools = Pools {
+            pools: vec![home],
+            windows_file: Some(WindowsFile {
+                login: Login::AssumedSame,
+                unmatched_pools: 1,
+            }),
+        };
+        let wanted = expected(Allowance::Read(pools), 0, false);
+        for (form, bytes) in forms {
+            let path = root.join(format!("windows-{form}.json"));
+            write_file(&path, &bytes);
+            let snapshot = taken(&with_windows(&options, &path));
+            assert_eq!(snapshot, wanted, "{form}");
+        }
+    }
+
+    #[test]
+    fn a_missing_file_a_folder_text_that_is_not_json_and_schema_2_each_give_their_error() {
+        let tree = scratch("overview-windows-errors");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let folder = root.join("folder");
+        create_dir(&folder);
+        let garbled = root.join("garbled.json");
+        write_file(&garbled, b"this is not JSON");
+        let later = root.join("later.json");
+        let entries = vec![read_entry("home", "claude-code", "default")];
+        write_file(&later, document(2, entries).as_bytes());
+        let cases = [
+            (root.join("missing.json"), WindowsFileError::Unreadable),
+            (folder, WindowsFileError::Unreadable),
+            (garbled, WindowsFileError::NotAWindowsDocument),
+            (later, WindowsFileError::UnsupportedFormat),
+        ];
+        for (path, error) in cases {
+            let taken = take_at(&with_windows(&options, &path), || NOW);
+            assert_eq!(taken, Err(error), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn an_entry_with_another_name_agent_account_kind_or_pool_kind_is_counted() {
+        let tree = scratch("overview-windows-unmatched");
+        let root = tree.path();
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("office", "claude-code", WINDOW, WORK),
+            table("solo", "codex", WINDOW, ""),
+            table("team", "codex", WINDOW, ""),
+            table("local", "codex", "unmetered", ""),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        // The unread entry names an account kind, and only a read entry's kind is compared.
+        let entries = vec![
+            read_entry("home", "claude-code", "default"),
+            read_entry("office", "claude-code", "profile"),
+            unread_entry("team", "codex", Some("profile")),
+            read_entry("elsewhere", "claude-code", "default"),
+            read_entry("home", "codex", "default"),
+            read_entry("solo", "codex", "profile"),
+            read_entry("local", "codex", "default"),
+        ];
+        let path = root.join("windows.json");
+        write_file(&path, document(1, entries).as_bytes());
+        let snapshot = taken(&with_windows(&options, &path));
+        let saved = WindowsFile {
+            login: Login::AssumedSame,
+            unmatched_pools: 4,
+        };
+        assert_eq!(saved_file_of(&snapshot), Some(&saved));
+    }
+
+    #[test]
+    fn a_bad_saved_file_is_refused_before_the_clock_is_read() {
+        let tree = scratch("overview-windows-clock");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let bad = root.join("bad.json");
+        write_file(&bad, b"{\"schema\": 1");
+        let taken = take_at(&with_windows(&options, &bad), clock_that_fails);
+        assert_eq!(taken, Err(WindowsFileError::NotAWindowsDocument));
+    }
+
+    #[test]
+    fn no_saved_file_error_names_the_file_or_quotes_it_and_none_has_a_source() {
+        let tree = scratch("overview-windows-private");
+        let folder = tree.path().join("wombatfolder");
+        let options = options_with(&folder, &table("home", "claude-code", WINDOW, ""));
+        let spaces = vec![b' '; MAX_SNAPSHOT_BYTES + 1];
+        write_file(&folder.join("oversized.json"), &spaces);
+        let garbled = format!("{MARKER} is not JSON");
+        write_file(&folder.join("garbled.json"), garbled.as_bytes());
+        let later = document(2, vec![read_entry(MARKER, "claude-code", "default")]);
+        write_file(&folder.join("later.json"), later.as_bytes());
+        let cases = [
+            ("missing.json", WindowsFileError::Unreadable),
+            ("oversized.json", WindowsFileError::TooLarge),
+            ("garbled.json", WindowsFileError::NotAWindowsDocument),
+            ("later.json", WindowsFileError::UnsupportedFormat),
+        ];
+        for (name, refused) in cases {
+            let path = folder.join(name);
+            let taken = take_at(&with_windows(&options, &path), || NOW);
+            let error = taken.expect_err("the saved file is refused");
+            assert_eq!(error, refused, "{name}");
+            for form in [error.to_string(), format!("{error:?}")] {
+                for word in [MARKER, "wombatfolder", name] {
+                    assert!(!form.contains(word), "{word} in {form}");
+                }
+            }
+            assert!(std::error::Error::source(&error).is_none(), "{name}");
+        }
+        for (error, message) in MESSAGES {
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
     fn table(name: &str, agent: &str, kind: &str, more: &str) -> String {
         format!("[pools.{name}]\nkind = \"{kind}\"\nagent = \"{agent}\"\n{more}")
     }
@@ -570,6 +855,14 @@ mod tests {
             repo_root: root.to_path_buf(),
             pools_path: Some(pools_path),
             names: false,
+            windows_file: None,
+        }
+    }
+
+    fn with_windows(options: &Options, path: &Path) -> Options {
+        Options {
+            windows_file: Some(path.to_path_buf()),
+            ..options.clone()
         }
     }
 
@@ -602,7 +895,7 @@ mod tests {
     }
 
     fn taken(options: &Options) -> Snapshot {
-        take_at(options, || NOW)
+        take_at(options, || NOW).expect("the snapshot is taken")
     }
 
     fn forms(snapshot: &Snapshot) -> (String, String) {
@@ -762,5 +1055,68 @@ mod tests {
 
     fn shares_of(pool: &Pool) -> (u8, u8) {
         (pool.reserve_percent.get(), pool.safety_margin_percent.get())
+    }
+
+    fn document(schema: u32, entries: Vec<serde_json::Value>) -> String {
+        let value = serde_json::json!({
+            "schema": schema,
+            "asked_at": ASKED,
+            "pools": entries
+        });
+        value.to_string()
+    }
+
+    fn read_entry(pool: &str, agent: &str, account: &str) -> serde_json::Value {
+        serde_json::json!({
+            "pool": pool,
+            "agent": agent,
+            "account": account,
+            "state": "read",
+            "reason": null,
+            "received_at": ASKED,
+            "as_of": null,
+            "age_seconds": null,
+            "model_windows": "read",
+            "windows": [{
+                "window": "five_hour",
+                "model": null,
+                "state": "read",
+                "used_percent": 12,
+                "resets_at": null
+            }]
+        })
+    }
+
+    fn unread_entry(pool: &str, agent: &str, account: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "pool": pool,
+            "agent": agent,
+            "account": account,
+            "state": "unavailable",
+            "reason": MARKER,
+            "received_at": null,
+            "as_of": null,
+            "age_seconds": null,
+            "model_windows": null,
+            "windows": []
+        })
+    }
+
+    fn utf16_with_mark(text: &str, bytes_of: fn(u16) -> [u8; 2]) -> Vec<u8> {
+        std::iter::once(0xFEFF)
+            .chain(text.encode_utf16())
+            .flat_map(bytes_of)
+            .collect()
+    }
+
+    fn saved_file_of(snapshot: &Snapshot) -> Option<&WindowsFile> {
+        match &snapshot.allowance {
+            Allowance::Read(pools) => pools.windows_file.as_ref(),
+            Allowance::NotAvailable { reason } => panic!("no pools were read: {reason:?}"),
+        }
+    }
+
+    fn clock_that_fails() -> u64 {
+        panic!("the clock was read before the saved file")
     }
 }

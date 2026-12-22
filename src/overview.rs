@@ -21,6 +21,8 @@ use crate::util::rfc3339_utc;
 mod allowance;
 mod text;
 
+pub use allowance::WindowsFileError;
+
 /// The version of the snapshot's JSON shape.
 pub const SCHEMA: u32 = 1;
 
@@ -168,19 +170,27 @@ pub struct Options {
     pub pools_path: Option<PathBuf>,
     /// Whether names that can identify an account are shown.
     pub names: bool,
+    /// A document saved from `upstroke capacity --windows` to read as well, `None` for none.
+    pub windows_file: Option<PathBuf>,
 }
 
 /// Takes one read-only snapshot at the current time. It starts no work and sets no allowance
-/// aside.
-#[must_use]
-pub fn take(options: &Options) -> Snapshot {
+/// aside, and it reads the saved windows file, when one is named, before it reads the clock.
+///
+/// # Errors
+///
+/// Returns a [`WindowsFileError`] when the saved windows file can't be used.
+pub fn take(options: &Options) -> Result<Snapshot, WindowsFileError> {
     take_at(options, crate::util::unix_seconds_now)
 }
 
-fn take_at(options: &Options, clock: impl FnOnce() -> u64) -> Snapshot {
+fn take_at(options: &Options, clock: impl FnOnce() -> u64) -> Result<Snapshot, WindowsFileError> {
+    // Read before the clock, so that nothing the file holds can be newer than the snapshot.
+    let document = allowance::read_windows_file(options.windows_file.as_deref())?;
     let taken_at = Timestamp::from_unix(clock());
-    let (allowance, hidden_warnings) = allowance::read(options, taken_at.unix());
-    Snapshot {
+    let now = taken_at.unix();
+    let (allowance, hidden_warnings) = allowance::read(options, document.as_ref(), now);
+    Ok(Snapshot {
         schema: SCHEMA,
         upstroke_version: env!("CARGO_PKG_VERSION"),
         taken_at,
@@ -193,7 +203,7 @@ fn take_at(options: &Options, clock: impl FnOnce() -> u64) -> Snapshot {
             reason: GrantsGap::NoRunAsksYet,
         },
         hidden_warnings,
-    }
+    })
 }
 
 /// The repository's runs: it either holds them or says why it doesn't.
