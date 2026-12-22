@@ -156,22 +156,25 @@ impl ManagedRepository {
         // it. The cost: a repository whose path differs from this one only in names that fit
         // the same pattern is matched as well.
         let written = |into: &mut Vec<u8>, spelled: &[u8], folded: bool| {
-            let (dot, mut kept) = (usize::from(spelled.first() == Some(&b'.')), 0);
-            while let Some(found) = spelled[kept..].iter().position(|byte| !byte.is_ascii()) {
-                let at = kept + found;
-                let start = at - usize::from(at > dot);
-                matched(into, &spelled[kept..start], folded);
-                kept = at + spelled[at..].iter().take_while(|b| !b.is_ascii()).count();
-                let run = String::from_utf8_lossy(&spelled[start..kept]);
-                into.extend_from_slice(if !run.to_lowercase().to_uppercase().is_ascii() {
+            let name = spelled.strip_prefix(b".").unwrap_or(spelled);
+            into.extend((name.len() < spelled.len()).then_some(b'.'));
+            let start = into.len();
+            for part in name.chunk_by(|byte, next| byte.is_ascii() || !next.is_ascii()) {
+                let ascii = part.iter().take_while(|byte| byte.is_ascii()).count();
+                let kept = ascii - usize::from(ascii > 0 && ascii < part.len());
+                let (kept, run) = part.split_at_checked(kept).unwrap_or((part, b""));
+                matched(into, kept, folded);
+                let run = String::from_utf8_lossy(run);
+                into.extend_from_slice(if run.is_empty() {
+                    b""
+                } else if !run.to_lowercase().to_uppercase().is_ascii() {
                     b"*[! -~]*"
-                } else if start <= dot {
+                } else if into.len() == start {
                     b"[!.]*"
                 } else {
                     b"?*"
                 });
             }
-            matched(into, &spelled[kept..], folded);
         };
         let mut common = Vec::new();
         let mut parent = PathBuf::new();
