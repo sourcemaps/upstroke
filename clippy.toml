@@ -189,13 +189,14 @@ disallowed-methods = [
     { path = "upstroke::capacity_serve::close", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `close` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
     { path = "upstroke::capacity_serve::serve", reason = "UPSTROKE-WRAPPER: capacity serve Unix socket listener and durable replay log; invoked only by `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27)" },
     # The Windows named-pipe transport's stop signal, the console guard that
-    # stops it, the open of its serve directory, and the line read and write of
-    # a connection. Each path exists on every target, where it refuses off
-    # Windows, so it resolves on every host.
+    # stops it, the open of its serve directory, the client's connect, and the
+    # line read and write of a connection. Each path exists on every target,
+    # where it refuses off Windows, so it resolves on every host.
     { path = "upstroke::capacity_serve::win_pipe::StopSignal::create", reason = "UPSTROKE-WRAPPER: creates the Windows transport's stop signal, an unnamed manual-reset Win32 event whose handle no child inherits (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::StopSignal::stop", reason = "UPSTROKE-WRAPPER: sets the Windows transport's stop signal for every holder of it, for good, which tells the server to stop (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::install_console_stop", reason = "UPSTROKE-WRAPPER: registers the Windows transport's process-wide console handler, which makes Ctrl-C, Ctrl-Break, a console close and a shutdown stop the server's stop signal until its guard is dropped (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::open_serve_dir", reason = "UPSTROKE-WRAPPER: opens the Windows transport's existing serve directory once, checks its type, owner and access list through that handle, and names the pipe from the same handle's final path, holding it open (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::connect", reason = "UPSTROKE-WRAPPER: opens the Windows transport's existing pipe as a client the server may only identify, waiting under a deadline while every instance is busy, and checks its type, owner and access list through that handle before anything is written (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::PipeConnection::receive_line", reason = "UPSTROKE-WRAPPER: reads one bounded line from a connected pipe of the Windows transport, by overlapped Win32 reads under a deadline and the server's stop signal (DESIGN.md §13, §18, §20, §27)" },
     { path = "upstroke::capacity_serve::win_pipe::PipeConnection::send_line", reason = "UPSTROKE-WRAPPER: writes one line to a connected pipe of the Windows transport, by overlapped Win32 writes under a deadline and the server's stop signal (DESIGN.md §13, §18, §20, §27)" },
     # The legacy engine's own conductors, in the classification domain since

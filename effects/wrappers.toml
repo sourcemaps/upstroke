@@ -2375,12 +2375,18 @@ funnel = []
 # return what the open stored. `PipeConnection::receive_line` reads a
 # connected pipe and `PipeConnection::send_line` writes to it, each by
 # overlapped Win32 I/O under a deadline and the stop signal, and each is denied
-# by path the same way.
+# by path the same way. `connect` reads the process token, opens an existing
+# pipe as a client for overlapped I/O with a quality of service that lets the
+# server only identify the user, waits with `WaitNamedPipeW` under a deadline
+# while every instance is busy, and checks the handle's type, owner and access
+# list before it returns a `PipeConnection`, writing nothing; it is denied by
+# path the same way.
 effectful = [
     "PipeConnection::receive_line",
     "PipeConnection::send_line",
     "StopSignal::create",
     "StopSignal::stop",
+    "connect",
     "install_console_stop",
     "open_serve_dir",
 ]

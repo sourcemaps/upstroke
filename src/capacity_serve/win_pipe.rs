@@ -31,13 +31,13 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_CANNOT_MAKE,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID,
-    ERROR_IO_PENDING, ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
@@ -51,9 +51,11 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
-    READ_CONTROL, ReadFile, VOLUME_NAME_DOS, WriteFile,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_PIPE,
+    FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, GetFileInformationByHandle, GetFileType,
+    GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
@@ -61,6 +63,8 @@ use windows_sys::Win32::System::Console::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(windows)]
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForMultipleObjects,
@@ -70,8 +74,9 @@ use windows_sys::Win32::System::Threading::{
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AceKind, AceView, Frame, IoEnd, Issued, LineAccumulator, PIPE_BUFFER_BYTES, SecurityView,
-    SidString, Waited, Win32Class, classify_win32, drive, owner_only_dir_sddl, verify_dir_security,
+    AceKind, AceView, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES, PIPE_BUFFER_BYTES,
+    SecurityView, SidString, Waited, Win32Class, classify_win32, drive, owner_only_dir_sddl,
+    verify_dir_security, verify_pipe_security, wait_slice_ms,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -158,7 +163,7 @@ fn narrow(operation: &'static str, value: usize) -> Result<u32, PipeError> {
     u32::try_from(value).map_err(|_| os_error(operation, ERROR_ARITHMETIC_OVERFLOW))
 }
 
-/// The refusal of a serve directory, for `reason`.
+/// The refusal of a serve directory or a pipe, for `reason`.
 #[cfg(windows)]
 fn insecure(reason: &str) -> PipeError {
     PipeError::Insecure {
@@ -1501,6 +1506,158 @@ impl PipeConnection {
     }
 }
 
+/// The longest one wait for a busy pipe lasts, in milliseconds, so the open is
+/// tried again at least this often.
+#[cfg(windows)]
+const BUSY_WAIT_CAP_MS: u32 = 200;
+
+/// Opens the pipe `endpoint` names as a client, for overlapped reads and
+/// writes, and shares it with no one.
+///
+/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` lets the server identify
+/// this user and never act as them, so a hostile server cannot borrow this
+/// user's rights.
+///
+/// While every instance is busy, it waits with `WaitNamedPipeW` for at most
+/// [`BUSY_WAIT_CAP_MS`], or the time left before `deadline` when that is less,
+/// and opens again. A wait that times out or finds no pipe goes back to the
+/// open too, which then decides. The slice is never 0, which would tell
+/// `WaitNamedPipeW` to wait for the server's default time.
+#[cfg(windows)]
+fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle, PipeError> {
+    let name = endpoint.to_wide_nul();
+    loop {
+        // SAFETY: `name` is the pipe's name in UTF-16 with one trailing NUL,
+        // and outlives the call, which only reads it. No security attributes
+        // and no template are given, so their pointers are null, and
+        // `OPEN_EXISTING` creates nothing.
+        let raw = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_WRITE_DATA,
+                FILE_SHARE_NONE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw != INVALID_HANDLE_VALUE {
+            // SAFETY: `CreateFileW` succeeded, so `raw` is a valid handle that
+            // nothing else owns, and it is wrapped exactly once, here.
+            return Ok(unsafe { OwnedHandle::from_raw_handle(raw) });
+        }
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        let code = unsafe { GetLastError() };
+        match classify_win32(code) {
+            Win32Class::Busy => {}
+            Win32Class::Missing => return Err(PipeError::NotFound),
+            // This user's own server admits this user, so a pipe that refuses
+            // them is served by someone else.
+            Win32Class::AccessDenied => {
+                return Err(insecure(
+                    "the pipe refused this user, so someone else serves it",
+                ));
+            }
+            Win32Class::PeerClosed | Win32Class::Other(_) => {
+                return Err(os_error("CreateFileW", code));
+            }
+        }
+        let slice = wait_slice_ms(deadline.remaining_ms(), BUSY_WAIT_CAP_MS);
+        if slice == 0 {
+            return Err(PipeError::Busy);
+        }
+        // SAFETY: `name` is the pipe's name in UTF-16 with one trailing NUL,
+        // and outlives the call, which only reads it. The slice is not 0, so
+        // the wait is bounded by it and not by the server's default.
+        let waited = unsafe { WaitNamedPipeW(name.as_ptr(), slice) };
+        if waited == 0 {
+            // SAFETY: `GetLastError` takes no argument and only reads the
+            // calling thread's last-error value, directly after the call that
+            // failed.
+            let code = unsafe { GetLastError() };
+            if code != ERROR_SEM_TIMEOUT && classify_win32(code) != Win32Class::Missing {
+                return Err(os_error("WaitNamedPipeW", code));
+            }
+        }
+    }
+}
+
+/// Refuses what `handle` opened unless it is a pipe that `user` owns and whose
+/// protected access list admits `user` alone, read through that handle.
+///
+/// A refusal is [`PipeError::PeerAuthFailed`] with the reason.
+#[cfg(windows)]
+fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError> {
+    // SAFETY: `handle` owns a valid handle for the call, which only reads the
+    // type of what it refers to.
+    let kind = unsafe { GetFileType(handle.as_raw_handle()) };
+    if kind == FILE_TYPE_UNKNOWN {
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call, which sets it to
+        // `ERROR_SUCCESS` when the type is merely unknown.
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SUCCESS {
+            return Err(os_error("GetFileType", code));
+        }
+    }
+    if kind != FILE_TYPE_PIPE {
+        return Err(PipeError::PeerAuthFailed {
+            reason: "the name does not open a pipe".to_owned(),
+        });
+    }
+    let view = read_security(handle, SE_KERNEL_OBJECT)?;
+    verify_pipe_security(&view, &user.sid).map_err(|reason| PipeError::PeerAuthFailed { reason })
+}
+
+/// Connects to the pipe `endpoint` names, and returns the connection only
+/// when the pipe belongs to the current user.
+///
+/// The current user is read first. The pipe is then opened as a client for
+/// overlapped reads and writes, shared with no one, with a quality of service
+/// that lets the server identify this user and never act as them. While every
+/// instance is busy it waits, in slices of at most 200 ms, until `deadline`,
+/// which counts from the call.
+///
+/// Before anything is written, the open handle must refer to a pipe, and the
+/// owner and the access list read through it must be the user's alone: the
+/// user owns it and its protected access list holds only entries that allow
+/// the user. A refusal closes the handle.
+///
+/// # Errors
+///
+/// [`PipeError::Unsupported`] off Windows. On Windows,
+/// [`PipeError::NotFound`] when no pipe of that name exists,
+/// [`PipeError::Insecure`] when the pipe denies this user access,
+/// [`PipeError::Busy`] when every instance is still busy at the deadline,
+/// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner or
+/// access list is refused, or the error a Win32 call failed with.
+pub fn connect(
+    endpoint: &PipeEndpoint,
+    deadline: std::time::Duration,
+) -> Result<PipeConnection, PipeError> {
+    #[cfg(windows)]
+    {
+        let deadline = Deadline::from_now(deadline);
+        let user = current_user()?;
+        let handle = open_pipe(endpoint, &deadline)?;
+        // On a refusal `handle` is dropped here, which closes it, and nothing
+        // has been written to it.
+        check_pipe(&handle, &user)?;
+        Ok(PipeConnection {
+            handle,
+            lines: LineAccumulator::new(MAX_FRAME_BYTES),
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // Off Windows there is no pipe to connect to.
+        let _ = (endpoint, deadline);
+        Err(PipeError::Unsupported)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1513,7 +1670,6 @@ mod tests {
     use std::sync::mpsc;
     #[cfg(windows)]
     use std::thread;
-    #[cfg(windows)]
     use std::time::Duration;
 
     #[cfg(windows)]
@@ -1541,6 +1697,32 @@ mod tests {
                 "a serve directory is refused off Windows, with create {create}"
             );
         }
+        let endpoint = PipeEndpoint::parse_local(r"\\.\pipe\upstroke-capacity-serve-test")
+            .expect("the name is a local pipe name");
+        assert!(
+            matches!(
+                connect(&endpoint, Duration::from_secs(1)),
+                Err(PipeError::Unsupported)
+            ),
+            "a connect is refused off Windows"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn connecting_to_a_name_nobody_serves_is_not_found() {
+        let tree =
+            crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "pipe-connect-missing")
+                .expect("a scratch tree is acquired");
+        let served = open_serve_dir(&tree.path().join("serve"), true)
+            .expect("the directory is created and opened");
+        assert!(
+            matches!(
+                connect(served.endpoint(), Duration::from_secs(5)),
+                Err(PipeError::NotFound)
+            ),
+            "a pipe nobody serves is not found"
+        );
     }
 
     #[cfg(windows)]
