@@ -10,8 +10,9 @@ use std::fmt;
 
 use super::{
     Allowance, AllowanceGap, Covers, Doing, Grants, GrantsGap, Left, LeftOut, LeftOutReason, Login,
-    Percent, Pool, Pools, Queue, QueueGap, Route, Run, RunState, Running, Runs, Snapshot, Source,
-    Startable, Step, Task, Timestamp, UnknownReason, Waiting, Window, WindowPeriod,
+    Percent, Places, Pool, Pools, Queue, QueueGap, Route, Run, RunState, Running, Runs, Snapshot,
+    Source, Startable, Step, Task, Timestamp, UnknownReason, WaitReason, Waiting, Window,
+    WindowPeriod,
 };
 use crate::util::terminal::TerminalLines;
 
@@ -53,6 +54,10 @@ const RETRY_READY: &str = "its last attempt may be tried again";
 const STILL_STOP: &str =
     "A budget, a spending approval or a used-up pool can still stop any of these.";
 
+const OLDER_RUNS: &str = " from an older version of Upstroke, which the overview doesn't read.";
+
+const UNREADABLE_RUNS: &str = " that couldn't be read. `upstroke status <id>` says why.";
+
 const MINUTE: u64 = 60;
 
 const HOUR: u64 = 60 * MINUTE;
@@ -75,7 +80,7 @@ pub(super) fn render(snapshot: &Snapshot) -> String {
         lines.push(format_args!("{NAMES_SHOWN}"));
     }
     lines.push(format_args!(""));
-    runs_section(&mut lines, &snapshot.queue, snapshot.taken_at);
+    runs_section(&mut lines, snapshot);
     lines.push(format_args!(""));
     allowance_section(&mut lines, snapshot);
     lines.push(format_args!(""));
@@ -84,18 +89,19 @@ pub(super) fn render(snapshot: &Snapshot) -> String {
     lines.into_string()
 }
 
-fn runs_section(lines: &mut TerminalLines, queue: &Queue, taken_at: Timestamp) {
-    match queue {
+fn runs_section(lines: &mut TerminalLines, snapshot: &Snapshot) {
+    match &snapshot.queue {
         Queue::NotAvailable { reason } => {
             lines.push(format_args!("RUNS"));
             lines.push(format_args!("  {}", queue_gap(reason)));
         }
-        Queue::Read(runs) => read_runs_sections(lines, runs, taken_at),
+        Queue::Read(runs) => read_runs_sections(lines, runs, snapshot),
     }
 }
 
-fn read_runs_sections(lines: &mut TerminalLines, runs: &Runs, taken_at: Timestamp) {
-    could_start_section(lines, runs, taken_at);
+fn read_runs_sections(lines: &mut TerminalLines, runs: &Runs, snapshot: &Snapshot) {
+    let taken_at = snapshot.taken_at;
+    could_start_section(lines, runs, snapshot);
     if runs.runs.is_empty() {
         return;
     }
@@ -105,7 +111,8 @@ fn read_runs_sections(lines: &mut TerminalLines, runs: &Runs, taken_at: Timestam
     waiting_section(lines, &runs.runs, taken_at);
 }
 
-fn could_start_section(lines: &mut TerminalLines, runs: &Runs, taken_at: Timestamp) {
+fn could_start_section(lines: &mut TerminalLines, runs: &Runs, snapshot: &Snapshot) {
+    let (taken_at, pools) = (snapshot.taken_at, read_pools(&snapshot.allowance));
     lines.push(format_args!("COULD START NOW"));
     let listed = listed_in(&runs.runs, Section::CouldStart);
     if runs.runs.is_empty() {
@@ -119,7 +126,7 @@ fn could_start_section(lines: &mut TerminalLines, runs: &Runs, taken_at: Timesta
     for run in listed {
         run_heading(lines, run, Section::CouldStart, taken_at);
         for startable in &run.could_start {
-            startable_line(lines, startable);
+            startable_line(lines, startable, pools);
         }
     }
 }
@@ -147,7 +154,7 @@ fn waiting_section(lines: &mut TerminalLines, runs: &[Run], taken_at: Timestamp)
     for run in listed {
         run_heading(lines, run, Section::Waiting, taken_at);
         for waiting in &run.waiting {
-            waiting_line(lines, waiting);
+            waiting_line(lines, waiting, &run.places);
         }
     }
 }
@@ -205,21 +212,46 @@ fn next_step_line(lines: &mut TerminalLines, run: &Run) {
     lines.push(format_args!("    {step}"));
 }
 
-fn startable_line(lines: &mut TerminalLines, startable: &Startable) {
+fn startable_line(lines: &mut TerminalLines, startable: &Startable, pools: &[Pool]) {
     let task = task_label(&startable.task);
-    let step = match &startable.step {
-        Step::Merge => format!("merge {task}: {MERGE_READY}"),
+    let (step, agent) = match &startable.step {
+        Step::Merge => (format!("merge {task}: {MERGE_READY}"), None),
         Step::Retry { route } => {
+            let agent = route.agent;
             let route = route_words(*route);
-            format!("retry {task}: {RETRY_READY}; {route}")
+            (format!("retry {task}: {RETRY_READY}; {route}"), agent)
         }
         Step::Start { needs, route } => {
+            let agent = route.agent;
             let needs = needs_words(needs);
             let route = route_words(*route);
-            format!("start {task}: {needs}; {route}")
+            (format!("start {task}: {needs}; {route}"), agent)
         }
     };
     lines.push(format_args!("    {step}"));
+    if let Some(left) = agent.and_then(|agent| left_for_agent(agent, pools)) {
+        lines.push(format_args!("      {left}"));
+    }
+}
+
+fn left_for_agent(agent: &str, pools: &[Pool]) -> Option<String> {
+    let shown: Vec<String> = pools
+        .iter()
+        .filter(|pool| pool.agent == Some(agent))
+        .map(short_left)
+        .collect();
+    (!shown.is_empty()).then(|| shown.join("; "))
+}
+
+fn short_left(pool: &Pool) -> String {
+    let number = numbered(pool.agent, pool.number);
+    let state = match pool.left {
+        Left::AtMost { percent } => share_left(percent),
+        Left::UsedUp => "used up".to_owned(),
+        Left::NoLimit => "no limit".to_owned(),
+        Left::Unknown { .. } => "unknown".to_owned(),
+    };
+    format!("{number}: {state}")
 }
 
 fn running_line(lines: &mut TerminalLines, running: &Running, taken_at: Timestamp) {
@@ -235,9 +267,68 @@ fn running_line(lines: &mut TerminalLines, running: &Running, taken_at: Timestam
     lines.push(format_args!("    {task}: {doing}"));
 }
 
-fn waiting_line(lines: &mut TerminalLines, waiting: &Waiting) {
+fn waiting_line(lines: &mut TerminalLines, waiting: &Waiting, places: &Places) {
     let task = task_label(&waiting.task);
-    lines.push(format_args!("    {task}"));
+    let reasons: Vec<String> = waiting
+        .reasons
+        .iter()
+        .map(|reason| reason_words(reason, places))
+        .collect();
+    if reasons.is_empty() {
+        lines.push(format_args!("    {task}"));
+    } else {
+        let reasons = reasons.join("; ");
+        lines.push(format_args!("    {task}: {reasons}"));
+    }
+}
+
+fn reason_words(reason: &WaitReason, places: &Places) -> String {
+    match reason {
+        WaitReason::NeedsTask { tasks } => {
+            let tasks = task_numbers(tasks);
+            format!("needs {tasks}, not merged yet")
+        }
+        WaitReason::Blocked { tasks } => {
+            let tasks = task_numbers(tasks);
+            format!("can't run: it needs {tasks}, which failed")
+        }
+        WaitReason::NeedsAnswer { question } => match question {
+            Some(id) => format!("needs your answer: upstroke answer {id}"),
+            None => "needs your answer".to_owned(),
+        },
+        WaitReason::AnswerNotRead { .. } => "answered; the run hasn't read it yet".to_owned(),
+        WaitReason::NeedsRepair { tasks } => {
+            let are = by_count(tasks, "is", "are");
+            let tasks = task_numbers(tasks);
+            format!("{tasks} {are} repairing it")
+        }
+        WaitReason::BackingOff => "waits a while before trying again".to_owned(),
+        WaitReason::BehindRepair { tasks } => {
+            let repair = by_count(tasks, "repair", "repairs");
+            let holds = by_count(tasks, "holds", "hold");
+            let tasks = task_numbers(tasks);
+            format!("done; the {repair} of {tasks} {holds} the same files")
+        }
+        WaitReason::WaitingToMerge => "done; another merge goes first".to_owned(),
+        WaitReason::Interrupted => {
+            "was under way when the run stopped; a resume settles it".to_owned()
+        }
+        WaitReason::FilesInUse => "another task holds files it may change".to_owned(),
+        WaitReason::NoFreePlace => {
+            let (in_use, limit) = (places.in_use, places.limit);
+            format!("no free place: {in_use} of {limit} in use")
+        }
+        WaitReason::RunAtBudget => "the run stopped at its budget".to_owned(),
+        WaitReason::RunHalted { tasks } => {
+            let tasks = task_numbers(tasks);
+            format!("the run halted at {tasks}")
+        }
+        WaitReason::Unknown => "this version can't say why".to_owned(),
+    }
+}
+
+fn by_count<'a>(tasks: &[u32], one: &'a str, many: &'a str) -> &'a str {
+    if tasks.len() > 1 { many } else { one }
 }
 
 fn listed_in(runs: &[Run], section: Section) -> Vec<&Run> {
@@ -400,6 +491,7 @@ fn pool_lines(lines: &mut TerminalLines, pool: &Pool, taken_at: Timestamp) {
 
 fn not_shown_section(lines: &mut TerminalLines, snapshot: &Snapshot) {
     lines.push(format_args!("NOT SHOWN"));
+    runs_not_shown(lines, &snapshot.queue);
     match &snapshot.grants {
         Grants::NotAvailable { reason } => {
             lines.push(format_args!("  Capacity grants: {}", grants_gap(reason)));
@@ -425,6 +517,30 @@ fn not_shown_section(lines: &mut TerminalLines, snapshot: &Snapshot) {
         lines.push(format_args!(
             "  Pool names, task ids and titles: add --names."
         ));
+    }
+}
+
+fn runs_not_shown(lines: &mut TerminalLines, queue: &Queue) {
+    let runs = match queue {
+        Queue::Read(runs) => runs,
+        Queue::NotAvailable { .. } => return,
+    };
+    let counts = [
+        (runs.finished_runs, "finished run", "finished runs", "."),
+        (runs.older_format_runs, "run", "runs", OLDER_RUNS),
+        (runs.unreadable_runs.len(), "run", "runs", UNREADABLE_RUNS),
+        (
+            runs.folders_without_a_run,
+            "folder",
+            "folders",
+            " without a run.",
+        ),
+    ];
+    for (count, one, many, rest) in counts {
+        if count > 0 {
+            let noun = counted(count, one, many);
+            lines.push(format_args!("  {noun}{rest}"));
+        }
     }
 }
 
@@ -455,6 +571,13 @@ fn login_sentence(login: Login) -> &'static str {
         Login::AssumedSame => {
             "The saved windows file is assumed to come from the same logins as these pools."
         }
+    }
+}
+
+fn read_pools(allowance: &Allowance) -> &[Pool] {
+    match allowance {
+        Allowance::Read(pools) => &pools.pools,
+        Allowance::NotAvailable { .. } => &[],
     }
 }
 
@@ -682,7 +805,7 @@ mod tests {
     use super::*;
     use crate::capacity::PoolKind;
     use crate::ir::{Effort, TaskKind};
-    use crate::overview::{Id, Places, TaskCounts, WaitReason, WindowsFile};
+    use crate::overview::{Id, TaskCounts, WindowsFile};
 
     const TAKEN: u64 = 1_797_948_191;
 
@@ -832,7 +955,7 @@ mod tests {
         "",
         "WAITING",
         "  run 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
-        "    task 5 (docs)",
+        "    task 5 (docs): this version can't say why",
     ];
 
     fn missing_halves(queue: QueueGap, names_shown: bool, hidden_warnings: usize) -> Snapshot {
@@ -938,6 +1061,23 @@ mod tests {
         } else {
             read
         }
+    }
+
+    fn not_shown_first(text: &str, line: &str) -> String {
+        text.replacen("NOT SHOWN\n", &format!("NOT SHOWN\n{line}\n"), 1)
+    }
+
+    fn with_counts(counts: [usize; 4]) -> Snapshot {
+        let [finished, older, unreadable, folders] = counts;
+        let mut snapshot = missing_halves(QueueGap::NotReadByThisVersion, false, 2);
+        snapshot.queue = Queue::Read(Runs {
+            runs: Vec::new(),
+            finished_runs: finished,
+            older_format_runs: older,
+            unreadable_runs: vec![None; unreadable],
+            folders_without_a_run: folders,
+        });
+        snapshot
     }
 
     fn unfinished(id: &str, state: RunState, last_event: u64) -> Run {
@@ -1367,7 +1507,7 @@ mod tests {
                 "    Answer its questions, then continue the run: ",
                 "upstroke resume 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
             ),
-            "    task 4 (test)",
+            "    task 4 (test): this version can't say why",
         ];
         assert_eq!(text, with_runs(&sections, true));
     }
@@ -1431,12 +1571,16 @@ mod tests {
         let none_listed = with_queue(Vec::new(), vec![Id::run(STOPPED_RUN), None]).to_text();
         let two = "  This list may be short: 2 runs couldn't be read.";
         let section = ["COULD START NOW", "  No unfinished runs.", two];
-        assert_eq!(none_listed, with_runs(&section, false));
+        let counted_two = "  2 runs that couldn't be read. `upstroke status <id>` says why.";
+        let none_expected = not_shown_first(&with_runs(&section, false), counted_two);
+        assert_eq!(none_listed, none_expected);
         let runs = vec![example_stopped(), example_running()];
         let one_listed = with_queue(runs, vec![None]).to_text();
         let mut expected = EXAMPLE.to_vec();
         expected.insert(2, "  This list may be short: 1 run couldn't be read.");
-        assert_eq!(one_listed, with_runs(&expected, true));
+        let counted_one = "  1 run that couldn't be read. `upstroke status <id>` says why.";
+        let one_expected = not_shown_first(&with_runs(&expected, true), counted_one);
+        assert_eq!(one_listed, one_expected);
     }
 
     #[test]
@@ -1505,8 +1649,8 @@ mod tests {
                 "    merge task 11 (fix), repair of task 2: ",
                 "its attempt passed and it is first in line",
             ),
-            r#"    task 4 (test, "t-json", "Write the JSON")"#,
-            r#"    task 7 (docs, "Fix the \"x\" parser's\nend")"#,
+            r#"    task 4 (test, "t-json", "Write the JSON"): this version can't say why"#,
+            r#"    task 7 (docs, "Fix the \"x\" parser's\nend"): this version can't say why"#,
         ];
         for line in lines {
             assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
@@ -1521,5 +1665,175 @@ mod tests {
         assert_eq!(needs_words(&[1]), "task 1 is merged");
         assert_eq!(needs_words(&[4, 5, 7]), "tasks 4, 5 and 7 are merged");
         assert_eq!(needs_words(&[]), "it needs no other task");
+    }
+
+    #[test]
+    fn each_of_the_fourteen_reasons_a_task_waits_reads_as_its_own_words_on_the_tasks_line() {
+        let asked = format!("q-{STOPPED_RUN}");
+        let answer = format!("needs your answer: upstroke answer {asked}");
+        let question = Id::question(&asked);
+        let table: [(WaitReason, &str); 15] = [
+            (
+                WaitReason::NeedsTask { tasks: vec![2] },
+                "needs task 2, not merged yet",
+            ),
+            (
+                WaitReason::Blocked { tasks: vec![8] },
+                "can't run: it needs task 8, which failed",
+            ),
+            (WaitReason::NeedsAnswer { question }, answer.as_str()),
+            (
+                WaitReason::NeedsAnswer { question: None },
+                "needs your answer",
+            ),
+            (
+                WaitReason::AnswerNotRead { question: None },
+                "answered; the run hasn't read it yet",
+            ),
+            (
+                WaitReason::NeedsRepair { tasks: vec![11] },
+                "task 11 is repairing it",
+            ),
+            (WaitReason::BackingOff, "waits a while before trying again"),
+            (
+                WaitReason::BehindRepair { tasks: vec![2] },
+                "done; the repair of task 2 holds the same files",
+            ),
+            (WaitReason::WaitingToMerge, "done; another merge goes first"),
+            (
+                WaitReason::Interrupted,
+                "was under way when the run stopped; a resume settles it",
+            ),
+            (
+                WaitReason::FilesInUse,
+                "another task holds files it may change",
+            ),
+            (WaitReason::NoFreePlace, "no free place: 2 of 2 in use"),
+            (WaitReason::RunAtBudget, "the run stopped at its budget"),
+            (
+                WaitReason::RunHalted { tasks: vec![9] },
+                "the run halted at task 9",
+            ),
+            (WaitReason::Unknown, "this version can't say why"),
+        ];
+        for (reason, words) in table {
+            let mut waits = waiting(5, TaskKind::Docs);
+            waits.reasons = vec![reason];
+            let run = Run {
+                places: places(2, 2),
+                waiting: vec![waits],
+                ..unfinished(STOPPED_RUN, RunState::Stopped, 12 * MINUTE)
+            };
+            let text = with_queue(vec![run], Vec::new()).to_text();
+            let line = format!("    task 5 (docs): {words}");
+            assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn two_reasons_share_one_line_and_a_task_with_no_reason_shows_its_label_alone() {
+        let mut both = waiting(5, TaskKind::Docs);
+        both.reasons = vec![
+            WaitReason::NeedsTask { tasks: vec![2, 3] },
+            WaitReason::FilesInUse,
+        ];
+        let mut none = waiting(6, TaskKind::Test);
+        none.reasons.clear();
+        let run = Run {
+            waiting: vec![both, none],
+            ..unfinished(STOPPED_RUN, RunState::Stopped, 12 * MINUTE)
+        };
+        let text = with_queue(vec![run], Vec::new()).to_text();
+        let lines = [
+            "WAITING",
+            "  run 01KXB3M9Q2T7V5W8Y1Z4C6D0EF: stopped, last event 12 min ago",
+            "    6 tasks: 2 merged, 0 failed. 0 of 2 places in use.",
+            concat!(
+                "    Nothing here starts until you continue the run: ",
+                "upstroke resume 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+            ),
+            concat!(
+                "    task 5 (docs): needs tasks 2 and 3, not merged yet; ",
+                "another task holds files it may change",
+            ),
+            "    task 6 (test)",
+        ];
+        assert!(text.contains(&joined(&lines)), "{text}");
+    }
+
+    #[test]
+    fn not_shown_starts_with_each_count_of_runs_that_isnt_0_in_the_singular_or_the_plural() {
+        let rows = [
+            ("1 finished run.", "2 finished runs."),
+            (
+                "1 run from an older version of Upstroke, which the overview doesn't read.",
+                "2 runs from an older version of Upstroke, which the overview doesn't read.",
+            ),
+            (
+                "1 run that couldn't be read. `upstroke status <id>` says why.",
+                "2 runs that couldn't be read. `upstroke status <id>` says why.",
+            ),
+            ("1 folder without a run.", "2 folders without a run."),
+        ];
+        for (row, (one, two)) in rows.into_iter().enumerate() {
+            for (count, line) in [(0, None), (1, Some(one)), (2, Some(two))] {
+                let mut counts = [0; 4];
+                counts[row] = count;
+                let text = with_counts(counts).to_text();
+                let expected = match line {
+                    Some(line) => format!("NOT SHOWN\n  {line}\n  Capacity grants: "),
+                    None => "NOT SHOWN\n  Capacity grants: ".to_owned(),
+                };
+                assert!(text.contains(&expected), "{expected:?} in {text}");
+            }
+        }
+        let all = with_counts([12, 3, 2, 1]).to_text();
+        let lines = [
+            "NOT SHOWN",
+            "  12 finished runs.",
+            "  3 runs from an older version of Upstroke, which the overview doesn't read.",
+            "  2 runs that couldn't be read. `upstroke status <id>` says why.",
+            "  1 folder without a run.",
+            "  Capacity grants: no run asks the capacity handler yet.",
+        ];
+        assert!(all.contains(&joined(&lines)), "{all}");
+    }
+
+    #[test]
+    fn under_a_start_or_a_retry_one_line_gives_what_is_left_in_that_agents_pools() {
+        let retry = concat!(
+            "    retry task 3 (docs): its last attempt may be tried again; ",
+            "codex, gpt-6.2-astra, high effort",
+        );
+        let start = concat!(
+            "    start task 4 (test): tasks 1 and 6 are merged; ",
+            "claude-code, claude-sonnet-5-5, medium effort",
+        );
+        let claude = "      claude-code pool 1: at most 62% left; claude-code pool 2: unknown";
+        let codex = "      codex pool 1: used up; codex pool 2: no limit";
+        let claude_code = Some("claude-code");
+        let claude_pools = vec![
+            pool(claude_code, 1, at_most(6_245)),
+            pool(claude_code, 2, unknown(UnknownReason::NotMeasured)),
+        ];
+        let mut every_pool = claude_pools.clone();
+        every_pool.push(pool(Some("codex"), 1, Left::UsedUp));
+        every_pool.push(pool(Some("codex"), 2, Left::NoLimit));
+        let cases = [
+            (Some(every_pool), vec![retry, codex, start, claude]),
+            (Some(claude_pools), vec![retry, start, claude]),
+            (None, vec![retry, start, "", "RUNNING"]),
+        ];
+        for (pools, lines) in cases {
+            let mut snapshot = with_queue(vec![example_stopped()], Vec::new());
+            if let Some(pools) = pools {
+                snapshot.allowance = Allowance::Read(Pools {
+                    pools,
+                    windows_file: None,
+                });
+            }
+            let text = snapshot.to_text();
+            assert!(text.contains(&joined(&lines)), "{text}");
+        }
     }
 }
