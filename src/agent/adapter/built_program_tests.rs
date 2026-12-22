@@ -89,7 +89,7 @@ fn a_run(agent: &str) -> TaskRun {
             max_turns: Some(30),
             extra_args: Vec::new(),
         },
-        workspace: PathBuf::from("."),
+        workspace: PathBuf::from("/no-such-checkout"),
         gate_cmds: Vec::new(),
         resume_session: None,
         settings_path: None,

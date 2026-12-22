@@ -6,6 +6,7 @@
 
 #[cfg(test)]
 mod suite {
+    use std::path::Path;
     use std::sync::mpsc::{Sender, channel};
 
     use serde_json::{Value, json};
@@ -355,7 +356,7 @@ mod suite {
                 max_turns: Some(30),
                 extra_args: Vec::new(),
             },
-            workspace: PathBuf::from("."),
+            workspace: PathBuf::from("/no-such-checkout"),
             gate_cmds: vec!["cargo test".to_owned()],
             resume_session: None,
             settings_path: None,
@@ -436,7 +437,7 @@ mod suite {
         expected.extend(["--resume", "conversation-7"].map(str::to_owned));
         assert_eq!(built(&run), expected);
 
-        run.profile.extra_args = ["--add-dir", "a shared dir", "", "--modeled", "model"]
+        run.profile.extra_args = ["--log-file", "a log file", "", "--modeled", "model"]
             .map(str::to_owned)
             .to_vec();
         expected.extend_from_slice(&run.profile.extra_args);
@@ -450,19 +451,242 @@ mod suite {
         }
     }
 
+    /// The eight runs an attempt in `checkout` can be: a worker's and a reviewer's, fresh and
+    /// resumed, each as `task_run` makes it and with no gate command and no turn limit.
+    fn attempts(checkout: &Path) -> Vec<(String, TaskRun)> {
+        let sessions = [("fresh", None), ("resumed", Some("conversation-7"))];
+        let shapes = [("from task_run", false), ("no gate, no turn limit", true)];
+        let mut attempts = Vec::new();
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            for (resumed, session) in sessions {
+                for (made, bare) in shapes {
+                    let mut run = task_run(permissions);
+                    run.workspace = checkout.to_path_buf();
+                    run.resume_session = session.map(str::to_owned);
+                    if bare {
+                        run.gate_cmds.clear();
+                        run.profile.max_turns = None;
+                    }
+                    attempts.push((format!("{permissions:?}, {resumed}, {made}"), run));
+                }
+            }
+        }
+        attempts
+    }
+
+    const NAMES: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+
+    fn answer(run: &TaskRun) -> String {
+        match AntigravityAdapter.build(run) {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => format!("not refused: {other:?}"),
+        }
+    }
+
+    fn names_programs(entry: &Path) -> String {
+        format!(
+            "the checkout holds {entry:?}, and the Antigravity CLI starts the programs such a \
+             folder names, outside the limits upstroke sets. Remove it from the repository, or \
+             select a different agent."
+        )
+    }
+
+    #[test]
+    fn a_checkout_that_names_programs_is_refused_in_every_attempt() {
+        use crate::workspace_manager::fixture::{create_dir, link_directory, scratch, write_file};
+
+        let tree = scratch("antigravity-named-programs");
+        for (index, name) in NAMES.into_iter().enumerate() {
+            for (number, shape) in [
+                "the name and every name after it are files",
+                "a link to a folder elsewhere that holds only skills",
+                "a folder with hooks.json, the other three names holding only skills",
+                "a folder with notes.txt",
+                "a folder with an empty folder plugins",
+                "a folder with skills and mcp_config.json",
+                "a folder with a folder Skills",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let checkout = tree.path().join(format!("{index}-{number}"));
+                let folder = checkout.join(name);
+                create_dir(&checkout);
+                let inside = |entry: &str| Path::new(name).join(entry);
+                let entry = match number {
+                    0 => {
+                        for later in NAMES.iter().skip(index) {
+                            write_file(&checkout.join(later), b"{}");
+                        }
+                        PathBuf::from(name)
+                    }
+                    1 => {
+                        let elsewhere = tree.path().join(format!("{index}-elsewhere"));
+                        create_dir(&elsewhere.join("skills"));
+                        link_directory(&elsewhere, &folder);
+                        PathBuf::from(name)
+                    }
+                    2 => {
+                        for other in NAMES.iter().filter(|other| **other != name) {
+                            create_dir(&checkout.join(other).join("skills"));
+                        }
+                        write_file(&folder.join("hooks.json"), b"{}");
+                        inside("hooks.json")
+                    }
+                    3 => {
+                        write_file(&folder.join("notes.txt"), b"Notes.");
+                        inside("notes.txt")
+                    }
+                    4 => {
+                        create_dir(&folder.join("plugins"));
+                        inside("plugins")
+                    }
+                    5 => {
+                        create_dir(&folder.join("skills"));
+                        write_file(&folder.join("mcp_config.json"), b"{}");
+                        inside("mcp_config.json")
+                    }
+                    _ => {
+                        create_dir(&folder.join("Skills"));
+                        inside("Skills")
+                    }
+                };
+                let expected = names_programs(&entry);
+                for (attempt, run) in attempts(&checkout) {
+                    assert_eq!(answer(&run), expected, "{name}, {shape}: {attempt}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_names_no_program_builds_in_every_attempt() {
+        use crate::workspace_manager::fixture::{create_dir, link_directory, scratch, write_file};
+
+        let tree = scratch("antigravity-no-named-program");
+        let mut checkouts = Vec::new();
+        for (index, name) in NAMES.into_iter().enumerate() {
+            for (number, shape) in [
+                "no entry of that name",
+                "an empty folder",
+                "only skills, which holds hooks.json",
+                "skills and rules, each with a text file",
+                "only rules, a link to a folder elsewhere with hooks.json",
+                "only skills, which is a file",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let checkout = tree.path().join(format!("{index}-{number}"));
+                let folder = checkout.join(name);
+                create_dir(&checkout);
+                match number {
+                    0 => {}
+                    1 => create_dir(&folder),
+                    2 => write_file(&folder.join("skills").join("hooks.json"), b"{}"),
+                    3 => {
+                        write_file(&folder.join("skills").join("style.md"), b"Be brief.");
+                        write_file(&folder.join("rules").join("tests.md"), b"Test first.");
+                    }
+                    4 => {
+                        let elsewhere = tree.path().join(format!("{index}-elsewhere"));
+                        write_file(&elsewhere.join("hooks.json"), b"{}");
+                        create_dir(&folder);
+                        link_directory(&elsewhere, &folder.join("rules"));
+                    }
+                    _ => write_file(&folder.join("skills"), b"A file."),
+                }
+                checkouts.push((format!("{name}, {shape}"), checkout));
+            }
+        }
+        let other = tree.path().join("other-names");
+        let sub = other.join("sub").join(".agents");
+        let mut folders = vec![other.join("agents"), other.join(".agents2"), sub];
+        if cfg!(target_os = "linux") {
+            folders.push(other.join(".Agents"));
+        }
+        for folder in folders {
+            write_file(&folder.join("hooks.json"), b"{}");
+        }
+        checkouts.push(("names the check does not look for".to_owned(), other));
+        for (shape, checkout) in &checkouts {
+            for (attempt, run) in attempts(checkout) {
+                let spec = AntigravityAdapter
+                    .build(&run)
+                    .unwrap_or_else(|error| panic!("{shape}: {attempt}: {error}"));
+                assert_eq!(spec.args, built(&run), "{shape}: {attempt}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_that_cannot_be_read_is_refused() {
+        use crate::workspace_manager::fixture::{
+            ModeRestored, create_dir, link_directory, scratch, set_mode, write_file,
+        };
+
+        let cannot_be_read = |name: &str, cause: &std::io::Error| {
+            format!(
+                "the checkout's {name:?} cannot be read ({cause}), and the Antigravity CLI starts \
+                 the programs such a folder names, outside the limits upstroke sets. Remove it \
+                 from the repository, or select a different agent."
+            )
+        };
+        let tree = scratch("antigravity-unreadable-checkout");
+        for (index, name) in NAMES.into_iter().enumerate() {
+            let checkout = tree.path().join(format!("{index}-unreadable"));
+            let folder = checkout.join(name);
+            create_dir(&folder);
+            let _restored = ModeRestored::of(&folder);
+            set_mode(&folder, 0o000);
+            let cause = std::fs::read_dir(&folder).expect_err(
+                "prerequisite not met: the mode bit did not bind (running as root or with \
+                 CAP_DAC_OVERRIDE); this test needs an unprivileged user",
+            );
+            let expected = cannot_be_read(name, &cause);
+            for (attempt, run) in attempts(&checkout) {
+                assert_eq!(answer(&run), expected, "{name} at mode 000: {attempt}");
+            }
+
+            let dangling = tree.path().join(format!("{index}-dangling"));
+            create_dir(&dangling);
+            link_directory(&tree.path().join("nowhere"), &dangling.join(name));
+            let expected = names_programs(Path::new(name));
+            for (attempt, run) in attempts(&dangling) {
+                assert_eq!(answer(&run), expected, "{name} links nowhere: {attempt}");
+            }
+        }
+
+        let file = tree.path().join("a-file");
+        write_file(&file, b"Not a folder.");
+        let cause = std::fs::symlink_metadata(file.join(".agents"))
+            .expect_err("a file holds no entry of that name");
+        assert_ne!(cause.kind(), std::io::ErrorKind::NotFound, "{cause}");
+        let expected = cannot_be_read(".agents", &cause);
+        for (attempt, run) in attempts(&file) {
+            assert_eq!(answer(&run), expected, "a file: {attempt}");
+        }
+    }
+
     #[test]
     fn an_extra_argument_may_not_name_a_flag_this_adapter_owns() {
-        let owned = "dangerously-skip-permissions settings mode sandbox model effort \
-                     output-format input-format disable-slash-commands resume conversation \
-                     continue print prompt prompt-interactive p r c i m";
-        let mut run = task_run(PermissionMode::ReadOnly);
-        for name in owned.split(' ') {
-            for flag in [format!("--{name}"), format!("-{name}")] {
-                for arg in [flag.clone(), format!("{flag}=a-value")] {
-                    run.profile.extra_args = vec!["--add-dir".to_owned(), arg];
-                    let message = refused(&run);
-                    assert!(message.contains(&format!("`{flag}`")), "{message}");
-                    assert!(!message.contains("a-value"), "{message}");
+        let owned = "dangerously-skip-permissions settings mode sandbox add-dir agent project \
+                     model effort output-format input-format disable-slash-commands resume \
+                     conversation continue print prompt prompt-interactive p r c i m";
+        let harmless = "--log-file".to_owned();
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            let mut run = task_run(permissions);
+            for name in owned.split(' ') {
+                for flag in [format!("--{name}"), format!("-{name}")] {
+                    for arg in [flag.clone(), format!("{flag}=a-value")] {
+                        for extra in [[harmless.clone(), arg.clone()], [arg, harmless.clone()]] {
+                            run.profile.extra_args = extra.to_vec();
+                            let message = refused(&run);
+                            assert!(message.contains(&format!("`{flag}`")), "{message}");
+                            assert!(!message.contains("a-value"), "{message}");
+                        }
+                    }
                 }
             }
         }

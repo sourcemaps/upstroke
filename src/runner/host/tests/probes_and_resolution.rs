@@ -109,7 +109,7 @@ pub(super) fn transparency_run(agent: &str, resume: Option<&str>) -> crate::agen
             max_turns: Some(30),
             extra_args: Vec::new(),
         },
-        workspace: PathBuf::from("."),
+        workspace: PathBuf::from("/no-such-checkout"),
         gate_cmds: Vec::new(),
         resume_session: resume.map(str::to_owned),
         settings_path: None,

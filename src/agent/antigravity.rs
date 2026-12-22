@@ -9,7 +9,9 @@
 mod output;
 mod probe;
 
+use std::path::Path;
 use std::time::Duration;
+use std::{fs, io};
 
 use serde::Serialize;
 
@@ -33,11 +35,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALL_HINT: &str =
     "Install the Antigravity CLI (`agy`) there, or select a different agent.";
 
-const OWNED_FLAGS: [&str; 20] = [
+const OWNED_FLAGS: [&str; 23] = [
     "dangerously-skip-permissions",
     "settings",
     "mode",
     "sandbox",
+    "add-dir",
+    "agent",
+    "project",
     "model",
     "effort",
     "output-format",
@@ -55,6 +60,13 @@ const OWNED_FLAGS: [&str; 20] = [
     "i",
     "m",
 ];
+
+/// The entries at the top of a checkout that the Antigravity CLI reads as folders naming programs
+/// to start, in the order the check looks them up.
+const PROGRAM_FOLDERS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+
+/// The entries such a folder may hold: their texts reach the model, and they start nothing.
+const PASSING_ENTRIES: [&str; 2] = ["skills", "rules"];
 
 const MAX_INLINE_SETTINGS_BYTES: usize = 8_192;
 
@@ -122,6 +134,7 @@ impl AgentAdapter for AntigravityAdapter {
     }
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        refuse_named_programs(&run.workspace)?;
         cli().spec(&build_args(run)?)
     }
 
@@ -140,6 +153,55 @@ impl AgentAdapter for AntigravityAdapter {
 
 fn cli() -> Invocation {
     Invocation::named(CLI)
+}
+
+/// Refuses a checkout that holds one of `PROGRAM_FOLDERS` as anything but a folder holding only
+/// `PASSING_ENTRIES`: the CLI starts the hooks, MCP servers and plugins such a folder names, as
+/// the user, in a read-only attempt too, and no flag or setting found turns all of that off. The
+/// check is made once, when the command is built, so an entry that appears later is met by the
+/// next attempt.
+fn refuse_named_programs(checkout: &Path) -> Result<(), UpstrokeError> {
+    for name in PROGRAM_FOLDERS {
+        let found = refusing_entry(checkout, name).map_err(|cause| UpstrokeError::Refused {
+            message: format!(
+                "the checkout's {name:?} cannot be read ({cause}), and the Antigravity CLI starts \
+                 the programs such a folder names, outside the limits upstroke sets. Remove it \
+                 from the repository, or select a different agent."
+            ),
+        })?;
+        if let Some(entry) = found {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "the checkout holds {:?}, and the Antigravity CLI starts the programs such a \
+                     folder names, outside the limits upstroke sets. Remove it from the \
+                     repository, or select a different agent.",
+                    entry.as_path()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The entry, relative to `checkout`, that its `name` refuses it for: `name` itself unless it is a
+/// real folder, else the first thing that folder holds other than `PASSING_ENTRIES`; `None` if no
+/// entry is found.
+fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::PathBuf>> {
+    let folder = checkout.join(name);
+    let metadata = match fs::symlink_metadata(&folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        looked_up => looked_up?,
+    };
+    if !metadata.is_dir() {
+        return Ok(Some(Path::new(name).to_path_buf()));
+    }
+    for entry in fs::read_dir(&folder)? {
+        let entry = entry?.file_name();
+        if !PASSING_ENTRIES.iter().any(|passing| entry == *passing) {
+            return Ok(Some(Path::new(name).join(entry)));
+        }
+    }
+    Ok(None)
 }
 
 /// Builds the arguments `agy` runs with for `run`; neither the program name nor the prompt is
@@ -173,8 +235,8 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
         return Err(UpstrokeError::Refused {
             message: format!(
                 "profile `{}` passes `{flag}` in `extra_args`, but the antigravity adapter alone \
-                 decides a run's permissions, mode, sandbox, model, effort, formats, session and \
-                 prompt. Remove that argument.",
+                 decides a run's permissions, mode, sandbox, folders, agent, model, effort, \
+                 formats, session and prompt. Remove that argument.",
                 profile.name
             ),
         });
