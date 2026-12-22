@@ -2,8 +2,11 @@
 
 §6 (shared ownership, locks, clones) and §7 (the `?` operator) were tightened on 2026-09-03, and
 §7's panic surface (indexing, slicing, `unreachable!`) on 2026-09-04. They bind new and materially
-changed code immediately. The older tree is brought up to them one file at a time: a file gets a
-review of its own, then a pull request that lands the cleanup and adds the file to the swept table.
+changed code immediately. The older tree is brought up to them one file at a time: one session
+gives one file a deep review by a frontier model, then a pull request lands the cleanup and adds the
+file to the swept table. Since 2026-09-04 a sweep also asks for correctness defects, for a better
+implementation where the current shape is clumsier than it needs to be, and for tests that would not
+survive the obvious mutation.
 
 **Activation rule.** In a file not listed in the swept table, §6 and §7 apply to the code a change
 adds or rewrites: every line inside a hunk the change introduces or modifies, and the whole body of
