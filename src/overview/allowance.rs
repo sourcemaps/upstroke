@@ -11,13 +11,14 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 
 use super::{
-    Allowance, AllowanceGap, Covers, Left, Login, Options, Percent, Pool, Pools, Source, Timestamp,
-    UnknownReason, Window, WindowPeriod, WindowsFile,
+    Allowance, AllowanceGap, Covers, Left, LeftOut, LeftOutReason, Login, Options, Percent, Pool,
+    Pools, Source, Timestamp, UnknownReason, Window, WindowPeriod, WindowsFile,
 };
 use crate::capacity::calibrate::{
     AccountSlot, BP_SCALE, BucketPeriod, BucketScope, BucketStandingSpec, CLOCK_AHEAD_MAX_SECS,
     Calibrator, LedgerView, MAX_SNAPSHOT_BYTES, ModelScope, PollCapture, PoolSpec, PoolWindows,
-    PoolWindowsState, SnapshotDefect, WindowsSnapshot, decode_cli_windows_json,
+    PoolWindowsState, SnapshotDefect, WINDOW_FRESH_MAX_AGE_SECS, WindowObservation, WindowState,
+    WindowsSnapshot, decode_cli_windows_json,
 };
 use crate::capacity::machine::GatherOptions;
 use crate::capacity::usage::unix_from_rfc3339;
@@ -233,9 +234,10 @@ fn shown(
             .zip(&accounts)
             .find(|(other, slot)| other.agent == agent && **slot == account)
             .map(|(first, _)| first.number);
+        let left_out = left_out_of(document, spec, &readings, now);
         let figure = match limits.get(&account) {
             Some(resets) => recorded_limit(resets, now),
-            None => estimated(pool, estimate, gathered, &readings, spec.reserve_bp, now),
+            None => estimated(pool, spec, estimate, gathered, &readings, &left_out, now),
         };
         let windows = readings.into_iter().map(|each| each.window).collect();
         pools.push(Pool {
@@ -252,7 +254,7 @@ fn shown(
             measured_at: figure.measured_at,
             received_at: figure.received_at,
             windows,
-            left_out: Vec::new(),
+            left_out,
         });
         accounts.push(account);
     }
@@ -304,25 +306,10 @@ fn readings_of(kind: PoolKind, buckets: &[BucketStandingSpec]) -> Vec<Reading> {
     }
 }
 
-/// The bucket's accepted reading as a window, `None` without one and for a month or a budget,
-/// which are no windows of the document.
+/// The bucket's accepted reading as a window, `None` without one and for a month or a budget.
 fn reading_of(bucket: &BucketStandingSpec) -> Option<Reading> {
     let reading = bucket.reading?;
-    let window = match bucket.period {
-        BucketPeriod::FiveHour => WindowPeriod::FiveHour,
-        BucketPeriod::Week => WindowPeriod::Week,
-        BucketPeriod::Month => return None,
-    };
-    let covers = match bucket.scope {
-        BucketScope::All => Covers::Account,
-        BucketScope::Gemini => Covers::GeminiModels,
-        BucketScope::Model(ModelScope::Opus) => Covers::OpusModels,
-        BucketScope::Model(ModelScope::Sonnet) => Covers::SonnetModels,
-        BucketScope::Model(ModelScope::Haiku) => Covers::HaikuModels,
-        BucketScope::Model(ModelScope::Fable) => Covers::FableModels,
-        BucketScope::Model(ModelScope::ThirdParty) => Covers::ThirdPartyModels,
-        BucketScope::Budget => return None,
-    };
+    let (window, covers) = labels(bucket.period, bucket.scope)?;
     // The engine observes at the time of receipt when the document gave no measurement time, and
     // that time isn't a measurement.
     let observed = Timestamp::from_unix(reading.obs_time);
@@ -338,6 +325,111 @@ fn reading_of(bucket: &BucketStandingSpec) -> Option<Reading> {
         },
         used_bp: reading.used_bp,
     })
+}
+
+/// How long a bucket's window lasts and what use it counts, `None` for a month or a budget, which
+/// are no windows of the document.
+fn labels(period: BucketPeriod, scope: BucketScope) -> Option<(WindowPeriod, Covers)> {
+    let window = match period {
+        BucketPeriod::FiveHour => WindowPeriod::FiveHour,
+        BucketPeriod::Week => WindowPeriod::Week,
+        BucketPeriod::Month => return None,
+    };
+    let covers = match scope {
+        BucketScope::All => Covers::Account,
+        BucketScope::Gemini => Covers::GeminiModels,
+        BucketScope::Model(ModelScope::Opus) => Covers::OpusModels,
+        BucketScope::Model(ModelScope::Sonnet) => Covers::SonnetModels,
+        BucketScope::Model(ModelScope::Haiku) => Covers::HaikuModels,
+        BucketScope::Model(ModelScope::Fable) => Covers::FableModels,
+        BucketScope::Model(ModelScope::ThirdParty) => Covers::ThirdPartyModels,
+        BucketScope::Budget => return None,
+    };
+    Some((window, covers))
+}
+
+/// The readings of the document's entries for the pool that don't count, in the document's order.
+fn left_out_of(
+    document: Option<&WindowsSnapshot>,
+    spec: &PoolSpec,
+    accepted: &[Reading],
+    now: u64,
+) -> Vec<LeftOut> {
+    let entries = document.into_iter().flat_map(|saved| &saved.pools);
+    entries
+        .filter(|entry| belongs(entry, spec))
+        .flat_map(|entry| entry_left_out(entry, accepted, now))
+        .collect()
+}
+
+/// What one entry leaves out: the whole entry when it wasn't read, else those of its windows that
+/// don't count.
+fn entry_left_out(entry: &PoolWindows, accepted: &[Reading], now: u64) -> Vec<LeftOut> {
+    match entry.state {
+        PoolWindowsState::Read => entry
+            .windows
+            .iter()
+            .filter_map(|window| window_left_out(entry, window, accepted, now))
+            .collect(),
+        // The entry's own reason is free text from the document, so it isn't copied.
+        PoolWindowsState::Unavailable | PoolWindowsState::NotAsked => vec![LeftOut {
+            window: None,
+            covers: None,
+            reason: LeftOutReason::PoolNotRead,
+        }],
+    }
+}
+
+/// Why one window of a read entry doesn't count, or `None`: when the provider has no such window,
+/// and when the pool shows an accepted reading for the same period and models, which another
+/// entry on the same account can bring when it is newer than this one.
+fn window_left_out(
+    entry: &PoolWindows,
+    window: &WindowObservation,
+    accepted: &[Reading],
+    now: u64,
+) -> Option<LeftOut> {
+    let (period, covers) = labels(window.period, window.scope)?;
+    let shown = accepted
+        .iter()
+        .any(|each| each.window.window == period && each.window.covers == covers);
+    if shown {
+        return None;
+    }
+    let reason = match window.state {
+        WindowState::Absent => return None,
+        WindowState::Unreadable => LeftOutReason::WindowNotRead,
+        WindowState::Read => not_counted(entry, window.resets_at, now),
+    };
+    Some(LeftOut {
+        window: Some(period),
+        covers: Some(covers),
+        reason,
+    })
+}
+
+/// The first reason that fits a reading the engine didn't accept. These words only explain what
+/// the engine decided: they never decide whether a reading counts.
+fn not_counted(entry: &PoolWindows, resets_at: Option<u64>, now: u64) -> LeftOutReason {
+    let Some(observed) = entry.as_of.or(entry.received_at) else {
+        return LeftOutReason::ReadingNotUsable;
+    };
+    let latest = now.saturating_add(CLOCK_AHEAD_MAX_SECS);
+    let ahead = [entry.as_of, entry.received_at]
+        .into_iter()
+        .flatten()
+        .any(|time| time > latest);
+    if ahead {
+        LeftOutReason::ReadingFromTheFuture
+    } else if now.saturating_sub(observed) > WINDOW_FRESH_MAX_AGE_SECS {
+        LeftOutReason::ReadingTooOld
+    } else if resets_at.is_some_and(|reset| reset <= now.max(observed)) {
+        LeftOutReason::WindowResetPassed
+    } else {
+        // What remains is a measurement time more than CLOCK_AHEAD_MAX_SECS after the time of
+        // receipt: the engine refuses it, and the decoder lets it through.
+        LeftOutReason::ReadingNotUsable
+    }
 }
 
 /// The resets recorded for each account that a recorded limit holds, whichever of the account's
@@ -384,16 +476,17 @@ fn recorded_limit(resets: &[Option<&str>], now: u64) -> Figure {
 /// for the whole account leave, compared in basis points, and the readings' figure on a tie.
 fn estimated(
     pool: &crate::capacity::Pool,
+    spec: &PoolSpec,
     estimate: &PoolEstimate,
     gathered: &Gathered,
     readings: &[Reading],
-    reserve_bp: u32,
+    left_out: &[LeftOut],
     now: u64,
 ) -> Figure {
     if !pool.usable {
         return agent_not_known();
     }
-    let measured = account_reading(readings, reserve_bp);
+    let measured = account_reading(readings, spec.reserve_bp);
     match estimate.remaining {
         Remaining::AtMost(share) => {
             let basis_points = left_basis_points(share);
@@ -409,7 +502,7 @@ fn estimated(
         // A limit the estimate sees is a recorded one, and that holds the pool before this.
         Remaining::Exhausted | Remaining::Unknown => match measured {
             Some((_, figure)) => figure,
-            None => unmeasured(pool, readings),
+            None => unmeasured(pool, readings, left_out),
         },
     }
 }
@@ -473,10 +566,16 @@ fn at_most(basis_points: u32, reported: Option<&Reported>, now: u64) -> Figure {
     }
 }
 
-/// A pool that nothing gives a figure for. Accepted readings without a figure are for some of its
+/// A pool that nothing gives a figure for. The first left-out reading for the whole account, or
+/// of an entry that wasn't read, says why. Accepted readings without a figure are for some of its
 /// models only, because a reading for the whole account always gives one.
-fn unmeasured(pool: &crate::capacity::Pool, readings: &[Reading]) -> Figure {
-    let reason = if !readings.is_empty() {
+fn unmeasured(pool: &crate::capacity::Pool, readings: &[Reading], left_out: &[LeftOut]) -> Figure {
+    let whole_account = left_out
+        .iter()
+        .find(|each| each.covers.is_none_or(|it| it == Covers::Account));
+    let reason = if let Some(first) = whole_account {
+        UnknownReason::LeftOut(first.reason)
+    } else if !readings.is_empty() {
         UnknownReason::OnlyModelsMeasured
     } else if pool.usage.is_some() {
         UnknownReason::NoUsableReport
@@ -604,6 +703,16 @@ mod tests {
     const WEEK: WindowPeriod = WindowPeriod::Week;
 
     const ACCOUNT: Covers = Covers::Account;
+
+    const LAB: &str = "profile = \"lab\"\n";
+
+    const SOLO: &str = "profile = \"solo\"\n";
+
+    const REPORTED: &str = concat!(
+        "profile = \"spare\"\n",
+        "usage_provider = \"anthropic-cost\"\n",
+        "usage_token_env = \"UPSTROKE_TEST_KEY\"\n",
+    );
 
     #[test]
     fn a_pools_file_with_no_pools_is_read_as_none_and_the_text_says_none_are_set_up() {
@@ -1136,7 +1245,12 @@ mod tests {
                     ..from_file(5_000, &reading, windowed("claude-code", 1))
                 }
             } else {
-                windowed("claude-code", 1)
+                let future = LeftOutReason::ReadingFromTheFuture;
+                Pool {
+                    left: unknown(UnknownReason::LeftOut(future)),
+                    left_out: vec![left_out_window(FIVE_HOUR, ACCOUNT, future)],
+                    ..windowed("claude-code", 1)
+                }
             };
             let read = read_with_file(vec![home], 0);
             assert_eq!(snapshot, expected(read, 0, false), "{ahead} ahead");
@@ -1269,6 +1383,217 @@ mod tests {
         };
         let home = measured(windowed("claude-code", 1));
         let home_alias = measured(alias(1, windowed("claude-code", 2)));
+        let read = read_with_file(vec![home, home_alias], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+    }
+
+    #[test]
+    fn every_window_of_the_grid_is_listed_or_left_out_once_with_the_first_reason_that_fits() {
+        let tree = scratch("overview-left-out-grid");
+        let options = options_with(tree.path(), &table("home", "claude-code", WINDOW, ""));
+        let configured = configured_of(&options);
+        let (mut listed_300_apart, mut refused_301_apart) = (0, 0);
+        for (as_of, received, resets_at) in grid() {
+            let times = (as_of, received);
+            let windows = vec![grid_window(resets_at)];
+            let entry = entry_at("home", "claude-code", "default", times, windows);
+            let pool = only_pool(&configured, vec![entry]);
+            let case = format!("case {as_of:?}, {received}, {resets_at:?}");
+            let placed = pool.windows.len() + pool.left_out.len();
+            assert_eq!(placed, 1, "{case}: {pool:?}");
+            assert_eq!(pool, grid_pool(as_of, received, resets_at), "{case}");
+            let apart = as_of.and_then(|measured| measured.checked_sub(received));
+            let reason = pool.left_out.first().map(|each| each.reason);
+            listed_300_apart += usize::from(apart == Some(300) && reason.is_none());
+            let not_usable = reason == Some(LeftOutReason::ReadingNotUsable);
+            refused_301_apart += usize::from(apart == Some(301) && not_usable);
+        }
+        assert!(listed_300_apart > 0, "no 300 s case was listed");
+        assert!(refused_301_apart > 0, "no 301 s case was refused");
+    }
+
+    #[test]
+    fn an_entry_that_was_not_read_is_left_out_whole_and_its_own_reason_is_in_no_form() {
+        let tree = scratch("overview-left-out-entry");
+        let root = tree.path();
+        let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
+        let not_read = LeftOutReason::PoolNotRead;
+        let home = Pool {
+            left: unknown(UnknownReason::LeftOut(not_read)),
+            left_out: vec![entry_not_read()],
+            ..windowed("claude-code", 1)
+        };
+        let wanted = expected(read_with_file(vec![home], 0), 0, false);
+        for state in ["unavailable", "not-asked"] {
+            let mut entry = unread_entry("home", "claude-code", None);
+            entry["state"] = serde_json::json!(state);
+            let path = root.join(format!("windows-{state}.json"));
+            let saved = saved_to(&options, &path, vec![entry]);
+            let snapshot = taken(&saved);
+            assert_eq!(snapshot, wanted, "{state}");
+            let with_names = Options {
+                names: true,
+                ..saved
+            };
+            let named = taken(&with_names);
+            for shot in [snapshot, named] {
+                let (json, text) = forms(&shot);
+                for form in [json, text, format!("{shot:?}")] {
+                    assert!(!form.contains(MARKER), "{form}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_window_is_left_out_and_an_absent_one_gives_nothing() {
+        let tree = scratch("overview-left-out-unreadable");
+        let root = tree.path();
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("office", "claude-code", WINDOW, WORK),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let home_windows = vec![
+            window_without_reading("five_hour", "unreadable"),
+            window_without_reading("week", "absent"),
+        ];
+        let office_windows = vec![window_without_reading("five_hour", "absent")];
+        let entries = vec![
+            entry_at("home", "claude-code", "default", FRESH, home_windows),
+            entry_at("office", "claude-code", "profile", FRESH, office_windows),
+        ];
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, entries));
+        let not_read = LeftOutReason::WindowNotRead;
+        let home = Pool {
+            left: unknown(UnknownReason::LeftOut(not_read)),
+            left_out: vec![left_out_window(FIVE_HOUR, ACCOUNT, not_read)],
+            ..windowed("claude-code", 1)
+        };
+        let read = read_with_file(vec![home, windowed("claude-code", 2)], 0);
+        assert_eq!(snapshot, expected(read, 0, false));
+    }
+
+    #[test]
+    fn a_pool_with_no_figure_gives_its_first_left_out_account_reading_before_the_other_reasons() {
+        let tree = scratch("overview-left-out-order");
+        let root = tree.path();
+        let recorded = limit("held", "claude-code", "2026-12-22T09:00:00Z");
+        run_log(root, vec![recorded]);
+        let pools = [
+            table("held", "claude-code", WINDOW, ""),
+            table("stranger", "wibble", WINDOW, ""),
+            table("first", "claude-code", WINDOW, LAB),
+            table("models", "claude-code", WINDOW, WORK),
+            table("reported", "claude-code", WINDOW, REPORTED),
+            table("plain", "claude-code", WINDOW, SOLO),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let reset_gone = NOW - 60;
+        let opus_reset = json_window("week", Some("opus"), 30.0, reset_gone);
+        let sonnet_fresh = json_window("week", Some("sonnet"), 30.0, LATER);
+        let held_windows = vec![json_window("five_hour", None, 30.0, reset_gone)];
+        // A window for some models comes first, and the pool's reason passes over it.
+        let first_windows = vec![
+            opus_reset.clone(),
+            window_without_reading("five_hour", "unreadable"),
+            json_window("week", None, 30.0, reset_gone),
+            sonnet_fresh.clone(),
+        ];
+        let models_windows = vec![opus_reset.clone(), sonnet_fresh];
+        let reported_opus = vec![opus_reset.clone()];
+        let plain_opus = vec![opus_reset];
+        let entries = vec![
+            entry_at("held", "claude-code", "default", FRESH, held_windows),
+            unread_entry("stranger", "wibble", None),
+            entry_at("first", "claude-code", "profile", FRESH, first_windows),
+            entry_at("models", "claude-code", "profile", FRESH, models_windows),
+            entry_at("reported", "claude-code", "profile", FRESH, reported_opus),
+            entry_at("plain", "claude-code", "profile", FRESH, plain_opus),
+        ];
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, entries));
+        let passed = LeftOutReason::WindowResetPassed;
+        let not_read = LeftOutReason::WindowNotRead;
+        let opus = left_out_window(WEEK, Covers::OpusModels, passed);
+        let sonnet = window_at(WEEK, Covers::SonnetModels, 3_000, FRESH, LATER);
+        let held = Pool {
+            left: unknown(UnknownReason::LimitResetPassed),
+            resets_at: Some(Timestamp::from_unix(DEC_22 + 9 * 3_600)),
+            source: Some(Source::RunLog),
+            left_out: vec![left_out_window(FIVE_HOUR, ACCOUNT, passed)],
+            ..windowed("claude-code", 1)
+        };
+        let stranger = Pool {
+            left_out: vec![entry_not_read()],
+            ..unusable(1, PoolKind::SubscriptionWindow)
+        };
+        let first = Pool {
+            left: unknown(UnknownReason::LeftOut(not_read)),
+            windows: vec![sonnet.clone()],
+            left_out: vec![
+                opus.clone(),
+                left_out_window(FIVE_HOUR, ACCOUNT, not_read),
+                left_out_window(WEEK, ACCOUNT, passed),
+            ],
+            ..windowed("claude-code", 2)
+        };
+        let models = Pool {
+            left: unknown(UnknownReason::OnlyModelsMeasured),
+            windows: vec![sonnet],
+            left_out: vec![opus.clone()],
+            ..windowed("claude-code", 3)
+        };
+        let reported = Pool {
+            left: unknown(UnknownReason::NoUsableReport),
+            left_out: vec![opus.clone()],
+            ..windowed("claude-code", 4)
+        };
+        let plain = Pool {
+            left_out: vec![opus],
+            ..windowed("claude-code", 5)
+        };
+        let wanted = [held, stranger, first, models, reported, plain];
+        assert_eq!(pools_of(&snapshot), wanted.as_slice());
+    }
+
+    #[test]
+    fn a_window_the_pool_shows_from_another_entry_on_its_account_is_not_left_out() {
+        let tree = scratch("overview-left-out-alias");
+        let root = tree.path();
+        let pools = [
+            table("home", "claude-code", WINDOW, ""),
+            table("home-alias", "claude-code", WINDOW, ""),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let newer = vec![json_window("five_hour", None, 30.0, SOON)];
+        let older = vec![
+            json_window("five_hour", None, 50.0, SOON),
+            window_without_reading("week", "unreadable"),
+        ];
+        let stale = (Some(NOW - 1_000), NOW - 990);
+        let entries = vec![
+            entry_at("home", "claude-code", "default", FRESH, newer),
+            entry_at("home-alias", "claude-code", "default", stale, older),
+        ];
+        let path = root.join("windows.json");
+        let snapshot = taken(&saved_to(&options, &path, entries));
+        let reading = window_at(FIVE_HOUR, ACCOUNT, 3_000, FRESH, SOON);
+        let home = Pool {
+            windows: vec![reading.clone()],
+            ..from_file(5_000, &reading, windowed("claude-code", 1))
+        };
+        // The alias's own five-hour reading is too old, and the pool shows the newer one instead.
+        let unreadable = left_out_window(WEEK, ACCOUNT, LeftOutReason::WindowNotRead);
+        let home_alias = Pool {
+            windows: vec![reading.clone()],
+            left_out: vec![unreadable],
+            ..from_file(5_000, &reading, alias(1, windowed("claude-code", 2)))
+        };
         let read = read_with_file(vec![home, home_alias], 0);
         assert_eq!(snapshot, expected(read, 0, false));
     }
@@ -1632,5 +1957,127 @@ mod tests {
                 unmatched_pools,
             }),
         })
+    }
+
+    fn window_without_reading(period: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "window": period,
+            "model": null,
+            "state": state,
+            "used_percent": null,
+            "resets_at": null
+        })
+    }
+
+    fn left_out_window(window: WindowPeriod, covers: Covers, reason: LeftOutReason) -> LeftOut {
+        LeftOut {
+            window: Some(window),
+            covers: Some(covers),
+            reason,
+        }
+    }
+
+    fn entry_not_read() -> LeftOut {
+        LeftOut {
+            window: None,
+            covers: None,
+            reason: LeftOutReason::PoolNotRead,
+        }
+    }
+
+    fn configured_of(options: &Options) -> Vec<crate::capacity::Pool> {
+        let mut warnings = Vec::new();
+        let root = &options.repo_root;
+        let pools_path = options.pools_path.as_deref();
+        let loaded = crate::config::load_for_report(None, root, pools_path, &mut warnings);
+        loaded.expect("the pools file loads").pools
+    }
+
+    /// The one pool of `configured`, with a document of `entries` read at `NOW`.
+    fn only_pool(configured: &[crate::capacity::Pool], entries: Vec<serde_json::Value>) -> Pool {
+        let text = document(1, entries);
+        let saved = decode_cli_windows_json(text.as_bytes()).expect("the document decodes");
+        let pools = shown(configured, &Gathered::default(), Some(&saved), false, NOW);
+        let Ok([pool]) = <[Pool; 1]>::try_from(pools) else {
+            panic!("the pools file sets up one pool");
+        };
+        pool
+    }
+
+    /// Measurement times and times of receipt 0, 1, 900 and 901 seconds old and 1, 300 and 301
+    /// ahead, with no measurement time too, each with no reset and with resets a second before, at
+    /// and a second after the clock and the reading.
+    fn grid() -> Vec<(Option<u64>, u64, Option<u64>)> {
+        let old = [0, 1, 900, 901].map(|age| NOW - age);
+        let ahead = [1, 300, 301].map(|lead| NOW + lead);
+        let times = [old.as_slice(), ahead.as_slice()].concat();
+        let measured = times.iter().copied().map(Some).chain([None]);
+        let mut cases = Vec::new();
+        for as_of in measured {
+            for &received in &times {
+                let observed = as_of.unwrap_or(received);
+                let resets = [NOW, observed].into_iter().flat_map(|t| [t - 1, t, t + 1]);
+                for resets_at in resets.map(Some).chain([None]) {
+                    cases.push((as_of, received, resets_at));
+                }
+            }
+        }
+        cases
+    }
+
+    fn grid_window(resets_at: Option<u64>) -> serde_json::Value {
+        serde_json::json!({
+            "window": "five_hour",
+            "model": null,
+            "state": "read",
+            "used_percent": 30,
+            "resets_at": resets_at.map(rfc3339_utc)
+        })
+    }
+
+    /// The reason a grid case is left out for, with the engine's limits written out: 300 seconds
+    /// ahead of the clock, 900 seconds old, and 300 seconds from receipt to measurement.
+    fn first_reason(
+        as_of: Option<u64>,
+        received: u64,
+        resets_at: Option<u64>,
+    ) -> Option<LeftOutReason> {
+        let observed = as_of.unwrap_or(received);
+        let ahead = |time: u64| time > NOW + 300;
+        if as_of.is_some_and(ahead) || ahead(received) {
+            Some(LeftOutReason::ReadingFromTheFuture)
+        } else if NOW.saturating_sub(observed) > 900 {
+            Some(LeftOutReason::ReadingTooOld)
+        } else if resets_at.is_some_and(|reset| reset <= NOW.max(observed)) {
+            Some(LeftOutReason::WindowResetPassed)
+        } else if as_of.is_some_and(|measured| measured > received + 300) {
+            Some(LeftOutReason::ReadingNotUsable)
+        } else {
+            None
+        }
+    }
+
+    /// The pool a grid case gives: its window listed, or left out for the first reason that fits.
+    fn grid_pool(as_of: Option<u64>, received: u64, resets_at: Option<u64>) -> Pool {
+        let Some(why) = first_reason(as_of, received, resets_at) else {
+            let reading = Window {
+                window: FIVE_HOUR,
+                covers: ACCOUNT,
+                used_percent: Percent::rounded_up(3_000),
+                resets_at: resets_at.map(Timestamp::from_unix),
+                measured_at: as_of.map(Timestamp::from_unix),
+                received_at: Timestamp::from_unix(received),
+            };
+            // 30% used and the reserve of 20% leave 50%.
+            return Pool {
+                windows: vec![reading.clone()],
+                ..from_file(5_000, &reading, windowed("claude-code", 1))
+            };
+        };
+        Pool {
+            left: unknown(UnknownReason::LeftOut(why)),
+            left_out: vec![left_out_window(FIVE_HOUR, ACCOUNT, why)],
+            ..windowed("claude-code", 1)
+        }
     }
 }
