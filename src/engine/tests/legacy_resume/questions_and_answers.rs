@@ -775,6 +775,91 @@ fn a_parked_schema_4_run(tag: &str) -> ParkedTopologyRun {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn run_schema_4_ambient_job_join_error_resume() {
+    use crate::topology::effects::{HookHarness, HookPhase, InjectionMode, SubEffectPoint};
+
+    let tag = "s4-ambient-join-error-resume";
+    let run = a_parked_schema_4_run(tag);
+    let paths = paths_of(&run.repo, &run.run_id);
+    let private = private_dir_of(&run.repo, &run.run_id);
+    let site = crate::runner::SPAWN_SITE;
+    let point = SubEffectPoint::AmbientJobJoined;
+    let mode = InjectionMode::ErrorReturn;
+    let harness = std::sync::Arc::new(Mutex::new(HookHarness::new()));
+    harness
+        .lock()
+        .expect("the harness")
+        .arm(site, point, mode)
+        .expect("the ambient join supports an error return");
+    let mut hooks = CreationsRecorded {
+        inner: crate::runner::HarnessHooks::new(std::sync::Arc::clone(&harness)),
+        created: Vec::new(),
+    };
+    let runner = RecordingRunner::new();
+    let mut resume = resume_options(&run.repo, &run.run_id);
+    resume.private_root = None;
+    resume.interaction = Some(interaction::InteractionMode::Never);
+
+    let private_before = private_snapshot(&private);
+    let public_before = private_snapshot(&paths.public);
+    let refused = resume_contained(&resume, &Harness::new(&run.source), &runner, || {
+        crate::runner::host::contain_write_command(&mut hooks)
+    })
+    .expect_err("a resume whose ambient job join errs refuses");
+    let private_after = private_snapshot(&private);
+    let public_after = private_snapshot(&paths.public);
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("INV-18")
+            && refused.contains("(simulated failure). No process was spawned"),
+        "{tag}: the refusal is the containment step's, for the injected failure: {refused}"
+    );
+    assert!(
+        harness
+            .lock()
+            .expect("the harness")
+            .observed(site, HookPhase::Point { point, mode }),
+        "{tag}: the armed point fired"
+    );
+    assert!(
+        hooks.created.is_empty(),
+        "{tag}: the funnel created a process: {:?}",
+        hooks.created
+    );
+    assert!(
+        runner.seen().is_empty(),
+        "{tag}: the resume went on and ran a process: {:?}",
+        runner.seen()
+    );
+    assert_eq!(
+        fs::read(paths.events()).expect("the log"),
+        run.log,
+        "{tag}: the resume went on and appended: {refused}"
+    );
+    assert!(
+        !paths.questions().exists(),
+        "{tag}: the resume went on and made a questions directory: {refused}"
+    );
+    assert_eq!(
+        private_after, private_before,
+        "{tag}: the resume went on and wrote the run's private half: {refused}"
+    );
+    assert_eq!(
+        public_after, public_before,
+        "{tag}: the resume went on and wrote the run's public directory: {refused}"
+    );
+    assert!(
+        !rundir::is_running(&paths.public),
+        "{tag}: nothing holds the run"
+    );
+    drop(WorktreeLock::acquire(&run.repo).expect("nothing holds the worktree lease"));
+    drop(hooks);
+
+    // Past its closure `resume_contained` is the old engine's, so this half takes `resume_with`.
+    a_resume_parks_on_the_logged_question_again(&run, tag);
+}
+
 pub(super) fn run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
     let run = a_parked_schema_4_run("s4payload");
     // A payload file for the same question that disagrees with the log on

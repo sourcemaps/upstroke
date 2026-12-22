@@ -246,6 +246,12 @@ fn following_waits_out_a_silent_live_run_and_stops_once_it_dies() {
     status_and_follow::run_following_waits_out_a_silent_live_run_and_stops_once_it_dies();
 }
 
+#[cfg(windows)]
+#[test]
+fn a_schema_4_resume_whose_ambient_job_join_errs_runs_nothing_and_the_next_resume_converges() {
+    questions_and_answers::run_schema_4_ambient_job_join_error_resume();
+}
+
 #[test]
 fn a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
     questions_and_answers::run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says();
