@@ -235,6 +235,11 @@ fn prop_14_laminar_shared_coupling_matches_brute_force_and_rejects_crossing_scop
 }
 
 #[test]
+fn astra_6_3_shares_codex_windows_and_efforts_without_adding_capacity() {
+    pooled::run_astra_6_3_shares_codex_windows_and_efforts_without_adding_capacity();
+}
+
+#[test]
 fn burst_readiness_and_xhigh_max_strata_appear_only_when_routes_differ() {
     pooled::run_burst_readiness_and_xhigh_max_strata_appear_only_when_routes_differ();
 }
