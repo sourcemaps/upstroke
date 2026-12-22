@@ -952,11 +952,14 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
 ///
 /// No setting of the user decides it. The object is a commit: Git writes one
 /// loose, where a low `core.bigFileThreshold` packs a blob, and a pack is synced
-/// by default. `core.fsyncObjectFiles`, which syncs a loose object whatever
-/// `core.fsync` names, is off. The child inherits no trace variable, which could
-/// name the same descriptor and mix other lines into this trace. The events'
-/// other fields differ between Git versions and platforms, and nothing here
-/// reads them or prints the trace.
+/// by default. Its message names the fixture, so no object store holds it
+/// already, and it is looked for where Git puts objects, which
+/// `GIT_OBJECT_DIRECTORY` can move. `core.fsyncObjectFiles`, which syncs a loose
+/// object whatever `core.fsync` names, is off. The child inherits no trace
+/// variable, and the two text traces that a `trace2.*` setting can also turn on
+/// are off: each could name the same descriptor and mix other lines into this
+/// trace. The events' other fields differ between Git versions and platforms,
+/// and nothing here reads them or prints the trace.
 #[test]
 fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
     let fixture = Fixture::created("engine-sync");
@@ -971,7 +974,7 @@ fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
                 "core.fsyncObjectFiles=false".into(),
                 "commit-tree".into(),
                 "-m".into(),
-                "no other commit of the fixture has this message".into(),
+                format!("the commit of {}", root.display()).into(),
                 format!("{}^{{tree}}", fixture.head).into(),
             ],
         ),
@@ -996,7 +999,10 @@ fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
                 command.env_remove(&name);
             }
         }
-        command.env("GIT_TRACE2_EVENT", &trace);
+        command
+            .env("GIT_TRACE2", "0")
+            .env("GIT_TRACE2_PERF", "0")
+            .env("GIT_TRACE2_EVENT", &trace);
         let output = crate::agent::proc::test_support::run_with_timeout(
             command,
             "",
@@ -1006,7 +1012,8 @@ fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
         assert_eq!(output.code, Some(0), "the new {written}: {output:?}");
         if written == "commit" {
             let (directory, file) = output.stdout.trim().split_at(2);
-            let object = fixture.base.join(".git/objects").join(directory).join(file);
+            let objects = object_directory(&fixture.base).expect("the object directory");
+            let object = objects.join(directory).join(file);
             assert!(object.is_file(), "the new commit is loose: {object:?}");
         }
         let events = std::fs::read(&trace).expect("the event trace");
