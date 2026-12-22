@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A Codex attempt's confinement no longer depends on Codex's own files. Every attempt, fresh or
+  resumed, names its sandbox, the approval policy `never`, and its checkout as untrusted. A resumed
+  attempt used to take its sandbox from Codex's configuration, and a repository the user's Codex
+  trusts could widen any attempt through its `.codex/` folder, a reviewer's included. That folder
+  now does nothing in an attempt, and the model no longer gets the repository's `AGENTS.md`; put
+  what workers need from them in your own Codex configuration. An attempt whose checkout path is
+  not valid UTF-8 is refused.
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
   support multi-candidate cross-adapter requests. On the wire, `request` replaces single
