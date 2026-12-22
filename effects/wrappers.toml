@@ -2943,16 +2943,19 @@ not_an_effect = [
 #     has, but with `FileDispositionInfoEx` it deletes the file behind that
 #     handle. Only tests call it today: one in `src/runner/container/tests.rs`
 #     and one in `src/workspace_manager/tests.rs`.
+#   * `DeviceIoControl` sends a control code to a handle the caller already
+#     has, and its one caller, a test of the workspace manager, sets a reparse
+#     point on a directory that the test made itself.
 #   * `CreateFileW` can create a file. It is not denied because each of its
 #     present callers passes `OPEN_EXISTING`, which opens only what exists:
 #     `windows_fsync_dir` in `src/util.rs`, `open_directory` and `open_pipe` in
 #     `src/capacity_serve/win_pipe.rs`, and `source_identity` in
 #     `src/runner/container/resolve.rs`.
 [windows_sys]
-# `CreateProcessW`, `TerminateProcess`, `OpenJobObjectW` and the seven pipe
-# calls `clippy.toml` says the transport never makes are named nowhere in the
-# tree: an effect is in this list because `clippy.toml` denies it, whether or
-# not the tree names it.
+# No code in the tree names `CreateProcessW`, `TerminateProcess`,
+# `OpenJobObjectW` or the seven pipe calls `clippy.toml` says the transport
+# never makes: an effect is in this list because `clippy.toml` denies it,
+# whether or not the tree names it.
 effect = [
     "Win32::Storage::FileSystem::CreateDirectoryW",
     "Win32::Storage::FileSystem::LockFileEx",
@@ -3102,6 +3105,7 @@ not_an_effect = [
     "Win32::System::Diagnostics::ToolHelp::Thread32First",
     "Win32::System::Diagnostics::ToolHelp::Thread32Next",
     "Win32::System::IO::CancelIoEx",
+    "Win32::System::IO::DeviceIoControl",
     "Win32::System::IO::GetOverlappedResult",
     "Win32::System::IO::OVERLAPPED",
     "Win32::System::JobObjects::IsProcessInJob",
