@@ -3,6 +3,7 @@
 ```
 upstroke connect                     # discover installed agent CLIs, auth, plans; writes ~/.upstroke/pools.toml
 upstroke design <brief>              # v0.3: interactive design phase (until then: Claude Code plan mode)
+upstroke plan --out <file> [--brief <file> | <prompt>] [--config <path>] --dry-run # checks what drafting a plan would use; asks, writes and spends nothing
 upstroke validate <plan>             # parse, task table, routing + capacity preview
 upstroke run <plan> [--dry-run] [--budget <usd>] [--config <path>]
 upstroke resume <run-id> [--amend <file> [--basis <text>]]
@@ -18,6 +19,33 @@ upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: loc
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
+
+`upstroke plan --out <file> --dry-run` checks what asking an agent to draft a plan would use, and
+asks, writes and spends nothing. It checks the output, the brief and the configuration, in that
+order, and prints the agent, model, effort and pool (when there is one) that would be asked, the
+sizes of the prompt and the brief, the exact output path and its directory, and the future limit of
+two calls within one 30-minute budget. Each configuration warning is printed first, on a `warning:`
+line of its own. Only `--dry-run` is built. Without it the command refuses before it reads anything.
+Drafting a plan and writing it are not built. The brief is the prompt text or the `--brief` file,
+exactly one of them, at most 65,536 bytes of UTF-8 that is not only whitespace, read once. A pipe
+works. A pipe that nobody writes to makes the command wait, as `cat` does; this is intended, and no
+lock is held. The configuration is read as `validate` reads it, and a refusal carries the loader's
+message. The binding and the effort are those of the primary reviewer, even where review is turned
+off. A container runner is refused.
+
+The output file would be created in an existing directory that is not Upstroke's own state, under a
+name where nothing exists. Upstroke's own state here means four directories, followed where one is a
+link: `~/.upstroke` (or `upstroke` in the temporary directory when no home is set), its `runs`,
+`.upstroke` in the current directory, and its `runs`. Any other place where Upstroke keeps files is
+outside this contract. A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
+refused too. The path reported is the resolved directory and the name, and is the exact path that
+was checked. The route through links, changes made while the command runs, and a second mount are
+outside this contract. Nothing is reserved, so a later writer checks again and creates the file only
+if it is still absent. Both paths are printed in quotes: printable ASCII as it is, except the
+percent sign; every other unit as a percent sign and two uppercase hex digits for a Unix byte or
+four for a Windows UTF-16 unit. The command exits 0 when everything passed and the report was
+written, 1 for a refusal or a report that could not be written, and 2 for a command line that does
+not parse. Every refusal is one line that ends in `Nothing was asked or spent.`
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
 text, and appends and writes nothing. Without `--dry-run` the command refuses before it reads
