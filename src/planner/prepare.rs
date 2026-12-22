@@ -5,6 +5,7 @@
 )]
 
 mod output;
+mod report;
 
 use std::fmt;
 use std::io::{ErrorKind, Read};
@@ -89,6 +90,12 @@ impl Prepared {
     /// The name of the first pool for the binding's agent, if there is one.
     pub fn pool(&self) -> Option<&str> {
         self.pool.as_deref()
+    }
+
+    /// What `upstroke plan --dry-run` prints: a line for each warning, then five lines, each ending
+    /// in a line feed. The two paths are printed so that none can break a line or read as another.
+    pub fn report(&self) -> String {
+        report::render(self)
     }
 }
 
