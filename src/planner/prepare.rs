@@ -10,7 +10,10 @@ use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use crate::ir::Effort;
 use crate::planner::{MAX_BRIEF_BYTES, request, visible};
+use crate::review::PassBinding;
+use crate::topology::events::RunnerKind;
 
 const STATE: &str = ".upstroke";
 
@@ -18,6 +21,11 @@ const STATE: &str = ".upstroke";
 pub struct Options {
     pub output: PathBuf,
     pub brief: Brief,
+    /// The configuration file. `None` reads `upstroke.toml` in the starting directory, if any.
+    pub config: Option<PathBuf>,
+    /// The pools file. `None` finds the user's pools file as every command does; the command line
+    /// has no flag for it.
+    pub pools: Option<PathBuf>,
 }
 
 /// The brief: the text itself, or a file to read it from.
@@ -28,13 +36,18 @@ pub enum Brief {
 
 /// What was true at one moment: the output's parent was an existing directory outside Upstroke's
 /// state, and nothing was at the output's path. Nothing is reserved, so a later writer must check
-/// again and must create the file only if it is still absent.
+/// again and must create the file only if it is still absent. It also holds who a drafting call
+/// would ask: the primary reviewer's binding, its effort and its pool.
 #[derive(Debug)]
 pub struct Prepared {
     output: PathBuf,
     parent: PathBuf,
     prompt: String,
     brief_bytes: usize,
+    warnings: Vec<String>,
+    binding: PassBinding,
+    effort: Effort,
+    pool: Option<String>,
 }
 
 impl Prepared {
@@ -57,9 +70,30 @@ impl Prepared {
     pub fn brief_bytes(&self) -> usize {
         self.brief_bytes
     }
+
+    /// The configuration's warnings, in the order the loader gave them.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// The primary reviewer's binding, whether or not review is enabled.
+    pub fn binding(&self) -> &PassBinding {
+        &self.binding
+    }
+
+    /// The configuration's review effort, checked against the binding.
+    pub fn effort(&self) -> Effort {
+        self.effort
+    }
+
+    /// The name of the first pool for the binding's agent, if there is one.
+    pub fn pool(&self) -> Option<&str> {
+        self.pool.as_deref()
+    }
 }
 
-/// Why `prepare` refused. Each one prints as one line that names no path.
+/// Why `prepare` refused. Each one prints as one line. Only the configuration's can name a path,
+/// because it carries the loader's own message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     StartingDirectory(ErrorKind),
@@ -73,6 +107,10 @@ pub enum Refusal {
     BriefTooLarge,
     BriefNotUtf8,
     BriefBlank,
+    Configuration(String),
+    ContainerRunner,
+    UnsupportedEffort(String),
+    NoPlannerBinding,
 }
 
 impl fmt::Display for Refusal {
@@ -95,6 +133,14 @@ impl fmt::Display for Refusal {
             Refusal::BriefTooLarge => format!("the brief exceeds {MAX_BRIEF_BYTES} bytes"),
             Refusal::BriefNotUtf8 => "the brief contains invalid UTF-8".to_string(),
             Refusal::BriefBlank => "the brief must contain non-whitespace text".to_string(),
+            Refusal::Configuration(message) => {
+                format!("could not load planner configuration: {message}")
+            }
+            Refusal::ContainerRunner => "upstroke plan requires a host runner".to_string(),
+            Refusal::UnsupportedEffort(message) => {
+                format!("the selected planner effort is unsupported: {message}")
+            }
+            Refusal::NoPlannerBinding => "no supported planner binding is available".to_string(),
         };
         let reason = visible(&reason);
         write!(formatter, "{reason}. Nothing was asked or spent.")
@@ -105,11 +151,15 @@ impl std::error::Error for Refusal {}
 
 /// Checks the output in four steps, in this order: the path as typed, the starting directory, the
 /// parent outside every state directory, and nothing at the target. Only then is the brief read.
+/// After it, in this order: the configuration, a host runner, the primary reviewer's binding, its
+/// effort, its pool and its adapter. The prompt is built last. Nothing is started, and no program
+/// is looked up.
 pub fn prepare(options: &Options) -> Result<Prepared, Refusal> {
     let name = output::typed_name(&options.output)?;
-    if let Err(error) = std::env::current_dir() {
-        return Err(Refusal::StartingDirectory(error.kind()));
-    }
+    let start = match std::env::current_dir() {
+        Ok(start) => start,
+        Err(error) => return Err(Refusal::StartingDirectory(error.kind())),
+    };
     let home = crate::rundir::default_private_root();
     let states = state_directories(&home, Path::new(STATE));
     let target = output::target(&options.output, name, &states)?;
@@ -123,11 +173,35 @@ pub fn prepare(options: &Options) -> Result<Prepared, Refusal> {
             Err(error) => return Err(Refusal::BriefUnreadable(error.kind())),
         },
     };
+    let mut warnings = Vec::new();
+    let (file, pools) = (options.config.as_deref(), options.pools.as_deref());
+    let config = match crate::config::load(file, &start, pools, &mut warnings) {
+        Ok(config) => config,
+        Err(error) => return Err(Refusal::Configuration(error.to_string())),
+    };
+    if config.runner.kind == RunnerKind::Container {
+        return Err(Refusal::ContainerRunner);
+    }
+    // Planning asks the primary reviewer even where review is turned off.
+    let binding = crate::review::primary_binding(&config);
+    let effort = config.review_effort();
+    if let Err(error) = crate::review::check_primary_effort(&binding, effort) {
+        return Err(Refusal::UnsupportedEffort(error.to_string()));
+    }
+    let pool = crate::capacity::pool_for(&binding.agent, &config.pools);
+    let pool = pool.map(|pool| pool.name.clone());
+    if !crate::validate::builtin_adapter(&binding.agent) {
+        return Err(Refusal::NoPlannerBinding);
+    }
     Ok(Prepared {
         output: target.output,
         parent: target.parent,
         prompt: request::prompt(&brief),
         brief_bytes: brief.len(),
+        warnings,
+        binding,
+        effort,
+        pool,
     })
 }
 
@@ -167,11 +241,23 @@ mod tests {
     use super::*;
     use crate::workspace_manager::fixture::{scratch, write_file};
 
-    /// An absent output in the scratch tree, and the brief.
+    /// An absent output in the scratch tree, the brief, and the test's own empty configuration.
     fn options(tree: &Path, brief: Brief) -> Options {
+        configured(tree, "", brief)
+    }
+
+    /// As `options`, with `config` as the text of the test's own config file and an empty pools
+    /// file beside it, so that no test reads the machine's own settings.
+    fn configured(tree: &Path, config: &str, brief: Brief) -> Options {
+        let file = tree.join("planner.toml");
+        write_file(&file, config.as_bytes());
+        let pools = tree.join("pools.toml");
+        write_file(&pools, b"");
         Options {
             output: tree.join("plan.md"),
             brief,
+            config: Some(file),
+            pools: Some(pools),
         }
     }
 
@@ -285,5 +371,44 @@ mod tests {
             told(&format!("could not read the brief: {kind}")),
         ];
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn the_primary_binding_is_used_with_review_disabled() {
+        let tree = scratch("prepare-config-review-off");
+        let config = concat!(
+            "[routing]\nreview = { enabled = false }\n\n",
+            "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n",
+            "model = \"gemini-4-neon\"\neffort = \"low\"\n",
+        );
+        let brief = Brief::Text("Plan the work.".to_string());
+        let prepared = prepare(&configured(tree.path(), config, brief));
+        let prepared = prepared.expect("the pinned reviewer is chosen with review off");
+        let pinned = PassBinding::new("antigravity", "gemini-4-neon");
+        assert_eq!(prepared.binding(), &pinned);
+        assert_eq!(prepared.effort(), Effort::Low);
+        assert_eq!(prepared.pool(), None);
+    }
+
+    #[test]
+    fn a_container_runner_is_refused() {
+        let tree = scratch("prepare-config-container");
+        let config = "[runner]\nkind = \"container\"\nimage = \"upstroke/ci:3.2\"\n";
+        let brief = Brief::Text("Plan the work.".to_string());
+        let options = configured(tree.path(), config, brief);
+        let mut warnings = Vec::new();
+        let loaded = crate::config::load(
+            options.config.as_deref(),
+            tree.path(),
+            options.pools.as_deref(),
+            &mut warnings,
+        );
+        let loaded = loaded.expect("the loader accepts a container runner");
+        assert_eq!(loaded.runner.kind, RunnerKind::Container);
+
+        let refused = prepare(&options).err();
+        assert_eq!(refused, Some(Refusal::ContainerRunner));
+        let shown = Refusal::ContainerRunner.to_string();
+        assert_eq!(shown, told("upstroke plan requires a host runner"));
     }
 }
