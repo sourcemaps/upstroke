@@ -164,17 +164,19 @@ fn refuse_named_programs(checkout: &Path) -> Result<(), UpstrokeError> {
     for name in PROGRAM_FOLDERS {
         let found = refusing_entry(checkout, name).map_err(|cause| UpstrokeError::Refused {
             message: format!(
-                "the checkout's {name:?} cannot be read ({cause}), and the Antigravity CLI starts \
-                 the programs such a folder names, outside the limits upstroke sets. Remove it \
-                 from the repository, or select a different agent."
+                "the checkout's {name:?} cannot be read ({cause}). A worker must not add or \
+                 remove it unless its task says so. The Antigravity CLI starts the programs such \
+                 a folder names, outside the limits upstroke sets. The person running upstroke \
+                 can remove it from the repository, or select a different agent."
             ),
         })?;
         if let Some(entry) = found {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "the checkout holds {:?}, and the Antigravity CLI starts the programs such a \
-                     folder names, outside the limits upstroke sets. Remove it from the \
-                     repository, or select a different agent.",
+                    "the checkout holds {:?}. A worker must not add or remove it unless its task \
+                     says so. The Antigravity CLI starts the programs such a folder names, \
+                     outside the limits upstroke sets. The person running upstroke can remove it \
+                     from the repository, or select a different agent.",
                     entry.as_path()
                 ),
             });
@@ -235,8 +237,8 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
         return Err(UpstrokeError::Refused {
             message: format!(
                 "profile `{}` passes `{flag}` in `extra_args`, but the antigravity adapter alone \
-                 decides a run's permissions, mode, sandbox, folders, agent, model, effort, \
-                 formats, session and prompt. Remove that argument.",
+                 decides a run's permissions, mode, sandbox, folders, agent, project, model, \
+                 effort, formats, session and prompt. Remove that argument.",
                 profile.name
             ),
         });

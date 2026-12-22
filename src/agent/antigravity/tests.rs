@@ -343,6 +343,14 @@ mod suite {
         }
     }
 
+    /// A path where nothing can be, because it lies below a scratch tree that this process made
+    /// under a new name and has removed again; made once, so two runs name the same checkout.
+    static ABSENT_CHECKOUT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        crate::workspace_manager::fixture::scratch("absent-checkout")
+            .path()
+            .join("checkout")
+    });
+
     fn task_run(permissions: PermissionMode) -> TaskRun {
         TaskRun {
             prompt: "Do the thing.".to_owned(),
@@ -356,7 +364,7 @@ mod suite {
                 max_turns: Some(30),
                 extra_args: Vec::new(),
             },
-            workspace: PathBuf::from("/no-such-checkout"),
+            workspace: ABSENT_CHECKOUT.clone(),
             gate_cmds: vec!["cargo test".to_owned()],
             resume_session: None,
             settings_path: None,
@@ -485,9 +493,10 @@ mod suite {
 
     fn names_programs(entry: &Path) -> String {
         format!(
-            "the checkout holds {entry:?}, and the Antigravity CLI starts the programs such a \
-             folder names, outside the limits upstroke sets. Remove it from the repository, or \
-             select a different agent."
+            "the checkout holds {entry:?}. A worker must not add or remove it unless its task \
+             says so. The Antigravity CLI starts the programs such a folder names, outside the \
+             limits upstroke sets. The person running upstroke can remove it from the \
+             repository, or select a different agent."
         )
     }
 
@@ -601,11 +610,7 @@ mod suite {
         }
         let other = tree.path().join("other-names");
         let sub = other.join("sub").join(".agents");
-        let mut folders = vec![other.join("agents"), other.join(".agents2"), sub];
-        if cfg!(target_os = "linux") {
-            folders.push(other.join(".Agents"));
-        }
-        for folder in folders {
+        for folder in [other.join("agents"), other.join(".agents2"), sub] {
             write_file(&folder.join("hooks.json"), b"{}");
         }
         checkouts.push(("names the check does not look for".to_owned(), other));
@@ -619,6 +624,34 @@ mod suite {
         }
     }
 
+    #[test]
+    fn a_name_in_another_letter_case_is_read_as_the_file_system_reads_it() {
+        use crate::workspace_manager::fixture::{scratch, write_file};
+
+        let tree = scratch("antigravity-letter-case");
+        let checkout = tree.path().join("checkout");
+        write_file(&checkout.join(".Agents").join("hooks.json"), b"{}");
+        match std::fs::symlink_metadata(checkout.join(".agents")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                for (attempt, run) in attempts(&checkout) {
+                    let spec = AntigravityAdapter
+                        .build(&run)
+                        .unwrap_or_else(|error| panic!("two names: {attempt}: {error}"));
+                    assert_eq!(spec.args, built(&run), "two names: {attempt}");
+                }
+            }
+            Ok(_) => {
+                let expected = names_programs(&Path::new(".agents").join("hooks.json"));
+                for (attempt, run) in attempts(&checkout) {
+                    assert_eq!(answer(&run), expected, "one name: {attempt}");
+                }
+            }
+            Err(error) => {
+                panic!("the file system could not say whether `.agents` is there: {error}")
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_checkout_that_cannot_be_read_is_refused() {
@@ -628,9 +661,10 @@ mod suite {
 
         let cannot_be_read = |name: &str, cause: &std::io::Error| {
             format!(
-                "the checkout's {name:?} cannot be read ({cause}), and the Antigravity CLI starts \
-                 the programs such a folder names, outside the limits upstroke sets. Remove it \
-                 from the repository, or select a different agent."
+                "the checkout's {name:?} cannot be read ({cause}). A worker must not add or \
+                 remove it unless its task says so. The Antigravity CLI starts the programs such \
+                 a folder names, outside the limits upstroke sets. The person running upstroke \
+                 can remove it from the repository, or select a different agent."
             )
         };
         let tree = scratch("antigravity-unreadable-checkout");
@@ -685,6 +719,10 @@ mod suite {
                             let message = refused(&run);
                             assert!(message.contains(&format!("`{flag}`")), "{message}");
                             assert!(!message.contains("a-value"), "{message}");
+                            assert!(
+                                message.contains("folders, agent, project, model"),
+                                "{message}"
+                            );
                         }
                     }
                 }
