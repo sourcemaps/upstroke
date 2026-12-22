@@ -220,7 +220,7 @@
 # (another facet of `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`). A finding whose
 # object carries a witness, reproduction, repro, failing_test or mutation field that is not null,
 # false or empty blocks in every lane, and so does one whose fields name a MUST deviation (a field
-# named mandatory/deviation/must_*, or the word MUST in any string field); a witness or deviation
+# named mandatory/deviation/must_*, or the word MUST in any of its strings); a witness or deviation
 # that exists only in prose does not reach the audit, and the deferring implementor's row asserts
 # there is none (MAINTAINING step 5 binds them). A merge-in is checked on step 5's terms: git's
 # own merge of its parents, the branch diff byte-identical before and after, no gate edited by the

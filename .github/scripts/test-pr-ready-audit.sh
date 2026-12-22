@@ -91,6 +91,9 @@
 #                                let the row alone unlock ledger-only acceptance, so a row naming a
 #                                different category than the review read READY instead of
 #                                `category-mismatch:<id>`, or an uncategorised review skipped filing
+#   MUT-REVIEW-MUST-NESTED       a finding's MUST deviation was read in its own strings only, so one
+#                                named inside a list or an object read READY on an `accepted-risk`
+#                                row instead of blocking as `must-deviation:<id>`
 #   MUT-REVIEW-CATEGORY-INVALID  a non-canonical or non-string review JSON `category` (such as
 #                                `security_trust`, `Security/Trust`, a list, U+2011 hyphen, NBSP,
 #                                empty string, or boolean/integer) failed open to the row instead
@@ -2144,7 +2147,7 @@ repeated_object \
   '{"verdict":"PASS","findings":[{"id":"DEEP","severity":"P3","detail":{"note":{"must_fix":"a MUST deviation"}}}]}' \
   "$tmp/one-deep.md"
 expect MUT-JSON-REPEATED-NAME-CHOSEN "$(review_rows "$tmp/one-deep.md")" \
-  '0|json/-/PASS/-/-;P3:DEEP:0'
+  '0|json/-/PASS/-/-;P3:DEEP:2'
 got="$(review_rows "$tmp/dup-deep.md")"
 [[ "$got" == 0\|* ]] \
   && error "MUT-JSON-REPEATED-NAME-CHOSEN: a repeated name three objects down parsed, got [$got]"
@@ -4883,7 +4886,7 @@ printf '%s\n\n| ID | Disposition |\n| --- | --- |\n| PR1-A | fixed |\n' \
   printf '1. **P2 -- a finding.** Detail.\n\nVERDICT: CHANGES_REQUIRED\n'
 } > "$tmp/probe-drive-quoted.md"
 { printf 'Reviewed head: %s\n\n```json\n' "$revived_head"
-  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[{"id":"PR1-CAT","severity":"P3","category":"correctness"}]}\n' \
+  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[{"id":"PR1-CAT","severity":"P3","category":"correctness","evidence":[{"rule":"a MUST"}]}]}\n' \
     "$revived_head" "$revived_base"
   printf '```\n'
 } > "$tmp/probe-drive-category.md"
@@ -4892,7 +4895,8 @@ printf '%s\n\n| ID | Disposition |\n| --- | --- |\n| PR1-A | fixed |\n' \
 # to them and must stay green. `decoded=yes` is the limb that makes the rest mean something: a
 # parser with no decode left for the probe to watch satisfies every count and fails here.
 # `probe-drive-category.md` supplies a finding with a string `category` so `finding`'s category
-# validation branches are reached naturally and flipped both ways by the probe.
+# validation branches are reached naturally and flipped both ways by the probe, and a list holding
+# an object, so its scan for a nested MUST is too.
 # In parallel mode (audit_jobs > 1), spawn the real-parser probe ahead of the 49 stand-ins via
 # bg_spawn so its ~7s run overlaps with the stand-ins and subsequent read-only sections (reaped by
 # bg_wait_all before the final pass/fail verdict). In sequential mode (TEST_PR_READY_AUDIT_JOBS=1),
@@ -9055,6 +9059,12 @@ accept_review "$tmp/accept-p3-witnessed.md" \
 accept_review "$tmp/accept-p3-must.md" \
   '{"id":"ACCEPT-P3","severity":"P3","correction":"This is a MUST deviation of standards section 7"}' \
   "$accept_head_one"
+accept_review "$tmp/accept-p3-must-list.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"correctness","evidence":["breaks a MUST"]}' \
+  "$accept_head_one"
+accept_review "$tmp/accept-p3-must-object.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"correctness","evidence":{"rule":"breaks a MUST"}}' \
+  "$accept_head_one"
 accept_review "$tmp/id-p3.md" '{"id":"ID","severity":"P3"}' "$id_head_one"
 accept_ledger "$tmp/accept-p3-row.md" ACCEPT-P3 P3 accepted-risk
 accept_ledger "$tmp/accept-p3-row-says-p2.md" ACCEPT-P3 P2 accepted-risk
@@ -9321,7 +9331,7 @@ for accept_branch in feature/a-slug fix-P1/correctness_a-slug; do
 done
 
 _s7_widened_check() {
-  local accept_branch="$1" got
+  local accept_branch="$1" nested got
   # An UNCATEGORISED P2 recorded `accepted-risk` is still the owner's call: MANUAL, whether
   # unfiled or filed once, because without a review JSON `category` the audit cannot prove the P2
   # is non-`security-trust`.
@@ -9349,6 +9359,13 @@ _s7_widened_check() {
     "$accept_head_one")"
   contains "MUT-P3-ACCEPT-WIDENED MUST [$accept_branch]" "$got" "NOT-READY"
   contains "MUT-P3-ACCEPT-WIDENED MUST [$accept_branch]" "$got" "must-deviation:ACCEPT-P3"
+  # The deviation is the finding's wherever its JSON holds it.
+  for nested in list object; do
+    got="$(accept_run "$accept_branch" "$tmp/accept-p3-must-$nested.md" "$tmp/accept-p3-row.md" \
+      "$accept_head_one")"
+    contains "MUT-REVIEW-MUST-NESTED $nested [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-REVIEW-MUST-NESTED $nested [$accept_branch]" "$got" "must-deviation:ACCEPT-P3"
+  done
   return 0
 }
 accept_p2_head_one="$(accept_head_with ACCEPT-P2 accept-p2.md)"
