@@ -15,6 +15,8 @@ use serde::{Serialize, Serializer};
 use crate::capacity::calibrate::BP_SCALE;
 use crate::util::rfc3339_utc;
 
+mod text;
+
 /// The version of the snapshot's JSON shape.
 pub const SCHEMA: u32 = 1;
 
@@ -144,6 +146,12 @@ impl Snapshot {
     /// Returns the serializer's error if the snapshot can't be written as JSON.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self).map(|json| ascii_only(&json))
+    }
+
+    /// The snapshot as text for a person to read, with a line feed after every line. It is drawn
+    /// from the snapshot alone, and no value in it can add a line or a control character.
+    pub fn to_text(&self) -> String {
+        text::render(self)
     }
 }
 
