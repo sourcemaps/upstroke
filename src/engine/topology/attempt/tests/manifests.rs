@@ -1208,3 +1208,442 @@ fn a_capture_whose_index_is_deleted_before_its_write_tree_is_refused_at_the_chec
         other => panic!("the check before the write refuses: {other:?}"),
     }
 }
+
+/// The words both of the capture's answers for a repository standing in the
+/// worktree begin with — the untracked one's and the one in a recorded path's
+/// place — for the repository at `path`.
+fn a_repository_inside_the_worktree(path: &str) -> String {
+    format!(
+        "`{path}` is a Git repository inside the worktree, and Upstroke's Git does not look \
+         inside one."
+    )
+}
+
+/// What a worker leaves at `at` when it makes a Git repository there and
+/// commits one file in it.
+fn leave_a_repository_with_one_commit(at: &std::path::Path) {
+    write_file(&at.join("inner.txt"), b"the nested repository's own file\n");
+    git(at, &["init", "-q"]);
+    git(at, &["add", "inner.txt"]);
+    git(
+        at,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=test@upstroke.local",
+            "commit",
+            "-q",
+            "-m",
+            "the nested repository's commit",
+        ],
+    );
+    assert_eq!(
+        git(at, &["rev-list", "--count", "HEAD"]),
+        "1",
+        "a repository with one commit stands at {}",
+        at.display()
+    );
+}
+
+#[test]
+fn a_repository_in_a_conflicted_files_place_is_refused_before_the_conflict() {
+    use crate::ladder::FailureKind;
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let data = format!("{RESOLUTION_MANIFEST}/data.txt");
+
+    // A repair whose `c.txt` is conflicted; the worker deletes the file and
+    // leaves a repository with one commit under its name. The capture's first
+    // question finds the repository, so the conflict, the manifest and the
+    // staging are never reached: the capture names it, stages nothing,
+    // carries the base's tree and leaves the index unmerged, and the attempt
+    // is assessed on the capture's sentence. In the second run the manifest's
+    // name is taken by a directory, which a capture that read the manifest
+    // fails on, so the same answers there show the manifest was not read.
+    for name_taken in [false, true] {
+        let mut run = Run::started(if name_taken {
+            "repository-in-a-conflicted-place-name-taken"
+        } else {
+            "repository-in-a-conflicted-place"
+        });
+        let head = run.fixture.head.clone();
+        let base = if name_taken {
+            run.commit_with(
+                &head,
+                &data,
+                "project data\n",
+                "repository-in-a-conflicted-place-tracks-a-directory",
+            )
+        } else {
+            head
+        };
+        let conflicting = run.commit_with(
+            &base,
+            "c.txt",
+            "published\n",
+            "repository-in-a-conflicted-place-published",
+        );
+        let (dispatched, plan) = repair_at(&mut run, &conflicting);
+        assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+        let mut process = Process::new();
+        let started = context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the repair's attempt starts");
+        remove_file(&dispatched.worktree.join("c.txt"));
+        leave_a_repository_with_one_commit(&dispatched.worktree.join("c.txt"));
+        if name_taken {
+            match run.fixture.manager.resolution_manifest(&dispatched.slot) {
+                Err(UpstrokeError::Refused { message }) => assert!(
+                    message.contains("is a directory") && message.contains("cannot be declared"),
+                    "{message}"
+                ),
+                other => panic!(
+                    "the manifest's name is taken by a directory, so reading the manifest is \
+                     an error: {other:?}"
+                ),
+            }
+        }
+
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "name_taken={name_taken}: a repository in the conflicted file's place is \
+                     answered by the capture, and it failed: {error}"
+                )
+            });
+        let refusal = capture.refused.clone().unwrap_or_else(|| {
+            panic!("name_taken={name_taken}: the capture refuses the worktree: {capture:?}")
+        });
+        assert!(
+            refusal.starts_with(&a_repository_inside_the_worktree("c.txt")),
+            "name_taken={name_taken}: the refusal names `c.txt`: {refusal}"
+        );
+        assert!(
+            capture.unresolved.is_empty(),
+            "name_taken={name_taken}: the refusal comes before the conflict is read: {:?}",
+            capture.unresolved
+        );
+        assert_eq!(
+            run.count_after(mark, STAGE, HookPhase::Before),
+            0,
+            "name_taken={name_taken}: nothing was staged"
+        );
+        assert_eq!(
+            run.count_after(mark, WRITE_TREE, HookPhase::Before),
+            0,
+            "name_taken={name_taken}: and no tree was written"
+        );
+        assert_eq!(
+            capture.tree,
+            tree_of(&run, &conflicting),
+            "name_taken={name_taken}: the refused capture names the tree the worktree started \
+             from"
+        );
+        let unmerged = git(&dispatched.worktree, &["ls-files", "--unmerged"]);
+        assert!(
+            unmerged.lines().count() >= 2 && unmerged.lines().all(|line| line.ends_with("\tc.txt")),
+            "name_taken={name_taken}: the index still holds `c.txt` unmerged: {unmerged}"
+        );
+        let diff = run
+            .fixture
+            .manager
+            .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+            .expect("diff");
+        let failure = context!(run, process)
+            .assess(
+                dispatched.site(),
+                &plan,
+                &started,
+                &capture,
+                &diff,
+                crate::ir::TaskKind::Fix,
+            )
+            .expect("assessed")
+            .failure
+            .unwrap_or_else(|| panic!("name_taken={name_taken}: a refused capture fails"));
+        assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+        assert_eq!(failure.reason, refusal);
+        if name_taken {
+            assert!(
+                dispatched.worktree.join(RESOLUTION_MANIFEST).is_dir()
+                    && dispatched.worktree.join(&data).is_file(),
+                "the directory at the manifest's name still stands"
+            );
+        }
+        assert!(process.balances());
+    }
+}
+
+/// The name an ordinary attempt's worker leaves an untracked repository under.
+const LEFT_REPOSITORY: &str = "left-repository";
+
+/// An ordinary attempt whose worker leaves an untracked repository beside no
+/// other change, and the capture of it, which refuses the worktree.
+struct RefusedOrdinary {
+    run: Run,
+    process: Process,
+    dispatched: Dispatched,
+    plan: AttemptPlan,
+    started: AttemptRun,
+    capture: Capture,
+    refusal: String,
+}
+
+fn a_refused_ordinary_attempt(name: &str) -> RefusedOrdinary {
+    let mut run = Run::started(name);
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    leave_a_repository_with_one_commit(&dispatched.worktree.join(LEFT_REPOSITORY));
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    let refusal = capture
+        .refused
+        .clone()
+        .unwrap_or_else(|| panic!("the capture refuses the worktree: {capture:?}"));
+    assert!(
+        refusal.starts_with(&a_repository_inside_the_worktree(LEFT_REPOSITORY)),
+        "{refusal}"
+    );
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    RefusedOrdinary {
+        run,
+        process,
+        dispatched,
+        plan,
+        started,
+        capture,
+        refusal,
+    }
+}
+
+#[test]
+fn a_refused_capture_replaces_an_empty_diff_and_never_the_workers_own_failure() {
+    use crate::engine::topology::scaffold::ScaffoldAdapters;
+    use crate::ladder::FailureKind;
+
+    let RefusedOrdinary {
+        mut run,
+        mut process,
+        dispatched,
+        plan,
+        started,
+        capture,
+        refusal,
+    } = a_refused_ordinary_attempt("refusal-and-the-workers-end");
+    let diff = run
+        .fixture
+        .manager
+        .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+        .expect("diff");
+    assert!(
+        diff.trim().is_empty(),
+        "a capture that staged nothing has an empty diff: {diff}"
+    );
+    let not_refused = Capture {
+        refused: None,
+        ..capture.clone()
+    };
+
+    // A worker that completed: over the empty diff it is reported as an empty
+    // diff when the capture was not refused, and as the capture's sentence
+    // when it was.
+    let mut assessed = |adapters: &ScaffoldAdapters, capture: &Capture| {
+        AttemptContext {
+            adapters,
+            ..context!(run, process)
+        }
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            capture,
+            &diff,
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed")
+        .failure
+    };
+    let completed = ScaffoldAdapters::new();
+    let empty = assessed(&completed, &not_refused).expect("an empty diff fails");
+    assert_eq!(empty.kind, FailureKind::EmptyDiff);
+    let failure = assessed(&completed, &capture).expect("a refused capture fails");
+    assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+    assert_eq!(
+        failure.reason, refusal,
+        "the reason is the capture's sentence, not an empty diff"
+    );
+
+    // A worker whose own end is a failure: the refusal leaves it as it is.
+    for (adapters, own) in [
+        (ScaffoldAdapters::erroring(), FailureKind::AgentError),
+        (ScaffoldAdapters::asking(), FailureKind::NeedsHuman),
+        (ScaffoldAdapters::rate_limiting(), FailureKind::RateLimited),
+    ] {
+        let unrefused = assessed(&adapters, &not_refused)
+            .unwrap_or_else(|| panic!("{own:?}: the worker's own end is a failure"));
+        assert_eq!(unrefused.kind, own);
+        let refused = assessed(&adapters, &capture)
+            .unwrap_or_else(|| panic!("{own:?}: the worker's own end is a failure"));
+        assert_eq!(
+            refused.kind, unrefused.kind,
+            "{own:?}: the refusal does not replace the worker's own failure"
+        );
+        assert_eq!(
+            refused.reason, unrefused.reason,
+            "{own:?}: the reason is the worker's own"
+        );
+        assert!(
+            !refused.reason.contains(LEFT_REPOSITORY),
+            "{own:?}: the reason does not name the repository: {}",
+            refused.reason
+        );
+    }
+    assert!(process.balances());
+}
+
+/// A review-input read that counts how often it is asked and answers a
+/// problem of its own.
+struct CountingReviewInput {
+    asked: std::cell::Cell<usize>,
+}
+
+const COUNTED_PROBLEM: &str = "the counting review-input read names a problem of its own";
+
+impl ReviewInputPolicy for CountingReviewInput {
+    fn problem(
+        &self,
+        _worktree: &std::path::Path,
+        _tree: &str,
+    ) -> Result<Option<String>, UpstrokeError> {
+        self.asked.set(self.asked.get() + 1);
+        Ok(Some(COUNTED_PROBLEM.to_owned()))
+    }
+}
+
+/// A diff `diff_failure` refuses for a reason of its own: a binary file, whose
+/// change it shows no text of.
+const BINARY_DIFF: &str = "diff --git a/image.bin b/image.bin\n\
+                           new file mode 100644\n\
+                           index 0000000..d95f3ad\n\
+                           Binary files /dev/null and b/image.bin differ\n";
+
+#[test]
+fn the_review_input_is_read_for_a_capture_that_was_not_refused_and_for_no_other() {
+    use crate::ladder::FailureKind;
+
+    let policy = CountingReviewInput {
+        asked: std::cell::Cell::new(0),
+    };
+
+    // A capture that was not refused, whose diff adds one line of text to a
+    // file: nothing before the review-input read fails it, so the read is
+    // asked, once, and its problem is the attempt's failure.
+    {
+        let mut run = Run::started("review-input-read-for-an-unrefused-capture");
+        let dispatched = run.dispatch(ALPHA, 0);
+        let plan = run.attempt_plan(ALPHA, 1);
+        let mut process = Process::new();
+        let started = context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the attempt starts");
+        agent_edits(&dispatched.worktree);
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .expect("an ordinary capture");
+        assert_eq!(capture.refused, None);
+        let diff = run
+            .fixture
+            .manager
+            .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+            .expect("diff");
+        assert_eq!(
+            diff.lines()
+                .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+                .count(),
+            1,
+            "the diff adds one line of text: {diff}"
+        );
+        let failure = AttemptContext {
+            input_policy: &policy,
+            ..context!(run, process)
+        }
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &diff,
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed")
+        .failure
+        .expect("the review-input read's problem fails the attempt");
+        assert_eq!(
+            policy.asked.get(),
+            1,
+            "the review-input read was asked once"
+        );
+        assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+        assert_eq!(failure.reason, COUNTED_PROBLEM);
+        assert!(process.balances());
+    }
+
+    // The refused capture, with a diff the diff's verdicts refuse for a
+    // reason of their own and a worker whose own end is no failure: the
+    // capture's sentence takes the place of no failure, and neither the
+    // diff's verdicts nor the review-input read is reported or asked.
+    let RefusedOrdinary {
+        mut run,
+        mut process,
+        dispatched,
+        plan,
+        started,
+        capture,
+        refusal,
+    } = a_refused_ordinary_attempt("review-input-not-read-for-a-refused-capture");
+    assert!(!plan.reviewers.is_empty(), "the plan has a reviewer");
+    let premise = crate::engine::classify::diff_failure(
+        BINARY_DIFF,
+        crate::ir::TaskKind::Fix,
+        !plan.reviewers.is_empty(),
+    )
+    .expect("the diff's verdicts refuse a binary diff");
+    assert_ne!(
+        premise.reason, refusal,
+        "the diff's verdicts give a reason of their own"
+    );
+    let failure = AttemptContext {
+        input_policy: &policy,
+        ..context!(run, process)
+    }
+    .assess(
+        dispatched.site(),
+        &plan,
+        &started,
+        &capture,
+        BINARY_DIFF,
+        crate::ir::TaskKind::Fix,
+    )
+    .expect("assessed")
+    .failure
+    .expect("a refused capture fails");
+    assert_eq!(
+        policy.asked.get(),
+        1,
+        "the review-input read is not asked of a refused capture"
+    );
+    assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+    assert_eq!(
+        failure.reason, refusal,
+        "the reason is the capture's sentence, not the diff's verdict nor the review-input read's"
+    );
+    assert!(process.balances());
+}
