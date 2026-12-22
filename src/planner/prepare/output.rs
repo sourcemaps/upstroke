@@ -100,8 +100,10 @@ fn windows_refuses(name: &[u16]) -> bool {
     if name.iter().any(reserved) || matches!(name.last(), Some(&(DOT | SPACE))) {
         return true;
     }
-    let end = name.iter().position(|&unit| unit == DOT || unit == COLON);
-    let mut stem = &name[..end.unwrap_or(name.len())];
+    let mut stem = name
+        .split(|&unit| unit == DOT || unit == COLON)
+        .next()
+        .unwrap_or(name);
     while let Some((&SPACE, rest)) = stem.split_last() {
         stem = rest;
     }
