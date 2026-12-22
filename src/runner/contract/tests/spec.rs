@@ -61,7 +61,9 @@ pub(super) fn assert_payload_independent_of_arguments() {
         for resume in [None, Some("session-1")] {
             argument_vectors.push(match id {
                 "claude-code" => crate::agent::claude::build_args(&run(id, resume)),
-                "codex" => crate::agent::codex::build_args(&run(id, resume)),
+                "codex" => {
+                    crate::agent::codex::build_args(&run(id, resume)).expect("valid fixture")
+                }
                 "antigravity" => {
                     crate::agent::antigravity::build_args(&run(id, resume)).expect("valid fixture")
                 }

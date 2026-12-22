@@ -140,17 +140,7 @@ impl AgentAdapter for CodexAdapter {
         if let Some(refusal) = edit_refusal(&run.profile) {
             return Err(refusal);
         }
-        if run.workspace.to_str().is_none() {
-            return Err(UpstrokeError::Refused {
-                message: format!(
-                    "codex cannot run in {}: the path is not valid UTF-8, and codex has to be \
-                     told by that path, as text, to take no settings from the checkout. Put the \
-                     repository and the private root under paths that are valid UTF-8.",
-                    run.workspace.display()
-                ),
-            });
-        }
-        cli().spec(&build_args(run))
+        cli().spec(&build_args(run)?)
     }
 
     fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
@@ -327,7 +317,13 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
     }
 }
 
-pub fn build_args(run: &TaskRun) -> Vec<String> {
+/// Returns the arguments `codex` runs `run` with; the prompt goes on stdin.
+///
+/// # Errors
+///
+/// Returns `UpstrokeError::Refused` when the checkout's path is not valid UTF-8, since Codex can
+/// only be told by that path, as text, to take no settings from the checkout.
+pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     let mut args = vec!["exec".to_owned()];
     // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
     // session takes its sandbox from Codex's own configuration.
@@ -345,30 +341,39 @@ pub fn build_args(run: &TaskRun) -> Vec<String> {
         args.push(format!("model_reasoning_effort={}", effort_flag(effort)));
     }
     args.push("-c".to_owned());
-    args.push(untrusted_checkout(&run.workspace));
+    args.push(untrusted_checkout(&run.workspace)?);
     args.push("-c".to_owned());
     args.push(r#"approval_policy="never""#.to_owned());
+    // Codex lists the skills of an untrusted repository too, and tells the model to use one that
+    // fits; this setting turns the whole list off, the user's own skills included.
+    args.push("-c".to_owned());
+    args.push("skills.include_instructions=false".to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
     args.push("-".to_owned());
-    args
+    Ok(args)
 }
 
 /// Codex loads a trusted repository's own settings folder, which can start programs outside the
 /// sandbox, and an entry for the checkout's own path wins over one for its repository. The entry
 /// is an inline table because Codex splits a dotted key at every dot, those in the path included.
 /// Codex compares resolved paths, so another spelling of the checkout does nothing.
-fn untrusted_checkout(workspace: &std::path::Path) -> String {
+fn untrusted_checkout(workspace: &std::path::Path) -> Result<String, UpstrokeError> {
+    let path = workspace.to_str().ok_or_else(|| UpstrokeError::Refused {
+        message: format!(
+            "codex cannot run in {}: the path is not valid UTF-8, and codex has to be \
+             told by that path, as text, to take no settings from the checkout. Put the \
+             repository and the private root under paths that are valid UTF-8.",
+            workspace.display()
+        ),
+    })?;
     let mut trust = toml::Table::new();
     trust.insert(
         "trust_level".to_owned(),
         toml::Value::String("untrusted".to_owned()),
     );
     let mut projects = toml::Table::new();
-    projects.insert(
-        workspace.to_string_lossy().into_owned(),
-        toml::Value::Table(trust),
-    );
-    format!("projects={}", toml::Value::Table(projects))
+    projects.insert(path.to_owned(), toml::Value::Table(trust));
+    Ok(format!("projects={}", toml::Value::Table(projects)))
 }
 
 pub(crate) const CLI: &str = "codex";
@@ -1065,8 +1070,9 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             .into_iter()
             .map(|(label, permissions, resume)| {
                 let mut task = run(permissions, resume);
-                task.profile.extra_args = vec!["--color".to_owned(), "never".to_owned()];
-                (label, build_args(&task))
+                task.profile.extra_args =
+                    vec!["-c".to_owned(), r#"model_verbosity="low""#.to_owned()];
+                (label, build_args(&task).expect("valid fixture"))
             })
             .collect();
         let tail = [
@@ -1079,8 +1085,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
             "-c",
             r#"approval_policy="never""#,
-            "--color",
-            "never",
+            "-c",
+            "skills.include_instructions=false",
+            "-c",
+            r#"model_verbosity="low""#,
             "-",
         ];
         let list = |head: &[&str]| -> Vec<String> {
@@ -1112,7 +1120,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox, checkout and approval policy"
+            "every attempt must name its own sandbox, checkout and approval policy, and list no \
+             skills"
         );
     }
 
@@ -1136,6 +1145,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             let mut task = run(PermissionMode::ReadOnly, None);
             task.workspace = PathBuf::from(path);
             let named: Vec<_> = build_args(&task)
+                .expect("valid fixture")
                 .iter()
                 .filter(|arg| arg.starts_with("projects="))
                 .map(|arg| {
@@ -1169,6 +1179,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .expect_err("a checkout no argument can name must be refused")
                     .to_string();
                 assert!(error.contains("not valid UTF-8"), "{resume:?}: {error}");
+                let error = build_args(&task)
+                    .expect_err("build_args must refuse a checkout it cannot name")
+                    .to_string();
+                assert!(error.contains("not valid UTF-8"), "{resume:?}: {error}");
             }
         }
     }
@@ -1187,7 +1201,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             for resume in [None, Some("019ff122-4d61")] {
                 let mut task = run(PermissionMode::Edit, resume);
                 task.profile.effort = Some(effort);
-                let args = build_args(&task);
+                let args = build_args(&task).expect("valid fixture");
                 let expected = format!("model_reasoning_effort={spelling}");
                 assert!(
                     args.windows(2)
@@ -1203,7 +1217,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     fn a_profile_without_an_effort_passes_none_rather_than_guessing() {
         let mut run = run(PermissionMode::Edit, None);
         run.profile.effort = None;
-        let args = build_args(&run);
+        let args = build_args(&run).expect("valid fixture");
         assert!(
             !args
                 .iter()
@@ -1215,7 +1229,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     #[test]
     fn the_prompt_is_the_last_argument_and_it_is_stdin() {
         for resume in [None, Some("sess")] {
-            let args = build_args(&run(PermissionMode::ReadOnly, resume));
+            let args = build_args(&run(PermissionMode::ReadOnly, resume)).expect("valid fixture");
             assert_eq!(args.last().map(String::as_str), Some("-"), "{args:?}");
         }
         let run = run(PermissionMode::Edit, None);
@@ -1249,11 +1263,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     #[test]
     fn a_reviewer_is_read_only_and_nothing_is_ever_given_the_machine() {
         assert!(edit_refusal(&profile(PermissionMode::ReadOnly)).is_none());
-        let args = build_args(&run(PermissionMode::ReadOnly, None));
+        let args = build_args(&run(PermissionMode::ReadOnly, None)).expect("valid fixture");
         assert!(args.contains(&"read-only".to_owned()), "{args:?}");
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             for resume in [None, Some("sess")] {
-                let args = build_args(&run(permissions, resume)).join(" ");
+                let args = build_args(&run(permissions, resume))
+                    .expect("valid fixture")
+                    .join(" ");
                 for flag in FORBIDDEN {
                     assert!(
                         !args.contains(flag),
