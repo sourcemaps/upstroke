@@ -567,8 +567,8 @@ pub struct Pool {
     pub resets_at: Option<Timestamp>,
     /// What `left` was drawn from, when anything was.
     pub source: Option<Source>,
-    /// When the figure was measured. It is never filled in from the time it was received, so it
-    /// is `None` when no time of measurement is known.
+    /// When the figure was measured, or `None` when that isn't known. A provider's stored report
+    /// doesn't say, so for `ProviderReport` this is the time the report was received.
     pub measured_at: Option<Timestamp>,
     /// When the figure reached this machine, when that is known.
     pub received_at: Option<Timestamp>,
@@ -645,7 +645,8 @@ pub struct Window {
     pub window: WindowPeriod,
     /// What use the window counts.
     pub covers: Covers,
-    /// The share of the window used, rounded up.
+    /// The share of the window used, rounded up from the hundredth of a percent the capacity
+    /// engine keeps.
     pub used_percent: Percent,
     /// When the window resets, when the document says.
     pub resets_at: Option<Timestamp>,

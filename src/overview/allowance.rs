@@ -24,9 +24,11 @@ use crate::capacity::machine::GatherOptions;
 use crate::capacity::usage::unix_from_rfc3339;
 use crate::capacity::{Confidence, Gathered, PoolEstimate, PoolKind, Remaining, Reported};
 
-/// A share this close under a whole basis point counts as that point, so that a share worked out
-/// as 0.62 and stored as 0.6199999 is still 62%.
-const SHARE_TOLERANCE: f64 = 1e-6;
+/// A share this close to a whole basis point counts as that point, because 0.57 times 10,000 comes
+/// out as 5,699.999999999999. One operation on a share is off by at most about 1.1e-16, so this
+/// covers thousands of them. It is a hundred-millionth of a basis point, so a share that is really
+/// lower keeps its lower figure.
+const SHARE_TOLERANCE: f64 = 1e-12;
 
 /// Why a saved windows file can't be used. No message names the file, quotes it or carries a
 /// source, because any of those can hold a private name.
@@ -39,8 +41,8 @@ pub enum WindowsFileError {
     /// The file holds more than 1 MiB.
     #[error("the saved windows file is larger than 1 MiB")]
     TooLarge,
-    /// The file isn't a document saved from `upstroke capacity --windows`.
-    #[error("the saved windows file isn't a document saved from `upstroke capacity --windows`")]
+    /// The file isn't a windows document that the capacity engine's reader takes.
+    #[error("the saved windows file isn't a document this version can use")]
     NotAWindowsDocument,
     /// The file is a windows document in a format this version doesn't read.
     #[error("the saved windows file is in a format this version doesn't read")]
@@ -187,7 +189,7 @@ fn saved_file(document: &WindowsSnapshot, configured: &[crate::capacity::Pool]) 
     let unmatched_pools = document
         .pools
         .iter()
-        .filter(|entry| !specs.iter().any(|spec| belongs(entry, spec)))
+        .filter(|entry| !specs.iter().any(|spec| names_pool(entry, spec)))
         .count();
     WindowsFile {
         login: Login::AssumedSame,
@@ -195,17 +197,22 @@ fn saved_file(document: &WindowsSnapshot, configured: &[crate::capacity::Pool]) 
     }
 }
 
-/// Whether an entry of the saved document belongs to the pool: the same name and agent, a pool
-/// metered by windows, and the pool's account kind, which an entry that wasn't read doesn't have.
-fn belongs(entry: &PoolWindows, spec: &PoolSpec) -> bool {
+/// Whether an entry of the saved document names the pool: the same name and agent. An entry that
+/// was read also needs a pool metered by windows and that pool's account kind. One that wasn't read
+/// doesn't, because the document has an entry for every pool that was set up, whatever meters it.
+fn names_pool(entry: &PoolWindows, spec: &PoolSpec) -> bool {
     let same_account = match entry.state {
-        PoolWindowsState::Read => entry.account == Some(spec.account_kind()),
+        PoolWindowsState::Read => {
+            spec.kind == PoolKind::SubscriptionWindow && entry.account == Some(spec.account_kind())
+        }
         PoolWindowsState::Unavailable | PoolWindowsState::NotAsked => true,
     };
-    entry.pool == spec.name
-        && entry.agent == spec.agent
-        && spec.kind == PoolKind::SubscriptionWindow
-        && same_account
+    entry.pool == spec.name && entry.agent == spec.agent && same_account
+}
+
+/// Whether an entry of the saved document says something about what is left in the pool.
+fn belongs(entry: &PoolWindows, spec: &PoolSpec) -> bool {
+    spec.kind == PoolKind::SubscriptionWindow && names_pool(entry, spec)
 }
 
 fn shown(
@@ -247,7 +254,7 @@ fn shown(
             kind: pool.kind,
             same_account_as,
             reserve_percent: Percent::rounded_up(spec.reserve_bp),
-            safety_margin_percent: Percent::rounded_up(basis_points(pool.safety_margin)),
+            safety_margin_percent: Percent::rounded_up(kept_basis_points(pool.safety_margin)),
             left: figure.left,
             resets_at: figure.resets_at,
             source: figure.source,
@@ -599,7 +606,7 @@ fn pool_spec(pool: &crate::capacity::Pool) -> PoolSpec {
         agent: pool.agent.clone(),
         kind: pool.kind,
         profile: pool.profile.clone(),
-        reserve_bp: basis_points(pool.reserve),
+        reserve_bp: kept_basis_points(pool.reserve),
         monthly_allowance_micros: None,
         monthly_spent_micros: None,
         usable: pool.usable,
@@ -607,10 +614,10 @@ fn pool_spec(pool: &crate::capacity::Pool) -> PoolSpec {
     }
 }
 
-fn basis_points(share: f64) -> u32 {
+fn kept_basis_points(share: f64) -> u32 {
     if share.is_finite() {
-        // Clamping before scaling bounds the rounded value by BP_SCALE, so the cast loses nothing.
-        (share.clamp(0.0, 1.0) * f64::from(BP_SCALE)).round() as u32
+        // Clamping before scaling bounds the value by BP_SCALE, so the cast loses nothing.
+        ((share - SHARE_TOLERANCE).clamp(0.0, 1.0) * f64::from(BP_SCALE)).ceil() as u32
     } else {
         BP_SCALE
     }
@@ -680,7 +687,7 @@ mod tests {
         ),
         (
             WindowsFileError::NotAWindowsDocument,
-            "the saved windows file isn't a document saved from `upstroke capacity --windows`",
+            "the saved windows file isn't a document this version can use",
         ),
         (
             WindowsFileError::UnsupportedFormat,
@@ -869,25 +876,27 @@ mod tests {
             table("odd", "codex", WINDOW, &shares("0.101", "0.149")),
             table("float", "codex", WINDOW, &shares("0.07", "0.0001")),
             table("ends", "codex", WINDOW, &shares("0.0", "1.0")),
+            table("over", "codex", WINDOW, &shares("0.20004", "0.15004")),
         ]
         .concat();
         let options = options_with(tree.path(), &pools);
         let snapshot = taken(&options);
         let percents: Vec<(u8, u8)> = pools_of(&snapshot).iter().map(shares_of).collect();
-        assert_eq!(percents, [(20, 15), (11, 15), (7, 1), (0, 100)]);
+        assert_eq!(percents, [(20, 15), (11, 15), (7, 1), (0, 100), (21, 16)]);
 
         let mut warnings = Vec::new();
         let pools_path = options.pools_path.as_deref();
         let loaded = crate::config::load_for_report(None, tree.path(), pools_path, &mut warnings);
         let mut configured = loaded.expect("the pools file loads").pools;
-        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let (up, down) = (f64::INFINITY, f64::NEG_INFINITY);
+        let odd = [f64::NAN, up, down, f64::NAN, up];
         for (pool, share) in configured.iter_mut().zip(odd) {
             pool.reserve = share;
             pool.safety_margin = share;
         }
         let kept = shown(&configured, &Gathered::default(), None, false, NOW);
         let whole: Vec<(u8, u8)> = kept.iter().map(shares_of).collect();
-        assert_eq!(whole, [(100, 100); 4]);
+        assert_eq!(whole, [(100, 100); 5]);
     }
 
     #[test]
@@ -1008,12 +1017,66 @@ mod tests {
     }
 
     #[test]
-    fn a_share_left_a_hair_under_a_whole_percent_still_counts_as_that_percent() {
-        let percents: Vec<u8> = [0.619_999_9, 0.62, 0.619_9, 0.0, 1.0, 1.5, -0.1, f64::NAN]
-            .into_iter()
-            .map(|share| Percent::rounded_down(left_basis_points(share)).get())
-            .collect();
-        assert_eq!(percents, [62, 62, 61, 0, 100, 100, 0, 0]);
+    fn an_attempt_the_pool_served_ends_its_own_runs_limit_even_when_the_attempt_failed() {
+        let tree = scratch("overview-limit-served");
+        let root = tree.path();
+        let mut served = spent("spare", 0.0);
+        if let EventBody::AttemptFinished { data, .. } = &mut served {
+            data.failure = Some(crate::events::FailureRecord {
+                kind: crate::ladder::FailureKind::Timeout,
+                origin: crate::ladder::FailureOrigin::Worker,
+                reason: "the attempt ran out of time".to_owned(),
+                detail: None,
+            });
+        }
+        let recorded = limit("spare", "codex", "2026-12-22T09:00:00Z");
+        run_log(root, vec![recorded, served]);
+        let snapshot = taken(&options_with(root, &table("spare", "codex", WINDOW, "")));
+        let spare = unmeasured(Some("codex"), 1, PoolKind::SubscriptionWindow);
+        assert_eq!(snapshot, expected(read_of(vec![spare]), 0, false));
+    }
+
+    #[test]
+    fn a_share_left_is_rounded_down_and_only_a_floating_point_error_is_forgiven() {
+        // As floats, 0.57 times 10,000 is under 5,700.
+        let near = [0.57, 0.62, 0.619_999_9, 0.619_9, 0.009_999_5];
+        let ends = [0.0, 1.0, 1.5, -0.1, f64::NAN];
+        let percents = |shares: [f64; 5]| {
+            shares.map(|share| Percent::rounded_down(left_basis_points(share)).get())
+        };
+        assert_eq!(percents(near), [57, 62, 61, 61, 0]);
+        assert_eq!(percents(ends), [0, 100, 100, 0, 0]);
+    }
+
+    #[test]
+    fn recorded_spend_that_leaves_just_under_one_percent_shows_zero() {
+        let tree = scratch("overview-spend-hair");
+        let root = tree.path();
+        run_log(root, vec![spent("api", 99.000_05)]);
+        let more = format!("monthly_allowance = 100\n{}", shares("0.0", "0.0"));
+        let options = options_with(root, &table("api", "codex", "api-key", &more));
+        // $99.00005 of $100 leaves 0.99995%.
+        let none = Left::AtMost {
+            percent: Percent::rounded_down(0),
+        };
+        assert_eq!(pools_of(&taken(&options))[0].left, none);
+    }
+
+    #[test]
+    fn a_reading_is_kept_to_the_hundredth_of_a_percent_before_its_share_is_rounded_up() {
+        let tree = scratch("overview-reading-hundredths");
+        let configured = configured_of(&options_with(
+            tree.path(),
+            &table("home", "claude-code", WINDOW, ""),
+        ));
+        let used = [30.004, 30.005, 30.01].map(|used| {
+            let windows = vec![json_window("five_hour", None, used, SOON)];
+            let entry = entry_at("home", "claude-code", "default", FRESH, windows);
+            only_pool(&configured, vec![entry]).windows[0]
+                .used_percent
+                .get()
+        });
+        assert_eq!(used, [30, 31, 31]);
     }
 
     #[test]
@@ -1123,6 +1186,49 @@ mod tests {
             unmatched_pools: 4,
         };
         assert_eq!(saved_file_of(&snapshot), Some(&saved));
+    }
+
+    #[test]
+    fn an_entry_that_was_not_read_is_no_mismatch_whatever_its_pool_is_metered_by() {
+        let tree = scratch("overview-windows-not-metered");
+        let root = tree.path();
+        let pools = [
+            table("api", "codex", "credits", ""),
+            table("local", "codex", "unmetered", ""),
+        ]
+        .concat();
+        let options = options_with(root, &pools);
+        let entries = vec![
+            unread_entry("api", "codex", None),
+            unread_entry("local", "codex", None),
+            unread_entry("elsewhere", "codex", None),
+        ];
+        let snapshot = taken(&saved_to(&options, &root.join("windows.json"), entries));
+        let saved = WindowsFile {
+            login: Login::AssumedSame,
+            unmatched_pools: 1,
+        };
+        assert_eq!(saved_file_of(&snapshot), Some(&saved));
+        assert!(
+            pools_of(&snapshot)
+                .iter()
+                .all(|pool| pool.left_out.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_window_for_a_model_the_engine_does_not_know_is_skipped() {
+        let tree = scratch("overview-windows-unknown-model");
+        let options = options_with(tree.path(), &table("home", "claude-code", WINDOW, ""));
+        let account = json_window("five_hour", None, 30.0, SOON);
+        let unknown_model = || json_window("week", Some("unknown"), 40.0, LATER);
+        let with = |windows| {
+            let entry = entry_at("home", "claude-code", "default", FRESH, windows);
+            only_pool(&configured_of(&options), vec![entry])
+        };
+        let plain = with(vec![account.clone()]);
+        assert_eq!(with(vec![account, unknown_model(), unknown_model()]), plain);
+        assert_eq!((plain.windows.len(), plain.left_out.len()), (1, 0));
     }
 
     #[test]
@@ -2053,19 +2159,29 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_entry_a_month_window_a_cut_document_and_an_empty_file_are_no_documents() {
+    fn a_repeated_entry_or_window_a_month_a_cut_document_and_an_empty_file_are_no_documents() {
         let tree = scratch("overview-windows-not-documents");
         let root = tree.path();
         let options = options_with(root, &table("home", "claude-code", WINDOW, ""));
         let home = read_entry("home", "claude-code", "default");
         let whole = document(1, vec![home.clone()]);
         let duplicate = document(1, vec![home.clone(), home]);
+        let week = || json_window("week", Some("fable"), 30.0, LATER);
+        let twice = entry_at(
+            "home",
+            "claude-code",
+            "default",
+            FRESH,
+            vec![week(), week()],
+        );
+        let twice = document(1, vec![twice]);
         let month = vec![json_window("month", None, 30.0, SOON)];
         let monthly = entry_at("home", "claude-code", "default", FRESH, month);
         let monthly = document(1, vec![monthly]);
         let cut = whole.as_bytes().get(..whole.len() / 2).expect("half");
-        let cases: [(&str, &[u8]); 4] = [
+        let cases: [(&str, &[u8]); 5] = [
             ("duplicate.json", duplicate.as_bytes()),
+            ("window-twice.json", twice.as_bytes()),
             ("month.json", monthly.as_bytes()),
             ("cut.json", cut),
             ("empty.json", b""),
