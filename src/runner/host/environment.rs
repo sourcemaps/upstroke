@@ -129,71 +129,89 @@ impl ManagedRepository {
                 include.display()
             )));
         }
+        let unicode = "a path is not valid Unicode, which Git for Windows cannot read from its \
+                       environment";
         let (Some(common), Some(included)) = (path_bytes(common_dir), path_bytes(include)) else {
-            return Err(refuse(NOT_UNICODE));
+            return Err(refuse(unicode));
         };
-        let mut outside_ascii = !common.is_ascii();
+        if rule.spelling(&common).contains(&b'\n') {
+            return Err(refuse(
+                "its path contains a newline, which Git cannot read in a configuration key",
+            ));
+        }
         let included = rule.spelling(&included);
-        let common = condition_path(common_dir, rule, &mut folds).map_err(|why| refuse(&why))?;
-        let mut linked = b"/".to_vec();
-        let folded =
-            folds(common_dir, OsStr::new("refs")).map_err(|why| refuse(&unmeasured(why)))?;
-        matched(&mut linked, b"worktrees", folded);
-        linked.extend_from_slice(b"/*");
-        let mut conditions = vec![common.clone(), [common, linked].concat()];
-        // Git resolves a linked work tree's own Git directory before it matches a condition, so
-        // where `worktrees` is a link the second condition names a path Git never sees, and a
-        // third names where the link resolves. The Windows rule's spelling sets aside the
-        // verbatim prefix `canonicalize` adds there.
-        let registry = common_dir.join("worktrees");
-        let resolved = match std::fs::symlink_metadata(&registry) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            _ => {
-                let resolved = std::fs::canonicalize(&registry).map_err(|error| {
-                    refuse(&format!(
-                        "its entry {} cannot be resolved ({error}), so it cannot tell where Git \
-                         finds the work trees linked to it",
-                        registry.display()
-                    ))
-                })?;
-                let spelled = |path: &Path| path_bytes(path).map(|bytes| rule.spelling(&bytes));
-                (spelled(&resolved) != spelled(&registry)).then_some(resolved)
+        let unmeasured = |why: String| {
+            refuse(&format!(
+                "it could not look the directories on that path up in another case ({why}), \
+                 so it cannot tell where Git must match the path with case and where without"
+            ))
+        };
+        // A filesystem may find a name outside ASCII under spellings its bytes do not match:
+        // another case, another Unicode normalisation. Such a component is written as `*`,
+        // which in Git's pattern stands for one whole component, so it matches every spelling.
+        // The cost: a repository whose path differs from this one only in such a component is
+        // matched as well.
+        let written = |into: &mut Vec<u8>, spelled: &[u8], folded: bool| {
+            if spelled.is_ascii() {
+                matched(into, spelled, folded);
+            } else {
+                into.push(b'*');
             }
         };
-        if let Some(resolved) = resolved {
-            outside_ascii |= !resolved.as_os_str().is_ascii();
-            let mut condition = condition_path(&resolved, rule, &mut folds).map_err(|why| {
-                refuse(&format!(
-                    "{} resolves to {}: {why}",
-                    registry.display(),
-                    resolved.display()
-                ))
-            })?;
-            condition.extend_from_slice(b"/*");
-            conditions.push(condition);
+        let mut common = Vec::new();
+        let mut parent = PathBuf::new();
+        for component in common_dir.components() {
+            let Some(bytes) = path_bytes(Path::new(component.as_os_str())) else {
+                return Err(refuse(unicode));
+            };
+            match component {
+                // A share's server and share name are judged each by itself.
+                Component::Prefix(_) => {
+                    let spelled = rule.spelling(&bytes);
+                    for (at, name) in spelled.split(|byte| *byte == b'/').enumerate() {
+                        if at > 0 {
+                            common.push(b'/');
+                        }
+                        written(&mut common, name, false);
+                    }
+                }
+                Component::RootDir => common.push(b'/'),
+                Component::Normal(name) => {
+                    let folded = folds(&parent, name).map_err(unmeasured)?;
+                    if common.last().is_some_and(|last| *last != b'/') {
+                        common.push(b'/');
+                    }
+                    written(&mut common, &rule.spelling(&bytes), folded);
+                }
+                Component::CurDir | Component::ParentDir => {
+                    return Err(refuse(
+                        "its path holds a `.` or `..` component, which the path Git matches \
+                         never does",
+                    ));
+                }
+            }
+            parent.push(component);
         }
+        let mut linked = b"/".to_vec();
+        let folded = folds(common_dir, OsStr::new("refs")).map_err(unmeasured)?;
+        matched(&mut linked, b"worktrees", folded);
+        linked.extend_from_slice(b"/*");
         let mut parameters = Vec::new();
-        for condition in &conditions {
+        for suffix in [b"".as_slice(), linked.as_slice()] {
             if !parameters.is_empty() {
                 parameters.push(b' ');
             }
             let key = [
                 b"includeIf.".as_slice(),
                 rule.keyword().as_bytes(),
-                condition,
+                &common,
+                suffix,
                 b".path",
             ]
             .concat();
             parameters.extend(single_quoted(&key));
             parameters.push(b'=');
             parameters.extend(single_quoted(&included));
-        }
-        // A filesystem may reach a name outside ASCII in spellings the conditions, matched
-        // byte by byte, do not name: another case, another Unicode normalisation. The setting
-        // itself matches no path, and Git takes its last value. The cost: under such a path
-        // every repository a role reads is read as recorded, one it made itself included.
-        if outside_ascii {
-            parameters.extend_from_slice(b" 'core.useReplaceRefs'='false'");
         }
         let Some(parameters) = os_string(parameters) else {
             return Err(refuse("the include entries are not valid Unicode"));
@@ -240,60 +258,6 @@ impl ManagedRepository {
             ),
         }
     }
-}
-
-const NOT_UNICODE: &str =
-    "a path is not valid Unicode, which Git for Windows cannot read from its environment";
-
-fn unmeasured(why: String) -> String {
-    format!(
-        "it could not look the directories on that path up in another case ({why}), so it \
-         cannot tell where Git must match the path with case and where without"
-    )
-}
-
-/// `path` as a `gitdir:` condition matches it, component by component: a component the
-/// directory holding it folds carries both cases of each ASCII letter, and every other byte is
-/// escaped as it was. The error is why no condition can name it.
-fn condition_path(
-    path: &Path,
-    rule: GitdirRule,
-    folds: &mut impl FnMut(&Path, &OsStr) -> Result<bool, String>,
-) -> Result<Vec<u8>, String> {
-    let Some(bytes) = path_bytes(path) else {
-        return Err(NOT_UNICODE.to_owned());
-    };
-    if rule.spelling(&bytes).contains(&b'\n') {
-        return Err(
-            "its path contains a newline, which Git cannot read in a configuration key".to_owned(),
-        );
-    }
-    let mut condition = Vec::new();
-    let mut parent = PathBuf::new();
-    for component in path.components() {
-        let Some(bytes) = path_bytes(Path::new(component.as_os_str())) else {
-            return Err(NOT_UNICODE.to_owned());
-        };
-        match component {
-            Component::Prefix(_) => matched(&mut condition, &rule.spelling(&bytes), false),
-            Component::RootDir => condition.push(b'/'),
-            Component::Normal(name) => {
-                let folded = folds(&parent, name).map_err(unmeasured)?;
-                if condition.last().is_some_and(|last| *last != b'/') {
-                    condition.push(b'/');
-                }
-                matched(&mut condition, &rule.spelling(&bytes), folded);
-            }
-            Component::CurDir | Component::ParentDir => {
-                return Err(String::from(
-                    "its path holds a `.` or `..` component, which the path Git matches never \
-                     does",
-                ));
-            }
-        }
-        parent.push(component);
-    }
-    Ok(condition)
 }
 
 fn folds_case(parent: &Path, name: &OsStr) -> Result<bool, String> {
@@ -724,110 +688,109 @@ mod tests {
         assert!(refused.contains("`..`"), "{refused}");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_registry_that_is_a_link_is_matched_where_it_resolves() {
-        use crate::workspace_manager::fixture::{create_dir, link_directory};
-        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "registry-link")
-            .expect("a scratch tree");
-        let root = std::fs::canonicalize(tree.path()).expect("the scratch tree's canonical path");
-        let include = root.join("recorded-objects.gitconfig");
-        let quoted = |text: &str| text.replace('\'', r"'\''");
-        // A path as a condition spells it when nothing folds: each glob byte escaped, then quoted.
-        let condition = |path: &Path| {
-            let mut escaped = String::new();
-            for character in path.to_string_lossy().chars() {
-                if matches!(character, '\\' | '*' | '?' | '[' | ']') {
-                    escaped.push('\\');
-                }
-                escaped.push(character);
-            }
-            quoted(&escaped)
+    fn a_component_outside_ascii_is_matched_by_a_star() {
+        let (root, spelled) = if cfg!(windows) {
+            (r"C:\", "C:/")
+        } else {
+            ("/", "/")
         };
-        let included = quoted(&include.to_string_lossy());
-        let absent = root.join("absent").join(".git");
-        create_dir(&absent);
-        let real = root.join("real").join(".git");
-        create_dir(&real.join("worktrees"));
-        let linked = root.join("linked").join(".git");
-        create_dir(&linked.join("registry"));
-        link_directory(Path::new("registry"), &linked.join("worktrees"));
-        for (common, resolved) in [
-            (&absent, None),
-            (&real, None),
-            (&linked, Some(linked.join("registry"))),
-        ] {
-            let scope =
-                ManagedRepository::matching(common, &include, GitdirRule::Posix, |_, _| Ok(false))
-                    .expect("a repository the runner can scope");
-            let mut expected = entries(
-                &format!("gitdir:{}", condition(common)),
+        let path = |names: &[&str]| {
+            names
+                .iter()
+                .fold(PathBuf::from(root), |path, name| path.join(name))
+        };
+        let include = path(&["qxz-star", "include"]);
+        let included = format!("{spelled}qxz-star/include");
+        let accented = path(&["qxz-star", "caf\u{e9}", "repo", ".git"]);
+        for (common, folding, pattern, worktrees) in [
+            (accented.clone(), false, "qxz-star/*/repo/.git", "worktrees"),
+            (
+                path(&["qxz-star", "it [x]", "r\u{e9}sum\u{e9}", ".git"]),
+                false,
+                r"qxz-star/it \[x\]/*/.git",
                 "worktrees",
-                &included,
-            );
-            if let Some(resolved) = &resolved {
-                expected.push(format!(
-                    " 'includeIf.gitdir:{}/*.path'='{included}'",
-                    condition(resolved)
-                ));
-            }
+            ),
+            (
+                accented.clone(),
+                true,
+                "[qQ][xX][zZ]-[sS][tT][aA][rR]/*/[rR][eE][pP][oO]/.[gG][iI][tT]",
+                WORKTREES_FOLDED,
+            ),
+            (
+                path(&["qxz-star", "\u{e9}t\u{e9}", ".caf\u{e9}", ".git"]),
+                false,
+                "qxz-star/*/*/.git",
+                "worktrees",
+            ),
+        ] {
+            let mut asked = Vec::new();
+            let scope = ManagedRepository::matching(
+                &common,
+                &include,
+                GitdirRule::native(),
+                |parent, name| {
+                    asked.push(parent.join(name));
+                    Ok(folding)
+                },
+            )
+            .expect("a fixed absolute path Git can read in a key");
             assert_eq!(
                 scope.parameters(),
-                expected,
-                "{}: Git matches a linked work tree's own Git directory where `worktrees` \
-                 resolves, so a `worktrees` that resolves elsewhere, here to {resolved:?}, gets \
-                 a condition of its own after the two, and an absent or real one gets none",
+                entries(&format!("gitdir:{spelled}{pattern}"), worktrees, &included),
+                "{}, every name folding: {folding}: a component that holds a byte outside ASCII \
+                 is a `*`, which matches it however the filesystem spells it, and every other \
+                 component is written as before",
+                common.display()
+            );
+            let mut looked_up: Vec<PathBuf> = common
+                .ancestors()
+                .filter(|ancestor| ancestor.parent().is_some())
+                .map(Path::to_path_buf)
+                .collect();
+            looked_up.reverse();
+            looked_up.push(common.join("refs"));
+            assert_eq!(
+                asked,
+                looked_up,
+                "{}: each component is looked up in the directory that holds it, one outside \
+                 ASCII too, and then `refs` in the common directory",
                 common.display()
             );
         }
-        let dangling = root.join("dangling").join(".git");
-        create_dir(&dangling);
-        let entry = dangling.join("worktrees");
-        link_directory(Path::new("registry"), &entry);
-        let error = std::fs::canonicalize(&entry).expect_err("a link whose target is missing");
-        let refused =
-            ManagedRepository::matching(&dangling, &include, GitdirRule::Posix, |_, _| Ok(false))
-                .expect_err("a `worktrees` nobody could resolve names no directory to match")
-                .to_string();
-        assert!(
-            refused.contains(&entry.display().to_string()) && refused.contains(&error.to_string()),
-            "the refusal names the entry and why it could not be resolved: {refused}"
-        );
-    }
-
-    #[test]
-    fn only_a_path_outside_ascii_ends_its_entries_with_the_setting_itself() {
-        let root = std::env::temp_dir();
-        let include = root.join("recorded-objects.gitconfig");
-        let entry = "'core.useReplaceRefs'='false'";
-        for (common, accented) in [
-            (root.join("repo").join(".git"), false),
-            (root.join("caf\u{e9}").join(".git"), true),
-            (root.join("caf\u{e9}").join("repo").join(".git"), true),
-        ] {
-            let scope =
-                ManagedRepository::matching(&common, &include, GitdirRule::native(), |_, _| {
+        let refused = ManagedRepository::matching(
+            &accented,
+            &include,
+            GitdirRule::native(),
+            |parent, name| {
+                if name == "caf\u{e9}" {
+                    Err(format!("{} is gone", parent.join(name).display()))
+                } else {
                     Ok(false)
-                })
-                .expect("an absolute path Git can read in a key");
-            let parameters = scope.parameters().to_string_lossy();
-            if accented {
-                assert!(
-                    parameters.ends_with(&format!(" {entry}"))
-                        && parameters.matches(entry).count() == 1,
-                    "{}: no condition can name every spelling of a path outside ASCII, so the \
-                     entries end, once, with the setting itself: {parameters}",
-                    common.display()
-                );
-            } else {
-                assert!(
-                    !parameters
-                        .to_ascii_lowercase()
-                        .contains("core.usereplacerefs"),
-                    "{}: an ASCII path keeps the two includes alone: {parameters}",
-                    common.display()
-                );
-            }
+                }
+            },
+        )
+        .expect_err("a component outside ASCII whose case nobody measured is never written")
+        .to_string();
+        assert!(
+            refused.contains("could not look the directories on that path up in another case")
+                && refused.contains("caf\u{e9} is gone"),
+            "{refused}"
+        );
+        if cfg!(windows) {
+            let share = format!(r"\\?\UNC\server\{}\repo\.git", "caf\u{e9}");
+            let scope = ManagedRepository::matching(
+                Path::new(&share),
+                &include,
+                GitdirRule::Windows,
+                |_, _| Ok(false),
+            )
+            .expect("a share Git can read in a key");
+            assert_eq!(
+                scope.parameters(),
+                entries("gitdir://server/*/repo/.git", "worktrees", &included),
+                "{share}: the server and the share name are judged each by itself"
+            );
         }
     }
 

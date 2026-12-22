@@ -418,41 +418,40 @@ fn v1_accented_repository_helper() {
     let include = tree.path().join("recorded-objects.gitconfig");
     std::fs::write(&include, RECORDED_OBJECTS_INCLUDE).expect("the include");
     let dir = tree.path().join("t");
-    let repository = |name: &str| {
-        let repository = dir.join(name);
-        std::fs::create_dir_all(&repository).expect("a repository's directory");
-        let blob = replaced_repository(&repository);
-        (repository, blob)
+    // Adds a work tree of `repository` at `linked`, and names that tree's own Git directory.
+    let linked_to = |repository: &Path, linked: &Path| {
+        case_git(
+            repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &linked.to_string_lossy(),
+            ],
+        );
+        PathBuf::from(case_git(linked, &["rev-parse", "--absolute-git-dir"]))
+            .file_name()
+            .map(|id| id.to_string_lossy().into_owned())
+            .expect("the linked work tree's own Git directory")
     };
-    let (managed, managed_blob) = repository("caf\u{e9}");
-    let (other, other_blob) = repository("other");
-    let (plain, _) = repository("plain");
+    let managed = dir.join("caf\u{e9}");
+    std::fs::create_dir_all(&managed).expect("the managed repository's directory");
+    let managed_blob = replaced_repository(&managed);
     let linked = dir.join("linked");
-    case_git(
-        &managed,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            &linked.to_string_lossy(),
-        ],
+    let id = linked_to(&managed, &linked);
+    // Two levels down, so the `*` that matches `café` does not reach it.
+    let other = dir.join("own").join("other");
+    std::fs::create_dir_all(&other).expect("a repository's directory");
+    let other_blob = replaced_repository(&other);
+    let common = std::fs::canonicalize(managed.join(".git")).expect("the common directory");
+    let runner = HostRunner::for_legacy_workspace(
+        ManagedRepository::new(&common, &include, GitdirRule::native()).expect("the scope"),
     );
-    let id = PathBuf::from(case_git(&linked, &["rev-parse", "--absolute-git-dir"]))
-        .file_name()
-        .map(|id| id.to_string_lossy().into_owned())
-        .expect("the linked worktree's own Git directory");
-    let scoped = |repository: &Path| {
-        let common = std::fs::canonicalize(repository.join(".git")).expect("the common directory");
-        HostRunner::for_legacy_workspace(
-            ManagedRepository::new(&common, &include, GitdirRule::native()).expect("the scope"),
-        )
-    };
-    let runner = scoped(&managed);
     let named = format!("scoped to {}", managed.display());
     for (workspace, what) in [
         (&managed, "the managed repository"),
-        (&linked, "its linked worktree"),
+        (&linked, "its linked work tree"),
     ] {
         assert_eq!(
             gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
@@ -463,153 +462,66 @@ fn v1_accented_repository_helper() {
     for workspace in [&managed, &other] {
         assert_eq!(
             gate_reads(&runner, &named, workspace, "-C", &other, &other_blob),
-            "recorded",
-            "{named}: a gate in {} reads {}, which neither include names, as it reads a \
-             spelling of the managed repository they miss: under a path outside ASCII the \
-             setting itself keeps every repository on the objects it records",
+            "replacing",
+            "{named}: a gate in {} reads {}, a repository a role makes for itself elsewhere, \
+             which keeps its replacements",
             workspace.display(),
             other.display()
         );
     }
-    let mut reached = 0_usize;
-    for respelling in ["CAF\u{c9}", "cafe\u{301}"] {
-        let respelled = dir.join(respelling).join(".git");
-        if !respelled.exists() {
-            continue;
-        }
-        reached += 1;
+    let (mut same, mut apart) = (0_usize, 0_usize);
+    for (at, respelling) in ["CAF\u{c9}", "cafe\u{301}"].into_iter().enumerate() {
+        let respelled = dir.join(respelling);
+        let (checkout, work_tree, blob, work_tree_id) = match std::fs::create_dir(&respelled) {
+            // This disk keeps the names apart: a repository of its own there, with a linked
+            // work tree, stands for a spelling the filesystem would equate.
+            Ok(()) => {
+                apart += 1;
+                let blob = replaced_repository(&respelled);
+                let work_tree = dir.join(format!("linked-{at}"));
+                let work_tree_id = linked_to(&respelled, &work_tree);
+                (respelled.clone(), work_tree, blob, work_tree_id)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                same += 1;
+                (
+                    managed.clone(),
+                    linked.clone(),
+                    managed_blob.clone(),
+                    id.clone(),
+                )
+            }
+            Err(error) => panic!("{}: {error}", respelled.display()),
+        };
+        let stored = respelled.join(".git");
         for (workspace, spelled, what) in [
+            (&checkout, stored.clone(), "the Git directory"),
             (
-                &managed,
-                respelled.clone(),
-                "the managed repository's Git directory",
-            ),
-            (
-                &linked,
-                respelled.join("worktrees").join(&id),
-                "its linked worktree's own Git directory",
+                &work_tree,
+                stored.join("worktrees").join(&work_tree_id),
+                "the linked work tree's own Git directory",
             ),
         ] {
             assert_eq!(
-                gate_reads(
-                    &runner,
-                    &named,
-                    workspace,
-                    "--git-dir",
-                    &spelled,
-                    &managed_blob
-                ),
+                gate_reads(&runner, &named, workspace, "--git-dir", &spelled, &blob),
                 "recorded",
-                "{named}: a gate names {what} as {}, a spelling the filesystem equates with \
-                 the stored one",
+                "{named}: a gate names {what} as {}, a spelling of `caf\u{e9}` the scope matches",
                 spelled.display()
             );
         }
     }
     if std::env::var_os("UPSTROKE_TEST_TEMP_FOLDS_CASE").is_some_and(|value| value == "1") {
         assert!(
-            reached >= 1,
+            same >= 1,
             "UPSTROKE_TEST_TEMP_FOLDS_CASE=1 declares that {} folds case, but neither `CAF\u{c9}` \
              nor `cafe\u{301}` reaches `caf\u{e9}`",
             dir.display()
         );
     }
     println!(
-        "v1-accented-repository: {} reached {reached} of 2 other spellings of `caf\u{e9}`, and \
-         every spelling reached read the recorded graph",
+        "v1-accented-repository: in {}, {same} of 2 other spellings of `caf\u{e9}` were the same \
+         directory and {apart} were directories of their own, and each read the recorded graph",
         dir.display()
-    );
-    let control = scoped(&plain);
-    assert_eq!(
-        gate_reads(
-            &control,
-            &format!("scoped to {}", plain.display()),
-            &plain,
-            "-C",
-            &other,
-            &other_blob
-        ),
-        "replacing",
-        "a runner scoped to the ASCII path {} has no reason to override {}, which keeps its \
-         replacement",
-        plain.display(),
-        other.display()
-    );
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "subprocess helper"]
-fn v1_linked_registry_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
-        return;
-    }
-    crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-linked-registry");
-    let tree =
-        crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "v1r").expect("a scratch tree");
-    let include = tree.path().join("recorded-objects.gitconfig");
-    std::fs::write(&include, RECORDED_OBJECTS_INCLUDE).expect("the include");
-    let dir = tree.path().join("t");
-    let repository = |name: &str| {
-        let repository = dir.join(name);
-        std::fs::create_dir_all(&repository).expect("a repository's directory");
-        let blob = replaced_repository(&repository);
-        (repository, blob)
-    };
-    let (managed, managed_blob) = repository("managed");
-    let (other, other_blob) = repository("other");
-    // The registry moved aside before Git makes it: `worktrees` is a relative link to
-    // `registry` beside it, the layout the start check lets through.
-    let stored = managed.join(".git");
-    std::fs::create_dir(stored.join("registry")).expect("the registry, aside");
-    crate::workspace_manager::fixture::link_directory(
-        Path::new("registry"),
-        &stored.join("worktrees"),
-    );
-    let linked = dir.join("linked");
-    case_git(
-        &managed,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            &linked.to_string_lossy(),
-        ],
-    );
-    let common = std::fs::canonicalize(&stored).expect("the common directory");
-    let own = PathBuf::from(case_git(&linked, &["rev-parse", "--absolute-git-dir"]));
-    assert_eq!(
-        own.parent(),
-        Some(common.join("registry").as_path()),
-        "Git resolves the link before it matches a condition, so the work tree's own Git \
-         directory is in `registry`, under no path the two includes name"
-    );
-    let runner = HostRunner::for_legacy_workspace(
-        ManagedRepository::new(&common, &include, GitdirRule::native()).expect("the scope"),
-    );
-    let named = format!("scoped to {}", managed.display());
-    for (workspace, what) in [
-        (&managed, "the main checkout"),
-        (&linked, "its linked work tree"),
-    ] {
-        assert_eq!(
-            gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
-            "recorded",
-            "{named}: a gate in {what}, with no `--git-dir`, reads the objects it records"
-        );
-    }
-    assert_eq!(
-        gate_reads(&runner, &named, &other, "-C", &other, &other_blob),
-        "replacing",
-        "{named}: {}, which no include names, keeps its replacement",
-        other.display()
-    );
-    println!(
-        "v1-linked-registry: a work tree of {} registered through a linked `worktrees` read \
-         the recorded graph, and {} kept its replacement",
-        managed.display(),
-        other.display()
     );
 }
 

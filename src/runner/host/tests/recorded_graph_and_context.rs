@@ -245,24 +245,10 @@ fn a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_eve
     );
     assert!(
         status.success(),
-        "the child scopes a v0.1 runner to `caf\u{e9}`, has its gates read it in each spelling \
-         its directory reaches and read a repository beside it, and scopes a control to an \
-         ASCII path, and ended {status:?}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_role_in_a_work_tree_whose_registry_is_a_link_reads_the_recorded_graph() {
-    let status = crate::workspace_manager::fixture::run_replacement_witness_child(
-        "runner::host::tests::v1_linked_registry_helper",
-    );
-    assert!(
-        status.success(),
-        "the child links `worktrees` in a repository's common directory to `registry` beside \
-         it, adds a work tree, scopes a v0.1 runner to the repository, has its gates read it \
-         from the main checkout and from the work tree and read an unrelated repository, and \
-         ended {status:?}"
+        "the child scopes a v0.1 runner to `caf\u{e9}`, has its gates read it, its linked work \
+         tree and each other spelling of `caf\u{e9}` its directory equates or makes on its own, \
+         and read a repository two levels down that keeps its replacements, and ended \
+         {status:?}"
     );
 }
 
