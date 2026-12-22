@@ -1392,6 +1392,8 @@ struct RefusedOrdinary {
     refusal: String,
 }
 
+/// `name` becomes a folder, so keep it to 40 characters or fewer: Windows
+/// refuses a path longer than 259, and Git's object files lie deep below it.
 fn a_refused_ordinary_attempt(name: &str) -> RefusedOrdinary {
     let mut run = Run::started(name);
     let dispatched = run.dispatch(ALPHA, 0);
@@ -1608,7 +1610,7 @@ fn the_review_input_is_read_for_a_capture_that_was_not_refused_and_for_no_other(
         started,
         capture,
         refusal,
-    } = a_refused_ordinary_attempt("review-input-not-read-for-a-refused-capture");
+    } = a_refused_ordinary_attempt("input-unread-after-a-refusal");
     assert!(!plan.reviewers.is_empty(), "the plan has a reviewer");
     let premise = crate::engine::classify::diff_failure(
         BINARY_DIFF,
