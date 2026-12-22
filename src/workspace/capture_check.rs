@@ -60,12 +60,8 @@ impl Workspace {
     pub(crate) fn capture_problem(&self) -> Result<Option<String>, UpstrokeError> {
         let staged = self.git_output_with_private_hooks(&["ls-files", "--stage", "-z"])?;
         let recorded = recorded_entries(&staged)?;
-        if let Some(entry) = recorded.iter().find(|entry| entry.mode == GITLINK_MODE) {
-            return Ok(Some(format!(
-                "`{}` is recorded as a Git repository of its own (a submodule). Upstroke \
-                 captures files only, so no task can finish while it is recorded.",
-                shown(entry.path)
-            )));
+        if let Some(problem) = recorded_repository(&recorded) {
+            return Ok(Some(problem));
         }
 
         let others = self.git_output_with_private_hooks(&[
@@ -97,6 +93,16 @@ impl Workspace {
         }
 
         self.worktree_filter_problem("git add")
+    }
+
+    /// The first of [`Self::capture_problem`]'s questions alone: whether the
+    /// index this workspace reads records a repository of its own (an entry of
+    /// mode 160000, at any stage), from `ls-files --stage`, answered with the
+    /// same sentence; `None` when it records none. `ls-files` reads the index
+    /// and starts Git inside no repository.
+    pub(super) fn recorded_repository_problem(&self) -> Result<Option<String>, UpstrokeError> {
+        let staged = self.git_output_with_private_hooks(&["ls-files", "--stage", "-z"])?;
+        Ok(recorded_repository(&recorded_entries(&staged)?))
     }
 
     /// The first path the index records where a real directory now stands
@@ -169,6 +175,21 @@ impl Workspace {
 struct Recorded<'a> {
     mode: &'a [u8],
     path: &'a [u8],
+}
+
+/// The first question's answer over the records of `ls-files --stage -z`: the
+/// sentence naming the first entry of mode 160000, at any stage.
+fn recorded_repository(recorded: &[Recorded<'_>]) -> Option<String> {
+    recorded
+        .iter()
+        .find(|entry| entry.mode == GITLINK_MODE)
+        .map(|entry| {
+            format!(
+                "`{}` is recorded as a Git repository of its own (a submodule). Upstroke \
+                 captures files only, so no task can finish while it is recorded.",
+                shown(entry.path)
+            )
+        })
 }
 
 /// The records of `ls-files --stage -z`, each `<mode> <object> <stage>\t<path>`.

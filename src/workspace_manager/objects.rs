@@ -191,6 +191,17 @@ impl WorkspaceManager {
     /// refuses first), so an ordinary capture passes an empty list and runs
     /// the one `add -A` it always ran.
     ///
+    /// # No repository is staged
+    ///
+    /// After the declared resolutions and before anything else is staged, the
+    /// index is read once more ([`Self::refuse_a_recorded_repository`]), and an
+    /// entry of mode 160000 fails the staging: a resolution's `git add` records
+    /// a conflicted path that a repository now stands in as one, and the `add
+    /// -A` after it would look inside that repository. The capture has already
+    /// asked the wider question of the whole worktree before it calls this
+    /// (`Workspace::capture_problem`), and this read holds the staging again
+    /// whether or not a resolution was declared.
+    ///
     /// # The manifest stays out of the candidate
     ///
     /// The `add -A` gets [`Self::CANDIDATE_STAGE_MANIFEST_EXCLUSION`] appended,
@@ -274,6 +285,7 @@ impl WorkspaceManager {
                 for resolution in resolutions {
                     self.git_ok(&path, &resolution.argv())?;
                 }
+                self.refuse_a_recorded_repository(&path)?;
                 let name = self.manifest_name(&path)?;
                 if matches!(
                     &name,
@@ -318,6 +330,49 @@ impl WorkspaceManager {
             },
         )
         .map_err(|error| self.refused_if_pruned(&path, error))
+    }
+
+    /// [`Self::candidate_stage`]'s hold before its `add -A`: a Git error when
+    /// the index of the worktree at `path` records a repository of its own (an
+    /// entry of mode 160000, at any stage), naming the first such path.
+    ///
+    /// The listing is read as [`Self::resolved_conflicts`] reads it (`ls-files
+    /// --stage -z`, unfiltered), and each record is split at its first tab
+    /// into `<mode> <object> <stage>` and the path. `ls-files` reads the index
+    /// alone and starts Git inside no repository.
+    fn refuse_a_recorded_repository(&self, path: &Path) -> Result<(), UpstrokeError> {
+        let listing = self.git_ok(
+            path,
+            &[
+                OsString::from("ls-files"),
+                OsString::from("--stage"),
+                OsString::from("-z"),
+            ],
+        )?;
+        let recorded = listing
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+            .find_map(|record| {
+                let tab = record.iter().position(|byte| *byte == b'\t')?;
+                let mode = record.split(|byte| *byte == b' ').next()?;
+                if mode == b"160000" {
+                    record.get(tab + 1..)
+                } else {
+                    None
+                }
+            });
+        match recorded {
+            None => Ok(()),
+            Some(entry) => Err(UpstrokeError::Git {
+                message: format!(
+                    "the index of {} records `{}` as a Git repository of its own (mode \
+                     160000), so nothing more is staged there: `git add` would look inside \
+                     that repository",
+                    path.display(),
+                    String::from_utf8_lossy(entry).escape_debug()
+                ),
+            }),
+        }
     }
 
     /// `Object.CandidateWriteTree` — `git write-tree` in the task worktree.

@@ -44,6 +44,9 @@ pub(crate) const REVIEW_DIFF_FLAGS: &[&str] = &[
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
+    // A gitmodules file's `ignore = all`, or `diff.ignoreSubmodules`, would
+    // otherwise leave a submodule's change out of the diff a reviewer judges.
+    "--ignore-submodules=none",
 ];
 
 pub(crate) const KEPT_PIN_SUFFIX: &str = "-kept";
@@ -667,6 +670,16 @@ impl Workspace {
         if let Some(problem) = self.worktree_filter_problem("git status")? {
             return Ok(Some(problem));
         }
+        // `git status` starts Git inside every repository the current index
+        // records, so the tree and then that index are asked first; the tree
+        // alone does not answer for the index, because a caller may name an
+        // older tree than the one the index holds.
+        if let Some(problem) = self.tree_input_problem(tree_oid)? {
+            return Ok(Some(problem));
+        }
+        if let Some(problem) = self.recorded_repository_problem()? {
+            return Ok(Some(problem));
+        }
         let status = self.git_output_with_private_hooks(&[
             "status",
             "--porcelain=v1",
@@ -685,7 +698,7 @@ impl Workspace {
             }
         }
 
-        self.tree_input_problem(tree_oid)
+        Ok(None)
     }
 
     fn tree_input_problem(&self, tree_oid: &str) -> Result<Option<String>, UpstrokeError> {

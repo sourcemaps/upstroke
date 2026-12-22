@@ -204,8 +204,19 @@ impl WorkspaceManager {
     }
 
     /// The index's unmerged entries as `--name-status --diff-filter=U -z`
-    /// records: the read [`Self::proposal_state`] makes, shared so that the two
-    /// conflict readers cannot disagree about what an unmerged entry is.
+    /// records: the read [`Self::proposal_state`] makes, with
+    /// `--ignore-submodules=all` added, shared by [`Self::unresolved_conflicts`]
+    /// and [`Self::repair_materialize`] so that those two cannot disagree about
+    /// what an unmerged entry is.
+    ///
+    /// Without the flag, `diff-files` starts Git inside every repository the
+    /// index records, to ask whether it has changed, and that Git obeys the
+    /// repository's own configuration (measured on Git 2.43.0 and 2.55.0). The
+    /// flag hides no conflict: it governs only that question about a recorded
+    /// repository's content, and `diff-files` lists an unmerged entry from the
+    /// index's stages apart from it, so a conflicted path is still listed, a
+    /// conflict over a recorded repository itself included (measured on the
+    /// same two).
     ///
     /// `diff-files` rather than the porcelain `git diff`, for the reason
     /// [`Self::proposal_state`] records: porcelain `diff` refreshes the index
@@ -215,6 +226,7 @@ impl WorkspaceManager {
             cwd,
             &[
                 OsString::from("diff-files"),
+                OsString::from("--ignore-submodules=all"),
                 OsString::from("--name-status"),
                 OsString::from("--diff-filter=U"),
                 OsString::from("-z"),

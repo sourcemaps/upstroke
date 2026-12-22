@@ -933,10 +933,7 @@ fn dirty_submodule_worktree_is_refused_before_gates() {
         .expect("inspect nested state")
         .expect("dirty submodule must fail closed");
     assert!(problem.contains("nested"), "{problem}");
-    assert!(
-        problem.contains("absent from the reviewed commit"),
-        "{problem}"
-    );
+    assert!(problem.contains("mode 160000"), "{problem}");
 }
 
 #[test]
@@ -1313,4 +1310,78 @@ fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
     }
     #[cfg(not(unix))]
     let _ = marker;
+}
+
+/// The review-input read asks the tree and then the index before it runs
+/// `git status`, which starts Git inside every repository the index records.
+/// A committed submodule whose repository puts its file under a clean filter
+/// of its own configuration is named over the staged tree by the tree's
+/// entry, and over the tree of the commit before it by the index's, and the
+/// filter, which writes a marker outside the worktree, never runs.
+#[cfg(unix)]
+#[test]
+fn the_review_input_read_names_a_submodule_before_git_status_enters_it() {
+    let (_child_tree, child) = temp_repo("review-submodule-child");
+    let (tree, repo) = temp_repo("review-submodule-parent");
+    let before = head_of(&repo);
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("protocol.file.allow=always"),
+            OsStr::new("submodule"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            child.as_os_str(),
+            OsStr::new("nested"),
+        ],
+    );
+    let ws = Workspace::open(&repo).expect("open parent");
+    ws.capture_diff().expect("stage the submodule");
+    ws.commit("seed submodule").expect("commit the submodule");
+
+    let marker = tree.path().join("planted-ran");
+    let nested = repo.join("nested");
+    test_fixture::write_file(nested.join(".gitattributes"), "README.md filter=planted\n")
+        .expect("the nested attribute");
+    run_git(
+        &nested,
+        &[
+            "config",
+            "filter.planted.clean",
+            &format!("printf 'ran\\n' >> '{}'; cat", marker.display()),
+        ],
+    );
+    // The committed length, or Git sees the change without reading the file.
+    test_fixture::write_file(nested.join("README.md"), "SEED\n").expect("the nested edit");
+
+    let staged = ws.staged_tree_oid().expect("the staged tree");
+    let problem = ws
+        .review_input_problem_for_tree(&staged)
+        .expect("the review-input read")
+        .expect("the staged tree's submodule is named");
+    assert!(problem.contains("`nested`"), "{problem}");
+    assert!(problem.contains("mode 160000"), "{problem}");
+    assert!(
+        !marker.exists(),
+        "the read over the staged tree ran no filter: {}",
+        marker.display()
+    );
+
+    let before_tree = format!("{before}^{{tree}}");
+    let older = String::from_utf8(run_git(&repo, &["rev-parse", &before_tree]))
+        .expect("an object id is ASCII")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        ws.review_input_problem_for_tree(&older)
+            .expect("the review-input read"),
+        Some(recorded_as_a_repository("nested")),
+        "a tree without the submodule, read while the index still records it"
+    );
+    assert!(
+        !marker.exists(),
+        "the read over the older tree ran no filter: {}",
+        marker.display()
+    );
 }

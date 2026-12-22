@@ -1378,3 +1378,243 @@ fn an_undecodable_rename_source_makes_the_region_repo_wide() {
         .collect();
     assert_eq!(paths, vec!["archive/auth.rs", "src/auth.rs"]);
 }
+
+/// A repository at `dir` with one committed file, `f.txt`, which the
+/// repository's own configuration then puts under a clean filter that writes
+/// `marker`, and which then holds new content of its committed length; its
+/// commit.
+#[cfg(unix)]
+fn a_repository_with_the_planted_filter(dir: &Path, marker: &Path) -> String {
+    create_dir(dir);
+    git(dir, &["init", "-q"]);
+    write_file(&dir.join("f.txt"), b"one\n");
+    git(dir, &["add", "f.txt"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=tests@upstroke.local",
+            "commit",
+            "-q",
+            "-m",
+            "one",
+        ],
+    );
+    write_file(&dir.join(".gitattributes"), b"f.txt filter=planted\n");
+    git(
+        dir,
+        &[
+            "config",
+            "filter.planted.clean",
+            &format!("printf 'ran\\n' >> '{}'; cat", marker.display()),
+        ],
+    );
+    // The committed length, or Git sees the change without reading the file.
+    write_file(&dir.join("f.txt"), b"two\n");
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// `candidate_stage` holds after the declared resolutions: a conflicted path
+/// a repository now stands in, declared resolved, is recorded by the
+/// resolution's `git add` as one entry of mode 160000, and the staging stops
+/// there, naming the path, before any Git starts inside the repository.
+/// Called directly, because the capture's own question would answer first.
+#[cfg(unix)]
+#[test]
+fn staging_stops_at_a_repository_a_declared_resolution_recorded() {
+    let fixture = Fixture::created("stage-resolution-repository");
+    let (slot, checkout, _) = a_conflicted_repair_slot(&fixture);
+    let marker = fixture.root.join("planted-ran");
+    super::fixture::remove_file(&checkout.join("a.txt"));
+    a_repository_with_the_planted_filter(&checkout.join("a.txt"), &marker);
+
+    let staged = fixture.manager.candidate_stage(
+        &mut NoHooks,
+        &slot,
+        &[DeclaredResolution {
+            path: "a.txt".to_owned(),
+            kind: ResolutionKind::Resolved,
+        }],
+    );
+    match staged {
+        Err(UpstrokeError::Git { message }) => {
+            assert!(message.contains("`a.txt`"), "{message}");
+        }
+        other => panic!("the staging stops at the recorded repository: {other:?}"),
+    }
+    let recorded = git(&checkout, &["ls-files", "--stage", "--", "a.txt"]);
+    assert!(
+        recorded.starts_with("160000 "),
+        "the resolution's `git add` recorded the repository: {recorded}"
+    );
+    assert!(
+        !marker.exists(),
+        "no Git started inside the repository: {}",
+        marker.display()
+    );
+}
+
+/// `candidate_stage` holds with no declared resolution too: an index that
+/// records an entry of mode 160000 fails the staging, naming the path, and
+/// nothing more is staged.
+#[test]
+fn staging_stops_at_a_recorded_repository_without_a_resolution() {
+    let fixture = Fixture::created("stage-recorded-repository");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    git(
+        &checkout,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},vendored", fixture.head),
+        ],
+    );
+    write_file(&checkout.join("beside.txt"), b"untracked\n");
+
+    match fixture.manager.candidate_stage(&mut NoHooks, &slot, &[]) {
+        Err(UpstrokeError::Git { message }) => {
+            assert!(message.contains("`vendored`"), "{message}");
+        }
+        other => panic!("the staging stops at the recorded repository: {other:?}"),
+    }
+    assert_eq!(
+        git(&checkout, &["ls-files", "--", "beside.txt"]),
+        "",
+        "the untracked file beside it is still not in the index"
+    );
+}
+
+/// The read of the index's unmerged entries starts Git inside no repository
+/// the index records, and still answers a conflict over one by its path.
+#[cfg(unix)]
+#[test]
+fn reading_the_unmerged_entries_enters_no_repository() {
+    let fixture = Fixture::created("unmerged-read-repository");
+    let recorded = |key: &str, marker: &Path| -> (Slot, PathBuf) {
+        let slot = fixture.add_task(&mut NoHooks, key, 1);
+        let checkout = fixture.manager.slot_path(&slot);
+        let commit = a_repository_with_the_planted_filter(&checkout.join("vendored"), marker);
+        git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},vendored"),
+            ],
+        );
+        (slot, checkout)
+    };
+
+    let plain_marker = fixture.root.join("planted-ran-by-plain-git");
+    let (_, plain) = recorded("bravo", &plain_marker);
+    let listed = git_out(
+        &plain,
+        &["diff-files", "--name-status", "--diff-filter=U", "-z"],
+    );
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert!(
+        plain_marker.exists(),
+        "plain `diff-files` starts Git inside the recorded repository, so the marker \
+         measures something"
+    );
+
+    let marker = fixture.root.join("planted-ran");
+    let (slot, checkout) = recorded("alpha", &marker);
+    assert_eq!(
+        fixture
+            .manager
+            .unresolved_conflicts(&slot)
+            .expect("the unmerged read"),
+        Vec::<String>::new()
+    );
+    assert!(
+        !marker.exists(),
+        "the unmerged read started no Git inside the repository: {}",
+        marker.display()
+    );
+
+    let zero = "0".repeat(fixture.head.len());
+    git_with_input(
+        &checkout,
+        &["update-index", "--index-info"],
+        format!(
+            "0 {zero}\tvendored\n160000 {} 1\tvendored\n160000 {} 2\tvendored\n\
+             160000 {} 3\tvendored\n",
+            fixture.seed, fixture.head, fixture.side
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .unresolved_conflicts(&slot)
+            .expect("the unmerged read"),
+        vec!["vendored".to_owned()],
+        "a conflict over a recorded repository is still answered by its path"
+    );
+}
+
+/// `candidate_diff` shows a submodule's change whatever the repository's
+/// settings would hide: the removal of an entry of mode 160000, between two
+/// trees written with plain Git, under a gitmodules file that says `ignore =
+/// all` and then under `diff.ignoreSubmodules` set to `all`.
+#[test]
+fn the_candidate_diff_shows_a_submodules_change_whatever_the_settings_hide() {
+    let fixture = Fixture::created("candidate-diff-submodule");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let trees = |gitmodules: &str| -> (String, String) {
+        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
+        git(&checkout, &["add", ".gitmodules"]);
+        git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendored", fixture.seed),
+            ],
+        );
+        let with = git(&checkout, &["write-tree"]);
+        git(&checkout, &["update-index", "--force-remove", "vendored"]);
+        (with, git(&checkout, &["write-tree"]))
+    };
+    let removal = "deleted file mode 160000";
+    for (what, gitmodules, setting) in [
+        (
+            "the gitmodules file says `ignore = all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n",
+            None,
+        ),
+        (
+            "`diff.ignoreSubmodules` is `all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n",
+            Some("all"),
+        ),
+    ] {
+        if let Some(value) = setting {
+            git(&fixture.base, &["config", "diff.ignoreSubmodules", value]);
+        }
+        let (with, without) = trees(gitmodules);
+        let hidden = git(&checkout, &["diff", &with, &without, "--"]);
+        assert!(
+            !hidden.contains(removal),
+            "{what}: plain `git diff` leaves the removal out, so the setting hides \
+             something: {hidden}"
+        );
+        let diff = fixture
+            .manager
+            .candidate_diff(&slot, &with, &without)
+            .expect("the candidate diff");
+        assert!(diff.contains(removal), "{what}: {diff}");
+    }
+}
