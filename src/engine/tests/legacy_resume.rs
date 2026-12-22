@@ -57,6 +57,17 @@ fn legacy_status_still_refuses_a_mismatched_self_reported_plan_hash() {
 }
 
 #[test]
+fn legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_retitled_one() {
+    resume_refusals::run_legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_retitled_one(
+    );
+}
+
+#[test]
+fn legacy_readers_accept_an_authentic_schema_2_plan_and_refuse_another_source_hash() {
+    resume_refusals::run_legacy_readers_accept_an_authentic_schema_2_plan_and_refuse_another_source_hash();
+}
+
+#[test]
 fn legacy_upgrade_never_blesses_a_modified_normalized_snapshot() {
     resume_refusals::run_legacy_upgrade_never_blesses_a_modified_normalized_snapshot();
 }
