@@ -32,8 +32,8 @@
 #   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
 #   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2
 #   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2
-#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2, plus the P3
-#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max         rule below
+#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2
+#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max
 #
 # A `findings/` pull request touches findings/ and nothing else, which is what makes its
 # `low` review safe -- the limit is enforced by validate-pr-branch.sh and not here. THE REVIEW OF A
@@ -41,12 +41,10 @@
 # That is the review's brief rather than an effort level, so it is stated here and carried by the
 # script that writes the brief; `effort_for findings` answers `low` and nothing more.
 #
-# THE P3 RULE (owner, 2026-09-08). A P3 lane is ready when its review carries no P0, P1 or P2 and
-# three P3s or fewer -- and a P3 carrying a failing test, reproduction or mutation witness is fixed
-# whatever the count (MAINTAINING.md step 5), so the tolerance is three UNWITNESSED P3s. It replaces
-# "ready only on a PASS", which could only ever be reached by looping reviews. It is a count and not
-# a severity, so it is not in `must_fix_for`'s answer; scripts/pr-ready-audit.sh applies it to the
-# `fix-p3` lane and is the only place it is applied.
+# THE P3 RULE (owner, 2026-12-22). In every lane a `security-trust` P3 is fixed before the merge and
+# any other P3 is not recorded, with the exceptions MAINTAINING.md step 5 names. It turns on a
+# category and not on a severity, so it is not in `must_fix_for`'s answer; scripts/pr-ready-audit.sh
+# applies it.
 #
 # ELEVEN LANES, ONE PER ROW. `fix-P0/` and `fix-P1/` share a row and so share the lane `fix-p0p1`;
 # `fix-P3/` and `bulk-fix-P3/` share a row and so share `fix-p3`. Thirteen prefixes, eleven lanes,
@@ -118,18 +116,15 @@ must_fix_for() {
 
 # may_accept_for <lane>: the severities that may be recorded as `accepted-risk` and accepted with
 # no manual read -- accepted only when the ledger row records the review's severity and matches any
-# category the review recorded, with a findings/ file omitted ONLY for a P3 when both the review
-# JSON and the ledger row classify the finding in one of the seven non-`security-trust` categories
-# -- as a space-separated list, tested by the caller the way `must_fix_for`'s is:
+# category the review recorded, with exactly one findings/ file -- as a space-separated list,
+# tested by the caller the way `must_fix_for`'s is:
 # `[[ " $may_accept " == *" $sev "* ]]`.
 #
-# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14 and 2026-12-15):
-# - A P3, in every lane, recorded with `disposition: accepted-risk` in the pull request body's
-#   ledger table, is accepted without the owner's read when its row records the review's severity
-#   (and agrees with any category the review JSON records). When both the review JSON and the
-#   ledger row classify that P3 in one of the seven non-`security-trust` categories, the ledger row
-#   is the sole record and no file under `findings/` is required; uncategorised reviews,
-#   `security-trust` findings, and `deferred` findings still require one file each.
+# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14, 2026-12-15 and 2026-12-22):
+# - A P3 whose review names no category, in every lane, recorded with `disposition: accepted-risk` in
+#   the pull request body's ledger table, is accepted without the owner's read when its row records
+#   the review's severity and one file is filed. A P3 the review categorises never gets here: the
+#   audit drops it or blocks it first.
 # - A non-`security-trust` P2, in lanes whose `must_fix_for` is `P0 P1` (`feature`, `refactor`,
 #   `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), recorded with `disposition: accepted-risk`, is
 #   accepted without the owner's read when BOTH the review JSON and the ledger row classify it in
@@ -271,8 +266,8 @@ lane_vocabulary() {
     "  category ends at a word boundary, so docs-contract-sweep begins with it and" \
     "  docs-contractual does not." \
     "" \
-    "  Both P3 rows fix P0-P2, plus the P3 rule: a review carrying no P0, P1 or P2 and three" \
-    "  UNWITNESSED P3s or fewer. A P3 carrying a witness is fixed whatever the count." \
+    "  Both P3 rows fix P0-P2, and in every lane a security-trust P3 is fixed and any other P3" \
+    "  is not recorded, with the exceptions MAINTAINING.md step 5 names." \
     "" \
     "  There is no default lane. .github/scripts/validate-pr-branch.sh refuses a head branch" \
     "  outside this vocabulary, and MAINTAINING.md states the rule."
