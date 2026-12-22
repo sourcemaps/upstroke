@@ -378,12 +378,16 @@ or resume reclaims what it then finds.
 **Engine Git children.** Every Git child the workspace manager starts runs with automatic
 maintenance off and attached (`maintenance.auto=false`, `gc.auto=0`, `gc.autoDetach=false`,
 `maintenance.autoDetach=false`), with rerere off (`rerere.enabled=false`), with
-`worktree.useRelativePaths=false`, and with `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty and
-`GIT_TERMINAL_PROMPT=0`. So an engine command never starts maintenance that could prune a
-registration from a detached process; an engine cherry-pick neither applies a resolution recorded at
-some other time nor records one, and rerere state is no longer an input to it; an engine add never
-changes the repository's format; and a command that needs an object a partial clone lacks fails,
-naming it, until the operator fetches it.
+`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, and with
+`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty, `GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`.
+So an engine command never starts maintenance that could prune a registration from a detached
+process; an engine cherry-pick neither applies a resolution recorded at some other time nor records
+one, and rerere state is no longer an input to it; an engine add never changes the repository's
+format; and a command that needs an object a partial clone lacks fails, naming it, until the
+operator fetches it. Git is told to sync the objects and refs an engine command writes before it
+returns, and so before any event the engine appends after it; on Git for Windows, a user's
+`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
+syncs (`core.fsyncMethod`) stays the user's setting (§19).
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
