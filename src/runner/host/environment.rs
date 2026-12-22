@@ -147,16 +147,31 @@ impl ManagedRepository {
             ))
         };
         // A filesystem may find a name outside ASCII under spellings its bytes do not match:
-        // another case, another Unicode normalisation. Such a component is written as `*`,
-        // which in Git's pattern stands for one whole component, so it matches every spelling.
-        // The cost: a repository whose path differs from this one only in such a component is
-        // matched as well.
+        // another case, another Unicode normalisation. In such a name each run of bytes outside
+        // ASCII, with the ASCII byte before it, as an accent may be a character of its own after
+        // its letter, is `*[! -~]*`: text with a byte outside printable ASCII, which neither an
+        // all-ASCII neighbour nor an empty name has. A run that may be all ASCII in another case,
+        // as `ß` may be `SS`, is `?*`, or `[!.]*` where it starts the name, so it is never `.` or
+        // `..`. A dot that starts the name stays out of any run, so the pattern still asks for
+        // it. The cost: a repository whose path differs from this one only in names that fit
+        // the same pattern is matched as well.
         let written = |into: &mut Vec<u8>, spelled: &[u8], folded: bool| {
-            if spelled.is_ascii() {
-                matched(into, spelled, folded);
-            } else {
-                into.push(b'*');
+            let (dot, mut kept) = (usize::from(spelled.first() == Some(&b'.')), 0);
+            while let Some(found) = spelled[kept..].iter().position(|byte| !byte.is_ascii()) {
+                let at = kept + found;
+                let start = at - usize::from(at > dot);
+                matched(into, &spelled[kept..start], folded);
+                kept = at + spelled[at..].iter().take_while(|b| !b.is_ascii()).count();
+                let run = String::from_utf8_lossy(&spelled[start..kept]);
+                into.extend_from_slice(if !run.to_lowercase().to_uppercase().is_ascii() {
+                    b"*[! -~]*"
+                } else if start <= dot {
+                    b"[!.]*"
+                } else {
+                    b"?*"
+                });
             }
+            matched(into, &spelled[kept..], folded);
         };
         let mut common = Vec::new();
         let mut parent = PathBuf::new();
@@ -165,14 +180,15 @@ impl ManagedRepository {
                 return Err(refuse(unicode));
             };
             match component {
-                // A share's server and share name are judged each by itself.
+                // A share's server and share name are judged each by itself, and a share name
+                // ignores case: what is kept of one outside ASCII carries both cases.
                 Component::Prefix(_) => {
                     let spelled = rule.spelling(&bytes);
                     for (at, name) in spelled.split(|byte| *byte == b'/').enumerate() {
                         if at > 0 {
                             common.push(b'/');
                         }
-                        written(&mut common, name, false);
+                        written(&mut common, name, !name.is_ascii());
                     }
                 }
                 Component::RootDir => common.push(b'/'),
@@ -689,58 +705,79 @@ mod tests {
     }
 
     #[test]
-    fn a_component_outside_ascii_is_matched_by_a_star() {
+    fn a_component_outside_ascii_is_matched_by_its_kept_characters_and_a_wildcard() {
         let (root, spelled) = if cfg!(windows) {
             (r"C:\", "C:/")
         } else {
             ("/", "/")
         };
-        let path = |names: &[&str]| {
+        let path = |names: &[&OsStr]| {
             names
                 .iter()
                 .fold(PathBuf::from(root), |path, name| path.join(name))
         };
-        let include = path(&["qxz-star", "include"]);
+        let include = path(&["qxz-star", "include"].map(OsStr::new));
         let included = format!("{spelled}qxz-star/include");
-        let accented = path(&["qxz-star", "caf\u{e9}", "repo", ".git"]);
-        for (common, folding, pattern, worktrees) in [
-            (accented.clone(), false, "qxz-star/*/repo/.git", "worktrees"),
+        let accented = path(&["qxz-star", "caf\u{e9}", "repo", ".git"].map(OsStr::new));
+        // The bytes `caf` and 0xe9, which are no UTF-8.
+        #[cfg(unix)]
+        let not_utf8 = [(
+            <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9").to_os_string(),
+            false,
+            "ca*[! -~]*",
+        )];
+        #[cfg(not(unix))]
+        let not_utf8: [(OsString, bool, &str); 0] = [];
+        let rows = [
+            ("caf\u{e9}", false, "ca*[! -~]*"),
+            ("caf\u{e9}", true, "[cC][aA]*[! -~]*"),
+            ("cafe\u{301}", false, "caf*[! -~]*"),
+            ("\u{fc}ber", false, "*[! -~]*ber"),
             (
-                path(&["qxz-star", "it [x]", "r\u{e9}sum\u{e9}", ".git"]),
+                "\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}",
                 false,
-                r"qxz-star/it \[x\]/*/.git",
-                "worktrees",
+                "*[! -~]*",
             ),
-            (
-                accented.clone(),
-                true,
-                "[qQ][xX][zZ]-[sS][tT][aA][rR]/*/[rR][eE][pP][oO]/.[gG][iI][tT]",
-                WORKTREES_FOLDED,
-            ),
-            (
-                path(&["qxz-star", "\u{e9}t\u{e9}", ".caf\u{e9}", ".git"]),
-                false,
-                "qxz-star/*/*/.git",
-                "worktrees",
-            ),
-        ] {
+            (".x\u{e9}", false, ".*[! -~]*"),
+            (".\u{e9}", false, ".*[! -~]*"),
+            ("\u{e9}a\u{e9}", false, "*[! -~]**[! -~]*"),
+            ("[\u{e9}]", false, r"*[! -~]*\]"),
+            ("stra\u{df}e", false, "str?*e"),
+            ("stra\u{df}e", true, "[sS][tT][rR]?*[eE]"),
+            ("\u{df}", false, "[!.]*"),
+            (".\u{df}", false, ".[!.]*"),
+        ]
+        .map(|(name, folds, pattern)| (OsString::from(name), folds, pattern));
+        for (name, folding, pattern) in rows.into_iter().chain(not_utf8) {
+            let common = path(&[
+                OsStr::new("qxz-star"),
+                &name,
+                OsStr::new("repo"),
+                OsStr::new(".git"),
+            ]);
             let mut asked = Vec::new();
             let scope = ManagedRepository::matching(
                 &common,
                 &include,
                 GitdirRule::native(),
-                |parent, name| {
-                    asked.push(parent.join(name));
-                    Ok(folding)
+                |parent, component| {
+                    asked.push(parent.join(component));
+                    Ok(folding && component == name.as_os_str())
                 },
             )
             .expect("a fixed absolute path Git can read in a key");
             assert_eq!(
                 scope.parameters(),
-                entries(&format!("gitdir:{spelled}{pattern}"), worktrees, &included),
-                "{}, every name folding: {folding}: a component that holds a byte outside ASCII \
-                 is a `*`, which matches it however the filesystem spells it, and every other \
-                 component is written as before",
+                entries(
+                    &format!("gitdir:{spelled}qxz-star/{pattern}/repo/.git"),
+                    "worktrees",
+                    &included
+                ),
+                "{}, its directory folding: {folding}: each run of bytes outside ASCII, with \
+                 the ASCII byte before it, is a wildcard that asks for a byte outside printable \
+                 ASCII, or for any text where its letters may all be ASCII in another case, \
+                 every other byte is written as before, and the ASCII letters a folding \
+                 directory keeps carry both cases",
                 common.display()
             );
             let mut looked_up: Vec<PathBuf> = common
@@ -788,8 +825,13 @@ mod tests {
             .expect("a share Git can read in a key");
             assert_eq!(
                 scope.parameters(),
-                entries("gitdir://server/*/repo/.git", "worktrees", &included),
-                "{share}: the server and the share name are judged each by itself"
+                entries(
+                    "gitdir://server/[cC][aA]*[! -~]*/repo/.git",
+                    "worktrees",
+                    &included
+                ),
+                "{share}: the server and the share name are judged each by itself, and the \
+                 letters kept of a share name outside ASCII carry both cases"
             );
         }
     }

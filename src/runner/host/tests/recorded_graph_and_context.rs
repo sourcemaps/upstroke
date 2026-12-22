@@ -245,10 +245,12 @@ fn a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_eve
     );
     assert!(
         status.success(),
-        "the child scopes a v0.1 runner to `caf\u{e9}`, has its gates read it, its linked work \
-         tree and each other spelling of `caf\u{e9}` its directory equates or makes on its own, \
-         and read a repository two levels down that keeps its replacements, and ended \
-         {status:?}"
+        "the child scopes a v0.1 runner to `caf\u{e9}` and has its gates read it, its linked \
+         work tree and each other spelling of `caf\u{e9}` its directory equates or makes on its \
+         own, and read `lib`, `cat` and the folder that holds them keep their replacements; \
+         it scopes others to a repository and to a separate Git directory, each named \
+         `\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}`, beside which `lib` and a checkout \
+         `other/worktrees` keep theirs; and it ended {status:?}"
     );
 }
 
