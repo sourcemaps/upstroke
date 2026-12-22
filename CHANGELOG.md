@@ -305,6 +305,10 @@
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
+- `upstroke run` now refuses to start when neither `HOME` nor `USERPROFILE` is set. It used to keep
+  its worktrees and logs in `upstroke` under the system's temporary folder, which on a shared Linux
+  machine another local user can create first. `upstroke resume` refuses in the same case to go on
+  with a run that an older version started, with a log of schema 1 to 3.
 
 ## 0.1.0 — 2026-08-10
 
