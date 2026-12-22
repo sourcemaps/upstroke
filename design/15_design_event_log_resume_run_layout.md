@@ -474,7 +474,7 @@ container role reads it through its projected Git view, whose own `config` sets
 `core.useReplaceRefs = false`; the view is writable and higher-precedence configuration outranks a
 repository's, so that is the policy of the view and not a tamper-proof boundary
 (`src/runner/container/view.rs`; root's Q2, accepted only in its host-witnessed scope). A
-repository a role creates, clones or is handed keeps Git's own semantics, with the one exception
+repository a role creates, clones or is handed keeps Git's own semantics, with the two exceptions
 the next paragraph names. A replacement graph is a ref outside the recorded inputs of a run, so
 a verdict that depended on one would not be reproducible from the record; an operator who wants
 the replaced history judged rewrites it, and the run judges what the repository then holds. The
@@ -496,22 +496,26 @@ resolves it before it matches, so the second condition names a path Git never se
 a linked work tree of such a repository reads the replaced graph
 (`PR781-A-LINKED-REGISTRY-ESCAPES-THE-INCLUDES-OF-A-HOST-ROLE`, deferred). Each component of
 those paths, `worktrees` included, is matched with case unless the directory holding it finds it
-under the other case, and then with either case of each ASCII letter. A component that holds a
-byte outside ASCII is matched by `*`, which stands for any one component: a filesystem may find
-such a name in a spelling its bytes do not give, a letter in its other case or another Unicode
-normalization. A repository whose path differs from the managed one's in such components only is
-then read as recorded too
+under the other case, and then with either case of each ASCII letter. In a component that holds a
+byte outside ASCII, each run of such bytes, with the ASCII character before it, is written as
+`*[! -~]*`, any text that holds a byte outside printable ASCII, and every other character as in an
+all-ASCII component: a filesystem may find such a name in a spelling its bytes do not give, a
+letter in its other case or another Unicode normalization. A run that is all ASCII in upper case,
+such as `ß`, is written as `?*`, or as `[!.]*` where it starts the name or follows the dot that
+does, because a filesystem may find it under ASCII letters alone. A repository whose path differs
+from the managed one's only in names that fit the same pattern, `cafè` beside `café`, is then read
+as recorded too
 (`PR781-A-NEIGHBOUR-THAT-DIFFERS-IN-AN-ACCENTED-COMPONENT-LOSES-ITS-REPLACEMENTS`, deferred). Git
 reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted `GIT_CONFIG_*`
 pairs, so in the managed repository's main worktree and in every linked one, the run's snapshots
 included, that setting comes last wherever Git names the Git directory in a spelling those
-conditions match. What they still miss is a character outside ASCII in place of an ASCII letter in
-a component that is all ASCII, where the filesystem folds it onto that letter, such as the Kelvin
-sign for `k` or the long s for `s`: a role that names the Git directory with it reads the replaced
-graph, and a gate over an untouched snapshot then fails
+conditions match. What they still miss, where the filesystem equates it, is another spelling of a
+character they match as itself, such as the Kelvin sign for `k`, the long s for `s` or `ß` for
+`ss`, and a run whose only character outside ASCII stands for an ASCII one or for nothing: a role
+that names the Git directory so reads the replaced graph, and a gate over an untouched snapshot
+then fails
 (`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, an accepted
-risk: no case or Unicode conversion turns an ordinary letter into one of those, so a role has to
-write one deliberately, and a role that wants replacements can turn them on anyway). A repository
+risk: its record lists the three kinds and gives the reasons). A repository
 a role creates for itself anywhere else matches neither condition and keeps its replacements. So
 does a repository whose path differs from the managed one's only in the case of all-ASCII components
 held by directories that keep case, unless such a directory also holds
