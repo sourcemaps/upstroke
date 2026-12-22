@@ -167,6 +167,8 @@ pub enum Queue {
         /// Why the runs aren't shown.
         reason: QueueGap,
     },
+    /// The repository's unfinished runs, and how many of the others there are.
+    Read(Runs),
 }
 
 /// Why the repository's runs aren't shown.
@@ -931,6 +933,27 @@ mod tests {
         });
         let json = serde_json::to_value(&allowance).expect("an allowance serializes");
         let expected = serde_json::json!({"state": "read", "pools": [], "windows_file": null});
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn a_queue_that_was_read_is_tagged_read_beside_its_runs_and_counts() {
+        let queue = Queue::Read(Runs {
+            runs: Vec::new(),
+            finished_runs: 12,
+            older_format_runs: 3,
+            unreadable_runs: vec![Id::run(RUN), None],
+            folders_without_a_run: 1,
+        });
+        let json = serde_json::to_value(&queue).expect("a queue serializes");
+        let expected = serde_json::json!({
+            "state": "read",
+            "runs": [],
+            "finished_runs": 12,
+            "older_format_runs": 3,
+            "unreadable_runs": [RUN, null],
+            "folders_without_a_run": 1
+        });
         assert_eq!(json, expected);
     }
 

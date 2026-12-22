@@ -9,9 +9,9 @@
 use std::fmt;
 
 use super::{
-    Allowance, AllowanceGap, Covers, Grants, GrantsGap, Left, LeftOut, LeftOutReason, Login,
-    Percent, Pool, Pools, Queue, QueueGap, Snapshot, Source, Timestamp, UnknownReason, Window,
-    WindowPeriod,
+    Allowance, AllowanceGap, Covers, Doing, Grants, GrantsGap, Left, LeftOut, LeftOutReason, Login,
+    Percent, Pool, Pools, Queue, QueueGap, Route, Run, RunState, Running, Runs, Snapshot, Source,
+    Startable, Step, Task, Timestamp, UnknownReason, Waiting, Window, WindowPeriod,
 };
 use crate::util::terminal::TerminalLines;
 
@@ -37,11 +37,34 @@ const EXHAUSTED: &str = "Exhaustion recorded. Current allowance unknown.";
 
 const NO_USABLE_REPORT: &str = "no usable provider report. `upstroke capacity` says why";
 
+const RUN_ORDER: &str = concat!(
+    "In each run's own order, not a recommendation. ",
+    "Each could start on its own; together they may not all fit.",
+);
+
+const OWN_NEXT_STEPS: &str = "It starts its own next steps.";
+
+const NO_COMMAND: &str = "This version can't print the command that continues it.";
+
+const MERGE_READY: &str = "its attempt passed and it is first in line";
+
+const RETRY_READY: &str = "its last attempt may be tried again";
+
+const STILL_STOP: &str =
+    "A budget, a spending approval or a used-up pool can still stop any of these.";
+
 const MINUTE: u64 = 60;
 
 const HOUR: u64 = 60 * MINUTE;
 
 const DAY: u64 = 24 * HOUR;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    CouldStart,
+    Running,
+    Waiting,
+}
 
 pub(super) fn render(snapshot: &Snapshot) -> String {
     let mut lines = TerminalLines::default();
@@ -52,19 +75,286 @@ pub(super) fn render(snapshot: &Snapshot) -> String {
         lines.push(format_args!("{NAMES_SHOWN}"));
     }
     lines.push(format_args!(""));
-    runs_section(&mut lines, &snapshot.queue);
+    runs_section(&mut lines, &snapshot.queue, snapshot.taken_at);
     lines.push(format_args!(""));
     allowance_section(&mut lines, snapshot);
     lines.push(format_args!(""));
     not_shown_section(&mut lines, snapshot);
+    closing_line(&mut lines, &snapshot.queue);
     lines.into_string()
 }
 
-fn runs_section(lines: &mut TerminalLines, queue: &Queue) {
-    lines.push(format_args!("RUNS"));
+fn runs_section(lines: &mut TerminalLines, queue: &Queue, taken_at: Timestamp) {
     match queue {
         Queue::NotAvailable { reason } => {
+            lines.push(format_args!("RUNS"));
             lines.push(format_args!("  {}", queue_gap(reason)));
+        }
+        Queue::Read(runs) => read_runs_sections(lines, runs, taken_at),
+    }
+}
+
+fn read_runs_sections(lines: &mut TerminalLines, runs: &Runs, taken_at: Timestamp) {
+    could_start_section(lines, runs, taken_at);
+    if runs.runs.is_empty() {
+        return;
+    }
+    lines.push(format_args!(""));
+    running_section(lines, &runs.runs, taken_at);
+    lines.push(format_args!(""));
+    waiting_section(lines, &runs.runs, taken_at);
+}
+
+fn could_start_section(lines: &mut TerminalLines, runs: &Runs, taken_at: Timestamp) {
+    lines.push(format_args!("COULD START NOW"));
+    let listed = listed_in(&runs.runs, Section::CouldStart);
+    if runs.runs.is_empty() {
+        lines.push(format_args!("  No unfinished runs."));
+    } else if listed.is_empty() {
+        lines.push(format_args!("  Nothing could start now."));
+    } else {
+        lines.push(format_args!("  {RUN_ORDER}"));
+    }
+    short_list_line(lines, runs.unreadable_runs.len());
+    for run in listed {
+        run_heading(lines, run, Section::CouldStart, taken_at);
+        for startable in &run.could_start {
+            startable_line(lines, startable);
+        }
+    }
+}
+
+fn running_section(lines: &mut TerminalLines, runs: &[Run], taken_at: Timestamp) {
+    lines.push(format_args!("RUNNING"));
+    let listed = listed_in(runs, Section::Running);
+    if listed.is_empty() {
+        lines.push(format_args!("  No task is running."));
+    }
+    for run in listed {
+        run_heading(lines, run, Section::Running, taken_at);
+        for running in &run.running {
+            running_line(lines, running, taken_at);
+        }
+    }
+}
+
+fn waiting_section(lines: &mut TerminalLines, runs: &[Run], taken_at: Timestamp) {
+    lines.push(format_args!("WAITING"));
+    let listed = listed_in(runs, Section::Waiting);
+    if listed.is_empty() {
+        lines.push(format_args!("  No task is waiting."));
+    }
+    for run in listed {
+        run_heading(lines, run, Section::Waiting, taken_at);
+        for waiting in &run.waiting {
+            waiting_line(lines, waiting);
+        }
+    }
+}
+
+fn closing_line(lines: &mut TerminalLines, queue: &Queue) {
+    let listed = match queue {
+        Queue::Read(runs) => !runs.runs.is_empty(),
+        Queue::NotAvailable { .. } => false,
+    };
+    if listed {
+        lines.push(format_args!(""));
+        lines.push(format_args!("{STILL_STOP}"));
+    }
+}
+
+fn short_list_line(lines: &mut TerminalLines, unreadable: usize) {
+    if unreadable > 0 {
+        let count = counted(unreadable, "run", "runs");
+        lines.push(format_args!(
+            "  This list may be short: {count} couldn't be read."
+        ));
+    }
+}
+
+fn run_heading(lines: &mut TerminalLines, run: &Run, section: Section, taken_at: Timestamp) {
+    if first_section(run) == section {
+        state_line(lines, run, taken_at);
+        counts_line(lines, run);
+        next_step_line(lines, run);
+    } else {
+        let name = run_name(run);
+        lines.push(format_args!("  {name}"));
+    }
+}
+
+fn state_line(lines: &mut TerminalLines, run: &Run, taken_at: Timestamp) {
+    let name = run_name(run);
+    let state = state_words(run.state);
+    let last = last_event(run.last_event_at, taken_at);
+    lines.push(format_args!("  {name}: {state}{last}"));
+}
+
+fn counts_line(lines: &mut TerminalLines, run: &Run) {
+    let tasks = counted(run.tasks.total, "task", "tasks");
+    let (merged, failed) = (run.tasks.merged, run.tasks.failed);
+    let in_use = run.places.in_use;
+    let places = counted(run.places.limit, "place", "places");
+    lines.push(format_args!(
+        "    {tasks}: {merged} merged, {failed} failed. {in_use} of {places} in use."
+    ));
+}
+
+fn next_step_line(lines: &mut TerminalLines, run: &Run) {
+    let step = next_step(run);
+    lines.push(format_args!("    {step}"));
+}
+
+fn startable_line(lines: &mut TerminalLines, startable: &Startable) {
+    let task = task_label(&startable.task);
+    let step = match &startable.step {
+        Step::Merge => format!("merge {task}: {MERGE_READY}"),
+        Step::Retry { route } => {
+            let route = route_words(*route);
+            format!("retry {task}: {RETRY_READY}; {route}")
+        }
+        Step::Start { needs, route } => {
+            let needs = needs_words(needs);
+            let route = route_words(*route);
+            format!("start {task}: {needs}; {route}")
+        }
+    };
+    lines.push(format_args!("    {step}"));
+}
+
+fn running_line(lines: &mut TerminalLines, running: &Running, taken_at: Timestamp) {
+    let task = task_label(&running.task);
+    let since = started(running.since, taken_at);
+    let doing = match running.doing {
+        Doing::Attempt { route } => {
+            let route = route_words(route);
+            format!("attempt {since}; {route}")
+        }
+        Doing::Merge => format!("merge {since}"),
+    };
+    lines.push(format_args!("    {task}: {doing}"));
+}
+
+fn waiting_line(lines: &mut TerminalLines, waiting: &Waiting) {
+    let task = task_label(&waiting.task);
+    lines.push(format_args!("    {task}"));
+}
+
+fn listed_in(runs: &[Run], section: Section) -> Vec<&Run> {
+    runs.iter().filter(|run| lists(section, run)).collect()
+}
+
+fn lists(section: Section, run: &Run) -> bool {
+    match section {
+        Section::CouldStart => !run.could_start.is_empty(),
+        Section::Running => !run.running.is_empty(),
+        // A run with nothing to start, under way or waiting would otherwise be listed nowhere.
+        Section::Waiting => !run.waiting.is_empty() || first_section(run) == Section::Waiting,
+    }
+}
+
+fn first_section(run: &Run) -> Section {
+    if !run.could_start.is_empty() {
+        Section::CouldStart
+    } else if !run.running.is_empty() {
+        Section::Running
+    } else {
+        Section::Waiting
+    }
+}
+
+fn run_name(run: &Run) -> String {
+    match &run.run {
+        Some(id) => format!("run {id}"),
+        None => "run with an unusual id".to_owned(),
+    }
+}
+
+fn state_words(state: RunState) -> &'static str {
+    match state {
+        RunState::Running => "running",
+        RunState::WaitingForAnswers => "waiting for answers",
+        RunState::AtRunBudget => "stopped at the run's budget",
+        RunState::AtTaskBudget => "stopped at a task's budget",
+        RunState::Stopped => "stopped",
+    }
+}
+
+fn last_event(at: Option<Timestamp>, taken_at: Timestamp) -> String {
+    match at {
+        Some(at) => format!(", last event {}", age(taken_at, at)),
+        None => String::new(),
+    }
+}
+
+fn next_step(run: &Run) -> String {
+    let Some(lead) = continue_lead(run) else {
+        return OWN_NEXT_STEPS.to_owned();
+    };
+    match &run.next_command {
+        Some(command) => format!("{lead}: {command}"),
+        None => NO_COMMAND.to_owned(),
+    }
+}
+
+fn continue_lead(run: &Run) -> Option<&'static str> {
+    match run.state {
+        RunState::Running => None,
+        RunState::WaitingForAnswers if run.could_start.is_empty() => {
+            Some("Answer its questions, then continue the run")
+        }
+        RunState::AtRunBudget => Some("Continue the run with a higher budget"),
+        RunState::AtTaskBudget => Some("Raise task_usd under [budgets], then continue the run"),
+        RunState::WaitingForAnswers | RunState::Stopped => {
+            Some("Nothing here starts until you continue the run")
+        }
+    }
+}
+
+fn started(since: Option<Timestamp>, taken_at: Timestamp) -> String {
+    match since {
+        Some(at) => format!("started {}", age(taken_at, at)),
+        None => "under way".to_owned(),
+    }
+}
+
+fn task_label(task: &Task) -> String {
+    let mut inside = task.kind.to_string();
+    for name in [&task.id, &task.title].into_iter().flatten() {
+        inside.push_str(", ");
+        inside.push_str(&quoted(name));
+    }
+    let label = format!("task {} ({inside})", task.number);
+    match task.repair_of {
+        Some(original) => format!("{label}, repair of task {original}"),
+        None => label,
+    }
+}
+
+fn route_words(route: Route) -> String {
+    let agent = route.agent.unwrap_or("another agent");
+    let model = route.model.unwrap_or("a model this version doesn't know");
+    match route.effort {
+        Some(effort) => format!("{agent}, {model}, {effort} effort"),
+        None => format!("{agent}, {model}"),
+    }
+}
+
+fn needs_words(needs: &[u32]) -> String {
+    match needs {
+        [] => "it needs no other task".to_owned(),
+        [_] => format!("{} is merged", task_numbers(needs)),
+        [_, _, ..] => format!("{} are merged", task_numbers(needs)),
+    }
+}
+
+fn task_numbers(numbers: &[u32]) -> String {
+    match numbers {
+        [] => "no task".to_owned(),
+        [only] => format!("task {only}"),
+        [rest @ .., last] => {
+            let rest: Vec<String> = rest.iter().map(u32::to_string).collect();
+            format!("tasks {} and {last}", rest.join(", "))
         }
     }
 }
@@ -391,7 +681,8 @@ fn utc_time(at: Timestamp) -> String {
 mod tests {
     use super::*;
     use crate::capacity::PoolKind;
-    use crate::overview::WindowsFile;
+    use crate::ir::{Effort, TaskKind};
+    use crate::overview::{Id, Places, TaskCounts, WaitReason, WindowsFile};
 
     const TAKEN: u64 = 1_797_948_191;
 
@@ -475,6 +766,75 @@ mod tests {
         "  The saved windows file is assumed to come from the same logins as these pools.",
     ];
 
+    const RUNS_MISSING: &str = "RUNS\n  Not shown: this version doesn't read runs yet.\n";
+
+    const STILL_STOP_LINE: &str =
+        "A budget, a spending approval or a used-up pool can still stop any of these.";
+
+    const IN_RUN_ORDER: &str = concat!(
+        "  In each run's own order, not a recommendation. ",
+        "Each could start on its own; together they may not all fit.",
+    );
+
+    const STOPPED_RUN: &str = "01KXB3M9Q2T7V5W8Y1Z4C6D0EF";
+
+    const RUNNING_RUN: &str = "01KXC7N4R8S2V6W0Y3Z5A9B1DG";
+
+    const ASTRA: Route = Route {
+        agent: Some("codex"),
+        model: Some("gpt-6.2-astra"),
+        effort: Some(Effort::High),
+    };
+
+    const SONNET: Route = Route {
+        agent: Some("claude-code"),
+        model: Some("claude-sonnet-5-5"),
+        effort: Some(Effort::Medium),
+    };
+
+    const NOBODY: Route = Route {
+        agent: None,
+        model: None,
+        effort: None,
+    };
+
+    const UNKNOWN_MODEL: Route = Route {
+        agent: Some("codex"),
+        model: None,
+        effort: Some(Effort::High),
+    };
+
+    const EXAMPLE: [&str; 19] = [
+        "COULD START NOW",
+        IN_RUN_ORDER,
+        "  run 01KXB3M9Q2T7V5W8Y1Z4C6D0EF: stopped, last event 12 min ago",
+        "    6 tasks: 2 merged, 0 failed. 0 of 2 places in use.",
+        concat!(
+            "    Nothing here starts until you continue the run: ",
+            "upstroke resume 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+        ),
+        "    merge task 2 (fix): its attempt passed and it is first in line",
+        concat!(
+            "    retry task 3 (docs): its last attempt may be tried again; ",
+            "codex, gpt-6.2-astra, high effort",
+        ),
+        concat!(
+            "    start task 4 (test): tasks 1 and 6 are merged; ",
+            "claude-code, claude-sonnet-5-5, medium effort",
+        ),
+        "",
+        "RUNNING",
+        "  run 01KXC7N4R8S2V6W0Y3Z5A9B1DG: running, last event 1 min ago",
+        "    3 tasks: 1 merged, 0 failed. 2 of 2 places in use.",
+        "    It starts its own next steps.",
+        "    task 2 (implement): attempt started 12 min ago; codex, gpt-6.2-astra, high effort",
+        "    task 3 (test): merge started 4 min ago",
+        "",
+        "WAITING",
+        "  run 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+        "    task 5 (docs)",
+    ];
+
     fn missing_halves(queue: QueueGap, names_shown: bool, hidden_warnings: usize) -> Snapshot {
         Snapshot {
             schema: crate::overview::SCHEMA,
@@ -555,6 +915,118 @@ mod tests {
 
     fn ago(seconds: u64) -> Timestamp {
         Timestamp::from_unix(TAKEN - seconds)
+    }
+
+    fn with_queue(runs: Vec<Run>, unreadable_runs: Vec<Option<Id>>) -> Snapshot {
+        let mut snapshot = missing_halves(QueueGap::NotReadByThisVersion, false, 2);
+        snapshot.queue = Queue::Read(Runs {
+            runs,
+            finished_runs: 0,
+            older_format_runs: 0,
+            unreadable_runs,
+            folders_without_a_run: 0,
+        });
+        snapshot
+    }
+
+    fn with_runs(sections: &[&str], listed: bool) -> String {
+        let missing = joined(&MISSING_HALVES);
+        assert!(missing.contains(RUNS_MISSING), "{missing}");
+        let read = missing.replacen(RUNS_MISSING, &joined(sections), 1);
+        if listed {
+            format!("{read}\n{STILL_STOP_LINE}\n")
+        } else {
+            read
+        }
+    }
+
+    fn unfinished(id: &str, state: RunState, last_event: u64) -> Run {
+        Run {
+            run: Id::run(id),
+            state,
+            last_event_at: Some(ago(last_event)),
+            places: places(0, 2),
+            tasks: counts(6, 2, 0),
+            next_command: Some(format!("upstroke resume {id}")),
+            could_start: Vec::new(),
+            running: Vec::new(),
+            waiting: Vec::new(),
+        }
+    }
+
+    fn places(in_use: u32, limit: u32) -> Places {
+        Places { limit, in_use }
+    }
+
+    fn counts(total: u32, merged: u32, failed: u32) -> TaskCounts {
+        TaskCounts {
+            total,
+            merged,
+            failed,
+        }
+    }
+
+    fn task(number: u32, kind: TaskKind) -> Task {
+        Task {
+            number,
+            repair_of: None,
+            kind,
+            id: None,
+            title: None,
+        }
+    }
+
+    fn merge(number: u32, kind: TaskKind) -> Startable {
+        Startable {
+            task: task(number, kind),
+            step: Step::Merge,
+        }
+    }
+
+    fn waiting(number: u32, kind: TaskKind) -> Waiting {
+        Waiting {
+            task: task(number, kind),
+            reasons: vec![WaitReason::Unknown],
+        }
+    }
+
+    fn example_stopped() -> Run {
+        let retry = Startable {
+            task: task(3, TaskKind::Docs),
+            step: Step::Retry { route: ASTRA },
+        };
+        let start = Startable {
+            task: task(4, TaskKind::Test),
+            step: Step::Start {
+                needs: vec![1, 6],
+                route: SONNET,
+            },
+        };
+        Run {
+            could_start: vec![merge(2, TaskKind::Fix), retry, start],
+            waiting: vec![waiting(5, TaskKind::Docs)],
+            ..unfinished(STOPPED_RUN, RunState::Stopped, 12 * MINUTE + 30)
+        }
+    }
+
+    fn example_running() -> Run {
+        let attempt = Running {
+            task: task(2, TaskKind::Implement),
+            doing: Doing::Attempt { route: ASTRA },
+            since: Some(ago(12 * MINUTE)),
+        };
+        let merging = Running {
+            task: task(3, TaskKind::Test),
+            doing: Doing::Merge,
+            since: Some(ago(4 * MINUTE + 59)),
+        };
+        Run {
+            places: places(2, 2),
+            tasks: counts(3, 1, 0),
+            next_command: None,
+            running: vec![attempt, merging],
+            ..unfinished(RUNNING_RUN, RunState::Running, MINUTE + 5)
+        }
     }
 
     #[test]
@@ -853,5 +1325,201 @@ mod tests {
             let text = named_with_file(Vec::new(), unmatched).to_text();
             assert_eq!(text, expected);
         }
+    }
+
+    #[test]
+    fn runs_that_were_read_fill_three_sections_exactly_as_the_format_says() {
+        let snapshot = with_queue(vec![example_stopped(), example_running()], Vec::new());
+        assert_eq!(snapshot.to_text(), with_runs(&EXAMPLE, true));
+    }
+
+    #[test]
+    fn with_no_unfinished_runs_the_first_section_alone_says_so_and_nothing_closes_the_text() {
+        let text = with_queue(Vec::new(), Vec::new()).to_text();
+        let section = ["COULD START NOW", "  No unfinished runs."];
+        assert_eq!(text, with_runs(&section, false));
+    }
+
+    #[test]
+    fn a_run_with_nothing_that_could_start_shows_its_state_where_it_first_appears() {
+        let asking = Run {
+            places: places(0, 3),
+            tasks: counts(4, 1, 1),
+            waiting: vec![waiting(4, TaskKind::Test)],
+            ..unfinished(STOPPED_RUN, RunState::WaitingForAnswers, 2 * HOUR)
+        };
+        let text = with_queue(vec![example_running(), asking], Vec::new()).to_text();
+        let sections = [
+            "COULD START NOW",
+            "  Nothing could start now.",
+            "",
+            "RUNNING",
+            "  run 01KXC7N4R8S2V6W0Y3Z5A9B1DG: running, last event 1 min ago",
+            "    3 tasks: 1 merged, 0 failed. 2 of 2 places in use.",
+            "    It starts its own next steps.",
+            "    task 2 (implement): attempt started 12 min ago; codex, gpt-6.2-astra, high effort",
+            "    task 3 (test): merge started 4 min ago",
+            "",
+            "WAITING",
+            "  run 01KXB3M9Q2T7V5W8Y1Z4C6D0EF: waiting for answers, last event 2 h ago",
+            "    4 tasks: 1 merged, 1 failed. 0 of 3 places in use.",
+            concat!(
+                "    Answer its questions, then continue the run: ",
+                "upstroke resume 01KXB3M9Q2T7V5W8Y1Z4C6D0EF",
+            ),
+            "    task 4 (test)",
+        ];
+        assert_eq!(text, with_runs(&sections, true));
+    }
+
+    #[test]
+    fn each_state_has_its_own_words_and_its_own_next_step() {
+        let command = format!("upstroke resume {STOPPED_RUN}");
+        let with_command = |lead: &str| format!("{lead}: {command}");
+        let continued = with_command("Nothing here starts until you continue the run");
+        let cases = [
+            (
+                RunState::Running,
+                false,
+                "running",
+                "It starts its own next steps.".to_owned(),
+            ),
+            (
+                RunState::WaitingForAnswers,
+                false,
+                "waiting for answers",
+                with_command("Answer its questions, then continue the run"),
+            ),
+            (
+                RunState::WaitingForAnswers,
+                true,
+                "waiting for answers",
+                continued.clone(),
+            ),
+            (
+                RunState::AtRunBudget,
+                false,
+                "stopped at the run's budget",
+                with_command("Continue the run with a higher budget"),
+            ),
+            (
+                RunState::AtTaskBudget,
+                false,
+                "stopped at a task's budget",
+                with_command("Raise task_usd under [budgets], then continue the run"),
+            ),
+            (RunState::Stopped, false, "stopped", continued),
+        ];
+        for (state, could_start, words, step) in cases {
+            let mut run = unfinished(STOPPED_RUN, state, 12 * MINUTE);
+            if could_start {
+                run.could_start = vec![merge(2, TaskKind::Fix)];
+            }
+            assert_eq!(state_words(state), words);
+            assert_eq!(next_step(&run), step, "{words}");
+        }
+        let without = Run {
+            next_command: None,
+            ..unfinished(STOPPED_RUN, RunState::AtRunBudget, 12 * MINUTE)
+        };
+        let no_command = "This version can't print the command that continues it.";
+        assert_eq!(next_step(&without), no_command);
+    }
+
+    #[test]
+    fn runs_that_couldnt_be_read_make_the_first_section_say_the_list_may_be_short() {
+        let none_listed = with_queue(Vec::new(), vec![Id::run(STOPPED_RUN), None]).to_text();
+        let two = "  This list may be short: 2 runs couldn't be read.";
+        let section = ["COULD START NOW", "  No unfinished runs.", two];
+        assert_eq!(none_listed, with_runs(&section, false));
+        let runs = vec![example_stopped(), example_running()];
+        let one_listed = with_queue(runs, vec![None]).to_text();
+        let mut expected = EXAMPLE.to_vec();
+        expected.insert(2, "  This list may be short: 1 run couldn't be read.");
+        assert_eq!(one_listed, with_runs(&expected, true));
+    }
+
+    #[test]
+    fn an_unusual_id_an_unknown_agent_or_model_and_a_missing_effort_read_in_words() {
+        let retry = Startable {
+            task: task(3, TaskKind::Docs),
+            step: Step::Retry { route: NOBODY },
+        };
+        let start = Startable {
+            task: task(2, TaskKind::Test),
+            step: Step::Start {
+                needs: vec![1],
+                route: UNKNOWN_MODEL,
+            },
+        };
+        let run = Run {
+            run: None,
+            places: places(0, 1),
+            tasks: counts(3, 1, 0),
+            next_command: None,
+            could_start: vec![retry, start],
+            ..unfinished(STOPPED_RUN, RunState::Stopped, 3 * HOUR)
+        };
+        let section = [
+            "COULD START NOW",
+            IN_RUN_ORDER,
+            "  run with an unusual id: stopped, last event 3 h ago",
+            "    3 tasks: 1 merged, 0 failed. 0 of 1 place in use.",
+            "    This version can't print the command that continues it.",
+            concat!(
+                "    retry task 3 (docs): its last attempt may be tried again; ",
+                "another agent, a model this version doesn't know",
+            ),
+            concat!(
+                "    start task 2 (test): task 1 is merged; ",
+                "codex, a model this version doesn't know, high effort",
+            ),
+            "",
+            "RUNNING",
+            "  No task is running.",
+            "",
+            "WAITING",
+            "  No task is waiting.",
+        ];
+        let text = with_queue(vec![run], Vec::new()).to_text();
+        assert_eq!(text, with_runs(&section, true));
+    }
+
+    #[test]
+    fn a_repair_names_the_task_it_repairs_and_a_task_id_and_title_stand_quoted_after_the_kind() {
+        let mut repair = merge(11, TaskKind::Fix);
+        repair.task.repair_of = Some(2);
+        let mut named = waiting(4, TaskKind::Test);
+        named.task.id = Some("t-json".to_owned());
+        named.task.title = Some("Write the JSON".to_owned());
+        let mut titled = waiting(7, TaskKind::Docs);
+        titled.task.title = Some("Fix the \"x\" parser's\nend".to_owned());
+        let run = Run {
+            could_start: vec![repair],
+            waiting: vec![named, titled],
+            ..unfinished(STOPPED_RUN, RunState::Stopped, 12 * MINUTE)
+        };
+        let text = with_queue(vec![run], Vec::new()).to_text();
+        let lines = [
+            concat!(
+                "    merge task 11 (fix), repair of task 2: ",
+                "its attempt passed and it is first in line",
+            ),
+            r#"    task 4 (test, "t-json", "Write the JSON")"#,
+            r#"    task 7 (docs, "Fix the \"x\" parser's\nend")"#,
+        ];
+        for line in lines {
+            assert!(text.lines().any(|each| each == line), "{line:?} in {text}");
+        }
+    }
+
+    #[test]
+    fn task_numbers_are_joined_with_commas_and_a_last_and() {
+        assert_eq!(task_numbers(&[2]), "task 2");
+        assert_eq!(task_numbers(&[4, 5]), "tasks 4 and 5");
+        assert_eq!(task_numbers(&[4, 5, 7]), "tasks 4, 5 and 7");
+        assert_eq!(needs_words(&[1]), "task 1 is merged");
+        assert_eq!(needs_words(&[4, 5, 7]), "tasks 4, 5 and 7 are merged");
+        assert_eq!(needs_words(&[]), "it needs no other task");
     }
 }
