@@ -478,4 +478,123 @@ mod tests {
         }
         accepted(&typed, &states, &resolved(tree.path()).join("locked"));
     }
+
+    /// Windows' own spellings and junctions, which only a Windows build can check: verbatim and
+    /// UNC paths, names Windows would change, drive-like names, and `..` after a junction.
+    #[cfg(windows)]
+    mod on_windows {
+        use super::*;
+
+        /// The test's own state directories, below its scratch tree; none of them exists.
+        fn absent_states(root: &Path) -> [PathBuf; 4] {
+            let home = root.join("home").join(STATE);
+            state_directories(&home, &root.join("repo").join(STATE))
+        }
+
+        /// `name` after `dir` and a backslash, joined as text: `Path::join` answers a name that
+        /// holds a drive, such as `C:report.md`, alone, which would lose the directory.
+        fn below(dir: &Path, name: &str) -> PathBuf {
+            let mut typed = dir.as_os_str().to_os_string();
+            typed.push("\\");
+            typed.push(name);
+            PathBuf::from(typed)
+        }
+
+        #[test]
+        fn pr495_windows_out_normalization_keeps_an_existing_target_visible() {
+            let tree = scratch("output-windows-visible");
+            let (root, real) = (tree.path(), resolved(tree.path()));
+            write_file(&root.join("kept.md"), b"kept\n");
+            let states = absent_states(root);
+            for base in [root, real.as_path()] {
+                refused(&base.join("kept.md"), &states, Refusal::OutputExists);
+                // Names Windows would open as kept.md: a last dot or space, or its data stream.
+                for name in ["kept.md.", "kept.md ", "kept.md. ", "kept.md::$DATA"] {
+                    refused(&base.join(name), &states, Refusal::OutputName);
+                }
+                accepted(&base.join("absent.md"), &states, &real);
+                for port in ["COM", "LPT"] {
+                    for digit in 1..=9 {
+                        for name in [format!("{port}{digit}"), format!("{port}{digit}.md")] {
+                            refused(&base.join(name), &states, Refusal::OutputName);
+                        }
+                    }
+                    for name in [format!("{port}0"), format!("{port}0.md")] {
+                        accepted(&base.join(name), &states, &real);
+                    }
+                }
+            }
+
+            // Step 1 alone, which looks nothing up: a lookup of these would ask the network.
+            for state in [".upstroke", ".UPSTROKE"] {
+                let spellings = [
+                    format!(r"\\{state}\share\plan.md"),
+                    format!(r"\\server\{state}\plan.md"),
+                    format!(r"\\?\UNC\{state}\share\plan.md"),
+                    format!(r"\\?\UNC\server\{state}\plan.md"),
+                ];
+                for typed in spellings {
+                    let refusal = typed_name(Path::new(&typed)).err();
+                    assert_eq!(refusal, Some(Refusal::ProtectedLocation), "{typed}");
+                }
+            }
+        }
+
+        #[test]
+        fn pr495_windows_out_loses_parent_is_refused_before_any_lookup() {
+            let tree = scratch("output-windows-drive-name");
+            let (root, real) = (tree.path(), resolved(tree.path()));
+            create_dir(&root.join("present"));
+            let states = absent_states(root);
+            for base in [root, real.as_path()] {
+                // Refused for the name before the parent is looked up, whether it exists or not.
+                for parent in ["present", "missing"] {
+                    for name in ["C:report.md", "c:report.md", "Z:report.md"] {
+                        let typed = below(&base.join(parent), name);
+                        refused(&typed, &states, Refusal::OutputName);
+                    }
+                }
+                let typed = below(&base.join("present"), "report.md");
+                accepted(&typed, &states, &real.join("present"));
+            }
+        }
+
+        #[test]
+        fn windows_dot_dot_after_a_junction_reports_the_directory_windows_uses() {
+            let tree = scratch("output-windows-dot-dot");
+            let root = tree.path();
+            let inner = root.join("far").join("inner");
+            create_dir(&inner);
+            link_directory(&inner, &root.join("junction"));
+            let states = absent_states(root);
+            let spelled = root.join("junction").join("..");
+            let typed = spelled.join("plan.md");
+            // `join` keeps the `..` of an ordinary path, so the check meets it as typed.
+            assert!(typed.iter().any(|part| part == ".."), "{typed:?}");
+            // `accepted` also asserts that the output is that directory joined to the name.
+            accepted(&typed, &states, &resolved(&spelled));
+        }
+
+        #[test]
+        fn a_windows_junction_into_a_state_directory_is_refused() {
+            let tree = scratch("output-windows-junction");
+            let (root, real) = (tree.path(), resolved(tree.path()));
+            // A per-user root named without a dot, as on a machine without a home, so that only
+            // the comparison with the state directories refuses a junction into it.
+            let home = root.join("machine").join("upstroke");
+            let states = state_directories(&home, &root.join("repo").join(STATE));
+            let docs = root.join("repo").join("docs");
+            create_dir(&docs);
+            let junctions = ["home", "home-runs", "project", "project-runs"];
+            for (state, junction) in states.iter().zip(junctions) {
+                create_dir(state);
+                link_directory(state, &root.join(junction));
+                let typed = root.join(junction).join("plan.md");
+                refused(&typed, &states, Refusal::ProtectedLocation);
+            }
+            link_directory(&docs, &root.join("ordinary"));
+            let typed = root.join("ordinary").join("plan.md");
+            accepted(&typed, &states, &real.join("repo").join("docs"));
+        }
+    }
 }
