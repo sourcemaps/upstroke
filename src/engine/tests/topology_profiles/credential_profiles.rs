@@ -281,3 +281,73 @@ pub(super) fn run_a_fresh_schema_4_run_whose_profile_an_oauth_token_would_overri
     assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
     until_released(&repo, &report.run_id);
 }
+
+pub(super) fn run_no_attempt_of_a_schema_4_run_or_its_resume_starts_on_a_paid_pool_listed_first() {
+    for kind in ["credits", "api-key"] {
+        let (tree, repo) = temp_engine_repo(&format!("topology-paid-pool-first-{kind}"));
+        let pools = tree.path().join("paid-first-pools.toml");
+        fs_write(
+            &pools,
+            format!(
+                "[pools.paid]\nkind = \"{kind}\"\nagent = \"claude-code\"\n\n\
+                 [pools.claude-max]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n"
+            ),
+        )
+        .expect("the pools file, its paid pool listed first");
+        let mut opts = topology_options(&repo);
+        opts.pools_path = Some(pools.clone());
+        let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+            TOPOLOGY_STUB_EDIT,
+            1,
+        )));
+
+        let parked = run_with(&opts, &source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{kind}: {parked:#?}");
+        until_released(&repo, &parked.run_id);
+        let started_on = || -> Vec<String> {
+            log_events(&repo, &parked.run_id)
+                .into_iter()
+                .filter(|event| event["event"] == "attempt_started")
+                .map(|event| {
+                    event["data"]["pool"]
+                        .as_str()
+                        .unwrap_or("<no pool>")
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            started_on(),
+            ["claude-max"],
+            "{kind}: the run's one attempt before it parked started on the included pool, though \
+             the `{kind}` pool is listed first for the same agent"
+        );
+
+        let [asked] = parked.questions.as_slice() else {
+            panic!("{kind}: one question: {parked:#?}");
+        };
+        submit_answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("the first".to_owned()),
+        )
+        .expect("the answer is recorded");
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        resume.pools_path = Some(pools);
+        let resumed = resume_with(&resume, &source).expect("the resume completes the run");
+        assert_eq!(
+            resumed.outcome(),
+            RunOutcome::Complete,
+            "{kind}: {resumed:#?}"
+        );
+        until_released(&repo, &resumed.run_id);
+
+        assert_eq!(
+            started_on(),
+            ["claude-max"; 3],
+            "{kind}: the resume read the pools file again and started every attempt it made on \
+             the included pool too"
+        );
+    }
+}

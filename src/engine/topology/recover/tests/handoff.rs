@@ -150,3 +150,13 @@ fn the_loop_inherits_the_committed_digest_recovery_verified() {
 fn a_prepared_pin_without_a_candidate_record_is_orphan_residue() {
     barrier_and_order::run_a_prepared_pin_without_a_candidate_record_is_orphan_residue();
 }
+
+#[test]
+fn a_rate_limited_included_pool_never_moves_the_run_to_a_paid_pool_of_its_agent() {
+    profiles_and_plans::run_a_rate_limited_included_pool_never_moves_the_run_to_a_paid_pool_of_its_agent();
+}
+
+#[test]
+fn a_reviewer_is_planned_on_its_agents_included_pool_though_a_paid_one_is_listed_first() {
+    profiles_and_plans::run_a_reviewer_is_planned_on_its_agents_included_pool_though_a_paid_one_is_listed_first();
+}
