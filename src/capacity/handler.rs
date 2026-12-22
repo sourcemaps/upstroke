@@ -909,8 +909,12 @@ impl Ledger {
             if let Some(pool) = pool {
                 let at = closed.closed.at;
                 activity.record_warmth(pool.slot, agent, model, at, now);
+                let buckets = pool.applicable_buckets(model);
+                if buckets.is_empty() {
+                    continue;
+                }
                 let draw = retained_draw(closed, model, evidence);
-                for bucket in pool.applicable_buckets(model) {
+                for bucket in buckets {
                     let pending = activity.draws.entry((pool.slot, bucket)).or_default();
                     pending.closed.push((at.unix_seconds(), draw));
                 }
@@ -1263,7 +1267,11 @@ fn retained_draw(closed: &ClosedGrant, model: &Name, evidence: BurnEvidence) -> 
         BurnEvidence::Unknown => {
             // Each amount bounds the same grant from below, so take the largest.
             let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
-            let rates = calibrate::lookup_model_rates(closed.grant.agent.as_str(), model);
+            // A lookup by digest hashes every candidate name, so skip it without tokens.
+            let rates = closed
+                .close
+                .tokens()
+                .and_then(|_| calibrate::lookup_model_rates(closed.grant.agent.as_str(), model));
             let subtotal = match closed.close.tokens().zip(rates) {
                 Some((tokens, rates)) => calibrate::price_tokens_u128(&tokens, rates)?,
                 None => 0,
