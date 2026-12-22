@@ -4098,7 +4098,7 @@ fn install_seccomp_policy(program: &mut [libc::sock_filter]) {
         libc::syscall(
             libc::SYS_prctl,
             libc::c_long::from(libc::PR_SET_SECCOMP),
-            libc::c_long::from(libc::SECCOMP_MODE_FILTER),
+            std::ffi::c_ulong::from(libc::SECCOMP_MODE_FILTER),
             std::ptr::from_ref(&filter),
             NONE,
             NONE,
