@@ -1265,6 +1265,15 @@ fn retained_draw(
     evidence: BurnEvidence,
 ) -> Option<u128> {
     let forecast = u128::from(expected_burn(&closed.request));
+    // Complete counts without a cost leave only the writes' retention unknown, so the
+    // price at the highest listed rate bounds the spend from above.
+    let counted = closed.close.tokens().zip(rates).filter(|(tokens, _)| {
+        closed.close.cost().is_none()
+            && calibrate::tokens_complete(closed.grant.agent.as_str(), tokens)
+    });
+    if let Some((tokens, rates)) = counted {
+        return calibrate::price_tokens_u128(&tokens, rates);
+    }
     match evidence {
         BurnEvidence::NotStarted => Some(0),
         BurnEvidence::Complete(burn) => Some(u128::from(burn)),
