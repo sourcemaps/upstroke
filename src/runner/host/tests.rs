@@ -537,6 +537,82 @@ fn v1_accented_repository_helper() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn v1_linked_registry_helper() {
+    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+        return;
+    }
+    crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-linked-registry");
+    let tree =
+        crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "v1r").expect("a scratch tree");
+    let include = tree.path().join("recorded-objects.gitconfig");
+    std::fs::write(&include, RECORDED_OBJECTS_INCLUDE).expect("the include");
+    let dir = tree.path().join("t");
+    let repository = |name: &str| {
+        let repository = dir.join(name);
+        std::fs::create_dir_all(&repository).expect("a repository's directory");
+        let blob = replaced_repository(&repository);
+        (repository, blob)
+    };
+    let (managed, managed_blob) = repository("managed");
+    let (other, other_blob) = repository("other");
+    // The registry moved aside before Git makes it: `worktrees` is a relative link to
+    // `registry` beside it, the layout the start check lets through.
+    let stored = managed.join(".git");
+    std::fs::create_dir(stored.join("registry")).expect("the registry, aside");
+    crate::workspace_manager::fixture::link_directory(
+        Path::new("registry"),
+        &stored.join("worktrees"),
+    );
+    let linked = dir.join("linked");
+    case_git(
+        &managed,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &linked.to_string_lossy(),
+        ],
+    );
+    let common = std::fs::canonicalize(&stored).expect("the common directory");
+    let own = PathBuf::from(case_git(&linked, &["rev-parse", "--absolute-git-dir"]));
+    assert_eq!(
+        own.parent(),
+        Some(common.join("registry").as_path()),
+        "Git resolves the link before it matches a condition, so the work tree's own Git \
+         directory is in `registry`, under no path the two includes name"
+    );
+    let runner = HostRunner::for_legacy_workspace(
+        ManagedRepository::new(&common, &include, GitdirRule::native()).expect("the scope"),
+    );
+    let named = format!("scoped to {}", managed.display());
+    for (workspace, what) in [
+        (&managed, "the main checkout"),
+        (&linked, "its linked work tree"),
+    ] {
+        assert_eq!(
+            gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
+            "recorded",
+            "{named}: a gate in {what}, with no `--git-dir`, reads the objects it records"
+        );
+    }
+    assert_eq!(
+        gate_reads(&runner, &named, &other, "-C", &other, &other_blob),
+        "replacing",
+        "{named}: {}, which no include names, keeps its replacement",
+        other.display()
+    );
+    println!(
+        "v1-linked-registry: a work tree of {} registered through a linked `worktrees` read \
+         the recorded graph, and {} kept its replacement",
+        managed.display(),
+        other.display()
+    );
+}
+
 #[test]
 #[ignore = "subprocess helper"]
 fn environment_dump_helper() {

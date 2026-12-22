@@ -251,6 +251,21 @@ fn a_role_reads_the_recorded_graph_of_a_repository_under_an_accented_path_in_eve
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_role_in_a_work_tree_whose_registry_is_a_link_reads_the_recorded_graph() {
+    let status = crate::workspace_manager::fixture::run_replacement_witness_child(
+        "runner::host::tests::v1_linked_registry_helper",
+    );
+    assert!(
+        status.success(),
+        "the child links `worktrees` in a repository's common directory to `registry` beside \
+         it, adds a work tree, scopes a v0.1 runner to the repository, has its gates read it \
+         from the main checkout and from the work tree and read an unrelated repository, and \
+         ended {status:?}"
+    );
+}
+
 const INHERITED_SELECTORS: [(&str, &str); 4] = [
     ("GIT_DIR", "/inherited/selected.git"),
     ("GIT_WORK_TREE", "/inherited/work"),
