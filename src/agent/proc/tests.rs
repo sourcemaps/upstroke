@@ -2069,6 +2069,23 @@ fn terminal_interrupt_helper() {
     if let Some(finish) = std::env::var_os("UPSTROKE_FINISH") {
         command.env("UPSTROKE_FINISH", finish);
     }
+    // Set before the monitor starts and the reaper forks, which both happen
+    // inside `run_with_timeout`.
+    for (variable, refused) in [
+        (
+            "UPSTROKE_TEST_MONITOR_REFUSED_SIGCONTS",
+            &termination::SIGCONTS_TO_REFUSE,
+        ),
+        (
+            "UPSTROKE_TEST_REAPER_REFUSED_SIGCONTS",
+            &termination::REAPER_SIGCONTS_TO_REFUSE,
+        ),
+    ] {
+        if let Some(count) = std::env::var_os(variable) {
+            let count = count.to_string_lossy().parse().expect("a SIGCONT count");
+            refused.store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     let result = run_with_timeout(command, "", Duration::from_secs(30));
     if std::env::var_os("UPSTROKE_EXPECT_JOB_CONTROL_REFUSAL").is_some() {
         let error = result.expect_err("host-owned SIGCONT must refuse default stop proxying");
@@ -2264,6 +2281,24 @@ fn spawn_signal_helper(tag: &str, expect_return: bool, ignore_sighup: bool) -> S
     }
     if tag == "custom-aux-signal" {
         helper.env("UPSTROKE_CUSTOM_AUX_SIGNAL_HANDLER", "1");
+    }
+    // SIGCONTs refused by the monitor and by the reaper: the sender a tag
+    // names refuses its first three, the other every one, so that it cannot
+    // continue the group in the named sender's place.
+    let refused_sigconts = match tag {
+        "job-control-reaper-refused" => Some((u32::MAX, 3)),
+        "job-control-monitor-refused-sigstop" | "job-control-monitor-refused-sigtstp" => {
+            Some((3, u32::MAX))
+        }
+        _ => None,
+    };
+    if let Some((monitor, reaper)) = refused_sigconts {
+        helper
+            .env(
+                "UPSTROKE_TEST_MONITOR_REFUSED_SIGCONTS",
+                monitor.to_string(),
+            )
+            .env("UPSTROKE_TEST_REAPER_REFUSED_SIGCONTS", reaper.to_string());
     }
     let blocked_signal = if tag == "job-control-cont-blocked" {
         Some(libc::SIGCONT)
@@ -2641,6 +2676,20 @@ fn terminal_input_and_output_stops_cover_the_isolated_tree() {
 #[test]
 fn uncatchable_sigstop_covers_the_isolated_tree() {
     assert_stop_covers_the_isolated_tree(libc::SIGSTOP, "job-control-sigstop");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_sigcont_is_sent_again_until_it_continues_the_isolated_tree() {
+    // The reaper's resume after SIGSTOP, then the monitor's after SIGSTOP and
+    // after SIGTSTP; `spawn_signal_helper` says which SIGCONTs each refuses.
+    for (signal, tag) in [
+        (libc::SIGSTOP, "job-control-reaper-refused"),
+        (libc::SIGSTOP, "job-control-monitor-refused-sigstop"),
+        (libc::SIGTSTP, "job-control-monitor-refused-sigtstp"),
+    ] {
+        assert_stop_covers_the_isolated_tree(signal, tag);
+    }
 }
 
 #[cfg(unix)]

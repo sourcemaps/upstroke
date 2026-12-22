@@ -1705,6 +1705,16 @@ mod termination {
     static PROBE_PID: AtomicI32 = AtomicI32::new(-1);
     static HANDLED_TERMINATION_MASK: AtomicU8 = AtomicU8::new(0);
     static STATE: OnceLock<Result<Arc<Mutex<State>>, String>> = OnceLock::new();
+    /// Test-only: how many more SIGCONTs `sigcont_refused` answers as refused
+    /// in this process without sending them. Zero refuses none.
+    #[cfg(test)]
+    pub(super) static SIGCONTS_TO_REFUSE: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    /// Test-only: what a reaper copies over `SIGCONTS_TO_REFUSE` when
+    /// `reaper_loop` starts, so the reaper and the monitor refuse apart.
+    #[cfg(test)]
+    pub(super) static REAPER_SIGCONTS_TO_REFUSE: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
 
     const GUARD_READY: u8 = 0x91;
     const GUARD_ARM: u8 = 0xa1;
@@ -2336,6 +2346,8 @@ mod termination {
     }
 
     fn monitor(state: Arc<Mutex<State>>) -> ! {
+        // Groups that refused SIGCONT, sent it again each pass until taken.
+        let mut refused = Vec::new();
         loop {
             let terminating = PENDING_TERMINATION.load(Ordering::SeqCst);
             if terminating != 0 {
@@ -2362,10 +2374,13 @@ mod termination {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 };
+                // Every way out of a suspend that does not end the process
+                // sends SIGCONT again.
+                refused.clear();
                 if !stop_groups(&groups) {
                     let groups = end_suspend(&state);
                     if PENDING_TERMINATION.load(Ordering::SeqCst) == 0 {
-                        signal_groups(&groups, libc::SIGCONT);
+                        continue_groups(&groups, &mut refused);
                     }
                     continue;
                 }
@@ -2390,7 +2405,7 @@ mod termination {
                     SUSPEND_ARMED.store(false, Ordering::SeqCst);
                     guard.disarm();
                     let groups = end_suspend(&state);
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                     continue;
                 }
 
@@ -2401,7 +2416,7 @@ mod termination {
                         guard.disarm();
                         let groups = end_suspend(&state);
                         if PENDING_TERMINATION.load(Ordering::SeqCst) == 0 {
-                            signal_groups(&groups, libc::SIGCONT);
+                            continue_groups(&groups, &mut refused);
                         }
                         continue;
                     }
@@ -2421,16 +2436,24 @@ mod termination {
                 let terminating = PENDING_TERMINATION.load(Ordering::SeqCst) != 0;
                 let _ = CONTINUE_REQUESTED.swap(false, Ordering::SeqCst);
                 if !terminating {
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                 }
                 continue;
             }
 
             if CONTINUE_REQUESTED.swap(false, Ordering::SeqCst) {
                 if let Some(groups) = groups_when_registered(&state, false) {
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                 } else {
                     CONTINUE_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            }
+
+            // Only a group in a snapshot is signalled: its lease keeps the
+            // number from being reused. No snapshot: the next pass tries.
+            if !refused.is_empty() {
+                if let Some(groups) = groups_when_registered(&state, false) {
+                    refused.retain(|pgid| groups.contains(pgid) && sigcont_refused(*pgid));
                 }
             }
 
@@ -2939,9 +2962,18 @@ mod termination {
         cleanup_delay_ms: u64,
         containers: Option<&ReaperContainers>,
     ) -> ! {
+        // A test's refusals for this reaper replace the monitor's it was
+        // forked with.
+        #[cfg(test)]
+        SIGCONTS_TO_REFUSE.store(
+            REAPER_SIGCONTS_TO_REFUSE.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         let mut pgid = 0_i32;
         let mut anchor = 0_i32;
         let mut mirrored_parent_stop = false;
+        // A resume the group refused, sent again after the next stable run.
+        let mut resume_owed = false;
         let mut parent_running_polls = 0_u8;
         if !write_raw(ack_fd, &[REAPER_READY]) {
             unsafe { libc::_exit(1) };
@@ -3010,12 +3042,17 @@ mod termination {
                 match process_is_stopped(parent) {
                     Some(true) if !mirrored_parent_stop => {
                         mirrored_parent_stop = unsafe { libc::kill(-pgid, libc::SIGSTOP) } == 0;
+                        // Stopped again, the group is continued by the next
+                        // resume anyway.
+                        if mirrored_parent_stop {
+                            resume_owed = false;
+                        }
                         parent_running_polls = 0;
                     }
                     Some(true) => parent_running_polls = 0,
-                    state @ Some(false) if mirrored_parent_stop => {
+                    state @ Some(false) if mirrored_parent_stop || resume_owed => {
                         if parent_has_stably_resumed(state, &mut parent_running_polls) {
-                            let _ = unsafe { libc::kill(-pgid, libc::SIGCONT) };
+                            resume_owed = sigcont_refused(pgid);
                             mirrored_parent_stop = false;
                             parent_running_polls = 0;
                         }
@@ -4405,6 +4442,45 @@ mod termination {
         }
     }
 
+    /// Sends SIGCONT to `pgid`'s group and answers whether it was refused:
+    /// `kill` failed and not with ESRCH, which says only that the group is
+    /// gone. No allocation, lock or formatting, so the forked reaper may call
+    /// it.
+    fn sigcont_refused(pgid: i32) -> bool {
+        #[cfg(test)]
+        if SIGCONTS_TO_REFUSE
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        // SAFETY: `pgid` is an agent's private group, so the negative id
+        // targets that group alone and never Upstroke's own.
+        let sent = unsafe { libc::kill(-pgid, libc::SIGCONT) };
+        sent != 0 && last_errno() != libc::ESRCH
+    }
+
+    /// Sends SIGCONT to each group of a snapshot and records in `refused` the
+    /// groups that refused it, for the monitor to send again. Says so on
+    /// standard error once, when `refused` stops being empty.
+    fn continue_groups(groups: &[i32], refused: &mut Vec<i32>) {
+        let none_refused = refused.is_empty();
+        for &pgid in groups {
+            refused.retain(|owed| *owed != pgid);
+            if sigcont_refused(pgid) {
+                refused.push(pgid);
+            }
+        }
+        if none_refused && !refused.is_empty() {
+            let _ = write_raw(
+                libc::STDERR_FILENO,
+                b"upstroke: an agent's process group refused SIGCONT; sending it again until the group takes it\n",
+            );
+        }
+    }
+
     fn signal_groups(groups: &[i32], signal: libc::c_int) {
         for pgid in groups {
             // SAFETY: every registered child was created with
@@ -5559,6 +5635,16 @@ mod termination {
             assert!(
                 errno == libc::EWOULDBLOCK || errno == libc::EAGAIN,
                 "the exclusive probe failed for an unrelated reason: {errno}"
+            );
+        }
+
+        #[test]
+        fn an_ended_isolated_tree_is_not_a_refused_sigcont() {
+            // No system hands out `i32::MAX` as a group, so `kill` answers
+            // ESRCH: the group is gone, which is the ordinary end of an agent.
+            assert!(
+                !sigcont_refused(i32::MAX),
+                "a group that does not exist was answered as a refused SIGCONT"
             );
         }
 
