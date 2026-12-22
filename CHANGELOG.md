@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-- An Antigravity attempt, a reviewer's included, is refused if the repository's `.agents` folder,
-  or one named `.agent`, `_agents` or `_agent`, holds anything but `skills` and `rules`: that CLI
-  starts the programs such a folder names, and no setting found stops them all. Remove the entry,
-  or select another agent. Texts in `skills` and `rules` still reach the model. Measured on Linux
-  with `agy` 1.6.2 and nowhere else.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -136,6 +131,11 @@
   `profile` is carried for Claude Code only, the one agent a run supports it for: for any other
   agent's pool a warning says it was not carried, and the pool's other settings are carried. The
   header `connect` writes in the pools file now says when it carries a `profile` and the usage keys.
+- An Antigravity attempt, a reviewer's included, is refused if the repository's `.agents` folder,
+  or one named `.agent`, `_agents` or `_agent`, holds anything but `skills` and `rules`: that CLI
+  starts the programs such a folder names, and no setting found stops them all. Remove the entry,
+  or select another agent. Texts in `skills` and `rules` still reach the model. Measured on Linux
+  with `agy` 1.6.2 and nowhere else.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic
