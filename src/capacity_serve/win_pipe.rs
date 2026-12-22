@@ -1920,6 +1920,138 @@ mod tests {
         movable::<PipeListener>();
     }
 
+    /// The production source files under `src`, by repository-relative path,
+    /// read as the parent module's census reads its sources: every `.rs` file,
+    /// walked in sorted order. A whole-file test module is left out, because
+    /// all of it is test code; [`reaches_win_pipe`] removes the rest of the
+    /// test code.
+    fn production_sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .expect("a source directory lists")
+                .map(|entry| entry.expect("a directory entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source_root = root.join("src");
+        let mut files = Vec::new();
+        walk(&source_root, &mut files);
+        let test_modules =
+            crate::effects::census_domain::whole_file_test_modules(&source_root, &files, 13);
+        files
+            .iter()
+            .filter(|path| !test_modules.contains(*path))
+            .map(|path| {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("a file under the root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let source = std::fs::read_to_string(path).expect("a source file reads");
+                (relative, source)
+            })
+            .collect()
+    }
+
+    /// The files, apart from this one, whose code names the `win_pipe` module
+    /// once [`crate::effects::production_code`] has blanked their comments,
+    /// their strings and their test-only items.
+    fn reaches_win_pipe(sources: &[(String, String)]) -> Vec<&str> {
+        const MODULE: &str = "win_pipe";
+        sources
+            .iter()
+            .filter(|(path, _)| path != "src/capacity_serve/win_pipe.rs")
+            .filter(|(_, source)| {
+                let code = crate::effects::production_code(source);
+                code.match_indices(MODULE).any(|(at, _)| {
+                    let before = code.get(..at).and_then(|s| s.chars().next_back());
+                    let after = code.get(at + MODULE.len()..).and_then(|s| s.chars().next());
+                    let bounded =
+                        |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    bounded(before) && bounded(after)
+                })
+            })
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn only_capacity_serve_reaches_win_pipe() {
+        let sources = production_sources();
+        assert!(
+            sources.len() > 150,
+            "only {} production source files were read; the census is measuring nothing",
+            sources.len()
+        );
+        for required in [
+            "src/lib.rs",
+            "src/main.rs",
+            "src/capacity_serve.rs",
+            "src/capacity_serve/win_pipe.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(path, _)| path == required),
+                "`{required}` is not in the census's domain"
+            );
+        }
+        assert_eq!(
+            reaches_win_pipe(&sources),
+            vec!["src/capacity_serve.rs"],
+            "the Win32 half of the pipe transport is reached through its parent module alone, \
+             which declares it; nothing else in production code may name `win_pipe`"
+        );
+
+        // The search itself, on texts small enough to read at a glance.
+        let named = [(
+            "src/engine/coordinator.rs".to_owned(),
+            "fn f() { let _ = crate::capacity_serve::win_pipe::connect; }\n".to_owned(),
+        )];
+        assert_eq!(
+            reaches_win_pipe(&named),
+            vec!["src/engine/coordinator.rs"],
+            "a text that names the module is found"
+        );
+        let in_a_comment = [(
+            "src/engine/coordinator.rs".to_owned(),
+            "// win_pipe is the Windows half of the transport\nfn f() {}\n".to_owned(),
+        )];
+        assert!(
+            reaches_win_pipe(&in_a_comment).is_empty(),
+            "a text that names the module only in a comment is not found"
+        );
+        let elsewhere = [
+            (
+                "src/engine/resume.rs".to_owned(),
+                "const S: &str = \"src/capacity_serve/win_pipe.rs\";\n".to_owned(),
+            ),
+            (
+                "src/engine/prose.rs".to_owned(),
+                "#[cfg(test)]\nmod tests {\n    use crate::capacity_serve::win_pipe;\n}\n"
+                    .to_owned(),
+            ),
+            (
+                "src/engine/helper.rs".to_owned(),
+                "fn win_pipe_helper() {}\n".to_owned(),
+            ),
+            (
+                "src/capacity_serve/win_pipe.rs".to_owned(),
+                "fn f() { let _ = super::win_pipe::connect; }\n".to_owned(),
+            ),
+        ];
+        assert!(
+            reaches_win_pipe(&elsewhere).is_empty(),
+            "a string, test code, a longer identifier and this file itself are not found"
+        );
+    }
+
     /// How long one read, write or connect of a test may take.
     #[cfg(windows)]
     const TEST_DEADLINE: Duration = Duration::from_secs(10);
@@ -2388,6 +2520,159 @@ mod tests {
         ];
         for (name, model, sdk) in codes {
             assert_eq!(model, sdk, "{name} is the code the Windows SDK gives it");
+        }
+    }
+
+    /// Three descriptors that a pipe the user must not trust may have, each
+    /// with a label that says what is wrong with it and names a directory:
+    /// the owner-only text with one more entry, which lets everyone read; the
+    /// owner-only text without its protected flag `P`; and the owner with no
+    /// access list at all, which admits everyone to everything.
+    #[cfg(windows)]
+    fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 3] {
+        let owner_only = owner_only_pipe_sddl(sid);
+        let unprotected = owner_only.replacen("D:P(", "D:(", 1);
+        assert_ne!(
+            unprotected, owner_only,
+            "the owner-only text has a protected flag to take away"
+        );
+        [
+            ("readable-by-everyone", format!("{owner_only}(A;;GR;;;WD)")),
+            ("unprotected", unprotected),
+            (
+                "no-access-control",
+                format!("O:{}D:NO_ACCESS_CONTROL", sid.as_str()),
+            ),
+        ]
+    }
+
+    /// Runs `listener.accept()` on a thread of its own and waits for its answer
+    /// until [`TEST_DEADLINE`]. When the deadline passes first, `stop`, the
+    /// listener's signal, is stopped, which ends the wait for a client, and the
+    /// test fails. The listener comes back with the answer, so the instance it
+    /// keeps lives on.
+    #[cfg(windows)]
+    fn accept_by_deadline(
+        mut listener: PipeListener,
+        stop: &StopSignal,
+    ) -> (PipeListener, Result<PipeConnection, PipeError>) {
+        let (sender, receiver) = mpsc::channel();
+        // The thread is never joined: the answer it sends is awaited with a
+        // deadline instead. The send fails only once the receiver has gone,
+        // after the deadline, when the test has failed already.
+        let _detached = thread::spawn(move || {
+            let accepted = listener.accept();
+            sender.send((listener, accepted)).is_ok()
+        });
+        let answer = receiver.recv_timeout(TEST_DEADLINE);
+        if answer.is_err() {
+            stop.stop().expect("the stop signal is stopped");
+        }
+        answer.expect("the accept returns before the deadline")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_served_pipe_belongs_to_the_user_and_admits_nobody_else() {
+        let (_tree, served) = fresh_serve_dir("pipe-owner-only");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let _listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
+        let client = open_pipe(served.endpoint(), &Deadline::from_now(TEST_DEADLINE))
+            .expect("the client end opens");
+        let view = read_security(&client, SE_KERNEL_OBJECT)
+            .expect("the pipe's security is read through the client end");
+        let user = current_user().expect("the current user is read");
+
+        assert_eq!(
+            view.owner.as_deref(),
+            Some(user.sid.as_slice()),
+            "the user owns the pipe"
+        );
+        assert!(view.dacl_present, "the pipe has an access list");
+        assert!(
+            view.dacl_protected,
+            "its access list is protected from inherited entries"
+        );
+        assert_eq!(view.aces.len(), 1, "its access list has one entry");
+        let entry = view.aces.first().expect("the access list has an entry");
+        assert_eq!(entry.kind, AceKind::Allow, "the entry allows");
+        assert_eq!(entry.sid, user.sid, "the entry names the user");
+        assert_eq!(
+            verify_pipe_security(&view, &user.sid),
+            Ok(()),
+            "the verdict accepts the pipe the listener serves"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_squatted_name_stops_the_listener() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "pipe-squatted")
+            .expect("a scratch tree is acquired");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        let stop = StopSignal::create().expect("a stop signal is created");
+
+        for (what, sddl) in untrusted_pipe_descriptors(&sid) {
+            let served = open_serve_dir(&tree.path().join(what), true)
+                .expect("the directory is created and opened");
+            let squatter = create_instance(&served.endpoint().to_wide_nul(), &sddl, true)
+                .expect("the squatter's instance is created");
+            let listened = listen(served.endpoint(), &stop);
+            assert!(
+                matches!(listened, Err(PipeError::AccessDenied)),
+                "a name a squatter holds with the {what} descriptor is refused: {listened:?}"
+            );
+
+            // With the squatter gone, the name is gone too: the refused listen
+            // left no instance of its own that listens.
+            drop(squatter);
+            let connected = connect(served.endpoint(), Duration::from_secs(5));
+            assert!(
+                matches!(connected, Err(PipeError::NotFound)),
+                "nothing listens on the name the {what} squatter held: {connected:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_client_says_nothing_to_a_pipe_it_does_not_trust() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "pipe-untrusted")
+            .expect("a scratch tree is acquired");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        let stop = StopSignal::create().expect("a stop signal is created");
+
+        for (what, sddl) in untrusted_pipe_descriptors(&sid) {
+            let served = open_serve_dir(&tree.path().join(what), true)
+                .expect("the directory is created and opened");
+            let name = served.endpoint().to_wide_nul();
+            let anchor = create_instance(&name, &sddl, true)
+                .expect("the untrusted pipe's first instance is created");
+            let listener = PipeListener {
+                name,
+                sddl,
+                anchor,
+                state: Anchor::Listening,
+                stop: stop.clone(),
+            };
+
+            let connected = connect(served.endpoint(), TEST_DEADLINE);
+            assert!(
+                matches!(connected, Err(PipeError::PeerAuthFailed { .. })),
+                "a client refuses the pipe with the {what} descriptor: {connected:?}"
+            );
+
+            let (_listener, accepted) = accept_by_deadline(listener, &stop);
+            let mut server = accepted.expect("the listener accepts the client that left");
+            assert_eq!(
+                server
+                    .receive_line(TEST_DEADLINE, Some(&stop))
+                    .expect("the server reads"),
+                ReadLine::Eof { partial: false },
+                "the client left the pipe with the {what} descriptor without sending a byte"
+            );
         }
     }
 }
