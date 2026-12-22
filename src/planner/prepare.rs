@@ -246,7 +246,8 @@ fn state_directories(home: &Path, project: &Path) -> [PathBuf; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace_manager::fixture::{scratch, write_file};
+    use crate::planner::refused_character;
+    use crate::workspace_manager::fixture::{create_dir, scratch, write_file};
 
     /// An absent output in the scratch tree, the brief, and the test's own empty configuration.
     fn options(tree: &Path, brief: Brief) -> Options {
@@ -417,5 +418,199 @@ mod tests {
         assert_eq!(refused, Some(Refusal::ContainerRunner));
         let shown = Refusal::ContainerRunner.to_string();
         assert_eq!(shown, told("upstroke plan requires a host runner"));
+    }
+
+    /// What the loader itself answers for the options' files: its warnings, or its message.
+    fn loaded(options: &Options, start: &Path) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+        let (file, pools) = (options.config.as_deref(), options.pools.as_deref());
+        match crate::config::load(file, start, pools, &mut warnings) {
+            Ok(_) => Ok(warnings),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Every name below `root`, with the bytes of each file, in sorted order.
+    fn contents(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            let entries = std::fs::read_dir(directory).expect("a scratch directory is listed");
+            for entry in entries {
+                let path = entry.expect("a scratch entry is read").path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                    found.push((path, None));
+                } else {
+                    let bytes = std::fs::read(&path).expect("a scratch file is read");
+                    found.push((path, Some(bytes)));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn refusals_come_in_the_documented_order() {
+        let tree = scratch("prepare-order");
+        let missing = tree.path().join("missing");
+        let brief = tree.path().join("brief.md");
+        let mut options = configured(tree.path(), "[routing\n", Brief::File(brief.clone()));
+        let Err(message) = loaded(&options, tree.path()) else {
+            panic!("the configuration must not parse");
+        };
+        options.output = missing.join("upstroke.toml");
+        assert_eq!(prepare(&options).err(), Some(Refusal::OutputName));
+
+        options.output = missing.join("plan.md");
+        assert_eq!(prepare(&options).err(), Some(Refusal::OutputParent));
+
+        create_dir(&missing);
+        let absent = Refusal::BriefUnreadable(ErrorKind::NotFound);
+        assert_eq!(prepare(&options).err(), Some(absent));
+
+        write_file(&brief, b"Plan the work.");
+        let unparsed = Refusal::Configuration(message);
+        assert_eq!(prepare(&options).err(), Some(unparsed));
+
+        write_file(&tree.path().join("planner.toml"), b"");
+        let prepared = prepare(&options).expect("every input is repaired");
+        let parent = std::fs::canonicalize(missing).expect("the parent resolves");
+        assert_eq!(prepared.parent(), parent);
+        assert_eq!(prepared.output(), parent.join("plan.md"));
+    }
+
+    #[test]
+    fn a_configuration_refusal_carries_the_loaders_message_on_one_line() {
+        let tree = scratch("prepare-config-unparsed");
+        let file = tree.path().join("planner.toml");
+        let named = format!("config error in {}: ", file.display());
+        // A table header left open, and a name that holds a line feed.
+        let cases = [
+            ("[routing\n", "invalid table header<U+000A>expected "),
+            ("\"one\\ntwo\" = 1\n", "field `one<U+000A>two`"),
+        ];
+        for (config, part) in cases {
+            let brief = Brief::Text("Plan the work.".to_string());
+            let options = configured(tree.path(), config, brief);
+            let Err(message) = loaded(&options, tree.path()) else {
+                panic!("{config:?} must not parse");
+            };
+            assert!(message.contains('\n'), "{message}");
+            let refused = prepare(&options).err();
+            assert_eq!(refused, Some(Refusal::Configuration(message.clone())));
+
+            let shown = Refusal::Configuration(message.clone()).to_string();
+            let reason = format!("could not load planner configuration: {message}");
+            assert_eq!(shown, told(&visible(&reason)));
+            let broken = shown.chars().any(|c| c == '\n' || refused_character(c));
+            assert!(!broken && shown.lines().count() == 1, "{shown}");
+            assert!(shown.contains(&named) && shown.contains(part), "{shown}");
+            assert!(shown.ends_with("Nothing was asked or spent."), "{shown}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_effort_is_refused_with_review_disabled() {
+        let tree = scratch("prepare-config-effort");
+        let config = concat!(
+            "[routing]\nreview = { enabled = false }\n\n",
+            "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n",
+            "model = \"gemini-4-neon\"\neffort = \"max\"\n",
+        );
+        let neon = PassBinding::new("antigravity", "gemini-4-neon");
+        let Err(error) = crate::review::check_primary_effort(&neon, Effort::Max) else {
+            panic!("gemini-4-neon has no `max` effort");
+        };
+        let message = error.to_string();
+        assert!(
+            message.starts_with("the `primary` review role cannot run: "),
+            "{message}"
+        );
+        assert!(message.contains("effort `max`"), "{message}");
+
+        let brief = Brief::Text("Plan the work.".to_string());
+        let refused = prepare(&configured(tree.path(), config, brief)).err();
+        assert_eq!(refused, Some(Refusal::UnsupportedEffort(message.clone())));
+        let shown = Refusal::UnsupportedEffort(message.clone()).to_string();
+        let reason = format!("the selected planner effort is unsupported: {message}");
+        assert_eq!(shown, told(&reason));
+
+        let supported = config.replace("\"max\"", "\"xhigh\"");
+        let brief = Brief::Text("Plan the work.".to_string());
+        let prepared = prepare(&configured(tree.path(), &supported, brief));
+        let prepared = prepared.expect("gemini-4-neon supports `xhigh`");
+        assert_eq!(prepared.effort(), Effort::XHigh);
+    }
+
+    #[test]
+    fn warnings_and_the_pool_reach_the_report() {
+        let tree = scratch("prepare-config-warned");
+        let config = concat!(
+            "[engine]\nshell = \"fish\"\n\n",
+            "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n",
+            "model = \"gemini-4-neon\"\neffort = \"low\"\n",
+        );
+        let brief = Brief::Text("Plan the work.".to_string());
+        let options = configured(tree.path(), config, brief);
+        let pool = concat!(
+            "[pools.nightly]\nkind = \"subscription-window\"\n",
+            "agent = \"antigravity\"\n",
+        );
+        write_file(&tree.path().join("pools.toml"), pool.as_bytes());
+        let file = tree.path().join("planner.toml");
+        let warning = format!(
+            "unknown [engine] shell `fish` in {} (using the platform default; known: cmd, sh, \
+             bash, powershell, pwsh)",
+            file.display()
+        );
+        let Ok(warned) = loaded(&options, tree.path()) else {
+            panic!("the configuration loads");
+        };
+        assert_eq!(warned.first(), Some(&warning));
+
+        let prepared = prepare(&options).expect("a warning refuses nothing");
+        assert_eq!(prepared.warnings(), warned);
+        assert_eq!(prepared.pool(), Some("nightly"));
+        let report = prepared.report();
+        let lines: Vec<&str> = report.split_inclusive('\n').collect();
+        let first = format!("warning: {warning}\n");
+        let chosen = concat!(
+            "Prospective agent: antigravity, model: gemini-4-neon, effort: low, ",
+            "pool: nightly\n",
+        );
+        assert_eq!(lines.first(), Some(&first.as_str()));
+        assert_eq!(lines.get(warned.len()), Some(&chosen));
+        assert_eq!(lines.len(), warned.len() + 5, "{report}");
+    }
+
+    #[test]
+    fn preparing_creates_and_changes_nothing() {
+        let tree = scratch("prepare-nothing-changes");
+        let brief = tree.path().join("brief.md");
+        write_file(&brief, b"Plan the work.\n");
+        let notes = tree.path().join("notes");
+        create_dir(&notes);
+        write_file(&notes.join("kept.md"), b"kept\n");
+        let ready = options(tree.path(), Brief::File(brief.clone()));
+        let container = tree.path().join("container.toml");
+        let runner = "[runner]\nkind = \"container\"\nimage = \"upstroke/ci:3.2\"\n";
+        write_file(&container, runner.as_bytes());
+        let refusing = Options {
+            output: notes.join("plan.md"),
+            brief: Brief::File(brief),
+            config: Some(container),
+            pools: ready.pools.clone(),
+        };
+        let before = contents(tree.path());
+
+        let prepared = prepare(&ready).expect("the request is prepared");
+        let resolved = std::fs::canonicalize(tree.path()).expect("the tree resolves");
+        assert_eq!(prepared.parent(), resolved);
+        assert_eq!(contents(tree.path()), before);
+
+        assert_eq!(prepare(&refusing).err(), Some(Refusal::ContainerRunner));
+        assert_eq!(contents(tree.path()), before);
     }
 }
