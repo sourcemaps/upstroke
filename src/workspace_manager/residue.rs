@@ -11,8 +11,8 @@
 //! touches an index -- a classifier that had to *compute* a content-addressed
 //! name would be performing the very effect it is classifying, which is why
 //! [`ResidueTarget::published`] carries the parent's record instead. The Git
-//! inspections it reads through (`git fsck --unreachable`, `rev-parse --verify
-//! --quiet`, `worktree list`, `status`, `diff --cached`) are the parent's
+//! inspections it reads through (`git fsck --unreachable`, `cat-file -e`,
+//! `rev-parse --verify --quiet`, `status`, `diff --cached`) are the parent's
 //! helpers, and so is every process start.
 //!
 //! **§6 and §7.** No shared ownership, lock or clone: [`ResidueTarget`] is
@@ -36,7 +36,8 @@
 //! line above holds for the names this module reads itself. It does not hold
 //! for what it reads *through*: the parent's inspections still fold some Git
 //! failures into an answer before the `?` here ever sees them — a failed
-//! `cat-file`, a `show-ref` that could not run, a `fsck` that did not finish.
+//! `cat-file -e` reads as an absent object, a failed `rev-parse HEAD` as no
+//! commit, and a failed `diff --cached --quiet` as a difference from `HEAD`.
 //! Making those trustworthy means reading a repository the way Git reads it
 //! (its gitfile grammar, its trace-polluted streams, with a bound on every
 //! read of a repository-controlled file), which is the parent's work and not
@@ -200,13 +201,16 @@ pub fn residue_classified_sites() -> Vec<EffectSiteId> {
 /// # Errors
 ///
 /// [`UpstrokeError::Git`] from one of the parent's read-only inspections;
-/// [`UpstrokeError::Io`] naming a path this module could not inspect — a
-/// residue name in a git dir, or the worktree's `.git` pointer (§7: only an
-/// actual not-found is absence, and an inspection this module makes and
-/// cannot complete is never an answer); or [`UpstrokeError::Refused`] for a
-/// site the frozen enums register no residue class for — the classifier is
-/// total over its domain and silent outside it, rather than answering `None`
-/// for a question nobody asked.
+/// [`UpstrokeError::Io`] naming a path this module or one of those inspections
+/// could not read: a residue name or the `HEAD` of a git dir, the worktree's
+/// `.git` pointer, the repository's common git dir, its registration store or
+/// a file in it, a directory of its object store, or any part of the path of
+/// the worktree or of a checkout the store names (§7: only an actual not-found
+/// is absence, and an inspection this module makes and cannot complete is
+/// never an answer); or [`UpstrokeError::Refused`] for a link on one of those
+/// two paths that leads to nothing, and for a site the frozen enums register
+/// no residue class for: the classifier is total over its domain and silent
+/// outside it, rather than answering `None` for a question nobody asked.
 pub fn classify_object_residue(
     site: EffectSiteId,
     target: &ResidueTarget<'_>,
@@ -344,9 +348,9 @@ fn internal_residue_present(
 ///
 /// # Errors
 ///
-/// [`UpstrokeError::Git`] from one of the parent's read-only inspections, or
-/// [`UpstrokeError::Io`] naming a path this module could not inspect: a
-/// residue name in a git dir, or the worktree's `.git` pointer.
+/// [`UpstrokeError::Git`] from one of the parent's read-only inspections; or
+/// [`UpstrokeError::Io`] naming a path, or [`UpstrokeError::Refused`] for a
+/// link that leads to nothing, as [`classify_object_residue`] lists them.
 pub fn observed_residue_elements(
     site: EffectSiteId,
     target: &ResidueTarget<'_>,
