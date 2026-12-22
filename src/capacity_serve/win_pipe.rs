@@ -2675,4 +2675,393 @@ mod tests {
             );
         }
     }
+
+    /// How long a read or a connect that must expire is given.
+    #[cfg(windows)]
+    const SHORT_DEADLINE: Duration = Duration::from_millis(100);
+
+    /// A stop signal that is stopped when the guard is dropped, as the test
+    /// that holds it ends, whether it passes or fails, so that no accept and no
+    /// read the test left on another thread waits on.
+    #[cfg(windows)]
+    struct StopAtEnd(StopSignal);
+
+    #[cfg(windows)]
+    impl StopAtEnd {
+        /// The guard of a new signal that is not stopped.
+        fn new() -> Self {
+            Self(StopSignal::create().expect("a stop signal is created"))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for StopAtEnd {
+        fn drop(&mut self) {
+            // A stop that fails leaves nothing else to do as the test ends.
+            let _ = self.0.stop();
+        }
+    }
+
+    /// Runs `work` on a thread of its own and returns the receiver its answer
+    /// comes back on, which the test awaits with a deadline. The thread is
+    /// never joined, and its send fails only once the receiver has gone, after
+    /// the test has failed.
+    #[cfg(windows)]
+    fn on_thread<T, F>(work: F) -> mpsc::Receiver<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let _detached = thread::spawn(move || sender.send(work()).is_ok());
+        receiver
+    }
+
+    /// The answer `receiver` brings before [`TEST_DEADLINE`].
+    #[cfg(windows)]
+    fn answer_of<T>(receiver: &mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(TEST_DEADLINE)
+            .expect("the thread answers before the deadline")
+    }
+
+    /// The line that client `index` of a test writes, without its line feed.
+    #[cfg(windows)]
+    fn client_line(index: usize) -> Vec<u8> {
+        format!("client {index}").into_bytes()
+    }
+
+    /// Writes `line` and a line feed on `client`, and reads the answer.
+    #[cfg(windows)]
+    fn exchange(client: &mut PipeConnection, line: &[u8]) -> Result<ReadLine, PipeError> {
+        let mut bytes = line.to_vec();
+        bytes.push(b'\n');
+        client.send_line(&bytes, TEST_DEADLINE, None)?;
+        client.receive_line(TEST_DEADLINE, None)
+    }
+
+    /// Serves one client on `connection`: reads its line, writes the line back
+    /// and then reads on until the client leaves. Returns what the two reads
+    /// gave.
+    #[cfg(windows)]
+    fn echo_until_left(
+        connection: &mut PipeConnection,
+        stop: &StopSignal,
+    ) -> Result<(ReadLine, ReadLine), PipeError> {
+        let read = connection.receive_line(TEST_DEADLINE, Some(stop))?;
+        if let ReadLine::Line(line) = &read {
+            let mut reply = line.clone();
+            reply.push(b'\n');
+            connection.send_line(&reply, TEST_DEADLINE, Some(stop))?;
+        }
+        let left = connection.receive_line(TEST_DEADLINE, Some(stop))?;
+        Ok((read, left))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reconnecting_never_finds_the_name_missing() {
+        // As many clients as the server may hold at once, one after another.
+        const CLIENTS: usize = 64;
+
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-reconnect");
+        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let server_stop = stop.clone();
+        let report = on_thread(move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
+            let mut exchanges = Vec::new();
+            for _ in 0..CLIENTS {
+                let mut connection = listener.accept()?;
+                exchanges.push(echo_until_left(&mut connection, &server_stop)?);
+            }
+            Ok(exchanges)
+        });
+
+        for index in 0..CLIENTS {
+            let connected = connect(served.endpoint(), TEST_DEADLINE);
+            assert!(
+                !matches!(connected, Err(PipeError::NotFound)),
+                "client {index} finds the pipe's name missing"
+            );
+            let mut client = connected.expect("each client connects");
+            let line = client_line(index);
+            assert_eq!(
+                exchange(&mut client, &line).expect("each client is answered"),
+                ReadLine::Line(line),
+                "client {index} hears its own line back"
+            );
+            // The client leaves before the next one comes.
+            drop(client);
+        }
+
+        let exchanges = answer_of(&report).expect("the server serves every client");
+        assert_eq!(
+            exchanges.len(),
+            CLIENTS,
+            "the server serves each client once"
+        );
+        for (index, (read, left)) in exchanges.into_iter().enumerate() {
+            assert_eq!(
+                read,
+                ReadLine::Line(client_line(index)),
+                "the server reads client {index}'s line"
+            );
+            assert_eq!(
+                left,
+                ReadLine::Eof { partial: false },
+                "client {index} leaves between two lines"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eight_clients_at_once_are_all_served() {
+        const CLIENTS: usize = 8;
+
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-eight-at-once");
+        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let server_stop = stop.clone();
+        // The server accepts every client before it answers any, so all eight
+        // are connected at once.
+        let report = on_thread(move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
+            let mut connections = Vec::new();
+            for _ in 0..CLIENTS {
+                connections.push(listener.accept()?);
+            }
+            let mut exchanges = Vec::new();
+            for connection in &mut connections {
+                exchanges.push(echo_until_left(connection, &server_stop)?);
+            }
+            Ok(exchanges)
+        });
+
+        // Every client sets out before any answer is awaited, because the
+        // server answers none until all of them have connected.
+        let mut clients = Vec::new();
+        for index in 0..CLIENTS {
+            let endpoint = served.endpoint().clone();
+            clients.push(on_thread(move || -> Result<ReadLine, PipeError> {
+                let mut client = connect(&endpoint, TEST_DEADLINE)?;
+                exchange(&mut client, &client_line(index))
+            }));
+        }
+        for (index, heard) in clients.iter().enumerate() {
+            assert_eq!(
+                answer_of(heard).expect("each client is answered"),
+                ReadLine::Line(client_line(index)),
+                "client {index} hears its own line back"
+            );
+        }
+
+        let exchanges = answer_of(&report).expect("the server serves every client");
+        assert_eq!(
+            exchanges.len(),
+            CLIENTS,
+            "the server serves each client once"
+        );
+        for (read, left) in exchanges {
+            assert!(
+                matches!(read, ReadLine::Line(_)),
+                "the server reads a line from each client: {read:?}"
+            );
+            assert_eq!(
+                left,
+                ReadLine::Eof { partial: false },
+                "each client leaves between two lines"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_overlong_line_is_refused_and_can_still_be_answered() {
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-overlong");
+        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let server_stop = stop.clone();
+        // The server hands its listener and its end of the connection back with
+        // its report, so the answer it wrote is not left on a pipe it closed.
+        let report = on_thread(move || {
+            let mut connection = listener.accept()?;
+            let read = connection.receive_line(TEST_DEADLINE, Some(&server_stop))?;
+            connection.send_line(b"refused\n", TEST_DEADLINE, Some(&server_stop))?;
+            Ok::<_, PipeError>((listener, connection, read))
+        });
+
+        let mut client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
+        // The bound counts the line feed that ends a line, so a whole frame of
+        // bytes without one is a byte too many.
+        let overlong = vec![b'x'; MAX_FRAME_BYTES];
+        client
+            .send_line(&overlong, TEST_DEADLINE, None)
+            .expect("the client writes a whole frame with no line feed");
+        assert_eq!(
+            client
+                .receive_line(TEST_DEADLINE, None)
+                .expect("the client reads"),
+            ReadLine::Line(b"refused".to_vec()),
+            "the client reads the answer to its overlong line"
+        );
+        let (_listener, _server, read) = answer_of(&report).expect("the server answers");
+        assert_eq!(
+            read,
+            ReadLine::TooLong,
+            "the server reads the line as too long"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_peer_times_out_and_its_partial_line_is_kept() {
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-silent-peer");
+        let listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let mut client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
+        let (_listener, accepted) = accept_by_deadline(listener, stop);
+        let mut server = accepted.expect("the listener accepts the client");
+
+        let silent = server.receive_line(SHORT_DEADLINE, Some(stop));
+        assert!(
+            matches!(silent, Err(PipeError::TimedOut)),
+            "a read from a silent peer times out: {silent:?}"
+        );
+
+        client
+            .send_line(b"abc", TEST_DEADLINE, None)
+            .expect("the client writes part of a line");
+        let partial = server.receive_line(SHORT_DEADLINE, Some(stop));
+        assert!(
+            matches!(partial, Err(PipeError::TimedOut)),
+            "a read of part of a line times out: {partial:?}"
+        );
+
+        client
+            .send_line(b"def\n", TEST_DEADLINE, None)
+            .expect("the client ends the line");
+        assert_eq!(
+            server
+                .receive_line(TEST_DEADLINE, Some(stop))
+                .expect("the server reads"),
+            ReadLine::Line(b"abcdef".to_vec()),
+            "the bytes read before the time-out begin the line"
+        );
+
+        client
+            .send_line(b"gh", TEST_DEADLINE, None)
+            .expect("the client writes part of another line");
+        drop(client);
+        assert_eq!(
+            server
+                .receive_line(TEST_DEADLINE, Some(stop))
+                .expect("the server reads"),
+            ReadLine::Eof { partial: true },
+            "the server sees the client leave inside a line"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_ends_a_pending_accept_and_a_pending_read() {
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-stop-pending");
+        let listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        // The client stays connected and says nothing, so a read waits for it.
+        let client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
+        let (mut listener, accepted) = accept_by_deadline(listener, stop);
+        let mut server = accepted.expect("the listener accepts the client");
+
+        // No other client comes, so the accept waits too.
+        let accepting = on_thread(move || listener.accept());
+        let reader_stop = stop.clone();
+        let reading = on_thread(move || server.receive_line(TEST_DEADLINE, Some(&reader_stop)));
+        let early = accepting.recv_timeout(SHORT_DEADLINE);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "the accept waits while no client comes: {early:?}"
+        );
+        let early = reading.recv_timeout(SHORT_DEADLINE);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "the read waits while the client says nothing: {early:?}"
+        );
+
+        stop.stop().expect("the stop signal is stopped");
+        let accepted = answer_of(&accepting);
+        assert!(
+            matches!(accepted, Err(PipeError::Stopped)),
+            "the stop ends the pending accept: {accepted:?}"
+        );
+        let read = answer_of(&reading);
+        assert!(
+            matches!(read, Err(PipeError::Stopped)),
+            "the stop ends the pending read: {read:?}"
+        );
+        drop(client);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_full_server_is_busy_and_recovers() {
+        let end = StopAtEnd::new();
+        let stop = &end.0;
+        let (_tree, served) = fresh_serve_dir("pipe-full");
+        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let mut held = Vec::new();
+        for _ in 0..pipe_model::MAX_ACTIVE_CONNECTIONS {
+            let client = connect(served.endpoint(), TEST_DEADLINE).expect("a client connects");
+            let (back, accepted) = accept_by_deadline(listener, stop);
+            listener = back;
+            let server = accepted.expect("the listener accepts while it has room");
+            held.push((client, server));
+        }
+
+        // The anchor is the last instance the limit allows: it still takes a
+        // client, but no instance can be created to take its place.
+        let mut waiting =
+            connect(served.endpoint(), TEST_DEADLINE).expect("one more client connects");
+        let (back, accepted) = accept_by_deadline(listener, stop);
+        listener = back;
+        assert!(
+            matches!(accepted, Err(PipeError::Busy)),
+            "with every connection held, the accept is busy: {accepted:?}"
+        );
+        let further = connect(served.endpoint(), SHORT_DEADLINE);
+        assert!(
+            matches!(further, Err(PipeError::Busy)),
+            "a further client finds the pipe busy, not missing: {further:?}"
+        );
+
+        let (client, server) = held.pop().expect("a connection is held");
+        drop(server);
+        drop(client);
+        let (_listener, accepted) = accept_by_deadline(listener, stop);
+        let mut server = accepted.expect("the accept succeeds once a connection has closed");
+        waiting
+            .send_line(b"waited\n", TEST_DEADLINE, None)
+            .expect("the waiting client writes a line");
+        assert_eq!(
+            server
+                .receive_line(TEST_DEADLINE, Some(stop))
+                .expect("the server reads"),
+            ReadLine::Line(b"waited".to_vec()),
+            "the connection the accept hands out is the waiting client's"
+        );
+        server
+            .send_line(b"served\n", TEST_DEADLINE, Some(stop))
+            .expect("the server answers");
+        assert_eq!(
+            waiting
+                .receive_line(TEST_DEADLINE, None)
+                .expect("the waiting client reads"),
+            ReadLine::Line(b"served".to_vec()),
+            "the client that waited is served"
+        );
+    }
 }
