@@ -25,14 +25,14 @@ pub(super) struct Target {
 }
 
 /// Step 1: the path as typed, checked before any file system or environment access. Answers the
-/// name, the raw text after the last separator.
+/// name, the raw text after the last separator, where a colon does not separate.
 pub(super) fn typed_name(typed: &Path) -> Result<&OsStr, Refusal> {
     let raw = native_units(typed.as_os_str());
-    let parts: Vec<&[u16]> = raw.split(|&unit| separator(unit)).collect();
-    if parts.iter().any(|part| ascii_eq(part, STATE)) {
+    if holds_state(&raw, cfg!(windows)) {
         return Err(Refusal::ProtectedLocation);
     }
-    let (Some(&name), Some(file_name)) = (parts.last(), typed.file_name()) else {
+    let last = raw.rsplit(|&unit| separator(unit, cfg!(windows))).next();
+    let (Some(name), Some(file_name)) = (last, typed.file_name()) else {
         return Err(Refusal::OutputName);
     };
     let special = ascii_eq(name, ".") || ascii_eq(name, "..") || ascii_eq(name, CONFIG);
@@ -56,10 +56,11 @@ pub(super) fn target(typed: &Path, name: &OsStr, states: &[PathBuf]) -> Result<T
     if !parent.is_dir() {
         return Err(Refusal::OutputParent);
     }
-    let parts: Vec<Vec<u16>> = parent.iter().map(native_units).collect();
-    if parts.iter().any(|part| ascii_eq(part, STATE)) {
+    let units = native_units(parent.as_os_str());
+    if holds_state(&units, cfg!(windows)) {
         return Err(Refusal::ProtectedLocation);
     }
+    let parts = split_parts(&units, cfg!(windows));
     for state in states {
         if resolve(state)?.is_some_and(|found| inside(&parts, &found)) {
             return Err(Refusal::ProtectedLocation);
@@ -88,8 +89,9 @@ fn resolve(state: &Path) -> Result<Option<PathBuf>, Refusal> {
 }
 
 /// Whether the parent's first parts are the state directory's parts, ignoring ASCII case.
-fn inside(parts: &[Vec<u16>], state: &Path) -> bool {
-    let state: Vec<Vec<u16>> = state.iter().map(native_units).collect();
+fn inside(parts: &[&[u16]], state: &Path) -> bool {
+    let units = native_units(state.as_os_str());
+    let state = split_parts(&units, cfg!(windows));
     state.len() <= parts.len() && state.iter().zip(parts).all(|(a, b)| same(a, b))
 }
 
@@ -125,8 +127,21 @@ fn device(stem: &[u16]) -> bool {
     numbered && (ascii_eq(port, "COM") || ascii_eq(port, "LPT"))
 }
 
-fn separator(unit: u16) -> bool {
-    unit == SLASH || (cfg!(windows) && unit == BACKSLASH)
+fn separator(unit: u16, windows: bool) -> bool {
+    unit == SLASH || (windows && unit == BACKSLASH)
+}
+
+/// The runs between separators, without the empty ones. With `windows` a colon separates too: a
+/// drive or a stream name can stand before or after a part with no separator between.
+fn split_parts(raw: &[u16], windows: bool) -> Vec<&[u16]> {
+    let split = |&unit: &u16| separator(unit, windows) || (windows && unit == COLON);
+    raw.split(split).filter(|part| !part.is_empty()).collect()
+}
+
+/// Whether any part that `split_parts` answers is `.upstroke`, in any ASCII case.
+fn holds_state(raw: &[u16], windows: bool) -> bool {
+    let parts = split_parts(raw, windows);
+    parts.iter().any(|part| ascii_eq(part, STATE))
 }
 
 /// Whether the units spell the ASCII text, ignoring ASCII case.
@@ -267,6 +282,37 @@ mod tests {
         for name in accepted.concat() {
             assert!(!windows_refuses(&wide(name)), "{name:?} is refused");
         }
+    }
+
+    #[test]
+    fn windows_prefixes_cannot_hide_a_state_directory() {
+        let hidden = [
+            r"C:.upstroke\..\draft.md",
+            r"c:.UpStroke\plan.md",
+            r"\\?\UNC\server\.upstroke\docs",
+            r"\\.upstroke\share\docs",
+            r"\\?\C:\work\.upstroke",
+        ];
+        for raw in hidden {
+            assert!(holds_state(&wide(raw), true), "{raw}");
+        }
+        let plain = [
+            r"C:draft.md",
+            r"\\?\UNC\server\share\docs",
+            r"C:.upstroke.md",
+        ];
+        for raw in plain {
+            assert!(!holds_state(&wide(raw), true), "{raw}");
+        }
+        // Off Windows a backslash and a colon are units of a name.
+        let [drive, _, unc, ..] = hidden;
+        for raw in [drive, unc] {
+            assert!(!holds_state(&wide(raw), false), "{raw}");
+        }
+        let raw = wide(r"C:\work\\docs");
+        let parts = [wide("C"), wide("work"), wide("docs")];
+        assert_eq!(split_parts(&raw, true), parts);
+        assert_eq!(split_parts(&raw, false), [raw.as_slice()]);
     }
 
     #[test]
@@ -625,6 +671,17 @@ mod tests {
             link_directory(&docs, &root.join("ordinary"));
             let typed = root.join("ordinary").join("plan.md");
             accepted(&typed, &states, &real.join("repo").join("docs"));
+        }
+
+        #[test]
+        fn a_drive_relative_state_directory_is_refused_as_typed() {
+            // Step 1 alone, which looks nothing up.
+            for typed in [r"C:.upstroke\..\draft.md", r"C:.UPSTROKE\plan.md"] {
+                let refusal = typed_name(Path::new(typed)).err();
+                assert_eq!(refusal, Some(Refusal::ProtectedLocation), "{typed}");
+            }
+            let answer = typed_name(Path::new(r"C:docs\plan.md")).ok();
+            assert_eq!(answer, Some(OsStr::new("plan.md")));
         }
     }
 }
