@@ -314,8 +314,8 @@ mod tests {
 
         assert_eq!(
             seen.credential_profile, None,
-            "`capacity::pool_for` binds an agent to its first pool; a later pool's \
-             profile was applied to it"
+            "`assembly::pool_for` binds a reviewer to its agent's first candidate pool; a \
+             later pool's profile was applied to it"
         );
     }
 
