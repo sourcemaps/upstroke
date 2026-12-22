@@ -335,6 +335,34 @@ mod tests {
         accepted(&root.join("letters").join("plan.md"), &states, &docs);
     }
 
+    /// The state directories of other projects are on no state list, so only the check of the
+    /// resolved parent's parts refuses a link into one.
+    #[test]
+    fn a_link_into_another_projects_state_directory_is_refused() {
+        let tree = scratch("output-link-into-other-state");
+        let (root, real) = (tree.path(), resolved(tree.path()));
+        let project = root.join("repo").join(STATE);
+        let states = state_directories(&root.join("home").join(STATE), &project);
+        for state in &states {
+            create_dir(state);
+        }
+        // Each project in a directory of its own, as some file systems ignore case.
+        for (dir, state) in [("first", ".upstroke"), ("second", ".UpStroke")] {
+            let other = root.join(dir);
+            create_dir(&other.join(state).join("drafts"));
+            create_dir(&other.join("docs"));
+            link_directory(&other.join(state), &other.join("notes"));
+            link_directory(&other.join(state).join("drafts"), &other.join("papers"));
+            link_directory(&other.join("docs"), &other.join("letters"));
+            for link in ["notes", "papers"] {
+                let typed = other.join(link).join("plan.md");
+                refused(&typed, &states, Refusal::ProtectedLocation);
+            }
+            let docs = real.join(dir).join("docs");
+            accepted(&other.join("letters").join("plan.md"), &states, &docs);
+        }
+    }
+
     #[test]
     fn a_relocated_project_state_directory_is_refused() {
         let tree = scratch("output-relocated-project");
