@@ -227,9 +227,6 @@ pub const MODEL_RATES: [ModelRates; 19] = [
 /// Resolves exact [`ModelRates`] for `(agent, model)`, matching both plaintext
 /// names and SHA-256 digests (`Name::from_sha256`), including Antigravity
 /// effort-suffixed slugs (stripped via [`crate::catalog::canonical_model`]).
-///
-/// An Antigravity digest resolves only to a model that Antigravity lists. A plaintext
-/// name is not checked against the catalog.
 #[must_use]
 pub fn lookup_model_rates(agent: &str, model: &Name) -> Option<ModelRates> {
     if let Some(text) = model.text() {
@@ -239,12 +236,9 @@ pub fn lookup_model_rates(agent: &str, model: &Name) -> Option<ModelRates> {
             .copied()
             .find(|entry| entry.model == canonical);
     }
-    // Antigravity's buckets and breadth depend on the model resolved here, so its digest
-    // must name a model it lists. Other adapters may run models not listed for them.
     if let Some(found) = MODEL_RATES
         .iter()
         .copied()
-        .filter(|entry| agent != "antigravity" || lookup(agent, entry.model).is_some())
         .find(|entry| model.names(entry.model))
     {
         return Some(found);
@@ -742,7 +736,18 @@ fn supported_effort_count(agent: &str, model: &str) -> u32 {
 /// (Codex) < `25` (Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
 #[must_use]
 pub fn capability_breadth(agent: &str, model: &Name) -> u32 {
-    let target_buckets = buckets_for_model(agent, model);
+    let target_buckets = if agent == "antigravity" && model.text().is_none() {
+        // A digest may name a priced model that Antigravity does not list. Its spend
+        // still draws on the shared window, but its breadth is unknown.
+        match lookup_model_rates(agent, model) {
+            Some(rates) if lookup(agent, rates.model).is_some() => {
+                buckets_for_model(agent, &Name::of(rates.model))
+            }
+            _ => return u32::MAX,
+        }
+    } else {
+        buckets_for_model(agent, model)
+    };
     let Some(&(primary_period, primary_scope)) = target_buckets.first() else {
         return u32::MAX;
     };
@@ -7530,14 +7535,18 @@ mod tests {
     }
 
     #[test]
-    fn an_antigravity_digest_resolves_only_to_a_model_antigravity_lists() {
+    fn an_antigravity_digest_prices_and_draws_like_its_text() {
         for entry in MODEL_RATES {
-            let listed = CATALOG
-                .iter()
-                .any(|row| row.agent == "antigravity" && row.model == entry.model);
+            let (text, digest) = (Name::of(entry.model), digest_of(entry.model));
             assert_eq!(
-                lookup_model_rates("antigravity", &digest_of(entry.model)),
-                listed.then_some(entry),
+                lookup_model_rates("antigravity", &digest),
+                Some(entry),
+                "{}",
+                entry.model
+            );
+            assert_eq!(
+                buckets_for_model("antigravity", &digest),
+                buckets_for_model("antigravity", &text),
                 "{}",
                 entry.model
             );
@@ -7549,6 +7558,16 @@ mod tests {
         let breadth = |model| capability_breadth("antigravity", &digest_of(model));
         assert_eq!(breadth("claude-opus-5-6"), u32::MAX);
         assert_eq!(breadth("claude-opus-5-5"), 6);
+        // An effort suffix still resolves to its model.
+        assert_eq!(breadth("gemini-4-neon-xhigh"), 11);
+        for entry in MODEL_RATES {
+            let listed = CATALOG
+                .iter()
+                .any(|row| row.agent == "antigravity" && row.model == entry.model);
+            let text = capability_breadth("antigravity", &Name::of(entry.model));
+            let expected = if listed { text } else { u32::MAX };
+            assert_eq!(breadth(entry.model), expected, "{}", entry.model);
+        }
     }
 
     #[test]
