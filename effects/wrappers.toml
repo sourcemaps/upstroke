@@ -2368,20 +2368,28 @@ funnel = []
 # `install_console_stop` registers a process-wide console handler that makes
 # Ctrl-C, Ctrl-Break, a console close and a shutdown stop that signal, and is
 # denied by path the same way. `is_stopped` waits 0 ms on the event, which only
-# reads its state.
+# reads its state. `open_serve_dir` opens an existing serve directory, reads its
+# attributes, its owner and its access list through that one handle and the
+# process token, and keeps the handle open in the `ServeDir` it returns; it is
+# denied by path the same way. `ServeDir::path` and `ServeDir::endpoint` only
+# return what the open stored.
 effectful = [
     "StopSignal::create",
     "StopSignal::stop",
     "install_console_stop",
+    "open_serve_dir",
 ]
 # The module's one `Drop` body is `Release::drop`, which undoes what the module
 # set up: it unregisters the console handler and empties its slot when a
-# `ConsoleStopGuard` is dropped (multiplicity 1).
+# `ConsoleStopGuard` is dropped, and frees a block Windows allocated, such as a
+# security descriptor (multiplicity 1).
 effectful_unnameable = [
     "drop",
 ]
 effect_free = [
+    "endpoint",
     "is_stopped",
+    "path",
 ]
 
 [[module]]

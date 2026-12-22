@@ -10,24 +10,61 @@
 #![allow(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
+use std::path::{Path, PathBuf};
+
 use thiserror::Error;
 
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::mem::offset_of;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt as _;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 #[cfg(windows)]
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{GetLastError, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL,
+    ERROR_INVALID_SECURITY_DESCR, ERROR_INVALID_SID, ERROR_SUCCESS, GetLastError, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_TIMEOUT,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Security::Authorization::{
+    GetSecurityInfo, SE_FILE_OBJECT, SE_OBJECT_TYPE,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
+    SE_DACL_PROTECTED, SID, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
+    READ_CONTROL, VOLUME_NAME_DOS,
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent, WaitForSingleObject,
+};
 
+use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
-use super::pipe_model::{Win32Class, classify_win32};
+use super::pipe_model::{
+    AceKind, AceView, SecurityView, Win32Class, classify_win32, verify_dir_security,
+};
 
 /// Why a call of the Windows named-pipe transport failed.
 #[derive(Debug, Error)]
@@ -99,6 +136,26 @@ fn last_error(operation: &'static str) -> PipeError {
     // thread's last-error value.
     let code = unsafe { GetLastError() };
     os_error(operation, code)
+}
+
+/// `value`, a count the Win32 call `operation` reported, as a `usize`.
+#[cfg(windows)]
+fn widen(operation: &'static str, value: u32) -> Result<usize, PipeError> {
+    usize::try_from(value).map_err(|_| os_error(operation, ERROR_ARITHMETIC_OVERFLOW))
+}
+
+/// `value`, a size to give the Win32 call `operation`, as the `u32` it takes.
+#[cfg(windows)]
+fn narrow(operation: &'static str, value: usize) -> Result<u32, PipeError> {
+    u32::try_from(value).map_err(|_| os_error(operation, ERROR_ARITHMETIC_OVERFLOW))
+}
+
+/// The refusal of a serve directory, for `reason`.
+#[cfg(windows)]
+fn insecure(reason: &str) -> PipeError {
+    PipeError::Insecure {
+        reason: reason.to_owned(),
+    }
 }
 
 /// A switch that tells every holder of a clone that the server is to stop.
@@ -205,12 +262,44 @@ impl StopSignal {
 enum Release {
     /// Unregisters [`console_handler`] and then empties [`ACTIVE_STOP`].
     ConsoleHandler,
+    /// Frees with `LocalFree` a block that Windows allocated and left to this
+    /// module to free.
+    LocalFree(LocalBlock),
 }
+
+/// A block that Windows allocated with `LocalAlloc`, or null, which
+/// [`Release::LocalFree`] frees. Nothing reads through the pointer while it is
+/// held here.
+#[cfg(windows)]
+#[derive(Debug)]
+struct LocalBlock(HLOCAL);
+
+// SAFETY: a `LocalAlloc` block belongs to the process heap, which any thread may
+// free it from, and nothing reads through the pointer while it is held, so the
+// value may move to another thread. This keeps `Release`, and the guards that
+// hold one, `Send` as their other variants are.
+#[cfg(windows)]
+unsafe impl Send for LocalBlock {}
+
+// SAFETY: a shared reference to a `LocalBlock` gives access to the pointer's
+// value alone and never to the memory it points to; only the owner's drop
+// frees it.
+#[cfg(windows)]
+unsafe impl Sync for LocalBlock {}
 
 #[cfg(windows)]
 impl Drop for Release {
     fn drop(&mut self) {
         match self {
+            Release::LocalFree(block) => {
+                // SAFETY: the block is one Windows allocated for this process
+                // and left to the caller to free with `LocalFree`, or null,
+                // which `LocalFree` ignores. This is the one place it is freed,
+                // and nothing reads it once the value holding it is dropped.
+                // The result is ignored: a block that cannot be freed has no
+                // other way back.
+                let _ = unsafe { LocalFree(block.0) };
+            }
             Release::ConsoleHandler => {
                 // Unregister before emptying the slot, and without its lock
                 // held, for the reason `install_console_stop` gives. A handler
@@ -327,6 +416,514 @@ pub fn install_console_stop(signal: &StopSignal) -> Result<ConsoleStopGuard, Pip
     }
 }
 
+/// The access-list entry type of a plain access-allowed entry,
+/// `ACCESS_ALLOWED_ACE_TYPE`.
+#[cfg(windows)]
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+/// The access-list entry type of a plain access-denied entry,
+/// `ACCESS_DENIED_ACE_TYPE`.
+#[cfg(windows)]
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+
+/// The UTF-16 code units of the first buffer for a final path: `MAX_PATH`,
+/// which holds most paths at the first call.
+#[cfg(windows)]
+const FINAL_PATH_FIRST_UNITS: usize = 260;
+
+/// The token of this process, opened to query.
+#[cfg(windows)]
+fn process_token() -> Result<OwnedHandle, PipeError> {
+    // SAFETY: `GetCurrentProcess` takes no argument and returns a pseudo handle
+    // for this process, which needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: `process` is this process's pseudo handle, valid for the whole
+    // process, and `raw` is a local that outlives the call.
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) };
+    if opened == 0 {
+        return Err(last_error("OpenProcessToken"));
+    }
+    // SAFETY: `OpenProcessToken` succeeded, so `raw` is a valid token handle
+    // that nothing else owns, and it is wrapped exactly once, here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// What `GetTokenInformation` wrote for one information class of a token, in a
+/// buffer of `u64` words, so that the record at its start is aligned.
+#[cfg(windows)]
+struct TokenInformation {
+    /// The buffer Windows wrote into.
+    words: Vec<u64>,
+    /// How many of its bytes Windows wrote.
+    length: usize,
+}
+
+#[cfg(windows)]
+impl TokenInformation {
+    /// Reads `class` of `token`: asks for the size, then reads into a buffer of
+    /// that size, and of at least `record` bytes, the size of the record the
+    /// class begins with.
+    ///
+    /// The size asked for is the length given to the read, so a class whose
+    /// record has a fixed size gets exactly that length.
+    fn read(
+        token: &OwnedHandle,
+        class: TOKEN_INFORMATION_CLASS,
+        record: usize,
+    ) -> Result<Self, PipeError> {
+        const OPERATION: &str = "GetTokenInformation";
+        let mut needed = 0;
+        // SAFETY: `token` owns a valid token handle for the call. A null buffer
+        // of length 0 asks only for the size, which Windows writes to `needed`,
+        // a local that outlives the call.
+        let sized = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if sized == 0 {
+            // SAFETY: `GetLastError` takes no argument and only reads the
+            // calling thread's last-error value, directly after the call that
+            // failed.
+            let code = unsafe { GetLastError() };
+            // A class of a fixed size may refuse the empty buffer as the wrong
+            // length rather than as too small; the record's size stands in then.
+            if code != ERROR_INSUFFICIENT_BUFFER && code != ERROR_BAD_LENGTH {
+                return Err(os_error(OPERATION, code));
+            }
+        }
+        let size = widen(OPERATION, needed)?.max(record);
+        let capacity = narrow(OPERATION, size)?;
+        let mut words = vec![0_u64; size.div_ceil(size_of::<u64>())];
+        let mut written = 0;
+        // SAFETY: `token` owns a valid token handle for the call, and `words` is
+        // a writable buffer of at least `capacity` bytes that outlives it.
+        // Windows writes at most `capacity` bytes and their number to
+        // `written`, a local that outlives the call.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                words.as_mut_ptr().cast(),
+                capacity,
+                &mut written,
+            )
+        };
+        if read == 0 {
+            return Err(last_error(OPERATION));
+        }
+        let length = widen(OPERATION, written)?;
+        if length > size {
+            return Err(os_error(OPERATION, ERROR_INSUFFICIENT_BUFFER));
+        }
+        Ok(Self { words, length })
+    }
+
+    /// The record at the start of the buffer, once the length Windows returned
+    /// is shown to hold it.
+    ///
+    /// # Safety
+    ///
+    /// `T` is the record that the information class the buffer was read for
+    /// begins with, made of integers and raw pointers alone, so that any bytes
+    /// are a valid value of it.
+    unsafe fn record<T>(&self) -> Result<&T, PipeError> {
+        if self.length < size_of::<T>() || align_of::<T>() > align_of::<u64>() {
+            return Err(os_error("GetTokenInformation", ERROR_INSUFFICIENT_BUFFER));
+        }
+        // SAFETY: Windows wrote at least `size_of::<T>()` bytes at the start of
+        // the buffer, which is aligned for `u64` and so for `T`, and the caller
+        // vouches that those bytes are a `T`. The reference borrows `self`, so
+        // the buffer outlives it.
+        Ok(unsafe { &*self.words.as_ptr().cast::<T>() })
+    }
+}
+
+/// A copy of the security identifier at `sid`: `IsValidSid` checks it, and its
+/// `GetLengthSid` bytes are copied.
+///
+/// # Safety
+///
+/// `sid` is null or points to an identifier whose whole length, as its own
+/// sub-authority count gives it, is readable while the call runs.
+#[cfg(windows)]
+unsafe fn copy_sid(sid: *mut c_void) -> Result<Vec<u8>, PipeError> {
+    // `IsValidSid` sets no last error, so each refusal carries the code that
+    // says what it found.
+    if sid.is_null() {
+        return Err(os_error("IsValidSid", ERROR_INVALID_SID));
+    }
+    // SAFETY: `sid` is not null, and the caller vouches that it points to a
+    // readable identifier.
+    let valid = unsafe { IsValidSid(sid) };
+    if valid == 0 {
+        return Err(os_error("IsValidSid", ERROR_INVALID_SID));
+    }
+    // SAFETY: `IsValidSid` accepted the identifier, which is what
+    // `GetLengthSid` needs to report its length.
+    let length = unsafe { GetLengthSid(sid) };
+    let length = widen("GetLengthSid", length)?;
+    // SAFETY: `length` is the identifier's whole length, which the caller
+    // vouches is readable at `sid` while the call runs; the bytes are copied
+    // before it returns, and a byte has no alignment.
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) };
+    Ok(bytes.to_vec())
+}
+
+/// The identifiers of the user this process runs as.
+#[cfg(windows)]
+struct CurrentUser {
+    /// The user's own identifier, from `TokenUser`.
+    sid: Vec<u8>,
+    /// The default owner of what the process creates, from `TokenOwner`, when
+    /// the token is elevated: an elevated administrator's objects are owned by
+    /// the Administrators group rather than by the user.
+    elevated_owner: Option<Vec<u8>>,
+}
+
+/// The user this process runs as, read from the token of this process.
+#[cfg(windows)]
+fn current_user() -> Result<CurrentUser, PipeError> {
+    let token = process_token()?;
+    let user = TokenInformation::read(&token, TokenUser, size_of::<TOKEN_USER>())?;
+    // SAFETY: the buffer was read for `TokenUser`, which begins with a
+    // `TOKEN_USER`, a raw pointer and an integer.
+    let user_record = unsafe { user.record::<TOKEN_USER>() }?;
+    // SAFETY: Windows wrote the identifier the record points to into the same
+    // buffer, which `user` keeps until after the copy.
+    let sid = unsafe { copy_sid(user_record.User.Sid) }?;
+    let elevation = TokenInformation::read(&token, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
+    // SAFETY: the buffer was read for `TokenElevation`, which is a
+    // `TOKEN_ELEVATION`, one integer.
+    let elevated = unsafe { elevation.record::<TOKEN_ELEVATION>() }?.TokenIsElevated != 0;
+    let elevated_owner = if elevated {
+        let owner = TokenInformation::read(&token, TokenOwner, size_of::<TOKEN_OWNER>())?;
+        // SAFETY: the buffer was read for `TokenOwner`, which begins with a
+        // `TOKEN_OWNER`, one raw pointer.
+        let owner_record = unsafe { owner.record::<TOKEN_OWNER>() }?;
+        // SAFETY: Windows wrote the identifier the record points to into the
+        // same buffer, which `owner` keeps until after the copy.
+        Some(unsafe { copy_sid(owner_record.Owner) }?)
+    } else {
+        None
+    };
+    Ok(CurrentUser {
+        sid,
+        elevated_owner,
+    })
+}
+
+/// The kind and the identifier of the access-list entry at `ace`.
+///
+/// # Safety
+///
+/// `ace` points to an entry of a valid access list, which begins with an
+/// `ACE_HEADER` and is readable for the `AceSize` bytes it gives while the call
+/// runs.
+#[cfg(windows)]
+unsafe fn ace_view(ace: *const c_void) -> Result<AceView, PipeError> {
+    // SAFETY: the caller vouches that `ace` points to an entry, which begins
+    // with its header; the read copies it and needs no alignment.
+    let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+    let (kind, sid_start) = match header.AceType {
+        ACCESS_ALLOWED_ACE_TYPE => (AceKind::Allow, offset_of!(ACCESS_ALLOWED_ACE, SidStart)),
+        ACCESS_DENIED_ACE_TYPE => (AceKind::Deny, offset_of!(ACCESS_DENIED_ACE, SidStart)),
+        _ => {
+            return Ok(AceView {
+                kind: AceKind::Other,
+                sid: Vec::new(),
+            });
+        }
+    };
+    let size = usize::from(header.AceSize);
+    // The revision, the sub-authority count and the identifier authority,
+    // which every identifier has before its sub-authorities.
+    let fixed = offset_of!(SID, SubAuthority);
+    if size < sid_start + fixed {
+        return Err(os_error("GetAce", ERROR_INVALID_ACL));
+    }
+    let sid = ace.wrapping_byte_add(sid_start);
+    // SAFETY: the entry is at least `sid_start + fixed` bytes long, so the
+    // identifier's sub-authority count, inside its fixed part, is readable; a
+    // byte has no alignment.
+    let count = unsafe {
+        sid.cast::<u8>()
+            .wrapping_add(offset_of!(SID, SubAuthorityCount))
+            .read()
+    };
+    if size < sid_start + fixed + usize::from(count) * size_of::<u32>() {
+        return Err(os_error("GetAce", ERROR_INVALID_ACL));
+    }
+    // SAFETY: the entry holds the whole identifier at `sid`, as its own count
+    // gives its length, which is checked just above, and the caller vouches
+    // that the entry is readable while the call runs.
+    let sid = unsafe { copy_sid(sid.cast_mut()) }?;
+    Ok(AceView { kind, sid })
+}
+
+/// The owner and the access list of the object `handle` refers to, read by
+/// `GetSecurityInfo` through that handle.
+///
+/// A null access list grants everyone everything, and is reported as not
+/// present, as a descriptor without one is.
+#[cfg(windows)]
+fn read_security(
+    handle: &OwnedHandle,
+    object_type: SE_OBJECT_TYPE,
+) -> Result<SecurityView, PipeError> {
+    let mut owner = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: `handle` owns a valid handle for the call, and every out pointer
+    // is a local that outlives it. The group and the system access list are not
+    // asked for, so their out pointers are null. Windows allocates the
+    // descriptor that `owner` and `dacl` point into, which `_descriptor` frees.
+    let code = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle(),
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    // Held before anything else can return, so the descriptor is freed on
+    // every path from here. A failed call leaves it null, which `LocalFree`
+    // ignores.
+    let _descriptor = Release::LocalFree(LocalBlock(descriptor));
+    // `GetSecurityInfo` returns its error and does not set the last error.
+    if code != ERROR_SUCCESS {
+        return Err(os_error("GetSecurityInfo", code));
+    }
+    if descriptor.is_null() {
+        return Err(os_error("GetSecurityInfo", ERROR_INVALID_SECURITY_DESCR));
+    }
+
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: `descriptor` is the descriptor `GetSecurityInfo` returned, which
+    // `_descriptor` keeps until this function returns, and both out pointers
+    // are locals that outlive the call.
+    let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    if read == 0 {
+        return Err(last_error("GetSecurityDescriptorControl"));
+    }
+
+    let owner = if owner.is_null() {
+        None
+    } else {
+        // SAFETY: `owner` points to the owner's identifier inside the
+        // descriptor `_descriptor` keeps, which Windows wrote whole.
+        Some(unsafe { copy_sid(owner) }?)
+    };
+
+    let mut aces = Vec::new();
+    if !dacl.is_null() {
+        let mut size = ACL_SIZE_INFORMATION::default();
+        let size_bytes = narrow("GetAclInformation", size_of::<ACL_SIZE_INFORMATION>())?;
+        // SAFETY: `dacl` points to the access list inside the descriptor
+        // `_descriptor` keeps, and `size` is a writable local of exactly
+        // `size_bytes` bytes, the record `AclSizeInformation` fills.
+        let read = unsafe {
+            GetAclInformation(
+                dacl,
+                std::ptr::from_mut(&mut size).cast(),
+                size_bytes,
+                AclSizeInformation,
+            )
+        };
+        if read == 0 {
+            return Err(last_error("GetAclInformation"));
+        }
+        for index in 0..size.AceCount {
+            let mut ace = std::ptr::null_mut();
+            // SAFETY: `dacl` points to the access list inside the descriptor
+            // `_descriptor` keeps, `index` is below the count of entries
+            // Windows gave for it, and `ace` is a local that outlives the call.
+            let found = unsafe { GetAce(dacl, index, &mut ace) };
+            if found == 0 {
+                return Err(last_error("GetAce"));
+            }
+            // SAFETY: `GetAce` succeeded, so `ace` points to an entry of the
+            // access list, inside the descriptor `_descriptor` keeps.
+            aces.push(unsafe { ace_view(ace) }?);
+        }
+    }
+
+    Ok(SecurityView {
+        owner,
+        dacl_present: !dacl.is_null(),
+        dacl_protected: control & SE_DACL_PROTECTED != 0,
+        aces,
+    })
+}
+
+/// Opens the existing directory at `path` for the checks that follow, without
+/// following a link at its end, or refuses a path that cannot name one safely.
+#[cfg(windows)]
+fn open_directory(path: &Path) -> Result<OwnedHandle, PipeError> {
+    if !path.is_absolute() {
+        return Err(insecure("the serve directory's path is not absolute"));
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(insecure("the serve directory's path holds a NUL"));
+    }
+    wide.push(0);
+    // SAFETY: `wide` is a path in UTF-16 with one trailing NUL that outlives
+    // the call. No security attributes and no template are given, so their
+    // pointers are null, and `OPEN_EXISTING` creates nothing.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateFileW"));
+    }
+    // SAFETY: `CreateFileW` succeeded, so `raw` is a valid handle that nothing
+    // else owns, and it is wrapped exactly once, here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Refuses what `directory` refers to unless it is a directory and not a
+/// reparse point: a link, a junction or a mount point.
+#[cfg(windows)]
+fn check_plain_directory(directory: &OwnedHandle) -> Result<(), PipeError> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `directory` owns a valid handle for the call, and `information`
+    // is a writable local of the record the call fills.
+    let read = unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut information) };
+    if read == 0 {
+        return Err(last_error("GetFileInformationByHandle"));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(insecure(
+            "the serve directory is a link, a junction or a mount point",
+        ));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(insecure("the serve directory is not a directory"));
+    }
+    Ok(())
+}
+
+/// The final path of what `directory` refers to, normalised and with its drive
+/// letter, in UTF-16 without a trailing NUL.
+#[cfg(windows)]
+fn final_path(directory: &OwnedHandle) -> Result<Vec<u16>, PipeError> {
+    const OPERATION: &str = "GetFinalPathNameByHandleW";
+    let mut buffer = vec![0_u16; FINAL_PATH_FIRST_UNITS];
+    // The first call, and one more with the buffer it asks for if it is short.
+    for _ in 0..2 {
+        let capacity = narrow(OPERATION, buffer.len())?;
+        // SAFETY: `directory` owns a valid handle for the call, and `buffer` is
+        // a writable buffer of exactly `capacity` UTF-16 units that outlives
+        // it.
+        let reported = unsafe {
+            GetFinalPathNameByHandleW(
+                directory.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                capacity,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
+        if reported == 0 {
+            return Err(last_error(OPERATION));
+        }
+        let units = widen(OPERATION, reported)?;
+        if reported < capacity {
+            // The path's length, without the NUL Windows wrote after it.
+            buffer.truncate(units);
+            return Ok(buffer);
+        }
+        // The size the path needs, with its NUL.
+        buffer.resize(units, 0);
+    }
+    Err(os_error(OPERATION, ERROR_INSUFFICIENT_BUFFER))
+}
+
+/// A serve directory, opened once and checked through that handle, and the
+/// pipe its final path names.
+#[derive(Debug)]
+pub struct ServeDir {
+    /// The path the directory was opened by, as the caller gave it.
+    path: PathBuf,
+    /// The pipe named from the directory's final path.
+    endpoint: PipeEndpoint,
+    /// The handle every check read, held open for as long as the value lives.
+    #[cfg(windows)]
+    _directory: OwnedHandle,
+}
+
+impl ServeDir {
+    /// The path the directory was opened by, as the caller gave it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The pipe that serves the directory, named from its final path.
+    pub fn endpoint(&self) -> &PipeEndpoint {
+        &self.endpoint
+    }
+}
+
+/// Opens the existing serve directory at `path`, checks it, and names its pipe.
+///
+/// The directory is opened once, without following a link at its end, and
+/// every check reads that handle and not the path again: it must be a
+/// directory and not a reparse point, the current user must own it (or, from
+/// an elevated token, the token's default owner), and its access list must
+/// admit only the user, the system and the administrators. The pipe is named
+/// from the final path Windows gives for the same handle, which stays open as
+/// long as the value lives.
+///
+/// # Errors
+///
+/// [`PipeError::Unsupported`] off Windows. On Windows,
+/// [`PipeError::Insecure`] for a path that is not absolute or holds a NUL, for
+/// a link, a junction, a mount point or anything that is not a directory, and
+/// for a directory whose owner or access list the check refuses;
+/// [`PipeError::NotFound`] when the directory or its parent is missing; or the
+/// error a Win32 call failed with.
+pub fn open_serve_dir(path: &Path) -> Result<ServeDir, PipeError> {
+    #[cfg(windows)]
+    {
+        let directory = open_directory(path)?;
+        check_plain_directory(&directory)?;
+        let view = read_security(&directory, SE_FILE_OBJECT)?;
+        let user = current_user()?;
+        verify_dir_security(&view, &user.sid, user.elevated_owner.as_deref())
+            .map_err(|reason| PipeError::Insecure { reason })?;
+        let endpoint = PipeEndpoint::for_canonical_dir(&final_path(&directory)?);
+        Ok(ServeDir {
+            path: path.to_path_buf(),
+            endpoint,
+            _directory: directory,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        // Off Windows there is no directory handle to check the path through.
+        let _ = path;
+        Err(PipeError::Unsupported)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +950,92 @@ mod tests {
         assert!(
             matches!(install_console_stop(&signal), Err(PipeError::Unsupported)),
             "the console guard is refused off Windows"
+        );
+        assert!(
+            matches!(open_serve_dir(Path::new("/")), Err(PipeError::Unsupported)),
+            "a serve directory is refused off Windows"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_directory_is_not_found() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-missing")
+            .expect("a scratch tree is acquired");
+
+        let leaf = tree.path().join("absent");
+        assert!(
+            matches!(open_serve_dir(&leaf), Err(PipeError::NotFound)),
+            "a missing directory is not found"
+        );
+
+        let below = tree.path().join("absent").join("serve");
+        assert!(
+            matches!(open_serve_dir(&below), Err(PipeError::NotFound)),
+            "a directory whose parent is missing is not found"
+        );
+
+        assert!(
+            matches!(
+                open_serve_dir(Path::new("serve")),
+                Err(PipeError::Insecure { .. })
+            ),
+            "a relative path is refused"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_and_a_directory_link_are_refused() {
+        // `ERROR_PRIVILEGE_NOT_HELD`: the process may not make a symbolic link.
+        const PRIVILEGE_NOT_HELD: i32 = 1314;
+
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-refused")
+            .expect("a scratch tree is acquired");
+
+        let file = tree.path().join("file");
+        std::fs::write(&file, b"not a directory").expect("the file is written");
+        assert!(
+            matches!(open_serve_dir(&file), Err(PipeError::Insecure { .. })),
+            "a file is refused"
+        );
+
+        let target = tree.path().join("target");
+        std::fs::create_dir(&target).expect("the link's target is created");
+        let link = tree.path().join("link");
+        if let Err(error) = std::os::windows::fs::symlink_dir(&target, &link) {
+            assert_eq!(
+                error.raw_os_error(),
+                Some(PRIVILEGE_NOT_HELD),
+                "a link fails only for want of the privilege to make one: {error}"
+            );
+            return;
+        }
+        assert!(
+            matches!(open_serve_dir(&link), Err(PipeError::Insecure { .. })),
+            "a link to a directory is refused"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_current_user_has_a_valid_identifier() {
+        // The revision, the sub-authority count and the six bytes of the
+        // identifier authority, then four bytes for each sub-authority.
+        const FIXED_BYTES: usize = 8;
+        const SUB_AUTHORITY_BYTES: usize = 4;
+
+        let user = current_user().expect("the current user is read");
+        assert_eq!(user.sid.first(), Some(&1), "the identifier has revision 1");
+        let count = user
+            .sid
+            .get(1)
+            .copied()
+            .expect("the identifier has a sub-authority count");
+        assert_eq!(
+            user.sid.len(),
+            FIXED_BYTES + usize::from(count) * SUB_AUTHORITY_BYTES,
+            "the identifier's length matches its sub-authority count"
         );
     }
 
