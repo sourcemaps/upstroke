@@ -320,6 +320,11 @@ fn every_gemini_model_is_priced_at_its_list_rates() {
 }
 
 #[test]
+fn every_long_request_rate_is_its_list_price() {
+    pricing::run_every_long_request_rate_is_its_list_price();
+}
+
+#[test]
 fn only_claude_and_codex_models_have_two_cache_write_rates() {
     pricing::run_only_claude_and_codex_models_have_two_cache_write_rates();
 }

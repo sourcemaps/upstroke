@@ -227,6 +227,23 @@ const fn codex_rates(
     }
 }
 
+/// Returns the Standard list rates for one request longer than
+/// [`ModelRates::short_request_max`], given the `short` rates listed up to it.
+///
+/// Every [`MODEL_RATES`] row with a `short_request_max` lists exactly these multiples for
+/// a longer request: twice each input and cache rate, and one and a half times the output
+/// rate.
+const fn long_request_rates(short: ModelRates) -> ModelRates {
+    ModelRates {
+        input_nano: short.input_nano.saturating_mul(2),
+        cache_write_nano: short.cache_write_nano.saturating_mul(2),
+        cache_write_min_nano: short.cache_write_min_nano.saturating_mul(2),
+        cache_read_nano: short.cache_read_nano.saturating_mul(2),
+        output_nano: short.output_nano.saturating_mul(3) / 2,
+        ..short
+    }
+}
+
 /// API-equivalent nano-dollar rates for each distinct catalogued model.
 pub const MODEL_RATES: [ModelRates; 20] = [
     // Anthropic family: input, five-minute write, one-hour write, cache read, output
@@ -375,6 +392,20 @@ pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> O
         ..rates
     };
     price_tokens_u128(tokens, lowest)
+}
+
+/// Returns the highest Standard list price that complete `tokens` can have, in
+/// micro-dollars.
+///
+/// Every cache write is at the model's highest listed rate. Once the counts may hold a
+/// request over [`ModelRates::short_request_max`], every token is at its long-request
+/// rate. `None` means what it does for `price_tokens_u128`.
+pub(crate) fn max_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    if may_hold_a_long_request(tokens, rates) {
+        price_tokens_u128(tokens, long_request_rates(rates))
+    } else {
+        price_tokens_u128(tokens, rates)
+    }
 }
 
 /// Reports whether the input, cache writes and cache reads in `tokens` add up to more

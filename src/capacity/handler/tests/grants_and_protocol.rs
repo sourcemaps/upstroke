@@ -2204,6 +2204,47 @@ fn a_complete_close_with_cache_writes_draws_its_one_hour_price() {
 }
 
 #[test]
+fn a_close_over_the_request_limit_draws_its_long_request_price() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let (codex, gemini) = (("codex", "gpt-6.3-astra"), ("copilot", "gemini-3.1-pro"));
+    let count = TokenCount::new;
+    // Cache writes, cache reads, evidence and the highest spend that still grants. Each
+    // pair of closes is at its model's limit, then one cache read over it.
+    for ((agent, model), writes, reads, expected, spend) in [
+        (codex, 0, 271_000, Complete(116_800), 283_199),
+        (codex, 0, 271_001, LowerBound(116_800), 166_599),
+        (codex, 1_000, 270_000, LowerBound(126_400), 263_599),
+        (codex, 1_000, 270_001, LowerBound(126_400), 127_399),
+        (gemini, 0, 199_000, Complete(41_920), 358_079),
+        (gemini, 0, 199_001, LowerBound(41_920), 316_219),
+    ] {
+        let case = format!("{model}, {writes} cache writes, {reads} cache reads");
+        let pools = [listed(agent, "budget", None)];
+        let [pool] = &pools;
+        let tokens = TokenUsage::new(count(1_000), count(10), count(writes), count(reads), None);
+        let session = Some(Name::of("retained"));
+        let close = close_full("g-0001", Outcome::Held, None, tokens, session);
+        let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+        assert_eq!(evidence, expected, "{case}");
+
+        // Every close was forecast at the whole allowance and reports no cost.
+        let forecast = UsdMicros::new(SUB_DOLLAR_ALLOWANCE_MICROS);
+        let prior = request_with("prior", "build", agent, model, forecast, None);
+        let readings = [budget_reading(pool, 999, 0)];
+        let mut ledger = Ledger::new();
+        let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+        ledger.apply(&granted).expect("the budget grant applies");
+        let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+        ledger.apply(&closed).expect("the budget close applies");
+        for (spend, admitted) in [(spend, true), (spend + 1, false)] {
+            let reading = (1_010, 999, spend);
+            assert_budget_placements_case(&case, &ledger, agent, model, reading, admitted);
+        }
+    }
+}
+
+#[test]
 fn a_retained_close_draws_its_cache_writes_at_the_lowest_listed_rate() {
     let (agent, model) = ("claude-code", "claude-opus-5-6");
     // The writes are worth at least 250,000 micros, one more than the reported cost.

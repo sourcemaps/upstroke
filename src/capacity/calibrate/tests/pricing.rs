@@ -411,6 +411,36 @@ pub(super) fn run_every_gemini_model_is_priced_at_its_list_rates() {
     }
 }
 
+pub(super) fn run_every_long_request_rate_is_its_list_price() {
+    let long: Vec<_> = MODEL_RATES
+        .into_iter()
+        .filter(|row| row.short_request_max.is_some())
+        .map(long_request_rates)
+        .map(|row| {
+            (
+                row.model,
+                row.input_nano,
+                row.cache_write_min_nano,
+                row.cache_write_nano,
+                row.cache_read_nano,
+                row.output_nano,
+            )
+        })
+        .collect();
+    // Input, lowest cache write, highest cache write, cache read and output.
+    assert_eq!(
+        long,
+        [
+            ("gpt-5.6-sol", 10_000, 12_500, 25_000, 1_000, 45_000),
+            ("gpt-6-astra", 20_000, 25_000, 50_000, 2_000, 75_000),
+            ("gpt-6.2-sol", 4_000, 5_000, 10_000, 200, 15_000),
+            ("gpt-6.2-astra", 16_000, 20_000, 40_000, 800, 60_000),
+            ("gpt-6.3-astra", 16_000, 20_000, 40_000, 800, 60_000),
+            ("gemini-3.1-pro", 4_000, 4_000, 4_000, 400, 18_000),
+        ]
+    );
+}
+
 pub(super) fn run_only_claude_and_codex_models_have_two_cache_write_rates() {
     let codex = known_models("codex");
     for row in MODEL_RATES {
