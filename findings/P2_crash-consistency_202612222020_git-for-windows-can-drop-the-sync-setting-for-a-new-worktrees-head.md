@@ -13,19 +13,20 @@ guard: the change that makes the engine itself sync the files that tie a new wor
 
 ## Failure sequence
 
-A user of Git for Windows has set both `core.unsetEnvVars=GIT_CONFIG_PARAMETERS` and
-`core.fsync=none`. The engine runs `git worktree add --detach` with its own
-`core.fsync=committed,reference`. Git hands such a setting to the Git commands it starts through
-`GIT_CONFIG_PARAMETERS`, and here it removes that variable first. So the second Git, which writes
-the new worktree's `HEAD`, follows the user's `core.fsync=none` and does not sync it.
+A user of Git for Windows has set `core.unsetEnvVars=GIT_CONFIG_PARAMETERS`. The engine runs
+`git worktree add --detach` with its own `core.fsync=committed,reference`. Git hands such a setting
+to the Git commands it starts through `GIT_CONFIG_PARAMETERS`, and here it removes that variable
+first. So the second Git, which writes the new worktree's `HEAD`, follows the user's own
+`core.fsync`, or Git's default if there is none. It syncs `HEAD` only if that setting names refs,
+and the default does not.
 
 If the machine loses power shortly after, `HEAD` can be empty. The engine refuses a registration
 whose `HEAD` is empty (`src/workspace_manager/registration.rs`), so the attempt that used the
 worktree does not run again by itself.
 
-This was read from the source of Git for Windows 2.43.0 and was not reproduced. It needs both
-settings. It concerns a new worktree only: the objects and refs of a merge are written by the Git
-commands the engine starts itself, and those have the setting. Before that setting was added, no
+This was read from the source of Git for Windows 2.43.0 and was not reproduced. That one setting is
+enough. It concerns a new worktree only: the objects and refs of a merge are written by the Git
+commands the engine starts itself, and those have the engine's setting. Before that was added, no
 version of the engine synced this file.
 
 ## What the change that takes this up should do

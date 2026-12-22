@@ -23,8 +23,9 @@ the worker had not added the file). A tree written that way with `git write-tree
 
 If the machine loses power before the kernel has written that object, the recorded candidate, or the
 merged commit, is on the disk and that file or tree is an empty object. A command whose Git runs
-with `core.fsync=committed,reference` is not affected, unless it inherits `GIT_TEST_FSYNC=0`, which
-turns every sync off.
+with `core.fsync=committed,reference` syncs the object itself, unless it inherits
+`GIT_TEST_FSYNC=0`, which turns off every flush to the disk (under `core.fsyncMethod=batch` a
+writeout is left).
 
 No merge is needed: with no gates and review off, the engine records the candidate and removes its
 checkout within seconds. It is P3 because no shipped adapter lets a worker write Git objects by

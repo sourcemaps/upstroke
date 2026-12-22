@@ -17,19 +17,28 @@
 | Merge conflict or code-attributed stale integration rejection (v0.2) | merge queue | publish nothing; atomically append rejection plus its replayable frozen Fix task, respecting hard pins/ceilings and the lineage-wide `max_merge_repairs`; infrastructure keeps its ordinary policy |
 | Engine crash / power loss | — | `upstroke resume` replays the event log |
 
-**After a power cut or kernel crash (schema 4).** The objects and refs the engine's own Git writes
-for a merge are synced before the event that records it, so a resume finds the work its log calls
-merged. This needs a disk that keeps what was synced, and a file system that, whenever it keeps a
-line added to a file, also keeps every rename, link, file size and block allocation from before it.
-The refs, the objects (also where `GIT_OBJECT_DIRECTORY` puts them) and the repository's
-`.upstroke/` must be on one such file system, because the sync of the event log has to cover what
-Git leaves out. Git syncs a file but not the name it then gives it. With a `core.fsyncMethod` other
-than `fsync` it can also leave out a new file's size and blocks, and the drive's own cache. The
-engine keeps that setting as the user has it, and on macOS its default is `writeout-only`. All this
-was tested only with simulated power cuts on ext4, which do not reach the drive's own cache. An
-object that another Git wrote first, such as a file that a gate command staged in the worker's
-checkout shortly before the cut, is not covered unless that Git syncs what it writes too
-(`core.fsync`).
+**After a power cut or kernel crash (schema 4).** The engine tells its own Git commands to sync the
+objects and refs they write (`core.fsync=committed,reference`), and it adds a merge to the event log
+only after Git has returned. It makes no promise that a merge in the log can always be read after a
+power cut: whether the log line and the merged work both survive also depends on the file system and
+the drive. For example, a line can survive without the work it names when:
+
+- the drive reports data as synced before it is safe;
+- the file system keeps the line but loses a rename, a link, a file size, a block allocation or file
+  contents from before it (Git syncs a file, but not the name it then gives it);
+- the refs, the objects (also where `GIT_OBJECT_DIRECTORY` puts them) and the repository's
+  `.upstroke/` are not all on one file system, so that syncing the log does not cover what Git left
+  out;
+- `core.fsyncMethod` is not `fsync`: Git can then leave out a new file's size and blocks, and the
+  drive's own cache. The engine keeps that setting as the user has it, and on macOS its default is
+  `writeout-only`;
+- another Git wrote an object first and did not sync it (`core.fsync`), such as a file that a gate
+  command staged in the worker's checkout shortly before the cut.
+
+These are examples, not a complete list. Simulated power cuts were tested on ext4 only, and they do
+not reach the drive's own cache. On Git for Windows, a user's
+`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` also keeps the setting from the Git command that writes a
+new worktree's `HEAD`; the engine refuses a worktree whose `HEAD` a power cut left empty.
 
 Pipe setup failures identify the affected stream and native operation. If
 supervision fails and cleanup also fails, the original typed failure remains

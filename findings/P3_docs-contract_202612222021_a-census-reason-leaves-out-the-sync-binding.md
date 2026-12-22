@@ -25,4 +25,5 @@ if the variable is removed (`both_builders_carry_the_engine_switch_set_and_its_b
 ## What the change that takes this up should do
 
 In that reason, after "(PR11 follow-up C)", add: "and its `GIT_TEST_FSYNC=1`, which keeps an
-inherited `0` from turning off every sync, those `core.fsync` asks for included". No count changes.
+inherited `0` from turning off every flush to the disk, those `core.fsync` asks for included". No
+count changes.
