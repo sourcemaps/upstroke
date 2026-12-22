@@ -10294,6 +10294,10 @@ expect "MUT-BODY-VALIDATOR-MISSING library control" "$policy_present_status" 0
 #     `NEEDS-ATTEST` and `moved=merge-edits:...`, never abort)
 #   - Unreadable post-review commit tree object, alone and beneath a clean merge (must exit
 #     non-zero with `unable to read tree`, no `#999` row, and no `GH-UNSTUBBED`)
+# A private Git configuration, so the user's own settings never reach these fixtures; its
+# `merge.ff = only` proves that each merge below names its own mode.
+printf '[merge]\n\tff = only\n' > "$tmp/move-gitconfig"
+export GIT_CONFIG_GLOBAL="$tmp/move-gitconfig" GIT_CONFIG_SYSTEM=/dev/null
 move_repo="$tmp/move-repo"
 git init -q "$move_repo"
 git -C "$move_repo" config gc.auto 0
@@ -10384,6 +10388,22 @@ git -C "$move_repo" -c user.email=t@example -c user.name=t \
   commit -q -m "add non-ASCII finding alongside source repair"
 move_head_naive_mixed="$(git -C "$move_repo" rev-parse HEAD)"
 
+# Head 4f: move src/lib.rs into findings/ under a name ending in the lone byte 0xC3 (a cut UTF-8 character)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+move_cut="$(printf 'P3_correctness_202611290203_caf\303')"
+git -C "$move_repo" mv src/lib.rs "findings/$move_cut"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "move src/lib.rs into findings under a cut name"
+move_head_cut_move="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 4g: add a finding file under findings/ whose name ends in the lone byte 0xC3
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+printf '%s\n' --- 'id: CUT-NOTE' --- > "$move_repo/findings/$move_cut"
+git -C "$move_repo" add "findings/$move_cut"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "add cut-named finding under findings"
+move_head_cut_add="$(git -C "$move_repo" rev-parse HEAD)"
+
 # Head 5: move src/lib.rs -> reviews/FINDINGS.md (archived ledger file; absent at base so R100)
 git -C "$move_repo" checkout -q --detach "$move_reviewed"
 git -C "$move_repo" mv src/lib.rs reviews/FINDINGS.md
@@ -10428,7 +10448,7 @@ move_g="$(git -C "$move_repo" rev-parse HEAD)"
 git -C "$move_repo" update-ref refs/remotes/origin/master "$move_g"
 git -C "$move_repo" checkout -q --detach "$move_x"
 git -C "$move_repo" -c user.email=t@example -c user.name=t \
-  merge -q --no-edit "$move_g"
+  merge -q --no-ff --no-edit "$move_g"
 move_head_behind_merge="$(git -C "$move_repo" rev-parse HEAD)"
 
 # Head 9: edited merge introducing a unique notes/ subtree (for missing-subtree test)
@@ -10446,7 +10466,7 @@ move_head_edited_merge="$(git -C "$move_repo" rev-parse HEAD)"
 # merge-tree to set merge_edits, yet the walk must still fail closed with unable to read tree)
 git -C "$move_repo" checkout -q --detach "$move_head_guide"
 git -C "$move_repo" -c user.email=t@example -c user.name=t \
-  merge -q --no-edit "$move_g"
+  merge -q --no-ff --no-edit "$move_g"
 move_head_guide_merged="$(git -C "$move_repo" rev-parse HEAD)"
 
 # Preflights: verify unforced git log detects the renames as R100 (order-independent, safe under
@@ -10496,7 +10516,7 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move] detail" "$got" "moved=repairs
 [[ "$got" == *" READY "* || "$got" == *GH-UNSTUBBED* ]] \
   && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move]: unexpected READY or unstubbed call: [$got]"
 
-# 2. E1 move with fixed row -> NEEDS-ATTEST, moved=repairs, no fixed-but-head-unmoved
+# 2. E1 move with fixed row -> NEEDS-ATTEST, moved=repairs, no fixed-but-head-unmoved (ruling r121 item 2, answer 3)
 got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_move")"
 expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row] status" "${got%%|*}" 0
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row] state" "$got" " NEEDS-ATTEST "
@@ -10588,6 +10608,29 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [mixed non-ASCII + source] detail" "
 [[ "$got" == *fixed-but-head-unmoved* ]] \
   && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [mixed non-ASCII + source]: source repair should earn credit: [$got]"
 
+# 6f/6g. A ledger name ending in the lone byte 0xC3, audited under a UTF-8 locale: the walk must not
+#     swallow the next record or the end marker. Without a UTF-8 locale this is an error, never a skip.
+move_utf8_loc=
+for move_loc in "${locales[@]}"; do
+  if [[ "$move_loc" != C ]]; then move_utf8_loc="$move_loc"; break; fi
+done
+[[ -n "$move_utf8_loc" ]] \
+  || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [cut name]: cases 6f and 6g need a UTF-8 locale and this machine offers none"
+
+# 6f. Move src/lib.rs to a cut name inside findings/ -> NEEDS-ATTEST, moved=repairs
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_cut_move" \
+  "LC_ALL=$move_utf8_loc")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move to a cut name] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move to a cut name] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move to a cut name] detail" "$got" "moved=repairs"
+
+# 6g. Add a cut-named finding under findings/ -> NEEDS-ATTEST, moved=ledger-non-ascii
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_cut_add" \
+  "LC_ALL=$move_utf8_loc")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add a cut name] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add a cut name] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add a cut name] detail" "$got" "moved=ledger-non-ascii"
+
 # 7. Move behind a clean merge -> NEEDS-ATTEST, moved=repairs
 got="$(move_run "$move_repo" "$tmp/move-rev-pass2.md" "$tmp/move-body-empty.md" "$move_head_behind_merge")"
 expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind merge] status" "${got%%|*}" 0
@@ -10662,7 +10705,7 @@ GIT_AUTHOR_DATE="2026-01-01T00:02:10Z" GIT_COMMITTER_DATE="2026-01-01T00:02:10Z"
 skew_side="$(git -C "$skew_repo" rev-parse HEAD)"
 git -C "$skew_repo" checkout -q --detach "$skew_reviewed"
 GIT_AUTHOR_DATE="2026-01-01T00:02:20Z" GIT_COMMITTER_DATE="2026-01-01T00:02:20Z" \
-  git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew_side"
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-ff --no-edit "$skew_side"
 skew_head="$(git -C "$skew_repo" rev-parse HEAD)"
 # Preflight: raw rev-list leaks X; X is an ancestor of origin/master ONLY (not skew_reviewed)
 skew_raw_revlist="$(git -C "$skew_repo" rev-list --no-merges "$skew_reviewed..$skew_head" --not origin/master)"
@@ -10716,7 +10759,7 @@ GIT_AUTHOR_DATE="2026-01-01T00:02:10Z" GIT_COMMITTER_DATE="2026-01-01T00:02:10Z"
 skew2_side="$(git -C "$skew2_repo" rev-parse HEAD)"
 git -C "$skew2_repo" checkout -q --detach "$skew2_reviewed"
 GIT_AUTHOR_DATE="2026-01-01T00:02:20Z" GIT_COMMITTER_DATE="2026-01-01T00:02:20Z" \
-  git -C "$skew2_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew2_side"
+  git -C "$skew2_repo" -c user.email=t@example -c user.name=t merge -q --no-ff --no-edit "$skew2_side"
 skew2_head="$(git -C "$skew2_repo" rev-parse HEAD)"
 # Preflight: raw rev-list leaks X; X is an ancestor of skew2_reviewed ONLY (not origin/master)
 skew2_raw_revlist="$(git -C "$skew2_repo" rev-list --no-merges "$skew2_reviewed..$skew2_head" --not origin/master)"
@@ -10757,7 +10800,7 @@ move_guide_tree="$(git -C "$move_bad_tree_repo" rev-parse "$move_head_guide^{tre
 move_guide_obj="$move_bad_tree_repo/.git/objects/${move_guide_tree:0:2}/${move_guide_tree:2}"
 [[ -f "$move_guide_obj" ]] || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree]: expected loose tree $move_guide_obj"
 chmod u+w "$move_guide_obj" && rm -f "$move_guide_obj"
-got="$(move_run "$move_bad_tree_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_guide")"
+got="$(move_run "$move_bad_tree_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_guide" "LC_ALL=C")"
 [[ "${got%%|*}" != "0" ]] \
   || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree]: expected non-zero exit: [$got]"
 [[ "$got" != *"#999 "* ]] \
@@ -10769,7 +10812,7 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree] msg" "$got" "unabl
 # 13. Unreadable ordinary commit beneath a clean merge (PR547-MERGE-VERDICT-SKIPS-UNREADABLE-COMMITS):
 #     git merge-tree sets merge_edits on the missing parent tree, yet the commit walk runs first
 #     and fails closed with `unable to read tree` instead of printing NEEDS-ATTEST with repair credit.
-got="$(move_run "$move_bad_tree_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_guide_merged")"
+got="$(move_run "$move_bad_tree_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_guide_merged" "LC_ALL=C")"
 [[ "${got%%|*}" != "0" ]] \
   || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable under merge]: expected non-zero exit: [$got]"
 [[ "$got" != *"#999 "* ]] \

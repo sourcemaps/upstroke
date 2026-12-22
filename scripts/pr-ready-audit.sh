@@ -1298,7 +1298,9 @@ audit_one() {
       # reviews/findings/. reviews/FINDINGS.md is the closed ledger FILE and is a separate name,
       # differing from the moved directory only in case.
       outside=0
-      while IFS= read -r -d '' t; do
+      # In the C locale: under UTF-8 a name ending in an unfinished UTF-8 byte makes the read
+      # builtin swallow the next record, or the end marker.
+      while IFS= LC_ALL=C read -r -d '' t; do
         if [[ "$t" == "/end-of-touched-paths" ]]; then
           complete=1
           break
