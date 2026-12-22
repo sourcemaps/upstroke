@@ -2216,12 +2216,14 @@ mod tests {
 
         let file = tree.path().join("file");
         std::fs::write(&file, b"not a directory").expect("the file is written");
+        let refusal = open_serve_dir(&file, false).expect_err("a file is refused");
         assert!(
             matches!(
-                open_serve_dir(&file, false),
-                Err(PipeError::Insecure { .. })
+                &refusal,
+                PipeError::Insecure { reason }
+                    if reason == "the serve directory is not a directory"
             ),
-            "a file is refused"
+            "a file is refused because it is not a directory: {refusal:?}"
         );
 
         let target = tree.path().join("target");
@@ -2235,12 +2237,14 @@ mod tests {
             );
             return;
         }
+        let refusal = open_serve_dir(&link, false).expect_err("a link to a directory is refused");
         assert!(
             matches!(
-                open_serve_dir(&link, false),
-                Err(PipeError::Insecure { .. })
+                &refusal,
+                PipeError::Insecure { reason }
+                    if reason == "the serve directory is a link, a junction or a mount point"
             ),
-            "a link to a directory is refused"
+            "a link to a directory is refused because it is a link: {refusal:?}"
         );
     }
 
