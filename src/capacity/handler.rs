@@ -897,7 +897,8 @@ impl Ledger {
                 continue;
             };
             let agent = &closed.grant.agent;
-            let evidence = calibrate::burn_evidence(agent.as_str(), model, &closed.close);
+            let (evidence, rates) =
+                calibrate::burn_evidence_and_rates(agent.as_str(), model, &closed.close);
             let known = match evidence {
                 BurnEvidence::Complete(burn) | BurnEvidence::LowerBound(burn) => Some(burn),
                 BurnEvidence::Unknown => None,
@@ -913,7 +914,7 @@ impl Ledger {
                 if buckets.is_empty() {
                     continue;
                 }
-                let draw = retained_draw(closed, model, evidence);
+                let draw = retained_draw(closed, rates, evidence);
                 for bucket in buckets {
                     let pending = activity.draws.entry((pool.slot, bucket)).or_default();
                     pending.closed.push((at.unix_seconds(), draw));
@@ -1258,7 +1259,11 @@ fn expected_burn(request: &Request) -> u64 {
 
 /// Returns what a retained close draws until its spend settles. `None` means its
 /// token price overflowed, which blocks the bucket.
-fn retained_draw(closed: &ClosedGrant, model: &Name, evidence: BurnEvidence) -> Option<u128> {
+fn retained_draw(
+    closed: &ClosedGrant,
+    rates: Option<calibrate::ModelRates>,
+    evidence: BurnEvidence,
+) -> Option<u128> {
     let forecast = u128::from(expected_burn(&closed.request));
     match evidence {
         BurnEvidence::NotStarted => Some(0),
@@ -1267,11 +1272,6 @@ fn retained_draw(closed: &ClosedGrant, model: &Name, evidence: BurnEvidence) -> 
         BurnEvidence::Unknown => {
             // Each amount bounds the same grant from below, so take the largest.
             let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
-            // A lookup by digest hashes every candidate name, so skip it without tokens.
-            let rates = closed
-                .close
-                .tokens()
-                .and_then(|_| calibrate::lookup_model_rates(closed.grant.agent.as_str(), model));
             let subtotal = match closed.close.tokens().zip(rates) {
                 Some((tokens, rates)) => calibrate::price_tokens_u128(&tokens, rates)?,
                 None => 0,

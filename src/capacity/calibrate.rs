@@ -318,15 +318,32 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
+    burn_evidence_and_rates(agent, model, close).0
+}
+
+/// Returns [`burn_evidence`] with the exact rates it looked up, for a caller that
+/// needs both. Without tokens the rates are `None`, even for a known model.
+pub(crate) fn burn_evidence_and_rates(
+    agent: &str,
+    model: &Name,
+    close: &Close,
+) -> (BurnEvidence, Option<ModelRates>) {
     if close.outcome() == Outcome::NotStarted {
-        return BurnEvidence::NotStarted;
+        return (BurnEvidence::NotStarted, None);
     }
+    // A lookup by digest hashes candidate names one by one, so skip it without tokens.
+    let rates = close
+        .tokens()
+        .and_then(|_| lookup_model_rates(agent, model));
+    (evidence_at_rates(agent, rates, close), rates)
+}
+
+fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close) -> BurnEvidence {
     let cost = close
         .cost()
         .map(UsdMicros::get)
         .filter(|&c| c <= MAX_GRANT_BURN_MICROS);
     let tokens = close.tokens();
-    let exact_rates = lookup_model_rates(agent, model);
 
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
