@@ -586,41 +586,31 @@ Mechanics that are not optional, each of which has cost time:
 
 **Triaging a review.** *What a lane must fix before it may merge is `MAINTAINING.md`'s rule, not
 this one, and nothing here loosens it.* `MAINTAINING.md` sets a mandatory fix set per lane —
-the P3 findings lane is ready with no P0–P2 and at most three unwitnessed P3s (a witnessed P3 is
-fixed), the P1/P2 findings lane fixes P0–P2 and files P3,
-feature and sweep work fixes P0–P1 and files P2 and P3 — and which of those a sweep branch selects
-is the open question in §9. On top of whatever that lane requires:
+the P2 and P3 findings lanes fix P0–P2, feature and sweep work fixes P0–P1 and files P2, and every
+lane fixes a `security-trust` P3 and drops most others (below) — and which of those a sweep branch
+selects is the open question in §9. On top of whatever that lane requires:
 
-- **P1 or `security-trust` P2** → repair round on the same head, by a fresh `claude-opus-5` `max`
-  session, then re-review. For findings present in the newest review, a `security-trust` P2 (or a
-  row-escalated `P0`/`P1`/`P2` `security-trust`) blocks regardless of disposition
-  (`open-P0`/`open-P1`, or `open-security-P2:<id>` in `P0–P1` lanes and `open-P2:<id>` in `P0–P2`
-  lanes, owner ruling 2026-12-15) and cannot be auto-`deferred`, auto-`accepted-risk`, or
-  self-attested without a fresh pass; any unfixed `P0`/`P1`/`P2` `security-trust` ledger row also
-  blocks when omitted from the newest review (`fixed` rows omitted from the newest review are
-  skipped — see `MAINTAINING.md` Repository rules for the multi-lens limit).
-- **Anything the lane is not required to fix** → filed as a new finding with a `deferred` ledger
-  row, one file per finding, and the batch proceeds (for a P2 in a `P0–P1` lane, auto-deferral
-  requires review JSON and ledger row agreement on one of the seven non-`security-trust` categories;
-  an uncategorised P2 recorded `deferred` goes to `MANUAL`). Alternatively:
-  - A P3 may be recorded as `accepted-risk` (owner's ruling, 2026-11-13, amended 2026-12-14, in
-    every lane): when both the review JSON and the pull request body's ledger row classify an
-    unwitnessed, non-`MUST` P3 in one of the seven non-`security-trust` categories, the ledger row
-    is the sole record (no file under `findings/` is required, and it is outside the release
-    tech-debt sweep), and the audit accepts it without the owner's read; a `security-trust` P3
-    `accepted-risk` or an accepted P3 from a review omitting `category` is still filed under
-    `findings/`.
+- **P1, or `security-trust` P2 or P3** → repair round on the same head, by a fresh `claude-opus-5`
+  `max` session, then re-review. The audit blocks each one regardless of disposition, and any
+  unfixed `security-trust` ledger row even when the newest review omits it (`MAINTAINING.md` step 5).
+- **Any other P3** → not recorded: no row, no file, no fix, no new review. Two exceptions: a
+  deviation from a mandatory standard is fixed (below), and a P3 whose review names no category waits
+  for a person, whatever row or file it has, and is fixed when it carries a witness.
+- **A P2 the lane is not required to fix** → filed as a new finding with a `deferred` ledger
+  row, one file per finding, and the batch proceeds (auto-deferral requires review JSON and ledger
+  row agreement on one of the seven non-`security-trust` categories; an uncategorised P2 recorded
+  `deferred` goes to `MANUAL`). Alternatively:
   - A non-`security-trust` P2 in a `P0–P1` lane (`feature`, `refactor`, `ci`, `gate`, `docs`,
     `findings`, `fix-p0p1`) may be recorded as `accepted-risk` without the owner's read (owner
     ruling, 2026-12-15) when BOTH the review JSON and the ledger row classify it in one of the
     seven non-`security-trust` categories **and** one file is committed under `findings/` (staying
     tracked in the open queue and release sweep; an uncategorised P2 `accepted-risk` stays
     `MANUAL`, and P2 remains must-fix in `standards`, `fix-p2`, `bulk-fix-p2`, and `fix-p3` lanes).
-  - On any `deferred` or `accepted-risk` row, any severity mismatch between review JSON and ledger
-    row blocks (and on any `accepted-risk` row or `deferred` P2 row, any category mismatch blocks).
-    The next bullet outranks all of the above: a witnessed or `MUST` P2/P3 is fixed.
-- **Fixed whatever its label, in every lane:** a finding carrying a failing test, a reproduction or
-  a mutation witness, **and a deviation from a mandatory standard in code this change touches.**
+  - On a `deferred` or `accepted-risk` row, a severity mismatch between review JSON and ledger row
+    blocks, and so does a P2's category mismatch. The next bullet outranks all of the above.
+- **Fixed whatever its label, in every lane:** a P0–P2 carrying a failing test, a reproduction or
+  a mutation witness, **and, at any severity, a deviation from a mandatory standard in code this
+  change touches.**
   That second exception is `MAINTAINING.md`'s and an earlier draft of this section dropped it.
 
 **Repair rounds loop until the lane passes.** They are not capped at one pass. The standing
@@ -908,8 +898,9 @@ pull request body rather than discovering it later.
 ## 10. A finding that records a red
 
 **This section governs the record of a test that failed in CI, or in a build machine's baseline,
-where the change under test does not explain the failure.** That means a new finding, and every
-section added to an open one (a sighting, a fingerprint). It does not rewrite what a file's earlier
+where the change under test does not explain the failure.** That means a new finding (P2 or above:
+`MAINTAINING.md` step 3), and every section added to an open one (a sighting, a fingerprint).
+It does not rewrite what a file's earlier
 sections say. It stops governing a finding once a reproduction or a measurement establishes the
 cause. That evidence is then recorded as established, and the remedy may be written.
 
@@ -967,7 +958,7 @@ evidence `MAINTAINING.md` step 5 asks for a corrected fact, the command and its 
 a restatement: the body records it, beside the correction it proves.
 
 **Review of a `findings/` pull request that records reds is one round of passes. There is no
-second round.** The exceptions are a serious P1 or a `security-trust` P2: once repaired, the
+second round.** The exceptions are a serious P1 or a `security-trust` P2 or P3: once repaired, the
 repaired head gets the fresh pass `MAINTAINING.md` step 5 and §7 require. Besides checking each
 fact against the logs and the source, each pass names any
 open finding that records the same test, the same assertion, or the same error on the same

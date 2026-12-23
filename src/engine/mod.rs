@@ -2,7 +2,7 @@
 #![cfg_attr(not(test), forbid(clippy::disallowed_types))]
 #![forbid(clippy::disallowed_macros)]
 
-mod assembly;
+pub(crate) mod assembly;
 mod attempt;
 mod classify;
 mod coordinator;

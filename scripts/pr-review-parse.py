@@ -247,7 +247,7 @@ NAMED_REFERENCE = {name.rstrip(";"): chars for name, chars in html.entities.html
 # contradicts it.
 WITNESS_KEYS = ("witness", "reproduction", "repro", "failing_test", "mutation", "mutation_witness")
 # A MUST deviation is fixed whatever its label: a field whose NAME says mandatory/deviation/must_,
-# or any string field naming MUST as a word.
+# or any string of the finding, at any depth, naming MUST as a word.
 MUST_KEY = re.compile(r"(mandatory|deviation|must_)", re.I)
 MUST_WORD = re.compile(r"\bMUST\b", re.ASCII)
 
@@ -557,11 +557,13 @@ def finding(one):
             return {"severity": "ERR", "id": "bad-category:" + (identifier or "-"), "flags": 0, "category": None}
         category = stripped_category
     witness = any(present(one.get(key)) for key in WITNESS_KEYS)
-    must = False
-    for key, value in one.items():
-        if MUST_KEY.search(str(key)) and present(value):
-            must = True
-        if isinstance(value, str) and MUST_WORD.search(value):
+    must = any(MUST_KEY.search(str(key)) and present(value) for key, value in one.items())
+    unread = list(one.values())
+    while unread:   # a list or an object holds strings too, and one of them can name the MUST
+        value = unread.pop()
+        if isinstance(value, (list, dict)):
+            unread.extend(value.values() if isinstance(value, dict) else value)
+        elif isinstance(value, str) and MUST_WORD.search(value):
             must = True
     return {
         "severity": severity,
