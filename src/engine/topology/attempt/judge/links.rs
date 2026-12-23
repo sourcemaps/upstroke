@@ -3,6 +3,12 @@
 //! A gate that follows such a link reads or changes files that belong to nobody's change, so the
 //! judge asks here before it starts the first one. The answer is about the change: a link that
 //! led out before it, with nothing on its way altered, is the operator's own.
+//!
+//! There are two ways to follow a link, and it has to stay inside the checkout on both. The system
+//! takes a target name by name and goes through each link it meets. A program that follows links
+//! itself, as Node's `realpathSync` and `require` do, can first shorten a target by its text, where
+//! a name and the `..` after it fall away even when the name is a link's. The two can end in
+//! different places, and any gate can be such a program.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -49,8 +55,11 @@ pub(super) fn failure(
         if *kind != Kind::Link {
             continue;
         }
-        if let Some(counted) = counted_on_the_way_out(checkout, Path::new(link), &names) {
-            out.push((link, counted));
+        let way_out = [Way::System, Way::Text]
+            .into_iter()
+            .find_map(|way| way_out(checkout, Path::new(link), &names, way));
+        if let Some(way_out) = way_out {
+            out.push((link, way_out));
         }
     }
     let [(first, _), others @ ..] = out.as_slice() else {
@@ -63,7 +72,7 @@ pub(super) fn failure(
     let mut lines: Vec<String> = out
         .iter()
         .take(LINKS_LISTED)
-        .map(|(link, counted)| {
+        .map(|(link, WayOut { counted, .. })| {
             let target = fs::read_link(checkout.join(link)).map_or_else(
                 |error| {
                     head(
@@ -84,6 +93,12 @@ pub(super) fn failure(
     if out.len() > LINKS_LISTED {
         lines.push(format!("and {} more", out.len() - LINKS_LISTED));
     }
+    let by_text = if out.iter().any(|(_, way_out)| way_out.way == Way::Text) {
+        " A link also leads out when it does so once each name and the `..` after it are taken out \
+         of its target: some programs read a target like that."
+    } else {
+        ""
+    };
     let untold = match &names.untold {
         None => String::new(),
         Some(Untold::NoList) => " The change holds a file whose name has a backslash in it or is \
@@ -109,7 +124,7 @@ pub(super) fn failure(
              that follows such a link reads or changes files that are not part of the change. \
              Remove each link this change made, or point it at a path inside the checkout. Leave a \
              link that was there before as it is, and put back what the change altered on its \
-             way.{untold}",
+             way.{by_text}{untold}",
             lines.join("\n")
         ),
     }))
@@ -344,27 +359,52 @@ enum Step {
     Into(OsString),
 }
 
-/// The steps of a link's target, the last one first.
-fn steps_back_from(target: &Path) -> impl Iterator<Item = Step> + '_ {
-    target
-        .components()
-        .rev()
-        .filter_map(|component| match component {
-            Component::Prefix(_) | Component::RootDir => Some(Step::Away),
-            Component::CurDir => None,
-            Component::ParentDir => Some(Step::Up),
-            Component::Normal(name) => Some(Step::Into(name.to_owned())),
-        })
+/// How a walk reads the target of a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// Name by name, as the system does.
+    System,
+    /// Shortened by its text first: a `..` takes away the name right before it.
+    Text,
 }
 
-/// Follows `link` as the system does. When the walk leaves `checkout`, the first name it passed
-/// until then that counts, the link's own included. Nothing when it stays inside, and nothing
-/// when it leaves with none of those names counting.
-fn counted_on_the_way_out(
+/// How a link leads out of the checkout.
+struct WayOut {
+    /// The first name on the way that counts.
+    counted: OsString,
+    way: Way,
+}
+
+/// The steps of a link's target, the last one first.
+fn steps_back_from(target: &Path, way: Way) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for component in target.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => steps.push(Step::Away),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if way == Way::Text && matches!(steps.last(), Some(Step::Into(_))) {
+                    steps.pop();
+                } else {
+                    steps.push(Step::Up);
+                }
+            }
+            Component::Normal(name) => steps.push(Step::Into(name.to_owned())),
+        }
+    }
+    steps.reverse();
+    steps
+}
+
+/// Follows `link`, reading each target on the way as `way` says. When the walk leaves `checkout`,
+/// the first name it passed until then that counts, the link's own included. Nothing when it stays
+/// inside, and nothing when it leaves with none of those names counting.
+fn way_out(
     checkout: &Path,
     link: &Path,
     names: &Names<impl Fn(&OsStr) -> bool>,
-) -> Option<OsString> {
+    way: Way,
+) -> Option<WayOut> {
     // Where the walk stands: a path from the top with no link in it.
     let mut at = link.parent()?.to_path_buf();
     let mut ahead = vec![Step::Into(link.file_name()?.to_owned())];
@@ -382,7 +422,9 @@ fn counted_on_the_way_out(
             Step::Into(name) => at.push(name),
         }
         if counted.is_none() {
-            counted = Some(slashed(&at)).filter(|name| names.counts(name));
+            counted = Some(slashed(&at))
+                .filter(|name| names.counts(name))
+                .map(|counted| WayOut { counted, way });
         }
         let here = checkout.join(&at);
         match fs::symlink_metadata(&here) {
@@ -395,7 +437,7 @@ fn counted_on_the_way_out(
                     return counted;
                 };
                 at.pop();
-                ahead.extend(steps_back_from(&target));
+                ahead.extend(steps_back_from(&target, way));
             }
             Ok(_) => {}
             // A gate can make a folder there, so the walk goes on as through one.
@@ -429,6 +471,11 @@ mod tests {
     use crate::rundir::scratch_tree::ScratchTree;
     use crate::topology::paths::GitPath;
     use crate::workspace_manager::fixture::{create_dir, link_directory, scratch, write_file};
+
+    /// What the worker reads when a link leads out only by the text of a target.
+    #[cfg(unix)]
+    const BY_TEXT: &str = "A link also leads out when it does so once each name and the `..` after \
+                           it are taken out of its target: some programs read a target like that.";
 
     /// A checkout with a file in it, and a folder with a file beside it.
     fn checkout_beside_a_folder(tag: &str) -> (ScratchTree, PathBuf, PathBuf) {
@@ -564,6 +611,7 @@ mod tests {
         for (link, target) in [
             ("vendor", "."),
             ("to-made", "made"),
+            ("to-module", "holder/module"),
             ("by-file", "file.txt/../../outside"),
             ("by-git", ".git/../../outside"),
             ("by-gone", "gone/../../outside"),
@@ -572,6 +620,7 @@ mod tests {
             ("by-made", "made/../../outside"),
             ("by-module", "module/../../outside"),
             ("by-second-link", "to-made/../../outside"),
+            ("by-text", "to-module/../../outside"),
         ] {
             link_directory(Path::new(target), &checkout.join(link));
         }
@@ -622,6 +671,8 @@ mod tests {
                     r#""by-holder" -> "holder/../../outside" (the change added "holder", on its way, or altered everything in it)"#,
                 ],
             ),
+            // `by-text` leads out only by its text, where this name fell away.
+            (&["to-module"], &[]),
             // Empty folders, one in another, and Git's own were there before.
             (&[], &[]),
             (&["other.txt"], &[]),
@@ -670,7 +721,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_is_followed_the_way_the_system_follows_it() {
+    fn a_link_is_followed_as_the_system_does_and_by_its_text() {
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-followed");
         create_dir(&checkout.join("a/b"));
         write_file(&checkout.join("c/file.txt"), b"further down\n");
@@ -678,6 +729,7 @@ mod tests {
         link_directory(Path::new("../c"), &checkout.join("a/to-c"));
         link_directory(Path::new(".."), &checkout.join("a/to-top"));
         link_directory(Path::new("../outside"), &checkout.join("away"));
+        link_directory(Path::new("a/b"), &checkout.join("to-b"));
 
         let too_long = format!("{}/file.txt", "n".repeat(300));
         let inside = [
@@ -694,12 +746,22 @@ mod tests {
             ("up-past-a-missing-name", "nowhere/../../outside"),
             ("a/b/up", "../../../outside"),
             ("out-and-back", "../checkout/file.txt"),
+            // Only as the system follows it: by its text it is `a/outside`.
             ("text-stays-inside", "a/to-top/../outside"),
             ("second-link", "away/theirs.txt"),
             ("root", "/"),
             ("too-long", too_long.as_str()),
         ];
-        for (cases, leads_out) in [(&inside[..], false), (&out[..], true)] {
+        // The system goes from `a/b` up to the top of the checkout, and finds no `outside` there.
+        let out_by_text = [
+            ("up-past-a-link", "to-b/../../outside"),
+            ("second-link-by-text", "up-past-a-link/theirs.txt"),
+        ];
+        for (cases, leads_out, by_text) in [
+            (&inside[..], false, false),
+            (&out[..], true, false),
+            (&out_by_text[..], true, true),
+        ] {
             for &(link, target) in cases {
                 link_directory(Path::new(target), &checkout.join(link));
                 let failed = found(&checkout, &paths(&[link]));
@@ -713,8 +775,41 @@ mod tests {
                         .as_deref(),
                     "{link} -> {target}"
                 );
+                assert_eq!(
+                    failed.is_some_and(|failed| failed.log_tail.contains(BY_TEXT)),
+                    by_text,
+                    "{link} -> {target}"
+                );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_reads_once_that_a_target_is_also_read_by_its_text() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-by-text");
+        create_dir(&checkout.join("a/b"));
+        for (link, target) in [
+            ("to-b", "a/b"),
+            ("one", "to-b/../../outside"),
+            ("other", "to-b/../../outside"),
+            ("up", "../outside"),
+        ] {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+
+        let failed = found(&checkout, &PathSet::RepoWide).expect("three links lead out");
+        assert_eq!(
+            list_in(&failed),
+            [
+                r#""one" -> "to-b/../../outside""#,
+                r#""other" -> "to-b/../../outside""#,
+                r#""up" -> "../outside""#,
+            ]
+        );
+        assert_eq!(failed.log_tail.matches(BY_TEXT).count(), 1, "{failed:?}");
+        let between = format!(" on its way. {BY_TEXT} The change holds a file whose name has ");
+        assert!(failed.log_tail.contains(&between), "{failed:?}");
     }
 
     #[test]
