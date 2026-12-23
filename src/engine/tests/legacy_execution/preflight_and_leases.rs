@@ -175,6 +175,27 @@ fn a_refused_ceiling_beats_the_lease_rather_than_racing_it() {
     );
 }
 
+/// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the resume of a schema 1 to 3 run. It goes with
+/// the engine that drives those runs.
+#[cfg(unix)]
+#[test]
+fn a_sequential_resume_refuses_a_link_at_the_ignore_file_and_leaves_what_it_leads_to() {
+    let (tree, repo, run_id) = parked_run("sequential-ignore-link");
+    let target = tree.path().join("notes.txt");
+    fs_write(&target, "notes nobody else has\n").expect("the user's file");
+    let exclusion = repo.join(".upstroke").join(".gitignore");
+    fs_remove_file(&exclusion).expect("the fresh run made the exclusion");
+    fs_symlink(&target, &exclusion).expect("the link");
+
+    let refused = resume_err(&repo, &run_id);
+    assert!(refused.contains("it is a link"), "{refused}");
+    assert_eq!(
+        fs::read_to_string(&target).expect("the user's file"),
+        "notes nobody else has\n",
+        "the resume wrote through the link"
+    );
+}
+
 #[test]
 fn a_refused_ceiling_beats_both_locks_on_resume() {
     let (_tree, repo, run_id) = parked_run("resumeceilingbeforelocks");

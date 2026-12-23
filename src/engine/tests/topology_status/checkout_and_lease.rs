@@ -4,6 +4,7 @@
     clippy::disallowed_macros
 )]
 
+use super::super::super::run_exclusion::refuse_unusable_run_exclusion;
 use super::super::*;
 use super::{ExclusionState, assert_admitted_and_published, public_snapshot, put_exclusion};
 
@@ -145,6 +146,228 @@ pub(super) fn a_schema_4_resume_restores_a_missing_run_exclusion() {
         listed.trim().is_empty(),
         "`git status` lists none of the run's files after the resume: {listed}"
     );
+}
+
+/// What a user keeps in a file that a repository's link leads to.
+#[cfg(unix)]
+const NOTES: &str = "notes nobody else has\n";
+
+#[cfg(unix)]
+fn commit_all(repo: &Path) {
+    git_in(repo, &["add", "-A", "-f"]);
+    git_in(repo, &["commit", "-q", "-m", "a link"]);
+}
+
+/// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the fresh run: a repository that commits a link
+/// at `.upstroke/.gitignore` gets no byte written where the link leads.
+#[cfg(unix)]
+pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_it_leads_to() {
+    for shape in ["relative", "absolute", "leading nowhere"] {
+        let (tree, repo) = temp_engine_repo("topology-ignore-link");
+        let target = tree.path().join("notes.txt");
+        let kept = (shape != "leading nowhere").then_some(NOTES);
+        if let Some(notes) = kept {
+            fs_write(&target, notes).expect("the user's file");
+        }
+        let link = match shape {
+            "relative" => Path::new("..").join("..").join("notes.txt"),
+            _ => target.clone(),
+        };
+        let exclusion = repo.join(".upstroke").join(".gitignore");
+        fs_create_dir(repo.join(".upstroke")).expect("the namespace");
+        fs_symlink(&link, &exclusion).expect("the link");
+        commit_all(&repo);
+
+        let stub = ObservedStub::new(0);
+        let refused = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
+            .expect_err("a link at the ignore file is refused")
+            .to_string();
+        assert!(refused.contains("it is a link"), "{shape}: {refused}");
+        assert_eq!(
+            fs::read_to_string(&target).ok().as_deref(),
+            kept,
+            "{shape}: what the link leads to is as it was"
+        );
+        assert_eq!(
+            fs::read_link(&exclusion).expect("the link"),
+            link,
+            "{shape}: the link still stands"
+        );
+        assert!(stub.built().is_empty(), "{shape}: no worker was built");
+        assert!(
+            rundir::run_dir_names(&repo).is_empty(),
+            "{shape}: no run directory was made"
+        );
+    }
+}
+
+/// The same defect through a schema-4 resume, with the link put there while the run was parked.
+/// Once the link is gone the same resume completes the run.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked() {
+    let (tree, repo) = temp_engine_repo("topology-resume-ignore-link");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    submit_answer(
+        &repo,
+        &asked.question.id.to_string(),
+        crate::answer::Reply::Text("the first".to_owned()),
+    )
+    .expect("the answer is recorded");
+    let target = tree.path().join("notes.txt");
+    fs_write(&target, NOTES).expect("the user's file");
+    let exclusion = repo.join(".upstroke").join(".gitignore");
+    fs_remove_file(&exclusion).expect("the fresh run made the exclusion");
+    fs_symlink(&target, &exclusion).expect("the link");
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source)
+        .expect_err("a link at the ignore file is refused")
+        .to_string();
+    assert!(refused.contains("it is a link"), "{refused}");
+    assert_eq!(
+        fs::read_to_string(&target).expect("the user's file"),
+        NOTES,
+        "the resume wrote through the link"
+    );
+
+    until_released(&repo, &parked.run_id);
+    fs_remove_file(&exclusion).expect("the link, removed as the refusal says");
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    until_released(&repo, &parked.run_id);
+}
+
+/// A repository may commit `.upstroke` itself as a link, and a run works through it. An ignore
+/// file without `*` in the folder it leads to is somebody's own, so the run refuses instead of
+/// replacing it.
+#[cfg(unix)]
+pub(super) fn a_run_through_a_committed_upstroke_link_keeps_the_ignore_file_it_finds_there() {
+    let (tree, repo) = temp_engine_repo("topology-upstroke-link");
+    let folder = tree.path().join("elsewhere");
+    let found = folder.join(".gitignore");
+    fs_create_dir(&folder).expect("the user's folder");
+    fs_write(&found, "target/\n").expect("the user's ignore file");
+    fs_symlink(&folder, repo.join(".upstroke")).expect("the link");
+    commit_all(&repo);
+
+    let stub = ObservedStub::new(0);
+    let refused = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
+        .expect_err("an ignore file without `*` is refused")
+        .to_string();
+    assert!(refused.contains("it holds no `*`"), "{refused}");
+    assert_eq!(
+        fs::read_to_string(&found).expect("the user's ignore file"),
+        "target/\n",
+        "the run replaced it"
+    );
+    assert!(stub.built().is_empty(), "no worker was built");
+
+    fs_remove_file(&found).expect("the user's ignore file, removed");
+    let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
+        .expect("without one the run goes through the link");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    assert_eq!(
+        fs::read_to_string(&found).expect("the ignore file the run made"),
+        "*\n"
+    );
+    until_released(&repo, &report.run_id);
+}
+
+/// The look itself, for everything that can stand at the ignore file. It writes nothing in any
+/// case, and it answers at a named pipe, where a read would wait for ever.
+pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
+    let (tree, repo) = temp_engine_repo("topology-ignore-look");
+    let namespace = repo.join(".upstroke");
+    let exclusion = namespace.join(".gitignore");
+    let answer = |what: &str| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = repo.clone();
+        std::thread::spawn(move || {
+            let workspace = Workspace::open(&root).expect("the workspace");
+            let _ = sender.send(refuse_unusable_run_exclusion(&workspace));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("{what}: no answer: {error}"))
+            .map_err(|error| error.to_string())
+    };
+    let look = |what: &str| {
+        let before = public_snapshot(&repo);
+        let answered = answer(what);
+        let moved = moved_entries(&before, &public_snapshot(&repo));
+        assert!(moved.is_empty(), "{what}: the look wrote: {moved:?}");
+        answered
+    };
+
+    assert_eq!(look("no namespace"), Ok(()));
+    fs_create_dir(&namespace).expect("the namespace");
+    assert_eq!(look("no file"), Ok(()));
+    for usable in ["", "*\n", "# mine\ntarget/\n*\n"] {
+        fs_write(&exclusion, usable).expect("a usable file");
+        assert_eq!(look(usable), Ok(()));
+    }
+
+    fs_write(&exclusion, "target/\n").expect("a file without `*`");
+    let path = Workspace::open(&repo)
+        .expect("the workspace")
+        .root()
+        .join(".upstroke")
+        .join(".gitignore");
+    assert_eq!(
+        look("no star"),
+        Err(format!(
+            "`{}` can't serve as upstroke's ignore file: it holds no `*`. upstroke keeps a run's \
+             files out of Git with a plain file there that holds `*`, and never replaces what it \
+             finds. Remove it, or add a line `*` if the file is yours, and commit that change if \
+             Git tracks the file. No worker was started and nothing was overwritten.",
+            path.display()
+        ))
+    );
+
+    let refused = |what: &str, says: &str| {
+        let refusal = look(what).expect_err(what);
+        assert!(refusal.contains(says), "{what}: {refusal}");
+    };
+    fs_write(&exclusion, b"*\n\xff\n").expect("a file that is not UTF-8");
+    refused("not UTF-8", "ignore file: it can't be read: ");
+    fs_remove_file(&exclusion).expect("the file, removed");
+    fs_create_dir(&exclusion).expect("a folder");
+    refused("a folder", "ignore file: it is not a plain file.");
+    fs_remove_dir(&exclusion).expect("the folder, removed");
+    #[cfg(unix)]
+    {
+        let made = TestCommand::new("mkfifo")
+            .arg(&exclusion)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "prerequisite not met: mkfifo failed");
+        // No snapshot around this one: it reads every file, and would itself wait at the pipe.
+        let refusal = answer("a named pipe").expect_err("a named pipe");
+        assert!(
+            refusal.contains("ignore file: it is not a plain file."),
+            "a named pipe: {refusal}"
+        );
+        fs_remove_file(&exclusion).expect("the named pipe, removed");
+        let starred = tree.path().join("starred");
+        fs_write(&starred, "*\n").expect("a file with `*`");
+        fs_symlink(&starred, &exclusion).expect("a link");
+        refused("a link to a file with `*`", "ignore file: it is a link.");
+        fs_remove_file(&exclusion).expect("the link, removed");
+        fs_remove_dir(&namespace).expect("the namespace, removed");
+        fs_write(&namespace, "a file\n").expect("a file as the namespace");
+        refused("a file as the namespace", "ignore file: it can't be read: ");
+    }
+    drop(tree);
 }
 
 pub(super) fn a_schema_4_run_and_its_resume_leave_the_checkout_and_print_no_way_back_from_it() {

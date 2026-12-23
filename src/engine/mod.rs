@@ -10,6 +10,7 @@ mod options;
 mod preflight;
 mod report;
 mod resume;
+mod run_exclusion;
 pub(crate) mod topology;
 
 pub use coordinator::{run, run_harness, run_with};

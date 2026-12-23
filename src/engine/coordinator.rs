@@ -42,6 +42,7 @@ use super::preflight::{
 use super::report::{
     ReportHeader, RunOutcome, RunReport, TaskRunStatus, build_report, last_reason,
 };
+use super::run_exclusion::refuse_unusable_run_exclusion;
 
 pub fn run(opts: &RunOptions) -> Result<RunReport, UpstrokeError> {
     run_with(opts, &BuiltinAdapters)
@@ -70,6 +71,7 @@ pub fn run_harness(opts: &RunOptions, harness: &Harness<'_>) -> Result<RunReport
 }
 
 fn refuse_dirty_tree(workspace: &Workspace) -> Result<(), UpstrokeError> {
+    refuse_unusable_run_exclusion(workspace)?;
     workspace.ensure_run_exclusions()?;
     if !workspace.is_clean()? {
         return Err(UpstrokeError::Git {
