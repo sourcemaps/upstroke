@@ -46,6 +46,12 @@ another model family, which is probed before the run is created, unless
 `[routing] review = { cross_family = false }` ([design/17](design/17_design_configuration_reference.md), "Which CLIs a schema-4 run needs").
 On Windows, Codex can review but not implement.
 
+To try `master` without compiling it, sign in to GitHub and open the latest
+[Nightly run](https://github.com/sourcemaps/upstroke/actions/workflows/nightly.yml): it packages the
+newest commit that passed CI, or links the run that already did. The archives are kept for five days.
+They are not releases: `upstroke --version` prints the version in `Cargo.toml`, so only the archive
+name and `SHA256SUMS` identify the commit.
+
 ## Quick start
 | Command | What it does |
 |---|---|

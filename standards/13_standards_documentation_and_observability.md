@@ -6,10 +6,16 @@ on non-obvious invariants — `SAFETY:` obligations (§11), concurrency protocol
 placement markers. Doctests are documentation here: `cargo test --all-targets` does not run them,
 so executable evidence lives in a unit or integration test that a named CI command runs.
 
-Per-module mirrored notes under `docs/internals/` were retired on 2026-12-15 (the historical essays
-remain in git history; `.github/scripts/test-docs-consistency.sh` C5 refuses any re-introduction of
-`docs/internals/` or `//! Extended notes:` pointers). Do not duplicate source prose in a separate
-notes tree; architectural and contract documentation lives in `DESIGN.md` / `design/`.
+A comment explains the code as it behaves now, with reasons that still hold. History — what the code
+used to do, which change or review altered it — stays in Git. This narrows what §4 and this section
+let a comment hold; it relaxes neither. An existing comment is brought to it when the code it
+describes is materially touched (§1); doing so never removes a `SAFETY:` obligation, a concurrency
+protocol or a marker that a test or gate reads.
+
+Per-module mirrored notes under `docs/internals/` MUST NOT return:
+`.github/scripts/test-docs-consistency.sh` C5 refuses any re-introduction of `docs/internals/` or
+`//! Extended notes:` pointers. Do not duplicate source prose in a separate notes tree;
+architectural and contract documentation lives in `DESIGN.md` / `design/`.
 
 Process output is product surface. `println!` and `eprintln!` are denied (`clippy::print_stdout`,
 `print_stderr`) outside the named output modules — the CLI binary and the terminal interaction
@@ -25,4 +31,5 @@ ids, preserve causal errors, and distinguish retryable, parked, cancelled and te
 never expose secrets. Logs are diagnostic evidence, not a second source of state.
 
 Enforced by: the two print lints; `.github/scripts/test-docs-consistency.sh` (C5) for keeping
-`docs/internals/` retired; review for the contracts themselves and same-change documentation.
+`docs/internals/` retired; review for the contracts themselves, what comments hold and
+same-change documentation.

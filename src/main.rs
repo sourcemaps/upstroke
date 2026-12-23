@@ -32,6 +32,7 @@ use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
 use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
+use upstroke::planner::prepare;
 use upstroke::status;
 use upstroke::tracker;
 use upstroke::util::terminal::{answer_resume_advice, one_line};
@@ -194,6 +195,34 @@ enum Command {
         )]
         file: PathBuf,
         #[arg(help = "Read the run and the file, print the answer, and append or write nothing")]
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(
+        about = "Check what asking an agent to draft a plan would use (drafting is not built yet)",
+        group(
+            clap::ArgGroup::new("brief_source")
+                .args(["prompt", "brief"])
+                .required(true)
+        )
+    )]
+    Plan {
+        #[arg(help = "The brief, as text")]
+        prompt: Option<String>,
+        #[arg(help = "Read the brief from this file or pipe instead; at most 65536 bytes")]
+        #[arg(long, value_name = "FILE")]
+        brief: Option<PathBuf>,
+        #[arg(
+            help = "File the plan would be written to; its directory must exist and the file must not"
+        )]
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(help = "Repo config path (default: ./upstroke.toml, optional)")]
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(
+            help = "Check the output, the brief and the configuration, print what would be used, and ask, write and spend nothing. Required: drafting and writing a plan are not built yet"
+        )]
         #[arg(long)]
         dry_run: bool,
     },
@@ -550,6 +579,7 @@ const fn command_class(command: &Command) -> CommandClass {
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
         | Command::Amend { .. }
+        | Command::Plan { .. }
         | Command::Answer { .. } => CommandClass::ReadOnly,
     }
 }
@@ -621,6 +651,12 @@ fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
     out.write_all(text.as_bytes())
         .context("printing the offer")?;
     out.flush().context("printing the offer")
+}
+
+fn print_plan_report(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .context("printing the plan report")?;
+    out.flush().context("printing the plan report")
 }
 
 fn print_windows(
@@ -1000,6 +1036,31 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             if !report.admitted() {
                 return Ok(ExitCode::FAILURE);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Plan {
+            prompt,
+            brief,
+            out,
+            config,
+            dry_run,
+        } => {
+            if !dry_run {
+                anyhow::bail!(
+                    "upstroke plan requires --dry-run: drafting and writing a plan are not built yet. Nothing was asked or spent."
+                );
+            }
+            let brief = match brief {
+                Some(file) => prepare::Brief::File(file),
+                None => prepare::Brief::Text(prompt.unwrap_or_default()),
+            };
+            let prepared = prepare::prepare(&prepare::Options {
+                output: out,
+                brief,
+                config,
+                pools: None,
+            })?;
+            print_plan_report(&mut std::io::stdout(), &prepared.report())?;
             Ok(ExitCode::SUCCESS)
         }
     }

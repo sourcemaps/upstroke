@@ -1,0 +1,467 @@
+name: Nightly
+
+# Builds of the newest `master` commit that passed CI, for people to try. This
+# is not a release: it creates no tag or release, writes to no registry, and
+# holds no secret and no write permission. Its only output is workflow
+# artifacts on its own run, kept for five days.
+#
+# The steps of the `build` job are copied from the `binaries` job of
+# release.yml, so that a nightly is made the way a release is. Change the two
+# together. What differs is here on purpose: the checkout takes the chosen
+# commit, there is no cargo cache (a cache saved on `master` could be restored
+# by a release), and the archive gets a nightly name after it is verified.
+
+on:
+  # Minute 37, because GitHub delays or drops schedules at the start of an hour.
+  schedule:
+    - cron: "37 11 * * *"
+  # No inputs, and `choose` refuses every ref but `master`.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A second start waits for the first, then finds the commit packaged.
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  choose:
+    name: Nightly / choose commit
+    if: github.repository == 'sourcemaps/upstroke' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      build: ${{ steps.choose.outputs.build }}
+      commit: ${{ steps.choose.outputs.commit }}
+      prefix: ${{ steps.choose.outputs.prefix }}
+    steps:
+      # "Passed" is a successful `push` run of ci.yml on `master` whose
+      # `upstroke-ci` job succeeded. A red, cancelled or unfinished commit is
+      # passed over for the newest one that has such a run.
+      #
+      # "Packaged" is a checksum file for the commit, uploaded by a run on this
+      # repository's own `master` and with two days left. That file is written
+      # only after all five targets succeed, so a night that lost a target is
+      # built again, and so is a commit whose artifacts are about to expire.
+      - name: Choose the newest commit that passed CI
+        id: choose
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+
+          head="$(gh api "$api/commits/master" --jq .sha)"
+          tested="$(gh api "$api/actions/workflows/ci.yml/runs?branch=master&event=push&status=success&per_page=20" \
+            --jq '.workflow_runs | max_by(.run_number) // empty | "\(.id) \(.head_sha)"')"
+          if ! [[ "$head $tested" =~ ^([0-9a-f]{40})\ ([0-9]+)\ ([0-9a-f]{40})$ ]]; then
+            echo "no successful ci.yml push run found on master (master is '$head')" >&2
+            exit 1
+          fi
+          ci_run="${BASH_REMATCH[2]}"
+          commit="${BASH_REMATCH[3]}"
+
+          gate="$(gh api --paginate "$api/actions/runs/$ci_run/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "upstroke-ci") | .conclusion')"
+          if [[ "$gate" != success ]]; then
+            echo "CI run $ci_run succeeded but its upstroke-ci job reads '$gate'" >&2
+            exit 1
+          fi
+          relation="$(gh api "$api/compare/$commit...$head?per_page=1" --jq .status)"
+          if [[ "$relation" != identical && "$relation" != ahead ]]; then
+            echo "tested commit $commit is not on master $head ($relation)" >&2
+            exit 1
+          fi
+
+          packaged="$(gh api "$api/actions/artifacts?name=upstroke-nightly-SHA256SUMS-$commit&per_page=100" \
+            --jq '[.artifacts[]
+                    | select((.expired | not)
+                        and .workflow_run.head_branch == "master"
+                        and .workflow_run.head_repository_id == .workflow_run.repository_id
+                        and (.expires_at | fromdateiso8601) > now + 172800)
+                    | .workflow_run.id] | max // empty')"
+          build=true
+          if [[ -n "$packaged" ]]; then
+            build=false
+          fi
+
+          {
+            echo "build=$build"
+            echo "commit=$commit"
+            echo "prefix=upstroke-nightly-$(date -u +%Y%m%d)-${commit:0:12}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "- \`master\` is at [\`$head\`]($url/commit/$head)"
+            echo "- Newest commit that passed CI: [\`$commit\`]($url/commit/$commit) ([CI run]($url/actions/runs/$ci_run))"
+            if [[ "$build" == true ]]; then
+              echo "- Building it now. These are not release builds."
+            else
+              echo "- Already packaged: [download it from this run]($url/actions/runs/$packaged)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Nightly / build (${{ matrix.target }})
+    needs: choose
+    if: needs.choose.outputs.build == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: upstroke-x86_64-unknown-linux-musl.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: upstroke-aarch64-unknown-linux-musl.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: upstroke-aarch64-apple-darwin.tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: upstroke-x86_64-apple-darwin.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: upstroke-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.choose.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Record toolchain version
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Toolchain (${{ matrix.target }})"
+            echo '```'
+            rustc -Vv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build release binary (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Build release binary (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+crt-static
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Verify static linkage and smoke test (Linux musl)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/upstroke"
+          file_out="$(file "$bin")"
+          echo "$file_out"
+          if grep -Fqi "dynamically linked" <<< "$file_out"; then
+            echo "release binary must not be dynamically linked: $file_out" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'statically linked|static-pie linked' <<< "$file_out"; then
+            echo "release binary must be statically linked or static-pie linked: $file_out" >&2
+            exit 1
+          fi
+          ldd_status=0
+          ldd_out="$(ldd "$bin" 2>&1)" || ldd_status=$?
+          echo "$ldd_out"
+          if grep -Eq '\.so(\.[0-9]+)*([^[:alnum:]_.-]|$)' <<< "$ldd_out"; then
+            echo "release binary links shared library (.so): $ldd_out" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'not a dynamic executable|statically linked' <<< "$ldd_out"; then
+            echo "ldd did not report 'not a dynamic executable' or 'statically linked' (exit $ldd_status): $ldd_out" >&2
+            exit 1
+          fi
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Smoke test binary (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/upstroke"
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Verify static CRT imports and smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          bin="target/${{ matrix.target }}/release/upstroke.exe"
+          release_run_python3 - "$bin" <<'PY'
+          import pathlib
+          import struct
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_bytes()
+          if len(data) < 0x40 or data[:2] != b"MZ":
+              raise SystemExit(f"{path}: missing MZ DOS header")
+
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+              raise SystemExit(f"{path}: missing PE signature at 0x{pe_off:x}")
+
+          coff_off = pe_off + 4
+          _machine, num_sections, _ts, _sym_ptr, _num_syms, opt_size, _chars = struct.unpack_from(
+              "<HHIIIHH", data, coff_off
+          )
+          if num_sections == 0:
+              raise SystemExit(f"{path}: PE has zero sections")
+
+          opt_off = coff_off + 20
+          if opt_size < 128 or opt_off + opt_size > len(data):
+              raise SystemExit(f"{path}: truncated PE optional header ({opt_size} bytes)")
+
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          if magic != 0x20B:
+              raise SystemExit(f"{path}: expected PE32+ magic 0x20b, got 0x{magic:x}")
+
+          num_rva_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
+          if num_rva_sizes < 2:
+              raise SystemExit(f"{path}: PE has fewer than 2 data directories ({num_rva_sizes})")
+
+          dir_off = opt_off + 112
+          import_rva, _import_size = struct.unpack_from("<II", data, dir_off + 1 * 8)
+          if import_rva == 0:
+              raise SystemExit(f"{path}: PE import directory RVA is zero")
+
+          sec_off = opt_off + opt_size
+          if sec_off + num_sections * 40 > len(data):
+              raise SystemExit(f"{path}: truncated section table")
+
+          sections = []
+          for idx in range(num_sections):
+              s_off = sec_off + idx * 40
+              virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, s_off + 8)
+              sections.append((virt_size, virt_addr, raw_size, raw_ptr))
+
+          def rva_to_offset(rva):
+              for virt_size, virt_addr, raw_size, raw_ptr in sections:
+                  span = max(virt_size, raw_size)
+                  if virt_addr <= rva < virt_addr + span:
+                      delta = rva - virt_addr
+                      if delta >= raw_size:
+                          raise SystemExit(f"{path}: RVA 0x{rva:x} lies in uninitialized section tail")
+                      off = raw_ptr + delta
+                      if off >= len(data):
+                          raise SystemExit(f"{path}: file offset 0x{off:x} out of bounds")
+                      return off
+              raise SystemExit(f"{path}: RVA 0x{rva:x} not mapped by any PE section")
+
+          def read_cstr(rva):
+              off = rva_to_offset(rva)
+              end = data.find(b"\x00", off)
+              if end == -1 or end == off:
+                  raise SystemExit(f"{path}: malformed NUL-terminated DLL name at RVA 0x{rva:x}")
+              return data[off:end].decode("ascii")
+
+          imports = []
+          imp_off = rva_to_offset(import_rva)
+          while True:
+              if imp_off + 20 > len(data):
+                  raise SystemExit(f"{path}: unterminated import descriptor table")
+              desc = struct.unpack_from("<IIIII", data, imp_off)
+              if desc == (0, 0, 0, 0, 0):
+                  break
+              name_rva = desc[3]
+              if name_rva == 0:
+                  raise SystemExit(f"{path}: import descriptor has zero Name RVA")
+              imports.append(read_cstr(name_rva))
+              imp_off += 20
+
+          delay_imports = []
+          if num_rva_sizes > 13 and opt_size >= 112 + 14 * 8:
+              delay_rva, _delay_size = struct.unpack_from("<II", data, dir_off + 13 * 8)
+              if delay_rva != 0:
+                  d_off = rva_to_offset(delay_rva)
+                  while True:
+                      if d_off + 32 > len(data):
+                          raise SystemExit(f"{path}: unterminated delay-import descriptor table")
+                      dd = struct.unpack_from("<IIIIIIII", data, d_off)
+                      if dd == (0, 0, 0, 0, 0, 0, 0, 0):
+                          break
+                      attrs, name_field = dd[0], dd[1]
+                      if name_field == 0:
+                          break
+                      if not (attrs & 1):
+                          raise SystemExit(
+                              f"{path}: unsupported non-RVA delay-import descriptor (grAttrs=0x{attrs:x})"
+                          )
+                      delay_imports.append(read_cstr(name_field))
+                      d_off += 32
+
+          all_imports = imports + delay_imports
+          print(f"PE32+ imports ({len(imports)}): {', '.join(imports)}")
+          if delay_imports:
+              print(f"PE32+ delay imports ({len(delay_imports)}): {', '.join(delay_imports)}")
+
+          upper_imports = {name.upper() for name in imports}
+          if "KERNEL32.DLL" not in upper_imports:
+              raise SystemExit(f"{path}: expected KERNEL32.dll in parsed PE32+ imports, got: {imports}")
+
+          forbidden = {"VCRUNTIME140.DLL", "VCRUNTIME140_1.DLL", "MSVCP140.DLL"}
+          found_forbidden = sorted({name for name in all_imports if name.upper() in forbidden})
+          if found_forbidden:
+              raise SystemExit(
+                  f"{path}: forbidden dynamic MSVC runtime imports found (static CRT required): {found_forbidden}"
+              )
+          PY
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Stage release files and attribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          stage_dir="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+          git show HEAD:LICENSE > "$stage_dir/LICENSE"
+          git show HEAD:NOTICE > "$stage_dir/NOTICE"
+          release_run_python3 .github/scripts/generate-third-party-notices.py \
+            --target "${{ matrix.target }}" \
+            --output "$stage_dir/THIRD-PARTY-NOTICES.txt"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/${{ matrix.target }}/release/upstroke.exe" "$stage_dir/upstroke.exe"
+          else
+            cp "target/${{ matrix.target }}/release/upstroke" "$stage_dir/upstroke"
+            chmod 0755 "$stage_dir/upstroke"
+            chmod 0644 "$stage_dir/LICENSE" "$stage_dir/NOTICE" "$stage_dir/THIRD-PARTY-NOTICES.txt"
+          fi
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${{ matrix.archive }}" -C "$RUNNER_TEMP/release-stage" upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          COPYFILE_DISABLE=1 tar -czf "${{ matrix.archive }}" -C "$RUNNER_TEMP/release-stage" upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          release_run_python3 - "${{ matrix.archive }}" "$RUNNER_TEMP/release-stage" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          archive_path, stage_dir = sys.argv[1], sys.argv[2]
+          members = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "upstroke.exe")
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in members:
+                  src = os.path.join(stage_dir, name)
+                  with open(src, "rb") as fh:
+                      payload = fh.read()
+                  info = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.create_system = 3
+                  mode = 0o100755 if name == "upstroke.exe" else 0o100644
+                  info.external_attr = mode << 16
+                  zf.writestr(info, payload)
+          PY
+
+      - name: Verify release archive before upload
+        shell: bash
+        run: bash .github/scripts/verify-release-archive.sh "${{ matrix.archive }}" "${{ matrix.target }}" --git-head
+
+      - name: Give the verified archive its nightly name
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          PREFIX: ${{ needs.choose.outputs.prefix }}
+        run: mv "$ARCHIVE" "$PREFIX-${ARCHIVE#upstroke-}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ needs.choose.outputs.prefix }}-${{ matrix.target }}
+          path: ${{ needs.choose.outputs.prefix }}-*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
+  # Runs only when every target succeeded. `choose` reads this artifact, by its
+  # exact name, as the record that the commit is packaged.
+  checksums:
+    name: Nightly / checksums
+    needs: [choose, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.choose.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: ${{ needs.choose.outputs.prefix }}-*
+          path: nightly
+          merge-multiple: true
+
+      - name: Write checksums for every release target
+        shell: bash
+        env:
+          PREFIX: ${{ needs.choose.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          assets="$(bash .github/scripts/release-assets.sh --assets)"
+          cd nightly
+          while IFS= read -r asset; do
+            sha256sum "$PREFIX-${asset#upstroke-}"
+          done <<< "$assets" > SHA256SUMS
+          {
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-nightly-SHA256SUMS-${{ needs.choose.outputs.commit }}
+          path: nightly/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
