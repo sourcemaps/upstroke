@@ -350,6 +350,11 @@ fn cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price() {
 }
 
 #[test]
+fn a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount() {
+    pricing::run_a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount();
+}
+
+#[test]
 fn a_sonnet_close_is_checked_against_the_list_price_of_its_input() {
     pricing::run_a_sonnet_close_is_checked_against_the_list_price_of_its_input();
 }

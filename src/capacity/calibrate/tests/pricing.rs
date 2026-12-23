@@ -568,6 +568,27 @@ pub(super) fn run_cache_writes_kept_for_an_unknown_time_prove_only_the_five_minu
     }
 }
 
+pub(super) fn run_a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    // Cache writes and evidence.
+    for (writes, expected) in [
+        // Worth 105,000.8 micros.
+        (0, Complete(105_000)),
+        // Worth 105,002.05 micros if kept for five minutes and 105,002.8 for an hour.
+        (1, LowerBound(105_002)),
+    ] {
+        let tokens = TokenUsage::new(tc(100_000), tc(1_000), tc(writes), tc(8), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, None, Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of("claude-haiku-4-5"), &close),
+            expected,
+            "{writes} cache writes"
+        );
+    }
+}
+
 pub(super) fn run_a_sonnet_close_is_checked_against_the_list_price_of_its_input() {
     // Worth $0.20 at $2 per million tokens.
     let input = TokenUsage::new(tc(100_000), None, None, None, None).expect("valid input tokens");

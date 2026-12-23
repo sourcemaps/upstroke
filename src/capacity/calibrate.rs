@@ -465,8 +465,9 @@ fn may_hold_a_long_request(tokens: &TokenUsage, rates: ModelRates) -> bool {
 ///   cross-check) yields `Complete(cost)`.
 /// - Any adapter with `cost == None` and `Some(tokens)` yields `Unknown` under
 ///   [`RateQuality::TierFallback`] or overflow, `Complete(p)` when
-///   [`tokens_complete`], `p == min` and the input, cache writes and cache reads add up
-///   to at most [`ModelRates::short_request_max`], if set, else `LowerBound(min)`.
+///   [`tokens_complete`], `p` and `min` are equal before rounding and the input, cache
+///   writes and cache reads add up to at most [`ModelRates::short_request_max`], if set,
+///   else `LowerBound(min)`.
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
@@ -526,9 +527,10 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
                 else {
                     return BurnEvidence::Unknown;
                 };
-                // Equal prices mean that no write's retention could change the amount.
+                // Equal exact prices mean that no write's retention could change the amount.
                 if tokens_complete(agent, &t)
-                    && price_tokens(&t, model_rates) == Some(min)
+                    && price_tokens_nano(&t, model_rates)
+                        == price_tokens_nano(&t, lowest_rates(model_rates))
                     && !may_hold_a_long_request(&t, model_rates)
                 {
                     BurnEvidence::Complete(min)
