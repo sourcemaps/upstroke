@@ -730,10 +730,13 @@ impl WorkspaceManager {
     /// That set is the funnel primitives' commands (`worktree add`, `add`,
     /// `write-tree`, `cherry-pick`, `commit-tree`, `update-ref`)
     /// and the manager's reads through the same runner (`worktree list`,
-    /// `for-each-ref`, `show-ref`, `rev-parse`, `diff`). The two free
+    /// `for-each-ref`, `show-ref`, `rev-parse`, `diff`), with the read of the
+    /// configuration's names each of them makes first in a slot
+    /// ([`Self::program_switches`]). The two free
     /// functions `read_only_git` and `read_only_git_ok` are not in it: they
     /// have no manager and set no `core.hooksPath`, and the plumbing they run
-    /// (`rev-parse`, `cat-file`, `fsck`, `diff`, `status`, `worktree list`) invokes no
+    /// (`rev-parse`, `cat-file`, `fsck`, `diff`, `status`, `worktree list`, and
+    /// `config` for the names a read in a work tree runs with) invokes no
     /// hook, so there is nothing for the check to guard there; a check would
     /// need the private root they do not have, and is not added.
     ///
@@ -760,16 +763,66 @@ impl WorkspaceManager {
     }
 
     /// Run Git in `cwd` with every repository hook, the fsmonitor and the
-    /// replacement mechanism disabled.
+    /// replacement mechanism disabled, and, in a slot, each clean, smudge and
+    /// process filter and each merge driver the configuration names switched
+    /// off by name too ([`Self::program_switches`]).
     ///
-    /// The hooks path is walked first ([`Self::revalidate_hooks_path`]).
+    /// The switches are read first, and the hooks path is walked
+    /// ([`Self::revalidate_hooks_path`]) after them, directly before the spawn.
     fn git(&self, cwd: &Path, args: &[OsString]) -> Result<Output, UpstrokeError> {
+        let switches = self.program_switches(cwd, args)?;
         self.revalidate_hooks_path()?;
-        self.command(cwd, args)
+        self.command(cwd, &[switches, args.to_vec()].concat())
             .output()
             .map_err(|error| UpstrokeError::Git {
                 message: format!("failed to run git: {error}"),
             })
+    }
+
+    /// The switches one command, `args` in `cwd`, runs with:
+    /// [`configured_program_switches`] over the names the configuration gives
+    /// in `cwd`. None at the managed base, and none for `rev-parse` and
+    /// `ls-files`, which start no program.
+    ///
+    /// The names are read for every command and never kept from one command
+    /// to the next, because the configuration of a slot can change between
+    /// two. They are read with `GIT_CONFIG` removed: `git config` alone among
+    /// Git's commands obeys an inherited `GIT_CONFIG`, and then lists only
+    /// that file's keys, while the command the switches are for reads no such
+    /// variable and every key Git reads there. `git worktree add` runs at the
+    /// managed base and is not covered.
+    ///
+    /// # Errors
+    ///
+    /// The hooks path's refusals, the read's own Git error ([`git_failure`]),
+    /// and [`configured_program_switches`]'s refusal of a name.
+    fn program_switches(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+    ) -> Result<Vec<OsString>, UpstrokeError> {
+        if cwd == self.base.as_path()
+            || args.first().is_some_and(|first| {
+                STARTS_NO_PROGRAM
+                    .iter()
+                    .any(|name| first.as_os_str() == OsStr::new(name))
+            })
+        {
+            return Ok(Vec::new());
+        }
+        let argv: Vec<OsString> = CONFIGURED_NAMES_ARGV.iter().map(OsString::from).collect();
+        self.revalidate_hooks_path()?;
+        let output = self
+            .command(cwd, &argv)
+            .env_remove("GIT_CONFIG")
+            .output()
+            .map_err(|error| UpstrokeError::Git {
+                message: format!("failed to run git: {error}"),
+            })?;
+        if !output.status.success() {
+            return Err(git_failure(cwd, &argv, &output));
+        }
+        configured_program_switches(&output.stdout)
     }
 
     /// The one place every command this manager runs is built, and so the one
@@ -873,8 +926,9 @@ impl WorkspaceManager {
     }
 
     fn git_with_identity(&self, cwd: &Path, args: &[OsString]) -> Result<Output, UpstrokeError> {
+        let switches = self.program_switches(cwd, args)?;
         self.revalidate_hooks_path()?;
-        self.command(cwd, args)
+        self.command(cwd, &[switches, args.to_vec()].concat())
             // Environment identity overrides repository and global config and
             // any inherited GIT_AUTHOR_*/GIT_COMMITTER_*, so a commit-tree is a
             // function of its inputs and not of the machine.
@@ -982,16 +1036,147 @@ pub use self::residue::{
 /// builder.
 ///
 /// **[`ENGINE_GIT_SWITCHES`] and [`ENGINE_GIT_ENVIRONMENT`] too**, the switch
-/// set the manager's own builder gives every command: none of these reads
-/// reaches rerere or maintenance itself, but a configured program a read
-/// starts — `status` runs a clean filter over a stat-dirty file, measured on
-/// 2.43 and 2.55 — inherits them, and the two builders carry one set.
+/// set the manager's own builder gives every command, so the two builders
+/// carry one set; none of these reads reaches rerere or maintenance itself.
+///
+/// **No configured program starts.** A read in a work tree, but for
+/// `rev-parse` and `ls-files`, which start none, first reads the names the
+/// configuration gives there, built by [`read_only_command`] for the same
+/// place with `GIT_CONFIG` removed (for the reason
+/// [`WorkspaceManager::program_switches`] gives), and is then built with
+/// [`configured_program_switches`] in front of its arguments: no clean,
+/// smudge or process filter and no merge driver the configuration names
+/// starts, where `status` would run a clean filter over a stat-dirty file
+/// (measured on 2.43 and 2.55). A read at the base is a read of the object
+/// store, starts none, and is built as it always was.
 fn read_only_git(at: ReadAt<'_>, cwd: &Path, args: &[&str]) -> Result<Output, UpstrokeError> {
-    read_only_command(at, cwd, args)
+    let switches = match at {
+        ReadAt::WorkTree { .. }
+            if !args
+                .first()
+                .is_some_and(|first| STARTS_NO_PROGRAM.contains(first)) =>
+        {
+            let names = read_only_command(at, cwd, &CONFIGURED_NAMES_ARGV)
+                .env_remove("GIT_CONFIG")
+                .output()
+                .map_err(|error| UpstrokeError::Git {
+                    message: format!("failed to run git: {error}"),
+                })?;
+            if !names.status.success() {
+                let argv: Vec<OsString> =
+                    CONFIGURED_NAMES_ARGV.iter().map(OsString::from).collect();
+                return Err(git_failure(cwd, &argv, &names));
+            }
+            configured_program_switches(&names.stdout)?
+        }
+        ReadAt::WorkTree { .. } | ReadAt::Base => Vec::new(),
+    };
+    read_only_command(at, cwd, &[])
+        .args(switches)
+        .args(args)
         .output()
         .map_err(|error| UpstrokeError::Git {
             message: format!("failed to run git: {error}"),
         })
+}
+
+/// The two commands that start no configured program, and so read no names
+/// first ([`WorkspaceManager::program_switches`], [`read_only_git`]).
+const STARTS_NO_PROGRAM: [&str; 2] = ["rev-parse", "ls-files"];
+
+/// The read of every key Git reads in a directory, the directory's own
+/// configuration included, one NUL-terminated name each.
+const CONFIGURED_NAMES_ARGV: [&str; 4] = ["config", "--list", "--name-only", "-z"];
+
+/// What switches one filter off: the file's bytes are stored and written as
+/// they stand (measured on Git 2.43.0 and 2.54.0).
+const FILTER_SWITCHED_OFF: [&str; 4] = ["process=", "clean=", "smudge=", "required=false"];
+
+/// What switches one merge driver off: its files get Git's own three-way
+/// merge, with a conflict where the driver would have been asked (measured on
+/// the same two).
+const DRIVER_SWITCHED_OFF: &str =
+    "driver=git merge-file -L ours -L base -L theirs --marker-size=%L %A %O %B || exit 1";
+
+/// The `-c` switches that keep every clean, smudge and process filter and
+/// every merge driver `names` names from starting, each `-c` and each
+/// assignment an argument of its own. `names` is what `git config --list
+/// --name-only -z` prints.
+///
+/// A key names a program when its section, the bytes before its first dot, is
+/// `filter` or `merge`, and a part stands between its first and its last dot:
+/// that part is the program's name, read whole, so it can be empty and can
+/// hold dots, spaces and capitals. A key with one dot, such as
+/// `merge.conflictstyle`, names none. Section and name are collected in a
+/// [`BTreeSet`](std::collections::BTreeSet), so each program is switched off
+/// once and in a stable order.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] naming the key, for a name that holds an equals
+/// sign, since `-c` splits its argument at the first one and cannot switch
+/// that program off; and, where an argument is not bytes but UTF-8, for a
+/// name that is no UTF-8.
+fn configured_program_switches(names: &[u8]) -> Result<Vec<OsString>, UpstrokeError> {
+    let unswitchable = |key: &[u8], name_holds: &str| UpstrokeError::Refused {
+        message: format!(
+            "the Git configuration names `{}`: Git's command line cannot switch off a filter \
+             or a merge driver whose name {name_holds}, so no command runs where it is \
+             named; rename the filter or the merge driver",
+            String::from_utf8_lossy(key).escape_debug()
+        ),
+    };
+    let mut programs = std::collections::BTreeSet::new();
+    for key in names.split(|byte| *byte == 0) {
+        let (Some(first), Some(last)) = (
+            key.iter().position(|byte| *byte == b'.'),
+            key.iter().rposition(|byte| *byte == b'.'),
+        ) else {
+            continue;
+        };
+        let section = match &key[..first] {
+            b"filter" => "filter",
+            b"merge" => "merge",
+            _ => continue,
+        };
+        if first == last {
+            continue;
+        }
+        let name = &key[first + 1..last];
+        if name.contains(&b'=') {
+            return Err(unswitchable(key, "contains an equals sign"));
+        }
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt as _;
+            OsStr::from_bytes(name).to_os_string()
+        };
+        #[cfg(not(unix))]
+        let name = OsString::from(
+            std::str::from_utf8(name)
+                .map_err(|_| unswitchable(key, "is no UTF-8"))?
+                .to_owned(),
+        );
+        programs.insert((section, name));
+    }
+    let mut switches = Vec::new();
+    for (section, name) in programs {
+        let assignments: &[&str] = if section == "filter" {
+            &FILTER_SWITCHED_OFF
+        } else {
+            &[DRIVER_SWITCHED_OFF]
+        };
+        for assignment in assignments {
+            let mut setting = OsString::from(section);
+            setting.push(".");
+            setting.push(&name);
+            setting.push(".");
+            setting.push(assignment);
+            switches.push(OsString::from("-c"));
+            switches.push(setting);
+        }
+    }
+    Ok(switches)
 }
 
 /// The command [`read_only_git`] runs, built and not started, so that a test

@@ -1693,3 +1693,385 @@ fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
         assert_eq!(paths, vec!["vendored"], "{what}");
     }
 }
+
+/// The switches a command in a slot runs with, from the names the
+/// configuration lists there ([`configured_program_switches`]): a filter's
+/// four and a merge driver's one, once for each program whatever keys name it
+/// and in a stable order, its name read whole between the key's first and last
+/// dot; nothing for a key with one dot or of another section; and a refusal
+/// naming the key for a name with an equals sign, which `-c` cannot carry.
+/// Pure, so pinned on every platform.
+#[test]
+fn the_switches_name_each_filter_and_driver_once_and_refuse_an_equals_sign() {
+    let filter = |name: &str| -> Vec<String> {
+        ["process=", "clean=", "smudge=", "required=false"]
+            .iter()
+            .flat_map(|setting| ["-c".to_owned(), format!("filter.{name}.{setting}")])
+            .collect()
+    };
+    let driver = |name: &str| -> Vec<String> {
+        vec![
+            "-c".to_owned(),
+            format!(
+                "merge.{name}.driver=git merge-file -L ours -L base -L theirs \
+                 --marker-size=%L %A %O %B || exit 1"
+            ),
+        ]
+    };
+    let switches = |names: &[u8]| -> Vec<String> {
+        configured_program_switches(names)
+            .expect("every name here can be switched off")
+            .into_iter()
+            .map(|switch| switch.into_string().expect("a UTF-8 switch"))
+            .collect()
+    };
+
+    assert_eq!(
+        switches(b"filter.lfs.clean\0filter.lfs.smudge\0filter.lfs.process\0filter.lfs.required\0"),
+        filter("lfs"),
+        "several keys of one filter give its four switches once"
+    );
+    assert_eq!(
+        switches(
+            b"merge.Our Driver.name\0filter.a.b.c.clean\0merge.Our Driver.driver\0\
+              filter..smudge\0filter.a.b.c.smudge\0"
+        ),
+        [filter(""), filter("a.b.c"), driver("Our Driver")].concat(),
+        "a name with dots, a name with a space and capitals and an empty name are each read \
+         whole and switched off once"
+    );
+    assert_eq!(
+        switches(
+            b"merge.conflictstyle\0merge.default\0filter.x\0core.hookspath\0\
+              diff.planted.textconv\0remote.origin.url\0\0"
+        ),
+        Vec::<String>::new(),
+        "a key with one dot and a key of another section name no program"
+    );
+    assert_eq!(switches(b""), Vec::<String>::new(), "nothing is listed");
+
+    for (names, key) in [
+        (&b"core.bare\0filter.a=b.clean\0"[..], "filter.a=b.clean"),
+        (&b"merge.=.driver\0"[..], "merge.=.driver"),
+    ] {
+        match configured_program_switches(names) {
+            Err(UpstrokeError::Refused { message }) => {
+                assert!(
+                    message.contains(&format!("`{key}`")),
+                    "the refusal names the key: {message}"
+                );
+                assert!(
+                    message.contains("equals sign") && message.contains("rename"),
+                    "and says why the name cannot be switched off and to rename it: {message}"
+                );
+            }
+            other => panic!("a name with an equals sign is refused: {other:?}"),
+        }
+    }
+}
+
+/// One input [`a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver`]
+/// picks: a file, and its bytes at the base, on our side and on theirs.
+#[cfg(unix)]
+struct PickInput {
+    file: &'static str,
+    base: &'static [u8],
+    ours: &'static [u8],
+    theirs: &'static [u8],
+}
+
+/// Both sides change `lines.txt` in different lines, `same.txt` in the same
+/// line, and `binary.bin`, which holds a NUL byte.
+#[cfg(unix)]
+const PICK_INPUTS: [PickInput; 3] = [
+    PickInput {
+        file: "lines.txt",
+        base: b"1\n2\n3\n4\n5\n6\n7\n",
+        ours: b"one\n2\n3\n4\n5\n6\n7\n",
+        theirs: b"1\n2\n3\n4\n5\n6\nseven\n",
+    },
+    PickInput {
+        file: "same.txt",
+        base: b"base\n",
+        ours: b"ours\n",
+        theirs: b"theirs\n",
+    },
+    PickInput {
+        file: "binary.bin",
+        base: b"\0base\n",
+        ours: b"\0ours\n",
+        theirs: b"\0theirs\n",
+    },
+];
+
+/// Each of [`PICK_INPUTS`] as `(file, ours, theirs)`: two commits on one base
+/// that holds every input's file, each changing that file alone, made in the
+/// managed base with plain Git before anything names a program.
+#[cfg(unix)]
+fn pick_inputs(fixture: &Fixture) -> Vec<(&'static str, String, String)> {
+    let base = &fixture.base;
+    let commit = |parent: &str, files: &[(&str, &[u8])]| -> String {
+        git(base, &["checkout", "-q", "--detach", parent]);
+        for &(file, bytes) in files {
+            write_file(&base.join(file), bytes);
+            git(base, &["add", "--", file]);
+        }
+        git(base, &["commit", "-q", "-m", "a pick input"]);
+        git(base, &["rev-parse", "HEAD"])
+    };
+    let at_base: Vec<(&str, &[u8])> = PICK_INPUTS
+        .iter()
+        .map(|input| (input.file, input.base))
+        .collect();
+    let on = commit(&fixture.seed, &at_base);
+    let inputs = PICK_INPUTS
+        .iter()
+        .map(|input| {
+            (
+                input.file,
+                commit(&on, &[(input.file, input.ours)]),
+                commit(&on, &[(input.file, input.theirs)]),
+            )
+        })
+        .collect();
+    git(base, &["checkout", "-q", "main"]);
+    inputs
+}
+
+/// Neither pick starts a program the configuration names: not the clean, the
+/// smudge or the required setting of a filter every path is given, and not a
+/// merge driver, named once by an attribute and once by `merge.default`.
+/// `proposal_cherry_pick` picks in a staging slot and `repair_materialize` in
+/// a task's slot, each over every input of [`PICK_INPUTS`]: the different
+/// lines merge, and the same line and the NUL byte are a conflict, an error
+/// for the proposal and `Materialized::Conflict` for the repair, whose text
+/// shows Git's three-way markers. Each planted program appends a line to a
+/// marker outside the slots, and none stands after any pick. Every commit and
+/// every slot is made first: `git worktree add` runs at the managed base,
+/// where nothing is switched off.
+#[cfg(unix)]
+#[test]
+fn a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver() {
+    struct Pick {
+        round: usize,
+        file: &'static str,
+        theirs: String,
+        staging: Slot,
+        staged: PathBuf,
+        repair: Slot,
+        repaired: PathBuf,
+    }
+
+    const MERGED: &[u8] = b"one\n2\n3\n4\n5\n6\nseven\n";
+    /// The lines of `same.txt`'s conflict: Git's three-way markers, labelled
+    /// as the switched-off driver labels them, around the two sides.
+    const CONFLICT: [&str; 5] = [
+        "<<<<<<< ours",
+        "ours",
+        "=======",
+        "theirs",
+        ">>>>>>> theirs",
+    ];
+    let fixture = Fixture::created("picks-run-no-program");
+    let marker = fixture.root.join("planted-ran");
+    let inputs = pick_inputs(&fixture);
+    let namings = ["an attribute", "`merge.default`"];
+    let mut picks = Vec::new();
+    for round in 0..namings.len() {
+        for (index, (file, ours, theirs)) in inputs.iter().enumerate() {
+            let staging = Slot::Staging {
+                sequence: u64::try_from(picks.len() + 1).expect("a small sequence"),
+            };
+            fixture
+                .manager
+                .write_intent(&mut NoHooks, &staging)
+                .expect("the staging intent");
+            let staged = fixture
+                .manager
+                .add_worktree(&mut NoHooks, &staging, ours)
+                .expect("the staging worktree");
+            let (repair, repaired, _) =
+                task_slot_at(&fixture, &format!("pick{round}{index}"), ours);
+            picks.push(Pick {
+                round,
+                file,
+                theirs: theirs.clone(),
+                staging,
+                staged,
+                repair,
+                repaired,
+            });
+        }
+    }
+
+    let planted =
+        |what: &str, then: &str| format!("printf '{what}\\n' >> '{}'; {then}", marker.display());
+    for (key, value) in [
+        ("filter.planted.clean", planted("clean", "cat")),
+        ("filter.planted.smudge", planted("smudge", "cat")),
+        ("filter.planted.required", "true".to_owned()),
+        ("merge.planted.driver", planted("driver", "exit 1")),
+    ] {
+        git(&fixture.base, &["config", key, &value]);
+    }
+    let attributes = fixture
+        .manager
+        .common_git_dir()
+        .join("info")
+        .join("attributes");
+    for (round, naming) in namings.iter().enumerate() {
+        if round == 0 {
+            write_file(&attributes, b"* filter=planted merge=planted\n");
+        } else {
+            write_file(&attributes, b"* filter=planted\n");
+            git(&fixture.base, &["config", "merge.default", "planted"]);
+        }
+        for pick in picks.iter().filter(|pick| pick.round == round) {
+            let what = format!("{}, the driver named by {naming}", pick.file);
+            let proposal =
+                fixture
+                    .manager
+                    .proposal_cherry_pick(&mut NoHooks, &pick.staging, &pick.theirs);
+            let materialized =
+                fixture
+                    .manager
+                    .repair_materialize(&mut NoHooks, &pick.repair, &pick.theirs);
+            if pick.file == "lines.txt" {
+                assert!(
+                    proposal.is_ok(),
+                    "{what}: the proposal merges: {proposal:?}"
+                );
+                assert!(
+                    matches!(materialized, Ok(Materialized::Clean)),
+                    "{what}: the repair merges: {materialized:?}"
+                );
+                for checkout in [&pick.staged, &pick.repaired] {
+                    assert_eq!(
+                        fs::read(checkout.join(pick.file)).expect("the merged file"),
+                        MERGED,
+                        "{what}: the different lines merge in {}",
+                        checkout.display()
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(proposal, Err(UpstrokeError::Git { .. })),
+                    "{what}: the proposal's conflict is an error: {proposal:?}"
+                );
+                assert!(
+                    matches!(materialized, Ok(Materialized::Conflict)),
+                    "{what}: the repair's conflict is materialized: {materialized:?}"
+                );
+                if pick.file == "same.txt" {
+                    for checkout in [&pick.staged, &pick.repaired] {
+                        let text = fs::read_to_string(checkout.join(pick.file))
+                            .expect("the conflicted file");
+                        let lines: Vec<&str> = text.lines().collect();
+                        assert!(
+                            CONFLICT.iter().all(|line| lines.contains(line)),
+                            "{what}: the conflict in {} shows the three-way markers: {text}",
+                            checkout.display()
+                        );
+                    }
+                }
+            }
+            assert!(
+                !marker.exists(),
+                "{what}: a planted program ran: {}",
+                fs::read_to_string(&marker).unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// The engine's two picks name their strategy and the proposal signs nothing,
+/// so no setting decides either: with `commit.gpgSign` on and `gpg.program` a
+/// planted executable, the proposal's pick succeeds, its commit carries no
+/// signature and the program never ran; and with `pull.twohead` set to
+/// `ours`, which a pick without a strategy takes, the proposal's tree holds the
+/// candidate's change and the repair's materialization is
+/// `Materialized::Clean`. Every slot is made before the settings.
+#[cfg(unix)]
+#[test]
+fn the_engines_picks_take_their_strategy_and_signing_from_no_setting() {
+    let fixture = Fixture::created("picks-take-no-setting");
+    let marker = fixture.root.join("planted-ran");
+    let signer = fixture.root.join("planted-gpg");
+    let staging_at_head = |sequence: u64| -> (Slot, PathBuf) {
+        let staging = Slot::Staging { sequence };
+        fixture
+            .manager
+            .write_intent(&mut NoHooks, &staging)
+            .expect("the staging intent");
+        let checkout = fixture
+            .manager
+            .add_worktree(&mut NoHooks, &staging, &fixture.head)
+            .expect("the staging worktree at the head");
+        (staging, checkout)
+    };
+    let (signing, _) = staging_at_head(1);
+    let (twohead, twohead_checkout) = staging_at_head(2);
+    let (repair, repaired, _) = task_slot_at(&fixture, "alpha", &fixture.head);
+    executable(
+        &signer,
+        &format!(
+            "#!/bin/sh\nprintf 'gpg\\n' >> '{}'\nexit 1\n",
+            marker.display()
+        ),
+    );
+
+    git(&fixture.base, &["config", "commit.gpgSign", "true"]);
+    git(
+        &fixture.base,
+        &["config", "gpg.program", &signer.to_string_lossy()],
+    );
+    let proposal = fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &signing, &fixture.side)
+        .expect("the pick signs nothing, so the signing program fails nothing");
+    let raw = git(&fixture.base, &["cat-file", "commit", &proposal]);
+    assert!(
+        !raw.contains("gpgsig"),
+        "the proposal carries no signature: {raw}"
+    );
+    assert!(
+        !marker.exists(),
+        "the signing program ran: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+    git(&fixture.base, &["config", "--unset", "commit.gpgSign"]);
+
+    git(&fixture.base, &["config", "pull.twohead", "ours"]);
+    let proposal = fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &twohead, &fixture.side)
+        .expect("the pick under `pull.twohead`");
+    assert_eq!(
+        git(
+            &fixture.base,
+            &["cat-file", "-p", &format!("{proposal}:c.txt")]
+        ),
+        "side",
+        "the proposal's tree holds the candidate's change"
+    );
+    assert_eq!(
+        fs::read_to_string(twohead_checkout.join("c.txt"))
+            .ok()
+            .as_deref(),
+        Some("side\n"),
+        "and so does its checkout"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .repair_materialize(&mut NoHooks, &repair, &fixture.side)
+            .expect("the materialization under `pull.twohead`"),
+        Materialized::Clean,
+        "the repair's materialization stages the candidate's change"
+    );
+    assert_eq!(
+        fs::read_to_string(repaired.join("c.txt")).ok().as_deref(),
+        Some("side\n"),
+        "and its checkout holds it"
+    );
+}

@@ -148,8 +148,13 @@ impl WorkspaceManager {
     pub(crate) const RESOLUTION_RM_ARGV: [&str; 4] = ["rm", "--quiet", "--force", "--"];
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes no dynamic argument.
     pub(crate) const CANDIDATE_WRITE_TREE_ARGV: [&str; 1] = ["write-tree"];
-    /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the commit to pick.
-    pub(crate) const PROPOSAL_CHERRY_PICK_ARGV: [&str; 1] = ["cherry-pick"];
+    /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the commit to pick. The
+    /// strategy is named because the configuration can name another
+    /// (`pull.twohead`, which a pick without one takes). The pick is not
+    /// signed because the new commit is a function of its inputs, and
+    /// `commit.gpgSign` would start the signing program it names.
+    pub(crate) const PROPOSAL_CHERRY_PICK_ARGV: [&str; 3] =
+        ["cherry-pick", "--strategy=ort", "--no-gpg-sign"];
 
     /// The fixed words of the two commit-tree sites' one Git child, shared
     /// with the kill sampler that runs the same command (PR10's ST-07 residue
@@ -162,8 +167,11 @@ impl WorkspaceManager {
     pub(crate) const COMMIT_TREE_MESSAGE_FLAG: &str = "-m";
 
     /// The fixed words of `Object.RepairMaterialize`'s sampled Git child, the
-    /// cherry-pick, shared with the kill sampler for the same reason.
-    pub(crate) const REPAIR_CHERRY_PICK_ARGV: [&str; 2] = ["cherry-pick", "--no-commit"];
+    /// cherry-pick, shared with the kill sampler for the same reason. The
+    /// strategy is named because the configuration can name another
+    /// (`pull.twohead`, which a pick without one takes).
+    pub(crate) const REPAIR_CHERRY_PICK_ARGV: [&str; 3] =
+        ["cherry-pick", "--strategy=ort", "--no-commit"];
 
     // -----------------------------------------------------------------------
     // The Object group (R9 / R10 / R24 / R27)
@@ -561,8 +569,9 @@ impl WorkspaceManager {
         .map_err(|error| self.refused_if_pruned(&path, error))
     }
 
-    /// `Object.RepairMaterialize` — `git cherry-pick --no-commit` in a repair
-    /// worktree, and what it left there.
+    /// `Object.RepairMaterialize` — `git cherry-pick --strategy=ort --no-commit`
+    /// ([`Self::REPAIR_CHERRY_PICK_ARGV`]) in a repair worktree, and what it
+    /// left there.
     ///
     /// The merge objects it writes are referenced by that worktree's index: R9.
     ///
@@ -674,14 +683,12 @@ impl WorkspaceManager {
                         OsString::from("HEAD"),
                     ],
                 )?;
-                let output = self.git(
-                    &path,
-                    &[
-                        OsString::from(Self::REPAIR_CHERRY_PICK_ARGV[0]),
-                        OsString::from(Self::REPAIR_CHERRY_PICK_ARGV[1]),
-                        OsString::from(commit),
-                    ],
-                )?;
+                let mut pick: Vec<OsString> = Self::REPAIR_CHERRY_PICK_ARGV
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
+                pick.push(OsString::from(commit));
+                let output = self.git(&path, &pick)?;
                 if output.status.success() {
                     let observed = if self.staged_against_head(&path)? {
                         Materialized::Clean
@@ -697,8 +704,9 @@ impl WorkspaceManager {
                 }
                 Err(UpstrokeError::Git {
                     message: format!(
-                        "git cherry-pick --no-commit {commit} failed in {} and left no unmerged \
-                         entry, so it is not the conflict a repair materializes through: {}",
+                        "git {} {commit} failed in {} and left no unmerged entry, so it is not \
+                         the conflict a repair materializes through: {}",
+                        Self::REPAIR_CHERRY_PICK_ARGV.join(" "),
                         path.display(),
                         String::from_utf8_lossy(&output.stderr).trim()
                     ),
