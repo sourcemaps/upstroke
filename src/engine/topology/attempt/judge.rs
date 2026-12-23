@@ -383,6 +383,7 @@ impl Judge<'_> {
                         reviews_dir: &self.paths.reviews(),
                         stem: subject.stem.clone(),
                         timeout: reviewer.timeout,
+                        spent: None,
                     },
                     &registering,
                     &(subject.invocations)(pass),

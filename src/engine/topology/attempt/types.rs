@@ -1,7 +1,7 @@
 use crate::agent::proc::ProcessOutput;
 use crate::error::UpstrokeError;
 use crate::events::ReviewRecord;
-use crate::ir::WorkerProfile;
+use crate::ir::{WorkerProfile, usable_price};
 use crate::review;
 use crate::runner::{AgentId, CommandSpec, Runner};
 use crate::topology::events::{
@@ -155,12 +155,6 @@ pub struct AttemptRun {
 pub struct AttemptSpend {
     worker_usd: Option<f64>,
     reviews: Vec<ReviewRecord>,
-}
-
-/// A reported price, or unknown where it is not finite or is below zero: that is no amount, and
-/// the fold refuses a charge that holds it.
-fn usable_price(reported: Option<f64>) -> Option<f64> {
-    reported.filter(|price| price.is_finite() && *price >= 0.0)
 }
 
 impl AttemptSpend {
