@@ -128,6 +128,8 @@ The split keeps transcripts and reviewer records out of ordinary workspace reads
 
 The v0.2 execution root is deliberately non-authoritative. A container receives only its role's one worktree mount; it never receives the public log, sibling worktrees, or private artifacts. The single exception is a worker's or reviewer's own permission-settings file: the one the engine materialized for that invocation, which its command records and its arguments name. That one file is bound read-only; the directory holding it, and every other attempt's settings, are not. Beyond these, a container receives the operator's configured `[runner]` mounts, exactly as the run recorded them (`design/26` §6), and nothing that would reach the repository, its Git, the private root or a host credential location. On the host runner the agent permission surface remains the boundary and gate code is not OS-confined — the reason the container runner exists. Worktree disappearance is recoverable from events and internal refs, and cleanup follows a terminal event rather than creating one.
 
+On Unix a run makes its private half and its execution root with mode 0700, whatever the umask, and never changes a folder that is already there. The folders above them and a container's Git view, which holds file names but no file contents, follow the umask.
+
 The `<repo-key>` is the first sixteen lowercase hexadecimal characters of the SHA-256 digest over
 `upstroke-repo-key-v1`, one NUL byte, and the encoded path bytes (`OsStr::as_encoded_bytes`) of the
 repository's canonical common Git directory, concatenated in that order. That directory is the path

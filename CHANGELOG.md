@@ -199,6 +199,11 @@
   the file at the error's position, and a run that holds a backtick and cannot be matched is
   withheld whole. The names such a refusal lists as expected are the schema's own and are printed
   whole; a long one was given by its length.
+- On Linux and macOS, the two private folders a run makes, `~/.upstroke/runs/<run-id>` and
+  `~/.upstroke/workspaces/<repo-key>/<run-id>`, are now closed to other users (mode 0700). They
+  followed the umask, so where others may enter your home folder they could read a run's checkouts,
+  transcripts and reviews. Folders of earlier runs stay as they are; `chmod 700 ~/.upstroke` closes
+  them all.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a

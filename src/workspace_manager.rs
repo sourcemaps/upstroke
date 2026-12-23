@@ -1081,6 +1081,26 @@ fn sync_directory(path: &Path, ledger: &DurabilityLedger) -> Result<(), Upstroke
     Ok(())
 }
 
+/// Close a directory the caller has just made to other local users: on Unix, mode 0700, whatever
+/// the umask. Elsewhere a directory has the access the one above it hands down, and this does
+/// nothing.
+fn close_to_other_users(directory: &Path) -> Result<(), UpstrokeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            UpstrokeError::Filesystem {
+                operation: "close to other users",
+                path: directory.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
 /// A failed Git command as the error every caller of [`WorkspaceManager::git_ok`]
 /// and [`WorkspaceManager::update_ref`] reports: the argv, the directory, and
 /// what Git said.

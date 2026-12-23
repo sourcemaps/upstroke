@@ -22,7 +22,8 @@ use crate::util;
 use super::{
     COMMIT_RECORD, COMMIT_RECORD_STAGED, CommitRecord, CreatingMarker, MARKER, MARKER_STAGED,
     NoHooks, OWNER_RECORD, OWNER_RECORD_STAGED, OwnerRecord, PLAN, PRIVATE_DIRS, PUBLIC_DIRS,
-    RunDirHooks, RunPaths, create_dir, funnel, publish, remove_file_if_present, stage_json,
+    RunDirHooks, RunPaths, create_closed_dir, create_dir, funnel, publish, remove_file_if_present,
+    stage_json,
 };
 
 impl RunPaths {
@@ -190,7 +191,7 @@ pub fn remove_marker(public: &Path, hooks: &mut dyn RunDirHooks) -> Result<(), U
     )
 }
 
-/// P2/P3 — `RunDir.CreatePrivateDir`.
+/// P2/P3 — `RunDir.CreatePrivateDir`. On Unix a directory this makes has mode 0700.
 pub fn create_private_dir(
     private: &Path,
     hooks: &mut dyn RunDirHooks,
@@ -198,7 +199,7 @@ pub fn create_private_dir(
     funnel(
         hooks,
         EffectSiteId::RunDir(RunDirSite::CreatePrivateDir),
-        || create_dir(private),
+        || create_closed_dir(private),
     )
 }
 

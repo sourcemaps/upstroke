@@ -5,6 +5,8 @@
 )]
 
 use super::super::*;
+#[cfg(unix)]
+use super::common_dir_resume::retain_execution_root;
 
 pub(super) fn a_budget_stopped_schema_4_resume_recreates_its_pruned_execution_root_where_it_recorded_it()
  {
@@ -369,5 +371,198 @@ pub(super) fn a_config_given_to_an_earlier_resume_is_kept_by_giving_it_again() {
         case("case 2, alone", ceilings, false),
         (RunOutcome::Complete, None, true),
         "case 2, alone: the run completes past the 0.015 the operator chose, t2 committed"
+    );
+}
+
+#[cfg(unix)]
+const OPEN_UMASK: &str = "UPSTROKE_OPEN_UMASK_CHILD";
+
+/// Runs the ignored test `child` under umask 002, which leaves a new folder open to the user's
+/// group and readable by everyone. A umask belongs to the whole process, so a shell sets it and
+/// then becomes the child.
+#[cfg(unix)]
+fn passes_under_an_open_umask(child: &str) {
+    let tree = temp_engine_scratch("open-umask-child");
+    let (stdout, stderr) = (tree.path().join("stdout"), tree.path().join("stderr"));
+    let mut shell = TestCommand::new("/bin/sh");
+    shell
+        .args(["-c", "umask 002 && exec \"$0\" \"$@\" < /dev/null"])
+        .arg(std::env::current_exe().expect("this test binary"))
+        .arg(format!("engine::tests::topology_status::{child}"))
+        .args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(OPEN_UMASK, "1")
+        .stdout(fs_create_file(&stdout).expect("the child's stdout file"))
+        .stderr(fs_create_file(&stderr).expect("the child's stderr file"));
+    let status = RecordedShellScope::start(shell.0).wait(Duration::from_secs(300));
+    let said = fs::read_to_string(&stdout).unwrap_or_default();
+    assert!(
+        status.is_some_and(|status| status.success()) && said.contains("1 passed"),
+        "{child} under umask 002: {status:?}\nstdout:\n{said}\nstderr:\n{}",
+        fs::read_to_string(&stderr).unwrap_or_default()
+    );
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let found = fs::symlink_metadata(path).unwrap_or_else(|error| {
+        panic!("the mode of {}: {error}", path.display());
+    });
+    format!("{:03o}", found.permissions().mode() & 0o777)
+}
+
+#[cfg(unix)]
+fn set_mode_of(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs_set_permissions(path, fs::Permissions::from_mode(mode)).expect("the folder's mode");
+}
+
+/// Agents whose worker also writes the path and the `ls` line of its execution root, the folder two
+/// above its checkout, to `seen`. The engine removes the root when a run stops, so its mode can be
+/// read only while a worker runs.
+#[cfg(unix)]
+fn agents_that_look_at_their_root(seen: &Path, questions: usize) -> SharedTopologyStubs {
+    let Some(path) = seen.to_str() else {
+        panic!("the worker's file is not UTF-8: {}", seen.display());
+    };
+    let quoted = path.replace('\'', r"'\''");
+    let script =
+        format!("{TOPOLOGY_STUB_EDIT} && cd ../.. && {{ pwd -P && ls -ld .; }} > '{quoted}'");
+    SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(&script, questions)))
+}
+
+#[cfg(unix)]
+fn assert_the_worker_saw_a_closed_root(seen: &Path, root: &Path) {
+    let said = fs::read_to_string(seen).expect("what the worker wrote");
+    let (place, line) = said.split_once('\n').expect("a path, then its line");
+    assert_eq!(
+        Path::new(place).file_name(),
+        root.file_name(),
+        "the premise: the worker looked at {}",
+        root.display()
+    );
+    assert!(
+        line.starts_with("drwx------"),
+        "the execution root while a worker runs: {line}"
+    );
+}
+
+#[cfg(unix)]
+fn assert_the_umask_is_open(tree: &ScratchTree) {
+    let made = tree.path().join("made-under-this-umask");
+    fs_create_dir(&made).expect("a folder nobody closes");
+    assert_eq!(mode_of(&made), "775", "the premise: umask 002 is in force");
+}
+
+#[cfg(unix)]
+pub(super) fn a_run_closes_its_two_private_folders_to_other_users_whatever_the_umask() {
+    passes_under_an_open_umask("closed_folders_of_a_run_child");
+}
+
+#[cfg(unix)]
+pub(super) fn closed_folders_of_a_run_child() {
+    if std::env::var_os(OPEN_UMASK).is_none() {
+        return;
+    }
+    let (tree, repo) = temp_engine_repo("topology-open-umask-run");
+    assert_the_umask_is_open(&tree);
+    let seen = tree.path().join("seen-by-the-worker");
+    let source = agents_that_look_at_their_root(&seen, 1);
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let private = private_dir_of(&repo, &parked.run_id);
+    let root = recorded_execution_root(&repo, &parked.run_id);
+    assert_eq!(mode_of(&private), "700", "the run's private half");
+    assert_the_worker_saw_a_closed_root(&seen, &root);
+    for above in [private.parent(), root.parent()] {
+        let above = above.expect("a folder above");
+        assert_eq!(mode_of(above), "775", "{}", above.display());
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn a_resume_that_makes_its_execution_root_again_closes_it_whatever_the_umask() {
+    passes_under_an_open_umask("closed_root_of_a_resume_child");
+}
+
+#[cfg(unix)]
+pub(super) fn closed_root_of_a_resume_child() {
+    if std::env::var_os(OPEN_UMASK).is_none() {
+        return;
+    }
+    let (tree, repo) = temp_engine_repo("topology-open-umask-resume");
+    assert_the_umask_is_open(&tree);
+    seed(&repo, ONE_ATTEMPT_PLAN, Some(ONE_ATTEMPT_ROUTING));
+    let mut opts = topology_options(&repo);
+    opts.budget_usd = Some(0.015);
+    let first = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let stopped = run_with(&opts, &first).expect("the run ends");
+    assert_eq!(
+        stopped.outcome(),
+        RunOutcome::BudgetExceeded,
+        "{stopped:#?}"
+    );
+    until_released(&repo, &stopped.run_id);
+    let root = recorded_execution_root(&repo, &stopped.run_id);
+    assert!(
+        fs::symlink_metadata(&root).is_err(),
+        "the premise: finalization pruned the stopped run's emptied root"
+    );
+
+    let mut resume = resume_options(&repo, &stopped.run_id);
+    resume.private_root = None;
+    resume.budget_usd = Some(1.0);
+    let seen = tree.path().join("seen-by-the-worker");
+    let source = agents_that_look_at_their_root(&seen, 1);
+    let parked = resume_with(&resume, &source).expect("the resume parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &stopped.run_id);
+    assert_the_worker_saw_a_closed_root(&seen, &root);
+}
+
+/// No umask is needed here: each mode is set by hand, so closing the folder would change it.
+#[cfg(unix)]
+pub(super) fn a_private_folder_that_is_already_there_keeps_its_mode() {
+    let (_tree, repo) = temp_engine_repo("topology-kept-modes");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let private = private_dir_of(&repo, &parked.run_id);
+    let root = recorded_execution_root(&repo, &parked.run_id);
+    retain_execution_root(&repo, &parked.run_id);
+    let runs = private.parent().expect("the folder of all runs");
+    let kept = [(runs, 0o750), (private.as_path(), 0o755), (&root, 0o755)];
+    let modes = || kept.map(|(folder, _)| mode_of(folder));
+    for (folder, mode) in kept {
+        set_mode_of(folder, mode);
+    }
+
+    rundir::create_private_dir(&private, &mut rundir::NoHooks).expect("a folder that is there");
+    retain_execution_root(&repo, &parked.run_id);
+    assert_eq!(modes(), ["750", "755", "755"], "both creates left them");
+
+    let next = runs.join("another-run");
+    rundir::create_private_dir(&next, &mut rundir::NoHooks).expect("another run's folder");
+    assert_eq!(mode_of(&next), "700", "the folder this call made");
+    assert_eq!(modes(), ["750", "755", "755"], "and only that one");
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let resumed = resume_with(&resume, &source).expect("the parked run resumes");
+    assert_eq!(resumed.run_id, parked.run_id);
+    until_released(&repo, &parked.run_id);
+    assert_eq!(
+        [mode_of(runs), mode_of(&private)],
+        ["750", "755"],
+        "after the resume"
     );
 }

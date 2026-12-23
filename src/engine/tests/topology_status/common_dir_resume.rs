@@ -27,7 +27,7 @@ fn manager_today(repo: &Path, run_id: &str) -> crate::workspace_manager::Workspa
 }
 
 #[cfg(unix)]
-fn retain_execution_root(repo: &Path, run_id: &str) {
+pub(super) fn retain_execution_root(repo: &Path, run_id: &str) {
     let manager = manager_today(repo, run_id);
     assert_eq!(
         manager.execution_root(),

@@ -12,8 +12,8 @@ use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, WorktreeSite};
 
 use super::{
-    EffectHooks, Primitive, WorkspaceManager, WriterProof, directory_is_empty, funnel,
-    sync_directory,
+    EffectHooks, Primitive, WorkspaceManager, WriterProof, close_to_other_users,
+    directory_is_empty, funnel, sync_directory,
 };
 
 /// How `Worktree.CreateExecutionRoot` makes the root itself.
@@ -93,6 +93,7 @@ impl WorkspaceManager {
     ///
     /// Idempotent: a root that is already there is reused, which is what a
     /// resume recreating its recorded root, recovery and the fixtures rely on.
+    /// It keeps its mode. A root this call makes has mode 0700 on Unix.
     /// A fresh run claims its root with [`FreshExecutionRoot`] instead.
     ///
     /// # Errors
@@ -124,13 +125,18 @@ impl WorkspaceManager {
                 self.revalidate_acted_through(Primitive::CreateExecutionRoot, None, None)?;
                 match leaf {
                     RootLeaf::Reused => {
+                        let missing = fs::symlink_metadata(&self.execution_root)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
                         fs::create_dir_all(&self.execution_root).map_err(|source| {
                             UpstrokeError::Filesystem {
                                 operation: "create",
                                 path: self.execution_root.clone(),
                                 source,
                             }
-                        })?
+                        })?;
+                        if missing {
+                            close_to_other_users(&self.execution_root)?;
+                        }
                     }
                     RootLeaf::Exclusive => {
                         if let Some(parent) = self.execution_root.parent() {
@@ -150,6 +156,7 @@ impl WorkspaceManager {
                             }
                         })?;
                         *claimed = true;
+                        close_to_other_users(&self.execution_root)?;
                     }
                 }
                 for directory in [

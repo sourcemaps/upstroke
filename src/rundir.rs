@@ -524,6 +524,30 @@ fn create_dir(dir: &Path) -> Result<(), UpstrokeError> {
     })
 }
 
+/// Create a directory and everything above it, and close the directory itself to other local
+/// users: on Unix it gets mode 0700, whatever the umask. One that is already there keeps the mode
+/// it has, and those above it follow the umask.
+fn create_closed_dir(dir: &Path) -> Result<(), UpstrokeError> {
+    if let Some(parent) = dir.parent() {
+        create_dir(parent)?;
+    }
+    let failed = |source| UpstrokeError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(_) if dir.is_dir() => return Ok(()),
+        Err(source) => return Err(failed(source)),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    }
+    Ok(())
+}
+
 fn remove_file_if_present(path: &Path) -> Result<(), UpstrokeError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
