@@ -33,6 +33,7 @@ use upstroke::error::UpstrokeError;
 use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
 use upstroke::planner::prepare;
+use upstroke::skill;
 use upstroke::status;
 use upstroke::tracker;
 use upstroke::util::terminal::{answer_resume_advice, one_line};
@@ -225,6 +226,11 @@ enum Command {
         )]
         #[arg(long)]
         dry_run: bool,
+    },
+    #[command(about = "Show, install or delete the skill that shows an agent how to use upstroke")]
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
     },
 }
 
@@ -546,6 +552,49 @@ impl Scope {
     }
 }
 
+#[derive(Subcommand)]
+enum SkillCommand {
+    #[command(about = "Show where the skill is installed for each agent; changes nothing")]
+    Status,
+    #[command(about = "Write the skill into one agent's skill folder")]
+    Install {
+        #[arg(help = "Agent whose skill folder to use")]
+        #[arg(long, value_enum)]
+        agent: SkillAgent,
+        #[arg(help = "Replace a SKILL.md that differs from the one this upstroke writes")]
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(about = "Delete the skill from one agent's skill folder")]
+    Uninstall {
+        #[arg(help = "Agent whose skill folder to use")]
+        #[arg(long, value_enum)]
+        agent: SkillAgent,
+        #[arg(help = "Delete a SKILL.md that differs from the one this upstroke writes")]
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SkillAgent {
+    ClaudeCode,
+    Codex,
+    Copilot,
+    Antigravity,
+}
+
+impl SkillAgent {
+    const fn chosen(self) -> skill::Agent {
+        match self {
+            Self::ClaudeCode => skill::Agent::ClaudeCode,
+            Self::Codex => skill::Agent::Codex,
+            Self::Copilot => skill::Agent::Copilot,
+            Self::Antigravity => skill::Agent::Antigravity,
+        }
+    }
+}
+
 impl From<Interaction> for InteractionMode {
     fn from(value: Interaction) -> Self {
         match value {
@@ -580,6 +629,7 @@ const fn command_class(command: &Command) -> CommandClass {
         | Command::ExportDecisions { .. }
         | Command::Amend { .. }
         | Command::Plan { .. }
+        | Command::Skill { .. }
         | Command::Answer { .. } => CommandClass::ReadOnly,
     }
 }
@@ -745,6 +795,95 @@ fn finish_close(
         }
         .into()),
     }
+}
+
+/// Looks once at the skill's place in `home`, makes the one change that is needed, and prints what
+/// was done.
+fn run_skill(
+    out: &mut dyn std::io::Write,
+    action: SkillCommand,
+    home: Option<PathBuf>,
+) -> anyhow::Result<ExitCode> {
+    let home = skill::Home::check(home)?;
+    let (agent, change, force) = match action {
+        SkillCommand::Status => {
+            print_skill(out, &skill::status(&home), None)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        SkillCommand::Install { agent, force } => (agent, skill::Change::Install, force),
+        SkillCommand::Uninstall { agent, force } => (agent, skill::Change::Uninstall, force),
+    };
+    let place = home.place(agent.chosen());
+    let step = skill::next_step(&place, change, force)?;
+    let done = match step {
+        skill::Step::Write => {
+            write_skill(&place, |file| file.write_all(skill::text().as_bytes()))?;
+            Some(format!("installed {}", place.shown()))
+        }
+        skill::Step::Delete => {
+            delete_skill(place.file())?;
+            Some(format!("deleted {}", place.shown()))
+        }
+        skill::Step::Nothing => None,
+    };
+    print_skill(out, &skill::report(&place, change, step), done.as_deref())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Fills a new file beside SKILL.md, syncs and closes it, and renames it over that name, so that
+/// the name never holds half a text. On an error SKILL.md is as it was.
+fn write_skill(
+    place: &skill::Place,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let shown = place.shown();
+    let failed = |what: &str, error: &std::io::Error| {
+        format!("{what} {shown} failed: {error}. SKILL.md was not changed")
+    };
+    std::fs::create_dir_all(place.dir())
+        .map_err(|error| anyhow::Error::msg(failed("making the folder of", &error)))?;
+    let staged = place
+        .dir()
+        .join(format!(".staged-{}.tmp", upstroke::ulid::ulid()));
+    let mut file = std::fs::File::create_new(&staged)
+        .map_err(|error| anyhow::Error::msg(failed("making a new file beside", &error)))?;
+    // A late write error is reported by the sync, not by the close.
+    let filled = fill(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let problem = match filled {
+        Ok(()) => match std::fs::rename(&staged, place.file()) {
+            Ok(()) => return Ok(()),
+            Err(error) => failed("renaming the new file to", &error) + "; run it again",
+        },
+        Err(error) => failed("writing the new file beside", &error),
+    };
+    match std::fs::remove_file(&staged) {
+        Ok(()) => anyhow::bail!("{problem}"),
+        Err(error) => anyhow::bail!(
+            "{problem}. The new file {} could not be deleted either: {error}",
+            one_line(staged.display().to_string())
+        ),
+    }
+}
+
+/// Deletes `file` and leaves its directory. A look had found the file, so that it is gone is an
+/// error too.
+fn delete_skill(file: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::remove_file(file).map_err(|error| {
+        let shown = one_line(file.display().to_string());
+        anyhow::anyhow!("deleting {shown} failed: {error}. Nothing was changed")
+    })
+}
+
+/// Prints `text`. `done` names a change that was made before: it stays when the printing fails, so
+/// the error begins with it.
+fn print_skill(out: &mut dyn std::io::Write, text: &str, done: Option<&str>) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .with_context(|| match done {
+            Some(done) => format!("{done}, but the report could not be printed"),
+            None => "printing the skill report".to_owned(),
+        })
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -1063,6 +1202,11 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             print_plan_report(&mut std::io::stdout(), &prepared.report())?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Skill { action } => {
+            let home = upstroke::util::user_upstroke_dir()
+                .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf));
+            run_skill(&mut std::io::stdout(), action, home)
+        }
     }
 }
 
@@ -1219,6 +1363,29 @@ mod tests {
         );
     }
 
+    /// A writer that fails on writing, or takes everything and fails on flushing.
+    struct Fails {
+        on_flush: bool,
+    }
+
+    impl std::io::Write for Fails {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.on_flush {
+                Ok(buf.len())
+            } else {
+                Err(std::io::Error::other("the reader went away"))
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.on_flush {
+                Err(std::io::Error::other("the reader went away"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     #[test]
     fn print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails()
      {
@@ -1237,28 +1404,6 @@ mod tests {
 
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
-            }
-        }
-
-        struct Fails {
-            on_flush: bool,
-        }
-
-        impl std::io::Write for Fails {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if self.on_flush {
-                    Ok(buf.len())
-                } else {
-                    Err(std::io::Error::other("the reader went away"))
-                }
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                if self.on_flush {
-                    Err(std::io::Error::other("the reader went away"))
-                } else {
-                    Ok(())
-                }
             }
         }
 
@@ -2234,5 +2379,717 @@ mod tests {
                 .exists(),
             "refused `--dir .` invocation must not create serve.sock"
         );
+    }
+
+    /// A fresh folder with an empty home in it, deleted on drop.
+    struct Scratch {
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let name = format!("upstroke-skill-{}", upstroke::ulid::ulid());
+            let root = std::env::temp_dir().join(name);
+            std::fs::create_dir(&root).expect("create the scratch folder");
+            let home = root.join("home");
+            std::fs::create_dir(&home).expect("create the home");
+            Self { root, home }
+        }
+
+        fn place(&self, agent: SkillAgent) -> skill::Place {
+            skill::Home::check(Some(self.home.clone()))
+                .expect("the home is a directory")
+                .place(agent.chosen())
+        }
+
+        /// Runs `action` in this home. Gives the report of a success.
+        fn run(&self, action: SkillCommand) -> anyhow::Result<String> {
+            let mut out = Vec::new();
+            let code = run_skill(&mut out, action, Some(self.home.clone()))?;
+            assert_eq!(code, ExitCode::SUCCESS);
+            Ok(String::from_utf8(out).expect("the report is UTF-8"))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Kind {
+        Folder,
+        File(Vec<u8>),
+        Link(PathBuf),
+        Other,
+    }
+
+    /// Everything under `root`, sorted by path. Links are listed with their target and not followed.
+    fn listing(root: &std::path::Path) -> Vec<(PathBuf, Kind)> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("list a folder") {
+                let path = entry.expect("read an entry").path();
+                let looked = std::fs::symlink_metadata(&path).expect("look at an entry");
+                let kind = if looked.is_symlink() {
+                    Kind::Link(std::fs::read_link(&path).expect("read a link"))
+                } else if looked.is_dir() {
+                    folders.push(path.clone());
+                    Kind::Folder
+                } else if looked.is_file() {
+                    Kind::File(std::fs::read(&path).expect("read a file"))
+                } else {
+                    Kind::Other
+                };
+                found.push((path, kind));
+            }
+        }
+        found.sort_by(|(left, _), (right, _)| left.cmp(right));
+        found
+    }
+
+    /// What a listing of the skill's directory gives when it holds SKILL.md with `bytes` alone.
+    fn only_the_skill(place: &skill::Place, bytes: &[u8]) -> Vec<(PathBuf, Kind)> {
+        vec![(place.file().to_path_buf(), Kind::File(bytes.to_vec()))]
+    }
+
+    /// Puts `bytes` at SKILL.md as a user would, not through the code under test.
+    fn put(place: &skill::Place, bytes: &[u8]) {
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        std::fs::write(place.file(), bytes).expect("write SKILL.md");
+    }
+
+    fn edited_skill() -> Vec<u8> {
+        format!("{}One line more.\n", skill::text()).into_bytes()
+    }
+
+    const fn install(force: bool) -> SkillCommand {
+        SkillCommand::Install {
+            agent: SkillAgent::ClaudeCode,
+            force,
+        }
+    }
+
+    const fn uninstall(force: bool) -> SkillCommand {
+        SkillCommand::Uninstall {
+            agent: SkillAgent::ClaudeCode,
+            force,
+        }
+    }
+
+    /// Install and uninstall, each without and with force.
+    const fn all_four_changes() -> [(&'static str, SkillCommand); 4] {
+        [
+            ("install", install(false)),
+            ("install --force", install(true)),
+            ("uninstall", uninstall(false)),
+            ("uninstall --force", uninstall(true)),
+        ]
+    }
+
+    /// Makes a link at `link`: a symbolic link on Unix, and on Windows a junction, which needs no
+    /// privilege but leads to a folder only.
+    fn make_link(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("make a symbolic link");
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "making a junction failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let made = std::fs::symlink_metadata(link).expect("look at the link");
+        assert!(made.is_symlink());
+    }
+
+    /// Checks that `status` says "not managed" because of `problem`, that all four changes refuse
+    /// and name it, and that none of the five changes anything. `problem` is a path and what is
+    /// wrong with it.
+    fn assert_left_alone(scratch: &Scratch, problem: &str) {
+        let shown = scratch.place(SkillAgent::ClaudeCode).shown();
+        let before = listing(&scratch.root);
+        let report = scratch
+            .run(SkillCommand::Status)
+            .expect("status reports what it finds");
+        assert!(
+            report.contains(&format!("{shown}: not managed: {problem}\n")),
+            "{report}"
+        );
+        assert_eq!(listing(&scratch.root), before, "status");
+
+        for (what, action) in all_four_changes() {
+            let error = scratch.run(action).expect_err(what);
+            let text = error_text(&error);
+            assert!(
+                text.starts_with(&format!("error: {problem}, so upstroke leaves it")),
+                "{what}: {text}"
+            );
+            assert_eq!(listing(&scratch.root), before, "{what}");
+        }
+    }
+
+    #[test]
+    fn installing_writes_the_whole_text_and_installing_again_changes_nothing() {
+        for &agent in SkillAgent::value_variants() {
+            let scratch = Scratch::new();
+            let place = scratch.place(agent);
+            let shown = place.shown();
+            assert!(place.file().starts_with(&scratch.home), "{shown}");
+            let force = false;
+
+            let report = scratch
+                .run(SkillCommand::Install { agent, force })
+                .expect("an empty home takes the skill");
+            assert!(
+                report.starts_with(&format!("installed {shown}\n")),
+                "{report}"
+            );
+            assert_eq!(
+                listing(place.dir()),
+                only_the_skill(&place, skill::text().as_bytes())
+            );
+
+            let before = listing(&scratch.root);
+            let report = scratch
+                .run(SkillCommand::Install { agent, force })
+                .expect("an installed skill is a success");
+            assert!(
+                report.starts_with(&format!("already installed: {shown}\n")),
+                "{report}"
+            );
+            assert_eq!(listing(&scratch.root), before);
+        }
+    }
+
+    #[test]
+    fn an_edited_skill_is_replaced_only_with_force() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        put(&place, &edited_skill());
+
+        let before = listing(&scratch.root);
+        let error = scratch
+            .run(install(false))
+            .expect_err("an edited skill is not replaced unasked");
+        let text = error_text(&error);
+        assert!(
+            text.starts_with(&format!("error: {shown} differs from the skill")),
+            "{text}"
+        );
+        assert!(text.ends_with("add --force to replace it"), "{text}");
+        assert_eq!(listing(&scratch.root), before);
+
+        let report = scratch.run(install(true)).expect("force replaces it");
+        assert!(
+            report.starts_with(&format!("installed {shown}\n")),
+            "{report}"
+        );
+        assert_eq!(
+            listing(place.dir()),
+            only_the_skill(&place, skill::text().as_bytes())
+        );
+    }
+
+    #[test]
+    fn uninstalling_deletes_a_match_and_an_edited_file_only_with_force() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+
+        // Missing, first with no directory and then with one that holds a file of the user's.
+        let absent = format!("not installed: {shown}\n");
+        let empty = listing(&scratch.root);
+        let report = scratch.run(uninstall(false)).expect("nothing to delete");
+        assert!(report.starts_with(&absent), "{report}");
+        assert_eq!(listing(&scratch.root), empty);
+
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        std::fs::write(place.dir().join("notes.md"), "mine\n").expect("write the user's file");
+        let kept = listing(&scratch.root);
+        let report = scratch.run(uninstall(false)).expect("nothing to delete");
+        assert!(report.starts_with(&absent), "{report}");
+        assert_eq!(listing(&scratch.root), kept);
+
+        let deleted = format!("deleted {shown}\n");
+        put(&place, skill::text().as_bytes());
+        let report = scratch.run(uninstall(false)).expect("a match is deleted");
+        assert!(report.starts_with(&deleted), "{report}");
+        assert_eq!(listing(&scratch.root), kept);
+
+        put(&place, &edited_skill());
+        let before = listing(&scratch.root);
+        let error = scratch
+            .run(uninstall(false))
+            .expect_err("an edited skill is not deleted unasked");
+        let text = error_text(&error);
+        assert!(
+            text.starts_with(&format!("error: {shown} differs from the skill")),
+            "{text}"
+        );
+        assert!(text.ends_with("add --force to delete it"), "{text}");
+        assert_eq!(listing(&scratch.root), before);
+
+        let report = scratch.run(uninstall(true)).expect("force deletes it");
+        assert!(report.starts_with(&deleted), "{report}");
+        assert_eq!(listing(&scratch.root), kept);
+    }
+
+    #[test]
+    fn a_copy_with_windows_line_endings_counts_as_installed() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        put(&place, skill::text().replace('\n', "\r\n").as_bytes());
+
+        let before = listing(&scratch.root);
+        let report = scratch.run(install(false)).expect("it is installed");
+        assert!(
+            report.starts_with(&format!("already installed: {shown}\n")),
+            "{report}"
+        );
+        assert_eq!(listing(&scratch.root), before);
+
+        let report = scratch.run(uninstall(false)).expect("it is a match");
+        assert!(
+            report.starts_with(&format!("deleted {shown}\n")),
+            "{report}"
+        );
+        assert!(listing(place.dir()).is_empty());
+    }
+
+    #[test]
+    fn a_write_that_fails_halfway_leaves_the_old_state_and_no_staged_file() {
+        fn half(file: &mut std::fs::File) -> std::io::Result<()> {
+            let text = skill::text();
+            let (half, _) = text.as_bytes().split_at(text.len() / 2);
+            file.write_all(half)?;
+            Err(std::io::Error::other("the disk went away"))
+        }
+
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let message = format!(
+            "writing the new file beside {} failed: the disk went away. SKILL.md was not changed",
+            place.shown()
+        );
+
+        let error = write_skill(&place, half).expect_err("the write failed");
+        assert_eq!(error.to_string(), message);
+        assert!(listing(place.dir()).is_empty());
+
+        put(&place, &edited_skill());
+        let before = listing(&scratch.root);
+        let error = write_skill(&place, half).expect_err("the write failed");
+        assert_eq!(error.to_string(), message);
+        assert_eq!(listing(&scratch.root), before);
+    }
+
+    #[test]
+    fn a_refused_rename_leaves_the_old_state_and_no_staged_file() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.file()).expect("create a folder at SKILL.md");
+        std::fs::write(place.file().join("notes.md"), "mine\n").expect("write the user's file");
+
+        let before = listing(&scratch.root);
+        let error = write_skill(&place, |file| file.write_all(skill::text().as_bytes()))
+            .expect_err("a file cannot take the place of a folder that holds one");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!(
+                "renaming the new file to {} failed: ",
+                place.shown()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(". SKILL.md was not changed; run it again"),
+            "{text}"
+        );
+        assert_eq!(listing(&scratch.root), before);
+    }
+
+    // Unix only: Windows does not let the action delete the staged file while it is open.
+    #[cfg(unix)]
+    #[test]
+    fn both_errors_are_named_when_the_staged_file_cannot_be_deleted() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let mut staged = PathBuf::new();
+        let error = write_skill(&place, |_| {
+            let mut entries = std::fs::read_dir(place.dir())?;
+            staged = entries.next().expect("the staged file is there")?.path();
+            std::fs::remove_file(&staged)?;
+            std::fs::create_dir(&staged)?;
+            std::fs::write(staged.join("notes.md"), "in the way\n")?;
+            Err(std::io::Error::other("the disk went away"))
+        })
+        .expect_err("the write failed");
+
+        let second = std::fs::remove_file(&staged).expect_err("a folder is not deleted as a file");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "writing the new file beside {} failed: the disk went away. SKILL.md was not \
+                 changed. The new file {} could not be deleted either: {second}",
+                place.shown(),
+                one_line(staged.display().to_string())
+            )
+        );
+        assert!(!place.file().exists());
+    }
+
+    #[test]
+    fn the_last_of_two_installs_stays_whole() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let last = b"the bytes of the install that ends last\n";
+        write_skill(&place, |file| {
+            scratch
+                .run(install(false))
+                .expect("a whole install in between");
+            assert_eq!(std::fs::read(place.file())?, skill::text().as_bytes());
+            file.write_all(last)
+        })
+        .expect("the outer install ends well too");
+        assert_eq!(listing(place.dir()), only_the_skill(&place, last));
+    }
+
+    #[test]
+    fn deleting_a_file_that_is_gone_is_an_error() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+
+        let before = listing(&scratch.root);
+        let error = delete_skill(place.file()).expect_err("there is no file to delete");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(&format!("deleting {} failed: ", place.shown())),
+            "{text}"
+        );
+        assert!(text.ends_with(". Nothing was changed"), "{text}");
+        assert_eq!(listing(&scratch.root), before);
+    }
+
+    #[test]
+    fn a_report_that_cannot_be_printed_says_what_was_changed() {
+        let unchanged = "error: printing the skill report: the reader went away";
+        for on_flush in [false, true] {
+            let scratch = Scratch::new();
+            let place = scratch.place(SkillAgent::ClaudeCode);
+            let shown = place.shown();
+            let fails = |action| {
+                let home = Some(scratch.home.clone());
+                let error = run_skill(&mut Fails { on_flush }, action, home)
+                    .expect_err("a report that cannot be printed is an error");
+                error_text(&error)
+            };
+
+            assert_eq!(
+                fails(install(false)),
+                format!(
+                    "error: installed {shown}, but the report could not be printed: the reader \
+                     went away"
+                ),
+                "on_flush {on_flush}"
+            );
+            let installed = only_the_skill(&place, skill::text().as_bytes());
+            assert_eq!(listing(place.dir()), installed, "on_flush {on_flush}");
+
+            for action in [SkillCommand::Status, install(false)] {
+                assert_eq!(fails(action), unchanged, "on_flush {on_flush}");
+                assert_eq!(listing(place.dir()), installed, "on_flush {on_flush}");
+            }
+
+            assert_eq!(
+                fails(uninstall(false)),
+                format!(
+                    "error: deleted {shown}, but the report could not be printed: the reader \
+                     went away"
+                ),
+                "on_flush {on_flush}"
+            );
+            assert!(listing(place.dir()).is_empty(), "on_flush {on_flush}");
+
+            assert_eq!(fails(uninstall(false)), unchanged, "on_flush {on_flush}");
+            assert!(listing(place.dir()).is_empty(), "on_flush {on_flush}");
+        }
+    }
+
+    #[test]
+    fn the_skill_command_does_its_work_in_a_home_of_its_own() {
+        const CHILD_ARGS: &str = "UPSTROKE_SKILL_CHILD_ARGS";
+
+        if let Ok(args) = std::env::var(CHILD_ARGS) {
+            let words = ["upstroke", "skill"]
+                .into_iter()
+                .chain(args.split_whitespace());
+            let cli = Cli::try_parse_from(words).expect("parse the skill command");
+            let code = report_exit(run_wired(cli.command, &mut upstroke::agent::proc::NoHooks));
+            std::process::exit(i32::from(code.code()));
+        }
+
+        let scratch = Scratch::new();
+        // The exit code, standard output and standard error. The test harness of the child prints
+        // to standard output too, so that text is searched and not compared whole.
+        let child = |args: &str| {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::the_skill_command_does_its_work_in_a_home_of_its_own",
+                    "--nocapture",
+                ])
+                .env(CHILD_ARGS, args)
+                .env("HOME", &scratch.home)
+                .env("USERPROFILE", &scratch.home)
+                .current_dir(&scratch.root)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("run the child");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        let others = [SkillAgent::Codex, SkillAgent::Antigravity].map(|agent| scratch.place(agent));
+        let status_names = |state: &str| {
+            let (code, out, err) = child("status");
+            assert_eq!(code, Some(0), "{out}{err}");
+            assert!(out.contains(&format!("{shown}: {state}\n")), "{out}");
+            for other in &others {
+                let line = format!("{}: not installed\n", other.shown());
+                assert!(out.contains(&line), "{out}");
+            }
+        };
+
+        status_names("not installed");
+
+        let (code, out, err) = child("install --agent claude-code");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains(&format!("installed {shown}\n")), "{out}");
+        assert_eq!(
+            listing(place.dir()),
+            only_the_skill(&place, skill::text().as_bytes())
+        );
+        status_names("installed");
+
+        put(&place, &edited_skill());
+        let before = listing(&scratch.root);
+        let (code, out, err) = child("install --agent claude-code");
+        assert_eq!(code, Some(1), "{out}{err}");
+        assert!(
+            err.contains(&format!("error: {shown} differs from the skill")),
+            "{err}"
+        );
+        assert_eq!(listing(&scratch.root), before);
+
+        let (code, out, err) = child("uninstall --agent claude-code --force");
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(out.contains(&format!("deleted {shown}\n")), "{out}");
+        assert!(listing(place.dir()).is_empty());
+        status_names("not installed");
+    }
+
+    #[test]
+    fn a_link_at_the_skill_folder_is_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let target = scratch.root.join("target");
+        std::fs::create_dir(&target).expect("create the link's target");
+        std::fs::write(target.join("SKILL.md"), skill::text()).expect("write the exact text");
+        let skills = place.dir().parent().expect("a folder of skills");
+        std::fs::create_dir_all(skills).expect("create the folder of skills");
+        make_link(place.dir(), &target);
+
+        let dir = one_line(place.dir().display().to_string());
+        assert_left_alone(&scratch, &format!("{dir} is a link"));
+    }
+
+    #[test]
+    fn a_link_at_the_skill_file_is_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let problem = format!("{} is a link", place.shown());
+        let target = scratch.root.join("target");
+        #[cfg(unix)]
+        std::fs::write(&target, skill::text()).expect("write the exact text");
+        #[cfg(windows)]
+        std::fs::create_dir(&target).expect("create the junction's target");
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        make_link(place.file(), &target);
+        assert_left_alone(&scratch, &problem);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&target).expect("delete the link's target");
+            assert_left_alone(&scratch, &problem);
+        }
+    }
+
+    #[test]
+    fn a_folder_at_the_file_and_a_file_at_the_folder_are_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.file()).expect("create a folder at SKILL.md");
+        let shown = place.shown();
+        assert_left_alone(&scratch, &format!("{shown} is not an ordinary file"));
+
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let skills = place.dir().parent().expect("a folder of skills");
+        std::fs::create_dir_all(skills).expect("create the folder of skills");
+        std::fs::write(place.dir(), "mine\n").expect("write a file at the folder's name");
+        let dir = one_line(place.dir().display().to_string());
+        assert_left_alone(&scratch, &format!("{dir} is not a folder"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_the_skill_file_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        let path = std::ffi::CString::new(place.file().as_os_str().as_bytes())
+            .expect("the path holds no NUL");
+        // SAFETY: `path` is a live NUL-terminated string, and `mkfifo` only reads it.
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        let problem = format!("{} is not an ordinary file", place.shown());
+        let (done, answer) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert_left_alone(&scratch, &problem);
+            let _ = done.send(());
+        });
+        // A failed check in the thread closes the channel, and the join then reports it.
+        let waited = answer.recv_timeout(Duration::from_secs(30));
+        assert_ne!(
+            waited,
+            Err(RecvTimeoutError::Timeout),
+            "a command blocked on the pipe"
+        );
+        worker.join().expect("the pipe is left alone");
+    }
+
+    #[test]
+    fn a_linked_parent_is_followed() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        let target = scratch.root.join("target");
+        std::fs::create_dir(&target).expect("create the link's target");
+        let link = scratch.home.join(".claude");
+        make_link(&link, &target);
+
+        let report = scratch.run(install(false)).expect("the link is followed");
+        assert!(
+            report.starts_with(&format!("installed {shown}\n")),
+            "{report}"
+        );
+        let landed = target.join("skills").join("upstroke");
+        assert_eq!(
+            listing(&landed),
+            [(
+                landed.join("SKILL.md"),
+                Kind::File(skill::text().into_bytes())
+            )]
+        );
+
+        let report = scratch.run(SkillCommand::Status).expect("status reports");
+        assert!(
+            report.contains(&format!("{shown}: installed\n")),
+            "{report}"
+        );
+
+        let report = scratch.run(uninstall(false)).expect("a match is deleted");
+        assert!(
+            report.starts_with(&format!("deleted {shown}\n")),
+            "{report}"
+        );
+        assert!(listing(&landed).is_empty());
+        let kept = std::fs::symlink_metadata(&link).expect("the link is still there");
+        assert!(kept.is_symlink());
+    }
+
+    #[test]
+    fn an_unusable_home_stops_every_skill_command_and_makes_nothing() {
+        let scratch = Scratch::new();
+        let missing = scratch.root.join("missing");
+        let file = scratch.root.join("file");
+        std::fs::write(&file, "mine\n").expect("write a file");
+        let before = listing(&scratch.root);
+
+        for (home, problem) in [(missing, "does not exist"), (file, "is not a directory")] {
+            let shown = one_line(home.display().to_string());
+            let message =
+                format!("error: the home directory \"{shown}\" {problem}. Nothing was changed");
+            let status = [("status", SkillCommand::Status)];
+            for (what, action) in status.into_iter().chain(all_four_changes()) {
+                let mut out = Vec::new();
+                let outcome = run_skill(&mut out, action, Some(home.clone()));
+                assert_eq!(error_text(outcome.as_ref().expect_err(what)), message);
+                assert_eq!(report_exit(outcome).code(), 1, "{what}: {message}");
+                assert!(out.is_empty(), "{what}: {message}");
+                assert_eq!(listing(&scratch.root), before, "{what}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_parent_that_is_a_file_stops_the_install() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        std::fs::write(scratch.home.join(".claude"), "mine\n").expect("write a file");
+        // Windows reports a path through a file as "not found", so the look finds nothing there.
+        #[cfg(unix)]
+        let (state, problem) = (
+            "cannot be read: ",
+            format!(
+                "{} cannot be read: ",
+                one_line(place.dir().display().to_string())
+            ),
+        );
+        #[cfg(windows)]
+        let (state, problem) = (
+            "not installed\n",
+            format!("making the folder of {shown} failed: "),
+        );
+
+        let before = listing(&scratch.root);
+        let report = scratch.run(SkillCommand::Status).expect("status reports");
+        assert!(report.contains(&format!("{shown}: {state}")), "{report}");
+        assert_eq!(listing(&scratch.root), before);
+
+        for force in [false, true] {
+            let error = scratch
+                .run(install(force))
+                .expect_err("there is no folder to install into");
+            let text = error_text(&error);
+            assert!(
+                text.starts_with(&format!("error: {problem}")),
+                "force {force}: {text}"
+            );
+            assert_eq!(listing(&scratch.root), before, "force {force}");
+        }
     }
 }

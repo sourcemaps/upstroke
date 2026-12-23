@@ -331,6 +331,11 @@
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
+- `upstroke skill install --agent <agent>` writes the skill that ships with Upstroke into the skill
+  folder of Claude Code, Codex, GitHub Copilot or Antigravity. `upstroke skill status` shows where
+  it is installed, and `upstroke skill uninstall --agent <agent>` deletes it. Nothing is installed
+  unless you ask, and a copy that differs from the built-in text is replaced or deleted only with
+  `--force`.
 
 ## 0.1.0 — 2026-08-10
 
