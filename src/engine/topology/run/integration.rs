@@ -199,20 +199,21 @@ impl TopologyRun {
         seams: &RunSeams<'_>,
         hooks: &mut dyn TopologyHooks,
     ) -> Result<(), UpstrokeError> {
-        // The append takes the event's copy of the charge. The warning and the total read this one.
+        let key = charged.key;
+        let price = Spend::attempt_price(charged.cost_usd, &charged.reviews);
         let probe = TopologyEvent {
             ts: seams.clock.now_rfc3339(),
-            body: TopologyEventBody::AttemptCharged {
-                data: charged.clone(),
-            },
+            body: TopologyEventBody::AttemptCharged { data: charged },
         };
-        if let Err(refusal) = self.handle.fold.plan_transition(&probe) {
-            if carries_the_spend_of(&self.handle.events, &charged) {
+        if let (Err(refusal), TopologyEventBody::AttemptCharged { data: charged }) =
+            (self.handle.fold.plan_transition(&probe), &probe.body)
+        {
+            if carries_the_spend_of(&self.handle.events, charged) {
                 return Ok(());
             }
             let charge = format!(
                 "the {} and the {} review pass(es) attempt {} of task {} generation {} was charged",
-                known_price(&charged),
+                known_price(charged),
                 charged.reviews.len(),
                 charged.attempt.0,
                 charged.key,
@@ -232,8 +233,7 @@ impl TopologyRun {
             return Ok(());
         }
         self.emit(probe.body, seams, hooks)?;
-        self.spend
-            .record_charge(charged.key, charged.cost_usd, &charged.reviews);
+        self.spend.record_price(key, price);
         Ok(())
     }
 

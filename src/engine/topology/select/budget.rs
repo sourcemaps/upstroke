@@ -10,6 +10,11 @@ pub struct Spend {
     per_task: BTreeMap<TaskKey, f64>,
 }
 
+/// What one attempt adds to the live totals ([`Spend::attempt_price`]). It borrows nothing from
+/// the attempt's record, so it outlives an append that takes the record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttemptPrice(f64);
+
 impl Spend {
     pub const fn run_total(&self) -> f64 {
         self.run
@@ -25,15 +30,31 @@ impl Spend {
         self.record_charge(key, record.cost_usd, &record.reviews);
     }
 
-    /// Adds what one attempt reported, its worker's price and the prices of its review passes, to
-    /// the run and to its task. A price nobody reported adds nothing.
+    /// Adds what one attempt reported to the run and to its task: [`Self::attempt_price`], then
+    /// [`Self::record_price`].
     ///
     /// The `record` methods keep the live totals, from the prices a process holds in memory. A
     /// price can differ in its last bit once the log gives it back, and [`Self::replay`] adds what
-    /// the log gives back. Each of these methods therefore converts a price with `as_logged`
-    /// before it is added, so a ceiling decides the same live and after a resume.
+    /// the log gives back. Every price these methods add has therefore gone through `as_logged`
+    /// first, so a ceiling decides the same live and after a resume.
     pub fn record_charge(&mut self, key: TaskKey, cost_usd: Option<f64>, reviews: &[ReviewRecord]) {
-        self.add_attempt(key, as_logged(cost_usd), prices(reviews).map(as_logged));
+        self.record_price(key, Self::attempt_price(cost_usd, reviews));
+    }
+
+    /// What an attempt adds to the live totals: its worker's price plus the sum of its review
+    /// passes, each at the price the log gives back ([`Self::record_charge`] says why). A price
+    /// nobody reported adds nothing.
+    #[must_use]
+    pub fn attempt_price(cost_usd: Option<f64>, reviews: &[ReviewRecord]) -> AttemptPrice {
+        AttemptPrice(attempt_usd(
+            as_logged(cost_usd),
+            prices(reviews).map(as_logged),
+        ))
+    }
+
+    /// Adds an attempt's price to the run and to its task.
+    pub fn record_price(&mut self, key: TaskKey, price: AttemptPrice) {
+        self.add(Some(key), price.0);
     }
 
     /// Adds the passes of a verification to the live totals, one after the other, each as
@@ -48,17 +69,6 @@ impl Spend {
     /// ([`Self::record_charge`] says why).
     pub fn record_review_cost(&mut self, key: TaskKey, cost_usd: Option<f64>) {
         self.add_pass(Some(key), as_logged(cost_usd));
-    }
-
-    /// Adds an attempt whole: its worker's price plus the sum of its passes.
-    fn add_attempt(
-        &mut self,
-        key: TaskKey,
-        cost_usd: Option<f64>,
-        passes: impl Iterator<Item = Option<f64>>,
-    ) {
-        let passes: f64 = passes.flatten().sum();
-        self.add(Some(key), cost_usd.unwrap_or(0.0) + passes);
     }
 
     /// Adds one pass of a verification, to the run alone where the log names no task for it.
@@ -127,7 +137,7 @@ impl Spend {
     }
 
     fn replay_attempt(&mut self, key: TaskKey, cost_usd: Option<f64>, reviews: &[ReviewRecord]) {
-        self.add_attempt(key, cost_usd, prices(reviews));
+        self.add(Some(key), attempt_usd(cost_usd, prices(reviews)));
     }
 
     fn replay_passes(&mut self, key: Option<TaskKey>, reviews: &[ReviewRecord]) {
@@ -145,6 +155,12 @@ impl Spend {
     pub fn task_usd(&self, key: TaskKey) -> f64 {
         self.per_task.get(&key).copied().unwrap_or(0.0)
     }
+}
+
+/// An attempt whole: its worker's price plus the sum of its passes.
+fn attempt_usd(cost_usd: Option<f64>, passes: impl Iterator<Item = Option<f64>>) -> f64 {
+    let passes: f64 = passes.flatten().sum();
+    cost_usd.unwrap_or(0.0) + passes
 }
 
 /// The price of each pass, in order.

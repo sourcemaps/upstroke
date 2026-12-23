@@ -605,7 +605,8 @@ impl TopologyRun {
             settled.event.settlement,
             crate::topology::events::AttemptSettlement::Closed { .. }
         );
-        let record = settled.event.record.clone();
+        let price =
+            Spend::attempt_price(settled.event.record.cost_usd, &settled.event.record.reviews);
         self.emit(
             TopologyEventBody::AttemptFinished {
                 data: Box::new(settled.event),
@@ -613,7 +614,7 @@ impl TopologyRun {
             seams,
             hooks,
         )?;
-        self.spend.record(site.key, &record);
+        self.spend.record_price(site.key, price);
         Ok((closed, settled.spent_attempt))
     }
 }
