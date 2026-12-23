@@ -317,13 +317,20 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
     }
 }
 
-/// What Codex offers a model by default and no attempt gets: its web tool, the apps connected to the
-/// user's `ChatGPT` account, and plugins, which can bring an MCP server of their own. All three
-/// reach outside the sandbox. The MCP servers in the user's own Codex configuration stay.
-const TURNED_OFF: [&str; 3] = [
+/// What Codex can offer a model and no attempt gets. On by default, and reaching outside the
+/// sandbox: its web tool, the apps connected to the user's `ChatGPT` account, and plugins, which can
+/// bring an MCP server of their own. Off until a user turns them on: its memories, notes from the
+/// user's own sessions. The MCP servers in the user's own Codex configuration stay.
+///
+/// `connectors` and `memory_tool` are older names of `apps` and `memories`. Codex applies the names
+/// in alphabetical order, so a user's older name would win.
+const TURNED_OFF: [&str; 6] = [
     r#"web_search="disabled""#,
     "features.apps=false",
+    "features.connectors=false",
     "features.plugins=false",
+    "features.memories=false",
+    "features.memory_tool=false",
 ];
 
 /// Returns the arguments `codex` runs `run` with; the prompt goes on stdin.
@@ -353,13 +360,17 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push(untrusted_checkout(&run.workspace)?);
     args.push("-c".to_owned());
     args.push(r#"approval_policy="never""#.to_owned());
+    // Codex runs a command that a user's own rule allows outside the sandbox named above. This
+    // leaves out all of the user's rules, those that forbid a command included.
+    args.push("--ignore-rules".to_owned());
     // Codex lists the skills of an untrusted repository too, and tells the model to use one that
     // fits; this setting turns the whole list off, the user's own skills included.
     args.push("-c".to_owned());
     args.push("skills.include_instructions=false".to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
     // Of two `-c` settings of one key Codex takes the last, so these follow the profile's
-    // arguments. An `--enable` for apps or plugins there would still win; no caller passes one.
+    // arguments. An `--enable` for apps, plugins or memories there would still win; no caller
+    // passes one.
     for setting in TURNED_OFF {
         args.push("-c".to_owned());
         args.push(setting.to_owned());
@@ -1130,6 +1141,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
             "-c",
             r#"approval_policy="never""#,
+            "--ignore-rules",
             "-c",
             "skills.include_instructions=false",
             "-c",
@@ -1139,7 +1151,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "-c",
             "features.apps=false",
             "-c",
+            "features.connectors=false",
+            "-c",
             "features.plugins=false",
+            "-c",
+            "features.memories=false",
+            "-c",
+            "features.memory_tool=false",
             "-",
         ];
         let list = |head: &[&str]| -> Vec<String> {
@@ -1171,8 +1189,9 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox, checkout and approval policy, list no \
-             skills, and turn off the web tool, the account's apps and plugins"
+            "every attempt must name its own sandbox, checkout and approval policy, take no \
+             command rules of the user's, list no skills, and turn off the web tool, the \
+             account's apps, the plugins and the memories"
         );
     }
 
@@ -1181,7 +1200,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         let own = [
             r#"web_search="live""#,
             "features.apps=true",
+            "features.connectors=true",
             "features.plugins=true",
+            "features.memories=true",
+            "features.memory_tool=true",
         ];
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             for resume in [None, Some("019ff122-4d61")] {
@@ -1199,7 +1221,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 for (own, off) in own.into_iter().zip([
                     r#"web_search="disabled""#,
                     "features.apps=false",
+                    "features.connectors=false",
                     "features.plugins=false",
+                    "features.memories=false",
+                    "features.memory_tool=false",
                 ]) {
                     let key = own.split('=').next();
                     let named: Vec<&str> = settings
@@ -1295,8 +1320,21 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
                 "-c",
                 r#"approval_policy="never""#,
+                "--ignore-rules",
                 "-c",
                 "skills.include_instructions=false",
+                "-c",
+                r#"web_search="disabled""#,
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.connectors=false",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.memories=false",
+                "-c",
+                "features.memory_tool=false",
                 "-",
             ]);
             let args = build_args(&task).expect("valid fixture");
@@ -1472,6 +1510,24 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         let outcome = parse_output(&output(0, stdout, ""));
         assert_eq!(outcome.status, OutcomeStatus::Completed);
         assert_eq!(outcome.detail.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_notice_about_an_older_switch_name_changes_no_outcome() {
+        let notices = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].connectors` is deprecated. Use `[features].apps` instead."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`[features].memory_tool` is deprecated. Use `[features].memories` instead."}}"#;
+        let message = r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"ok"}}"#;
+        let outcome = parse_output(&output(0, &format!("{notices}\n{message}"), ""));
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.detail.as_deref(), Some("ok"));
+
+        let failure = r#"{"type":"error","message":"the file could not be written"}"#;
+        let outcome = parse_output(&output(1, &format!("{notices}\n{failure}"), ""));
+        assert_eq!(outcome.status, OutcomeStatus::AgentError);
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("the file could not be written")
+        );
     }
 
     const API_KEY_LOGIN: &str = "Logged in using an API key - sk-***\n";
