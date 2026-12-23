@@ -321,6 +321,112 @@ fn a_mount_context_withholds_the_git_directories_it_is_given_and_refuses_relativ
     }
 }
 
+#[cfg(unix)]
+const OBJECTS_CASE: &str = "UPSTROKE_TEST_OBJECTS_CASE";
+#[cfg(unix)]
+const OBJECTS_WORLD: &str = "UPSTROKE_TEST_OBJECTS_WORLD";
+#[cfg(unix)]
+const RELATIVE_OBJECTS: &str = "../store";
+
+#[cfg(unix)]
+#[test]
+fn a_mount_of_the_directory_git_writes_its_objects_to_is_refused_wherever_it_lies() {
+    use std::ffi::OsStr;
+
+    let mut failures = Vec::new();
+    for case in ["variable", "link", "neither", "relative"] {
+        let world = mount_world(&format!("mount-objects-{case}"));
+        let store = world.root.join("store");
+        fs::create_dir_all(store.join("pack")).expect("a store beside the repository");
+        let objects = world.repo.join(".git").join("objects");
+        if case == "link" {
+            std::os::unix::fs::symlink(&store, &objects).expect("`objects` links to the store");
+        } else {
+            fs::create_dir_all(&objects).expect("a real `objects` folder");
+        }
+        let mut vars = vec![
+            (OBJECTS_CASE, OsStr::new(case)),
+            (OBJECTS_WORLD, world.root.as_os_str()),
+        ];
+        match case {
+            "variable" => vars.push(("GIT_OBJECT_DIRECTORY", store.as_os_str())),
+            "relative" => vars.push(("GIT_OBJECT_DIRECTORY", OsStr::new(RELATIVE_OBJECTS))),
+            _ => {}
+        }
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "runner::container::resolve::tests::mount_of_the_directory_git_writes_its_objects_to_child",
+            &vars,
+            Duration::from_secs(60),
+        );
+        let passed = ended.status.is_some_and(|status| status.success())
+            && ended.stdout.contains("1 passed");
+        if !passed {
+            failures.push(format!("`{case}` went wrong: {ended}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "isolated child of a_mount_of_the_directory_git_writes_its_objects_to_is_refused_wherever_it_lies"]
+fn mount_of_the_directory_git_writes_its_objects_to_child() {
+    let case = std::env::var(OBJECTS_CASE).expect("the parent names the case");
+    let root = PathBuf::from(std::env::var_os(OBJECTS_WORLD).expect("the parent names the world"));
+    assert_eq!(
+        std::env::var_os("GIT_OBJECT_DIRECTORY").is_some(),
+        matches!(case.as_str(), "variable" | "relative"),
+        "`{case}`: the premise is that this process has the variable only where the case sets it"
+    );
+    let store = root.join("store");
+    let repo = root.join("repo");
+    let bound = MountContext::bind(
+        &repo,
+        fixtures::plain_checkout(&repo.join(".git")),
+        &root.join("state").join("private"),
+    );
+    if case == "relative" {
+        let refused = bound
+            .expect_err("a relative object directory names no one folder")
+            .to_string();
+        for needle in [
+            "`GIT_OBJECT_DIRECTORY`",
+            &format!("`{RELATIVE_OBJECTS}`"),
+            "not an absolute path",
+        ] {
+            assert!(refused.contains(needle), "no {needle}: {refused}");
+        }
+        return;
+    }
+
+    let context = bound.expect("the world binds a mount context");
+    let withheld = format!("`{}`, authoritative Git", store.display());
+    for source in [store.clone(), store.join("pack")] {
+        let (runtime, trace) = ready_runtime();
+        let mounted = mounted_selection(vec![configured(&source, "/data", true)]);
+        let resolved = resolve_container(&runtime, &mounted, &context);
+        if case == "neither" {
+            assert!(
+                resolved.is_ok(),
+                "Git writes nothing to `{}`: {resolved:?}",
+                source.display()
+            );
+            continue;
+        }
+        match resolved {
+            Err(InspectionRefusal::MountRefused { reason, .. }) => {
+                assert!(reason.contains(&withheld), "`{case}`: {reason}");
+            }
+            other => panic!("`{case}`: `{}` resolved as {other:?}", source.display()),
+        }
+        assert!(
+            trace.ops().is_empty(),
+            "`{case}`: the runtime was asked before the mount was refused: {:?}",
+            trace.rendered()
+        );
+    }
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn the_host_gemini_home_is_a_credential_location_no_configured_mount_reaches() {
