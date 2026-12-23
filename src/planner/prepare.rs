@@ -167,7 +167,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, Refusal> {
         Ok(start) => start,
         Err(error) => return Err(Refusal::StartingDirectory(error.kind())),
     };
-    let home = crate::rundir::default_private_root();
+    let home = crate::util::user_upstroke_dir().unwrap_or_else(|| PathBuf::from(STATE));
     let states = state_directories(&home, Path::new(STATE));
     let target = output::target(&options.output, name, &states)?;
     let brief = match &options.brief {

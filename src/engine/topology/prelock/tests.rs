@@ -772,10 +772,13 @@ const HOME_FOLDER_TREE: &str = "UPSTROKE_TEST_HOME_FOLDER_TREE";
 #[cfg(unix)]
 const HOME_FOLDER_CASE: &str = "UPSTROKE_TEST_HOME_FOLDER_CASE";
 
-/// The six cases: no home folder and no fallback folder yet, no home folder
-/// and a fallback folder another user could have made first, a private root
-/// given, only USERPROFILE set, HOME set to the empty text, and HOME set to the
-/// folder the process runs in.
+/// The eight cases. Six are a new run's: no home folder and no fallback folder
+/// yet, no home folder and a fallback folder another user could have made
+/// first, a private root given, only USERPROFILE set, HOME set to the empty
+/// text, and HOME set to the folder the process runs in. Two are commands that
+/// only read, with no home folder and a fallback folder another user made: the
+/// planning dry run while it is a link to `/`, and `status` for
+/// [`STOPPED_RUN`] while it holds that run's private half.
 #[cfg(unix)]
 const FALLBACK_ABSENT: &str = "fallback-absent";
 #[cfg(unix)]
@@ -788,6 +791,14 @@ const PROFILE_ONLY: &str = "profile-only";
 const HOME_EMPTY: &str = "home-empty";
 #[cfg(unix)]
 const HOME_RELATIVE: &str = "home-relative";
+#[cfg(unix)]
+const PLAN_DRY_RUN: &str = "plan-dry-run";
+#[cfg(unix)]
+const STATUS_OF_A_HUSK: &str = "status-of-a-husk";
+
+/// The run [`leave_a_stopped_run`] leaves, stopped before its first event.
+#[cfg(unix)]
+const STOPPED_RUN: &str = "01KZTPR7B00000000000000004";
 
 /// What HOME is set to in `case`, or `None` where it is not set.
 #[cfg(unix)]
@@ -802,8 +813,8 @@ fn home_in(case: &str) -> Option<&'static str> {
 /// What a case's scratch tree holds: a checkout with a one-task plan, the
 /// folder for the child's temporary files, the fallback folder
 /// `rundir::default_private_root` names in it, the folder given as
-/// `private_root` and the folder USERPROFILE names. Each case makes only the
-/// folders it needs.
+/// `private_root`, the folder USERPROFILE names, and the dry run's own
+/// configuration and pools files. Each case makes only what it needs.
 #[cfg(unix)]
 struct HomeFolderTree {
     root: PathBuf,
@@ -812,6 +823,8 @@ struct HomeFolderTree {
     fallback: PathBuf,
     given: PathBuf,
     profile: PathBuf,
+    config: PathBuf,
+    pools: PathBuf,
 }
 
 #[cfg(unix)]
@@ -823,10 +836,46 @@ impl HomeFolderTree {
             fallback: temporary.join("upstroke"),
             given: root.join("given"),
             profile: root.join("profile"),
+            config: root.join("planner.toml"),
+            pools: root.join("pools.toml"),
             temporary,
             root,
         }
     }
+}
+
+/// Leave in `tree` what [`STOPPED_RUN`] leaves when it is stopped before its
+/// first event: its folder in the checkout with the marker run creation writes,
+/// and the private half that marker records, in the fallback folder. The owner
+/// record there is a pipe nobody writes to, so a command that opens it waits
+/// until the harness stops it.
+#[cfg(unix)]
+fn leave_a_stopped_run(tree: &HomeFolderTree) {
+    use crate::workspace_manager::fixture;
+
+    fixture::git(&tree.checkout, &["init", "-q", "-b", "main"]);
+    let public = rundir::public_dir(&tree.checkout, STOPPED_RUN);
+    let private = tree.fallback.join("runs").join(STOPPED_RUN);
+    let marker = rundir::CreatingMarker {
+        run_id: STOPPED_RUN.to_owned(),
+        repo_key: rundir::RepoKey::for_repo(&tree.checkout)
+            .expect("the checkout is a repository")
+            .to_string(),
+        private_dir: private
+            .to_str()
+            .expect("the scratch path is UTF-8")
+            .to_owned(),
+        incarnation: Ids.incarnation().0,
+        pid: Ids.pid(),
+        runner_policy_sha256: runner_policy_sha256(
+            &resolve_host().expect("the host runner resolves"),
+        ),
+    };
+    fixture::create_dir(&public);
+    rundir::stage_marker(&public, &marker, &mut NoHooks).expect("the marker is staged");
+    rundir::publish_marker(&public, &mut NoHooks).expect("the marker is published");
+    fixture::create_dir(&private);
+    fixture::make_fifo(&private.join(rundir::OWNER_RECORD));
 }
 
 /// The line [`home_folder_child`] prints last, so that a child which did
@@ -900,6 +949,12 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
         FALLBACK_PRESENT => fixture::create_dir(&tree.fallback),
         ROOT_GIVEN => fixture::create_dir(&tree.given),
         PROFILE_ONLY => fixture::create_dir(&tree.profile),
+        PLAN_DRY_RUN => {
+            fixture::link_directory(Path::new("/"), &tree.fallback);
+            fixture::write_file(&tree.config, b"");
+            fixture::write_file(&tree.pools, b"");
+        }
+        STATUS_OF_A_HUSK => leave_a_stopped_run(&tree),
         _ => {}
     }
 
@@ -984,13 +1039,61 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (before, after)
 }
 
-/// The child of the three tests below: a new run's preparation under the case
-/// its parent names.
+/// The planning dry run in [`PLAN_DRY_RUN`]: an absent output in the checkout is
+/// accepted, although the checkout lies under what the fallback folder links to.
+#[cfg(unix)]
+fn the_dry_run_accepts_an_output_in_the_checkout(tree: &HomeFolderTree) {
+    use crate::planner::prepare::{Brief, Options, prepare};
+
+    assert_eq!(
+        std::fs::canonicalize(&tree.fallback).expect("the fallback folder's link resolves"),
+        Path::new("/"),
+        "the premise is a fallback folder under whose target every folder lies"
+    );
+    let output = tree.checkout.join("draft.md");
+    let prepared = prepare(&Options {
+        output: output.clone(),
+        brief: Brief::Text("Plan the work.".to_owned()),
+        config: Some(tree.config.clone()),
+        pools: Some(tree.pools.clone()),
+    })
+    .unwrap_or_else(|refusal| panic!("the dry run refused a good output path: {refusal}"));
+    assert_eq!(prepared.output(), output, "the output that was asked for");
+    assert_eq!(prepared.parent(), tree.checkout, "and its own folder");
+}
+
+/// `status` in [`STATUS_OF_A_HUSK`]: it says that no home folder is set, and
+/// does not open the pipe in the private half [`STOPPED_RUN`] records.
+#[cfg(unix)]
+fn status_says_that_no_home_folder_is_set(tree: &HomeFolderTree) {
+    assert_eq!(
+        rundir::list_husks(&tree.checkout),
+        [STOPPED_RUN],
+        "the premise is a run folder without a first event"
+    );
+    match crate::status::load(&tree.checkout, Some(STOPPED_RUN)) {
+        Err(UpstrokeError::Refused { message }) => assert_eq!(
+            message,
+            format!(
+                "run `{STOPPED_RUN}` never recorded a committed run_started. No home folder is \
+                 set as an absolute path, so upstroke has no private folder to compare it with. \
+                 Set HOME and ask again."
+            ),
+            "the answer says why there is no more to say and what to do"
+        ),
+        Err(other) => panic!("status failed for another reason: {other}"),
+        Ok(_) => panic!("status reported a run that never started"),
+    }
+}
+
+/// The child of the four tests below: a new run's preparation, or a command
+/// that only reads, under the case its parent names.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned by a_new_run_without_a_home_folder_is_refused_and_creates_nothing, \
-            a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_nothing \
-            and a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable"]
+            a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_nothing, \
+            a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable \
+            and without_a_home_folder_the_dry_run_and_status_leave_the_shared_folder_alone"]
 fn home_folder_child() {
     use crate::engine::topology::entry::prepare_fresh;
     use crate::engine::{Harness, RunOptions};
@@ -1033,6 +1136,22 @@ fn home_folder_child() {
             "`{case}`: with neither variable set the fallback is `upstroke` in the folder for \
              temporary files, which is the folder this case is about"
         );
+    }
+
+    let only_reads = match case.as_str() {
+        PLAN_DRY_RUN => {
+            the_dry_run_accepts_an_output_in_the_checkout(&tree);
+            true
+        }
+        STATUS_OF_A_HUSK => {
+            status_says_that_no_home_folder_is_set(&tree);
+            true
+        }
+        _ => false,
+    };
+    if only_reads {
+        crate::workspace_manager::fixture::say(&home_folder_line(&case));
+        return;
     }
 
     let mut opts = RunOptions::new(tree.checkout.join("plan.md"), tree.checkout.clone());
@@ -1115,6 +1234,18 @@ fn a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_no
 fn a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable() {
     for case in [ROOT_GIVEN, PROFILE_ONLY] {
         home_folder_case(case);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn without_a_home_folder_the_dry_run_and_status_leave_the_shared_folder_alone() {
+    for case in [PLAN_DRY_RUN, STATUS_OF_A_HUSK] {
+        let (before, after) = home_folder_case(case);
+        assert_eq!(
+            after, before,
+            "`{case}`: a command that only reads changed what is under its scratch tree"
+        );
     }
 }
 

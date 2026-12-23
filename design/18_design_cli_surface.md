@@ -38,9 +38,9 @@ the agent's first pool, passing over its paid pools while it has an included one
 
 The output file would be created in an existing directory that is not Upstroke's own state, under a
 name where nothing exists. Upstroke's own state here means four directories, followed where one is a
-link: `~/.upstroke` (or `upstroke` in the temporary directory when no home is set), its `runs`,
-`.upstroke` in the current directory, and its `runs`. Any other place where Upstroke keeps files is
-outside this contract. A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
+link: `~/.upstroke`, its `runs`, `.upstroke` in the current directory, and its `runs`. With no home
+set, only the last two count. Any other place where Upstroke keeps files is outside this contract.
+A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
 refused too. The path reported is the resolved directory and the name, and is the exact path that
 was checked. The route through links, changes made while the command runs, and a second mount are
 outside this contract. Nothing is reserved, so a later writer checks again and creates the file only

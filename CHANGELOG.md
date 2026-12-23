@@ -319,6 +319,8 @@
   also goes on only when the folder the run recorded is the one today's home folder gives, so a run
   started under another home folder needs that one set. A run started without a home folder cannot be
   resumed; start it again.
+- `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
+  home folder is set.
 
 ## 0.1.0 — 2026-08-10
 
