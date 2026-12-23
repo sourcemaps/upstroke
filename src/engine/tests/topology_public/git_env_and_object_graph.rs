@@ -260,6 +260,13 @@ const LINKING_PLAN: &str = "## Implement the widget\n\
 #[cfg(unix)]
 const TWO_ATTEMPTS: &str = "[routing]\nimplement = { chain = [\"small\"], attempts_per = 2 }\n";
 
+/// Shell that sets `$beside` to the folder the scratch repository lies in, from any checkout of it.
+/// A command that starts with it needs no path of the test, and such a path can have a quote in it.
+/// It has no single quote itself, so it can stand in a gate's `cmd`.
+#[cfg(unix)]
+const BESIDE: &str = "beside=$(git rev-parse --path-format=absolute --git-common-dir) && \
+                      beside=${beside%/*/*}";
+
 /// The attempt records the log holds, in order: a failed attempt's stands in its
 /// `attempt_finished`, and that of one that passed in its `candidate_prepared`.
 #[cfg(unix)]
@@ -289,10 +296,10 @@ pub(super) fn run_a_link_to_the_operators_packages_fails_the_attempt_before_a_ga
         LINKING_PLAN,
         Some(&format!(
             "{TWO_ATTEMPTS}\n[[gates]]\nname = \"install\"\n\
-             cmd = 'if [ -h node_modules ]; then : > \"{}\"; fi; \
-             mkdir -p node_modules && rm -rf node_modules/* && git worktree list > \"{}\"'\n",
-            followed.display(),
-            worktrees.display()
+             cmd = '{BESIDE} && \
+             if [ -h node_modules ]; then : > \"$beside/a-gate-met-the-link\"; fi && \
+             mkdir -p node_modules && rm -rf node_modules/* && \
+             git worktree list > \"$beside/worktrees.txt\"'\n"
         )),
     );
     let packages = repo.join("node_modules");
@@ -302,11 +309,10 @@ pub(super) fn run_a_link_to_the_operators_packages_fails_the_attempt_before_a_ga
 
     let stub = TopologyStub::new(
         &format!(
-            "if [ -e '{mark}' ]; then rm -f node_modules; else \
-             ln -s '{packages}' node_modules && test -f node_modules/pkg/index.js && \
-             : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
-            mark = linked.display(),
-            packages = packages.display()
+            "{BESIDE} && if [ -e \"$beside/the-worker-linked\" ]; then rm -f node_modules; else \
+             ln -s \"$beside/repo/node_modules\" node_modules && \
+             test -f node_modules/pkg/index.js && : > \"$beside/the-worker-linked\"; fi && \
+             {TOPOLOGY_STUB_EDIT}"
         ),
         0,
     );
@@ -353,7 +359,8 @@ pub(super) fn run_a_link_to_the_operators_packages_fails_the_attempt_before_a_ga
 }
 
 /// A link that stays inside the checkout is the change's own business, and a link out of it that
-/// the operator committed earlier is the operator's.
+/// the operator committed earlier is the operator's, also when the change makes a file whose name
+/// ends with that link's.
 #[cfg(unix)]
 pub(super) fn run_a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_the_run_complete() {
     let (tree, repo) = temp_engine_repo("topology-link-inside");
@@ -369,7 +376,7 @@ pub(super) fn run_a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_t
         )),
     );
     let stub = TopologyStub::new(
-        &format!("{TOPOLOGY_STUB_EDIT} && ln -s agent-output.txt latest"),
+        &format!("{TOPOLOGY_STUB_EDIT} && ln -s agent-output.txt latest && : > not-earlier"),
         0,
     );
     let mut opts = topology_options(&repo);
@@ -485,6 +492,78 @@ fn together_leading_out(markers: &Path, outside: &Path) -> String {
          esac && mkdir -p \"$f\" && echo edited by the topology stub>> \"$f/out.txt\"",
         markers = markers.display()
     )
+}
+
+/// Two links the operator committed lead nowhere, because the folder their way starts with is not
+/// there. A change that makes the folder and touches neither link leads both out, and the attempt
+/// fails before a gate follows them. The next attempt passes without the folder.
+#[cfg(unix)]
+pub(super) fn run_a_new_folder_that_leads_older_links_out_fails_the_attempt_before_a_gate_follows_them()
+ {
+    let (tree, repo) = temp_engine_repo("topology-link-new-folder");
+    let outside = tree.path().join("outside");
+    fs_create_dir(&outside).expect("a folder beside the checkout");
+    let theirs = outside.join("theirs.txt");
+    fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
+    let outside = fs::canonicalize(&outside).expect("the folder's own path");
+    // The first step up leaves `made`, and the others go from the top of a checkout to the root.
+    let target = Path::new("made").join("../".repeat(FOLDERS_DOWN + 1)).join(
+        outside
+            .strip_prefix("/")
+            .expect("a canonical path starts at the root"),
+    );
+    fs_symlink(target, repo.join("current")).expect("the operator's link through `made`");
+    fs_symlink("current", repo.join("packages")).expect("the operator's link to that link");
+    for link in ["current", "packages"] {
+        assert!(
+            !repo.join(link).exists(),
+            "the premise: `{link}` leads nowhere while there is no `made`"
+        );
+    }
+    seed(
+        &repo,
+        LINKING_PLAN,
+        Some(&format!(
+            "{TWO_ATTEMPTS}review = {{ enabled = false }}\n\n[[gates]]\nname = \"install\"\n\
+             cmd = 'rm -rf packages/*'\n"
+        )),
+    );
+
+    let reached = tree.path().join("the-worker-reached-it");
+    let stub = TopologyStub::new(
+        &format!(
+            "{BESIDE} && if [ -e \"$beside/the-worker-reached-it\" ]; then rm -rf made; else \
+             mkdir made && echo new > made/new.txt && test -f packages/theirs.txt && \
+             : > \"$beside/the-worker-reached-it\"; fi && {TOPOLOGY_STUB_EDIT}"
+        ),
+        0,
+    );
+    let mut opts = topology_options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let report = run_with(&opts, &BorrowedTopologyStub(&stub)).expect("the run ends");
+    assert!(
+        reached.exists(),
+        "the premise: the first worker reached the file through `packages`: {report:#?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&theirs).ok().as_deref(),
+        Some("not in any change\n"),
+        "the file beside the checkout has its bytes: {report:#?}"
+    );
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    assert_eq!(task(&report, "t1").attempts.len(), 2, "{report:#?}");
+
+    let records = attempt_records(&log_events(&repo, &report.run_id));
+    let [first, second] = records.as_slice() else {
+        panic!("two attempts: {records:#?}");
+    };
+    assert!(
+        first["failure"]["reason"].as_str().is_some_and(|reason| {
+            reason.ends_with("a link leads out of its checkout: \"current\" (and 1 more)")
+        }),
+        "the failure names the first link and counts the other: {first:#}"
+    );
+    assert!(second["failure"].is_null(), "{second:#}");
 }
 
 /// Two changes each pass alone, and together they lead a link out. The second one's merge is

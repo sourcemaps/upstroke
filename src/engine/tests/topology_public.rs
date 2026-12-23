@@ -370,6 +370,12 @@ fn a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_the_run_complete
 
 #[cfg(unix)]
 #[test]
+fn a_new_folder_that_leads_older_links_out_fails_the_attempt_before_a_gate_follows_them() {
+    git_env_and_object_graph::run_a_new_folder_that_leads_older_links_out_fails_the_attempt_before_a_gate_follows_them();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_out_fails_only_the_attempt_when_the_registry_is_a_link() {
     git_env_and_object_graph::run_a_link_out_fails_only_the_attempt_when_the_registry_is_a_link();
 }
