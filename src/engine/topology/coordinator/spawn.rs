@@ -121,9 +121,9 @@ impl Coordinator<'_> {
         let manager = self.seams.manager;
         let terminal = integrate::integrate(&mut DrivenJournal(self), manager, &request);
         if self.run.stopped().is_none() {
-            if let (Some(charged), Err(ended)) = (self.charged.take(), &terminal) {
+            if let (Some(charged), Err(ended)) = (self.take_verification_charge(), &terminal) {
                 if let Err(append) = self.run.record_charged(charged, self.seams, self.hooks) {
-                    self.supersede(append, Some(ended));
+                    self.supersede(super::super::run::superseded, append, Some(ended));
                 }
             }
         }
@@ -253,6 +253,7 @@ impl Coordinator<'_> {
                 pipeline,
                 identity: sent,
                 outcome: outcome.map(Box::new),
+                charged: spend,
             });
         });
         self.handles.push(handle);

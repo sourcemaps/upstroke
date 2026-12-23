@@ -368,3 +368,13 @@ fn a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned() {
 fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning() {
     attempt_charges::a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning();
 }
+
+#[test]
+fn a_panic_after_the_worker_returned_keeps_its_price() {
+    attempt_charges::a_panic_after_the_worker_returned_keeps_its_price();
+}
+
+#[test]
+fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt() {
+    attempt_charges::a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt();
+}

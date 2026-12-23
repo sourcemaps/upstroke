@@ -743,6 +743,114 @@ pub(super) fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempt
     live_total_is_the_logs(&wide, key);
 }
 
+/// Drives a run at width three until the first gate of `of`, whose worker has returned, panics
+/// inside its pipeline. No other worker is released. Gives the command's error.
+fn ended_by_the_panic_of_a_gate(
+    wide: &mut Wide,
+    of: TaskKey,
+    hooks: &mut dyn TopologyHooks,
+) -> String {
+    let runner = Arc::clone(&wide.env.runner);
+    runner.panic_when_released(
+        AttemptIdentities::new(of, GenerationId(0), AttemptNumber(1)).gate(0, 0),
+    );
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(move |view: &Quiescent<'_>| {
+            released(view, |invocation| attempt_key(invocation) == Some(of.0))
+        }),
+    );
+    let pipelines = wide.env.pipelines();
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .run_concurrently(&seams, &pipelines, hooks, Some(&mut scheduler))
+        .expect_err("the panic ends the command");
+    error.to_string()
+}
+
+pub(super) fn a_panic_after_the_worker_returned_keeps_its_price() {
+    let tasks = three();
+    let beta = TaskKey(1);
+    let mut wide = Wide::started_with(
+        "coordinator-panic-after-worker",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let mut hooks = wide.env.hooks();
+    let error = ended_by_the_panic_of_a_gate(&mut wide, beta, &mut hooks);
+    assert!(
+        error.contains("a pipeline panicked") && error.contains("fell over"),
+        "beta's own completion ends the command: {error}"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
+    assert!(
+        kinds.ends_with(&["attempt_started", "attempt_charged"]),
+        "the charge is the one event after the panic: {kinds:?}"
+    );
+    assert_eq!(
+        charged_attempts(&events),
+        vec![first_attempt_of(beta, 0)],
+        "it holds the price of the one worker that had returned"
+    );
+    live_total_is_the_logs(&wide, beta);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - WORKER_PRICE).abs() < 1e-9,
+        "the run total is that worker's price: {spent}"
+    );
+    replay_equals_live(&wide);
+}
+
+pub(super) fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt() {
+    let tasks = [WideTask::independent("alpha")];
+    let key = TaskKey(0);
+    let mut wide = Wide::started_with(
+        "coordinator-torn-charge-at-three",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let mut hooks = CutAfterAttemptStarted::over(&wide);
+    let error = ended_by_the_panic_of_a_gate(&mut wide, key, &mut hooks);
+    assert!(
+        error.contains("the `attempt_charged` append")
+            && error.contains("the proven prefix does not contain the line"),
+        "the failed append is the command's error: {error}"
+    );
+    let warnings = wide.run.warnings();
+    let warned = |parts: [&str; 2]| {
+        warnings
+            .iter()
+            .filter(|warning| parts.iter().all(|part| warning.contains(part)))
+            .count()
+    };
+    assert_eq!(
+        warned(["in place of what had ended the attempt", "fell over"]),
+        1,
+        "a warning keeps the panic: {warnings:?}"
+    );
+    assert_eq!(
+        warned([
+            "known price of $0.2500 and the 0 review pass(es)",
+            "attempt 1 of task 0 generation 0 was charged"
+        ]),
+        1,
+        "one warning names the attempt whose charge is not in the log: {warnings:?}"
+    );
+    assert_eq!(
+        kinds_of(&wide.env.durable_events()),
+        vec!["run_started", "task_dispatched", "attempt_started"],
+        "the log holds no charge"
+    );
+    live_total_is_the_logs(&wide, key);
+}
+
 pub(super) fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
     the_second_attempts_torn_settlement_is_not_charged(
         "coordinator-torn-candidate-spend",

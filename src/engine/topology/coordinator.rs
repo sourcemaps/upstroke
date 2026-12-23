@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use crate::error::UpstrokeError;
 use crate::events::ReviewRecord;
 use crate::runner::{Cancellation, InvocationId};
-use crate::topology::events::{CandidateRef, SequenceId};
+use crate::topology::events::{AttemptCharged, CandidateRef, SequenceId};
 use crate::topology::registry::TaskKey;
 
 use super::attempt::{AttemptJob, JudgeError, Judged, Judgement, Work, attempt_body};
@@ -150,7 +150,9 @@ impl TopologyRun {
 // verification completion from a live pipeline of this coordinator, settled or
 // discarded, has its review passes charged and kept, and they are recorded
 // (`merge_verification_charged`) when the integration or the command ends with no
-// terminal carrying them. An
+// terminal carrying them. An attempt's completion carries what the attempt was
+// charged, a panic's too; when an accepted one is an error, or its settlement
+// fails, that charge is kept, and `finish` records it (`attempt_charged`). An
 // invocation is released only when its end established that its process is
 // gone: one that ended unresolved, or was never reported ended, keeps its
 // registration and pair for the rest of this process, and interrupts. Every
@@ -189,12 +191,13 @@ impl TopologyRun {
 // run's emitter refuses every further append, and every further effect made
 // through the coordinator's hooks is refused at its `Before`, so the transition
 // publishes, appends and spawns nothing further whatever it does with the error.
-// The one append made past the stop is O14(b)'s record of the review passes a
-// verification charged: an integration's recording point leaves them to
-// `finish`, which records them after its last receive, every transition having
-// returned, with the stop lifted for that append alone. A wait that begins with
-// an interrupt recorded does not wait. The run reopens when the coordinator is
-// gone.
+// The appends made past the stop are O14(b)'s record of the review passes a
+// verification charged, which an integration's recording point leaves to
+// `finish`, and the record of each kept attempt's charge: `finish` makes them in
+// that order after its last receive, every transition having returned and before
+// anything settles or closes, with the stop lifted for each append alone. A wait
+// that begins with an interrupt recorded does not wait. The run reopens when the
+// coordinator is gone.
 struct Coordinator<'s> {
     run: &'s mut TopologyRun,
     seams: &'s RunSeams<'s>,
@@ -209,7 +212,7 @@ struct Coordinator<'s> {
     in_verify: Option<(PipelineId, Identity)>,
     arrived: Option<Verified>,
     abandoned: Option<SequenceId>,
-    charged: Option<Charged>,
+    charged: Option<Unrecorded>,
     interrupt: Option<Interrupt>,
     cancelled_work: closure::Cancelled,
     unresolved: Vec<String>,
@@ -226,6 +229,14 @@ struct Coordinator<'s> {
     injected: mpsc::UnboundedReceiver<ToCoordinator>,
     injector: Injector,
     runtime: tokio::runtime::Runtime,
+}
+
+/// What has been charged and no event of the log holds yet: the open verification's review
+/// passes, and each attempt that ended in an error, in the order their completions arrived.
+#[derive(Default)]
+struct Unrecorded {
+    verification: Option<Charged>,
+    attempts: Vec<AttemptCharged>,
 }
 
 impl Coordinator<'_> {
