@@ -1357,6 +1357,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         assert_eq!(outcome.detail.as_deref(), Some("ok"));
     }
 
+    const API_KEY_LOGIN: &str = "Logged in using an API key - sk-***\n";
+
     #[test]
     fn signed_out_is_never_read_as_signed_in() {
         let signed_out = parse_login_status(&output(0, "Not logged in\n", ""));
@@ -1370,6 +1372,26 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             Some(PoolKind::SubscriptionWindow),
             "a ChatGPT plan is a window, not metered dollars"
         );
+
+        let by_key = parse_login_status(&output(0, API_KEY_LOGIN, ""));
+        assert_eq!(by_key.auth, AuthState::Authenticated);
+        assert_eq!(
+            by_key.shape,
+            Some(PoolKind::ApiKey),
+            "an API key is metered dollars, not a window"
+        );
+        assert!(
+            !by_key
+                .notes
+                .iter()
+                .any(|note| note.contains("default") || note.contains("sk-")),
+            "the kind was detected, and no note repeats the key: {:?}",
+            by_key.notes
+        );
+
+        let unnamed = parse_login_status(&output(0, "Logged in\n", ""));
+        assert_eq!(unnamed.auth, AuthState::Authenticated);
+        assert_eq!(unnamed.shape, None, "no way to pay was named");
 
         let odd = parse_login_status(&output(0, "something new entirely\n", ""));
         assert_eq!(odd.auth, AuthState::Unknown);
@@ -1582,6 +1604,79 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             second.programs(),
             "the second boundary in this process was asked something different from the first"
         );
+    }
+
+    struct ApiKeyRunner(RecordingRunner);
+
+    impl crate::runner::contract::tests::InlineRunner for ApiKeyRunner {
+        fn run_inline(
+            &self,
+            request: &crate::runner::RunnerRequest,
+        ) -> Result<ProcessOutput, crate::runner::RunnerError> {
+            if request.command.args == ["login", "status"] {
+                return Ok(output(0, API_KEY_LOGIN, ""));
+            }
+            crate::runner::contract::tests::InlineRunner::run_inline(&self.0, request)
+        }
+    }
+
+    struct ApiKeyCodex(ApiKeyRunner);
+
+    impl AgentAdapter for ApiKeyCodex {
+        fn id(&self) -> &'static str {
+            CodexAdapter.id()
+        }
+
+        fn probe(&self, _runner: &dyn Runner) -> Result<Caps, UpstrokeError> {
+            CodexAdapter.probe(&self.0)
+        }
+
+        fn discover(&self, _runner: &dyn Runner, caps: &Caps) -> Result<Discovery, UpstrokeError> {
+            CodexAdapter.discover(&self.0, caps)
+        }
+
+        fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+            CodexAdapter.build(run)
+        }
+
+        fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+            CodexAdapter.parse(out)
+        }
+    }
+
+    impl AdapterSource for ApiKeyCodex {
+        fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+            (id == ADAPTER_ID).then_some(self)
+        }
+    }
+
+    #[test]
+    fn connect_writes_the_kind_api_key_for_a_codex_login_by_api_key() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "codex-api-key")
+            .expect("acquire an isolated pools directory");
+        let path = tree.path().join("pools.toml");
+        let report = crate::connect::run_with(
+            &crate::connect::ConnectOptions {
+                pools_path: Some(path.clone()),
+                force: false,
+            },
+            &ApiKeyCodex(ApiKeyRunner(RecordingRunner::new())),
+            [ADAPTER_ID],
+        )
+        .expect("connect runs");
+        assert_eq!(report.outcome, crate::connect::Wrote::Written);
+
+        let written = std::fs::read_to_string(&path).expect("the written pools file");
+        let parsed: toml::Table = toml::from_str(&written).expect("the written file parses");
+        let kind = parsed
+            .get("pools")
+            .and_then(|pools| pools.get("codex"))
+            .and_then(|pool| pool.get("kind"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(kind, Some("api-key"), "{written}");
+        for wrong in ["subscription-window", "kind below is a default"] {
+            assert!(!written.contains(wrong), "{wrong:?} in:\n{written}");
+        }
     }
 
     #[test]

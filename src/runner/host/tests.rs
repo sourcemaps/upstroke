@@ -195,6 +195,40 @@ fn replaced_repository(repo: &Path) -> String {
     recorded
 }
 
+/// What a gate in `workspace` prints for `git <how> <repository> cat-file -p <blob>`,
+/// asserting under `named` that it succeeded.
+fn gate_reads(
+    runner: &HostRunner,
+    named: &str,
+    workspace: &Path,
+    how: &str,
+    repository: &Path,
+    blob: &str,
+) -> String {
+    let Some(spelled) = repository.to_str() else {
+        panic!(
+            "{named}: {} is not valid Unicode, and a gate's command holds only text, so no gate \
+             can name it",
+            repository.display()
+        );
+    };
+    let output = runner
+        .run_blocking(&crate::runner::gate_request(
+            CommandSpec::new("git")
+                .arg(how)
+                .arg(spelled)
+                .arg("cat-file")
+                .arg("-p")
+                .arg(blob),
+            workspace.to_path_buf(),
+            crate::config::DEFAULT_GATE_TIMEOUT,
+            gate_invocation(),
+        ))
+        .expect("the gate runs");
+    assert_eq!(output.code, Some(0), "{named}: {output:?}");
+    output.stdout.trim().to_owned()
+}
+
 fn read_case_siblings(dir: &Path, include: &Path) -> bool {
     let managed = dir.join("Repo");
     std::fs::create_dir_all(&managed).expect("the managed repository's directory");
@@ -222,14 +256,14 @@ fn read_case_siblings(dir: &Path, include: &Path) -> bool {
         dir.display()
     );
     let linked = dir.join("Repo-linked");
-    case_git(
+    crate::workspace_manager::fixture::git_os(
         &managed,
         &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            &linked.to_string_lossy(),
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            OsStr::new("--detach"),
+            linked.as_os_str(),
         ],
     );
     let id = PathBuf::from(case_git(&linked, &["rev-parse", "--absolute-git-dir"]))
@@ -243,22 +277,9 @@ fn read_case_siblings(dir: &Path, include: &Path) -> bool {
     for rule in rules {
         let scope = ManagedRepository::new(&common, include, *rule).expect("the managed scope");
         let runner = HostRunner::for_legacy_workspace(scope);
+        let named = format!("{rule:?}");
         let read_as = |workspace: &Path, how: &str, repository: &Path, blob: &str| {
-            let output = runner
-                .run_blocking(&crate::runner::gate_request(
-                    CommandSpec::new("git")
-                        .arg(how)
-                        .arg(repository.to_string_lossy())
-                        .arg("cat-file")
-                        .arg("-p")
-                        .arg(blob),
-                    workspace.to_path_buf(),
-                    crate::config::DEFAULT_GATE_TIMEOUT,
-                    gate_invocation(),
-                ))
-                .expect("the gate runs");
-            assert_eq!(output.code, Some(0), "{rule:?}: {output:?}");
-            output.stdout.trim().to_owned()
+            gate_reads(&runner, &named, workspace, how, repository, blob)
         };
         let read = |workspace: &Path, repository: &Path, blob: &str| {
             read_as(workspace, "-C", repository, blob)
@@ -390,6 +411,257 @@ fn v1_case_sibling_helper() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn v1_accented_repository_helper() {
+    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+        return;
+    }
+    crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-accented-repository");
+    let tree =
+        crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "v1a").expect("a scratch tree");
+    let include = tree.path().join("recorded-objects.gitconfig");
+    std::fs::write(&include, RECORDED_OBJECTS_INCLUDE).expect("the include");
+    let dir = tree.path().join("t");
+    // Adds a work tree of `repository` at `linked`, and names that tree's own Git directory.
+    let linked_to = |repository: &Path, linked: &Path| {
+        crate::workspace_manager::fixture::git_os(
+            repository,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-q"),
+                OsStr::new("--detach"),
+                linked.as_os_str(),
+            ],
+        );
+        PathBuf::from(case_git(linked, &["rev-parse", "--absolute-git-dir"]))
+            .file_name()
+            .map(|id| id.to_string_lossy().into_owned())
+            .expect("the linked work tree's own Git directory")
+    };
+    let managed = dir.join("caf\u{e9}");
+    std::fs::create_dir_all(&managed).expect("the managed repository's directory");
+    let managed_blob = replaced_repository(&managed);
+    let linked = dir.join("linked");
+    let id = linked_to(&managed, &linked);
+    // The folder that holds `café` is a repository too, with two neighbours beside `café`:
+    // `lib`, and `cat`, which starts with the letters the pattern keeps of `café`.
+    let parent_blob = replaced_repository(&dir);
+    let neighbours: Vec<(PathBuf, String)> = ["lib", "cat"]
+        .into_iter()
+        .map(|name| {
+            let neighbour = dir.join(name);
+            std::fs::create_dir(&neighbour).expect("a neighbour's directory");
+            let blob = replaced_repository(&neighbour);
+            (neighbour, blob)
+        })
+        .collect();
+    let common = std::fs::canonicalize(managed.join(".git")).expect("the common directory");
+    let runner = HostRunner::for_legacy_workspace(
+        ManagedRepository::new(&common, &include, GitdirRule::native()).expect("the scope"),
+    );
+    let named = format!("scoped to {}", managed.display());
+    for (workspace, what) in [
+        (&managed, "the managed repository"),
+        (&linked, "its linked work tree"),
+    ] {
+        assert_eq!(
+            gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
+            "recorded",
+            "{named}: a gate in {what} reads the objects it records"
+        );
+    }
+    for (neighbour, blob) in &neighbours {
+        assert_eq!(
+            gate_reads(&runner, &named, &managed, "-C", neighbour, blob),
+            "replacing",
+            "{named}: a gate reads {}, a neighbour of `caf\u{e9}`, which keeps its replacements",
+            neighbour.display()
+        );
+    }
+    // `./.git` and `<folder>//.git` name the folder's own Git directory with a component
+    // that is `.` or empty where `café` stands.
+    let mut doubled = dir.clone().into_os_string();
+    doubled.push(format!("{0}{0}.git", std::path::MAIN_SEPARATOR));
+    for spelled in [Path::new(".").join(".git"), PathBuf::from(doubled)] {
+        assert_eq!(
+            gate_reads(&runner, &named, &dir, "--git-dir", &spelled, &parent_blob),
+            "replacing",
+            "{named}: a gate in {} names the Git directory of the folder that holds `caf\u{e9}` \
+             as {}, and that repository keeps its replacements",
+            dir.display(),
+            spelled.display()
+        );
+    }
+    let mut read = Vec::new();
+    let mut same = 0_usize;
+    // Where this disk keeps a spelling apart, a repository of its own there, with a linked work
+    // tree, stands in for it. The decomposed spelling stands for one a filesystem would equate,
+    // so it reads the recorded graph; this directory keeps case, so `CAFÉ` is a neighbour.
+    for (at, (respelling, shown, apart)) in [
+        ("CAF\u{c9}", "`CAF\u{c9}`", "replacing"),
+        ("cafe\u{301}", "`cafe` followed by U+0301", "recorded"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let respelled = dir.join(respelling);
+        let (checkout, work_tree, blob, work_tree_id, reads, found) =
+            match std::fs::create_dir(&respelled) {
+                Ok(()) => {
+                    let blob = replaced_repository(&respelled);
+                    let work_tree = dir.join(format!("linked-{at}"));
+                    let work_tree_id = linked_to(&respelled, &work_tree);
+                    let found = "a directory of its own";
+                    (
+                        respelled.clone(),
+                        work_tree,
+                        blob,
+                        work_tree_id,
+                        apart,
+                        found,
+                    )
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    same += 1;
+                    (
+                        managed.clone(),
+                        linked.clone(),
+                        managed_blob.clone(),
+                        id.clone(),
+                        "recorded",
+                        "the same directory as `caf\u{e9}`",
+                    )
+                }
+                Err(error) => panic!("{}: {error}", respelled.display()),
+            };
+        let stored = respelled.join(".git");
+        for (workspace, spelled, what) in [
+            (&checkout, stored.clone(), "the Git directory"),
+            (
+                &work_tree,
+                stored.join("worktrees").join(&work_tree_id),
+                "the linked work tree's own Git directory",
+            ),
+        ] {
+            assert_eq!(
+                gate_reads(&runner, &named, workspace, "--git-dir", &spelled, &blob),
+                reads,
+                "{named}: a gate names {what} as {}, and {shown} is {found} on this disk",
+                spelled.display()
+            );
+        }
+        read.push(format!("{shown}, {found}, read `{reads}`"));
+    }
+    if std::env::var_os("UPSTROKE_TEST_TEMP_FOLDS_CASE").is_some_and(|value| value == "1") {
+        assert!(
+            same >= 1,
+            "UPSTROKE_TEST_TEMP_FOLDS_CASE=1 declares that {} folds case, but neither `CAF\u{c9}` \
+             nor `cafe` followed by U+0301 reaches `caf\u{e9}`",
+            dir.display()
+        );
+    }
+    println!(
+        "v1-accented-repository: in {}, `caf\u{e9}` and its linked work tree read the recorded \
+         graph, `lib`, `cat` and the repository of the folder that holds them kept their \
+         replacements, and {}",
+        dir.display(),
+        read.join("; ")
+    );
+    for (at, name) in ["\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}", "..\u{df}"]
+        .into_iter()
+        .enumerate()
+    {
+        read_beside_a_name_without_an_ascii_letter(
+            &tree.path().join(format!("n{at}")),
+            name,
+            &include,
+        );
+    }
+}
+
+/// Scopes a runner to a repository `name`, which has a linked work tree, and another to a separate
+/// Git directory of that name, each in a folder of its own under `tree`. The pattern of a name
+/// without an ASCII letter keeps none, so it must ask for what the name does hold, a byte outside
+/// printable ASCII or the dots before it: neither `lib` beside the repository nor a checkout
+/// `other/worktrees` beside the Git directory is reached.
+fn read_beside_a_name_without_an_ascii_letter(tree: &Path, name: &str, include: &Path) {
+    let made = |repository: &Path| {
+        std::fs::create_dir_all(repository).expect("a repository's directory");
+        replaced_repository(repository)
+    };
+    let scoped = |common: &Path| {
+        let common = std::fs::canonicalize(common).expect("the managed Git directory");
+        let scope = ManagedRepository::new(&common, include, GitdirRule::native());
+        let named = format!("scoped to {}", common.display());
+        (
+            HostRunner::for_legacy_workspace(scope.expect("the scope")),
+            named,
+        )
+    };
+    let dir = tree.join("c");
+    let (managed, lib) = (dir.join(name), dir.join("lib"));
+    let (managed_blob, lib_blob) = (made(&managed), made(&lib));
+    let linked = dir.join("linked");
+    crate::workspace_manager::fixture::git_os(
+        &managed,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            OsStr::new("--detach"),
+            linked.as_os_str(),
+        ],
+    );
+    let (runner, named) = scoped(&managed.join(".git"));
+    for (workspace, what) in [
+        (&managed, "the managed repository"),
+        (&linked, "its linked work tree"),
+    ] {
+        assert_eq!(
+            gate_reads(&runner, &named, workspace, "-C", workspace, &managed_blob),
+            "recorded",
+            "{named}: a gate in {what} reads the objects it records"
+        );
+    }
+    assert_eq!(
+        gate_reads(&runner, &named, &managed, "-C", &lib, &lib_blob),
+        "replacing",
+        "{named}: a gate reads {}, beside the managed repository, which keeps its replacements",
+        lib.display()
+    );
+    let dir = tree.join("s");
+    let (checkout, other) = (dir.join("checkout"), dir.join("other").join("worktrees"));
+    let separate = dir.join(name);
+    std::fs::create_dir_all(&checkout).expect("the checkout's directory");
+    crate::workspace_manager::fixture::git_os(
+        &checkout,
+        &[
+            OsStr::new("init"),
+            OsStr::new("-q"),
+            OsStr::new("--separate-git-dir"),
+            separate.as_os_str(),
+        ],
+    );
+    let (checkout_blob, other_blob) = (made(&checkout), made(&other));
+    let (runner, named) = scoped(&separate);
+    assert_eq!(
+        gate_reads(&runner, &named, &checkout, "-C", &checkout, &checkout_blob),
+        "recorded",
+        "{named}: a gate in {}, the checkout of the managed Git directory, reads the objects it \
+         records",
+        checkout.display()
+    );
+    assert_eq!(
+        gate_reads(&runner, &named, &checkout, "-C", &other, &other_blob),
+        "replacing",
+        "{named}: a gate reads {}, an ordinary checkout whose path differs from a linked work \
+         tree's Git directory only in `other`, which keeps its replacements",
+        other.display()
+    );
 }
 
 #[test]
