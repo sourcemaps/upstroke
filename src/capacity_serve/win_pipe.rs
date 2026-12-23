@@ -55,8 +55,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_NAME_NORMALIZED,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, FILE_WRITE_DATA, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, READ_CONTROL, ReadFile,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS, WriteFile,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    READ_CONTROL, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, VOLUME_NAME_DOS,
+    WriteFile,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
@@ -79,10 +80,10 @@ use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
     AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
-    MAX_PIPE_INSTANCES, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView,
+    MAX_PIPE_INSTANCES, MakeEnd, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView,
     SidString, Waited, Win32Class, accept_next, classify_win32, drive,
-    has_part_ending_in_dot_or_space, open_before_deadline, owner_only_dir_sddl,
-    owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
+    has_part_ending_in_dot_or_space, make_where_acls_persist, open_before_deadline,
+    owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -923,9 +924,9 @@ fn read_security(
     })
 }
 
-/// The path of a serve directory in UTF-16 with one trailing NUL and no NUL
-/// before it, made only from an absolute path none of whose parts ends in a dot
-/// or a space.
+/// The path of a serve directory, or of the folder that holds it, in UTF-16 with
+/// one trailing NUL and no NUL before it, made only from an absolute path none
+/// of whose parts ends in a dot or a space.
 #[cfg(windows)]
 struct WidePath(Vec<u16>);
 
@@ -965,9 +966,16 @@ impl WidePath {
 }
 
 /// Creates the directory at `path` with the descriptor `descriptor` holds, so
-/// that it has that descriptor from the moment it exists. A directory, or
-/// anything else, already at `path` is left as it is and is not an error: the
-/// checks of the open that follows decide whether it may serve.
+/// that, on a volume that keeps access lists, it has that descriptor from the
+/// moment it exists. A directory, or anything else, already at `path` is left as
+/// it is and is not an error: the checks of the open that follows decide whether
+/// it may serve.
+///
+/// A volume that keeps no access lists drops the descriptor and reports no
+/// error. So [`create_serve_dir`], the one caller, first asks the volume of the
+/// folder that will hold the directory, and does not make the directory where
+/// that volume keeps none. It makes the missing ancestors before that question,
+/// with ordinary inherited rights, so a refusal can leave some of them behind.
 #[cfg(windows)]
 fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeError> {
     // SAFETY: `path` is a path in UTF-16 that its NUL ends, and `descriptor`
@@ -985,41 +993,102 @@ fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeE
     Ok(())
 }
 
-/// Creates the serve directory at `path` unless something is there already:
-/// first the ancestors it is missing, with `std::fs::create_dir_all`, then the
-/// directory itself, owned by `user` and with a protected access list that
-/// admits `user` alone, from the moment it exists.
+/// Creates the serve directory at `path` unless something is there already, and
+/// only on a volume that says it keeps access lists.
+///
+/// The ancestors the path is missing are made first, with
+/// `std::fs::create_dir_all` and ordinary inherited rights. Then the volume of
+/// the folder that will hold the directory is asked, through
+/// [`make_where_acls_persist`], whether it keeps access lists. Where it does,
+/// the directory is made, owned by `user` and with a protected access list that
+/// admits `user` alone, from the moment it exists. Where it does not, or where
+/// it cannot be asked, the directory is not made, and the ancestors made on the
+/// way are left behind.
+///
+/// The question cannot promise that the directory is made on the volume that
+/// answered: the folder is asked through a handle, but the directory is made by
+/// its path. A folder that another program exchanges between the two is found
+/// only by the checks that follow, which then refuse the directory.
+///
+/// A path without a parent is the root of a volume, and no folder can hold it.
+/// Nothing is asked or made for it: the open that follows decides.
 #[cfg(windows)]
 fn create_serve_dir(path: &Path, wide: &WidePath, user: &CurrentUser) -> Result<(), PipeError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    // The parent of a path that was accepted is accepted too: it is absolute,
+    // and its parts are parts of that path.
+    let wide_parent = WidePath::checked(parent)?;
     let descriptor = OwnerOnly::from_sddl(&owner_only_dir_sddl(&sid_text(user)?))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| {
-            // An error that carries no Win32 code is still a failure to create.
-            let code = error
-                .raw_os_error()
-                .and_then(|code| u32::try_from(code).ok())
-                .unwrap_or(ERROR_CANNOT_MAKE);
-            os_error("create_dir_all", code)
-        })?;
-    }
-    create_directory(wide, &descriptor)
+    std::fs::create_dir_all(parent).map_err(|error| {
+        // An error that carries no Win32 code is still a failure to create.
+        let code = error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+            .unwrap_or(ERROR_CANNOT_MAKE);
+        os_error("create_dir_all", code)
+    })?;
+    // A link at the end of the parent's path is followed, because it leads to
+    // the volume that will hold the directory.
+    let folder = open_existing(
+        &wide_parent,
+        FILE_READ_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS,
+    )?;
+    make_where_acls_persist(
+        || volume_flags(&folder),
+        || create_directory(wide, &descriptor),
+    )
+    .map_err(|end| match end {
+        MakeEnd::NoAccessLists => {
+            insecure("the volume of the serve directory keeps no access lists")
+        }
+        MakeEnd::Failed(error) => error,
+    })
 }
 
-/// Opens the existing directory at `path` for the checks that follow, without
-/// following a link at its end.
+/// The flags of the volume that holds what `folder` refers to, asked through
+/// that handle.
 #[cfg(windows)]
-fn open_directory(path: &WidePath) -> Result<OwnedHandle, PipeError> {
+fn volume_flags(folder: &OwnedHandle) -> Result<u32, PipeError> {
+    let mut flags = 0;
+    // SAFETY: `folder` owns a valid handle for the call, and `flags` is a
+    // writable local that outlives it. Nothing else is asked for, so every
+    // other out pointer is null, and the lengths of the two buffers are 0.
+    let read = unsafe {
+        GetVolumeInformationByHandleW(
+            folder.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read == 0 {
+        return Err(last_error("GetVolumeInformationByHandleW"));
+    }
+    Ok(flags)
+}
+
+/// Opens what is at `path` with the rights `access` and the flags `flags`, and
+/// shares it for reading, writing and deleting. It creates nothing.
+#[cfg(windows)]
+fn open_existing(path: &WidePath, access: u32, flags: u32) -> Result<OwnedHandle, PipeError> {
     // SAFETY: `path` is a path in UTF-16 that its NUL ends, and outlives the
     // call. No security attributes and no template are given, so their
     // pointers are null, and `OPEN_EXISTING` creates nothing.
     let raw = unsafe {
         CreateFileW(
             path.as_ptr(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             std::ptr::null_mut(),
         )
     };
@@ -1029,6 +1098,17 @@ fn open_directory(path: &WidePath) -> Result<OwnedHandle, PipeError> {
     // SAFETY: `CreateFileW` succeeded, so `raw` is a valid handle that nothing
     // else owns, and it is wrapped exactly once, here.
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// Opens the existing directory at `path` for the checks that follow, without
+/// following a link at its end.
+#[cfg(windows)]
+fn open_directory(path: &WidePath) -> Result<OwnedHandle, PipeError> {
+    open_existing(
+        path,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
 }
 
 /// Refuses what `directory` refers to unless it is a directory and not a
@@ -1116,10 +1196,14 @@ impl ServeDir {
 /// Opens the serve directory at `path`, creating it first when `make_missing`
 /// is true, checks it, and names its pipe.
 ///
-/// With `make_missing`, the ancestors the path is missing are created, and then
-/// the directory itself, owned by the current user and with a protected access
-/// list that admits the user alone, which it has from the moment it exists.
-/// Whatever is already at the path is left as it is, its access list too.
+/// With `make_missing`, the ancestors the path is missing are created first,
+/// with ordinary inherited rights. Then the volume of the folder that will hold
+/// the directory is asked whether it keeps access lists, and where it keeps none
+/// the directory is not made and the call is refused, which can leave some of
+/// those ancestors behind. Where it does, the directory itself is created, owned
+/// by the current user and with a protected access list that admits the user
+/// alone, which it has from the moment it exists. Whatever is already at the
+/// path is left as it is, its access list too.
 ///
 /// Created or not, the directory is then opened once, without following a link
 /// at its end, and every check reads that handle and not the path again: it
@@ -1135,7 +1219,9 @@ impl ServeDir {
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::Insecure`] for a path that is not absolute, holds a NUL or has a
 /// part that ends in a dot or a space, such as `.` or `..`, which is refused
-/// before anything is made; for a link, a junction, a mount point or anything
+/// before anything is made; with `make_missing`, for a volume that keeps no
+/// access lists, which is refused before the directory is made but after its
+/// missing ancestors are; for a link, a junction, a mount point or anything
 /// that is not a directory; and for a directory whose owner or access list the
 /// check refuses;
 /// [`PipeError::NotFound`] when the directory or its parent is missing and

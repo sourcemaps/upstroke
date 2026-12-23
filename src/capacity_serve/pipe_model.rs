@@ -2,10 +2,11 @@
 //! the pipe's name, the rule that finds a path with a part Windows rewrites, the
 //! checked text of the owner's security identifier, the owner-only security
 //! descriptors the transport applies, the verdicts on the descriptors it reads
-//! back, the classes of the Win32 errors it meets, the slices it waits in, how
-//! it drives one overlapped operation and one accept to a safe end, how it
-//! opens a busy pipe before a deadline, and the bounded lines it splits its
-//! bytes into.
+//! back, the rule that the serve directory is made only on a volume that says it
+//! keeps access lists, the classes of the Win32 errors it meets, the slices it
+//! waits in, how it drives one overlapped operation and one accept to a safe
+//! end, how it opens a busy pipe before a deadline, and the bounded lines it
+//! splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host. The transport
@@ -344,6 +345,43 @@ pub fn verify_dir_security(
             refuse("the directory's access list holds an entry whose grant cannot be judged")
         }
     })
+}
+
+/// The flag a volume reports when it keeps and enforces access lists.
+///
+/// It is written out here because the `windows-sys` constant of the same name
+/// is in a feature that this crate does not turn on.
+pub const FILE_PERSISTENT_ACLS: u32 = 0x8;
+
+/// Why [`make_where_acls_persist`] made no directory.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MakeEnd<E> {
+    /// The volume answered, and it does not keep access lists.
+    NoAccessLists,
+    /// The volume could not be asked, or making the directory failed.
+    Failed(E),
+}
+
+/// Makes a directory that needs its access list from the moment it exists, and
+/// only on a volume that says it keeps access lists.
+///
+/// A volume that keeps none drops the descriptor a directory is made with, and
+/// reports no error, so the directory would admit everyone. `volume_flags`
+/// therefore asks the volume for its flags first, and `make_directory` is called
+/// only when [`FILE_PERSISTENT_ACLS`] is among them. No other flag is looked at.
+/// Without that flag the answer is [`MakeEnd::NoAccessLists`]. When the question
+/// fails, its error is returned as [`MakeEnd::Failed`]. In neither case is
+/// `make_directory` called. An error of `make_directory` itself is returned as
+/// [`MakeEnd::Failed`] too.
+pub fn make_where_acls_persist<E>(
+    volume_flags: impl FnOnce() -> Result<u32, E>,
+    make_directory: impl FnOnce() -> Result<(), E>,
+) -> Result<(), MakeEnd<E>> {
+    let flags = volume_flags().map_err(MakeEnd::Failed)?;
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Err(MakeEnd::NoAccessLists);
+    }
+    make_directory().map_err(MakeEnd::Failed)
 }
 
 /// The system cannot find the file specified.
@@ -1280,6 +1318,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// One call [`make_where_acls_persist`] made to a fake volume.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum VolumeCall {
+        /// The volume was asked for its flags.
+        Asked,
+        /// The directory was made.
+        Made,
+    }
+
+    /// What [`make_where_acls_persist`] returns on a volume that answers the
+    /// question with `flags` and the making of a directory with `made`, and
+    /// every call it made, in order.
+    fn made_on_volume(
+        flags: Result<u32, u32>,
+        made: Result<(), u32>,
+    ) -> (Result<(), MakeEnd<u32>>, Vec<VolumeCall>) {
+        let calls = RefCell::new(Vec::new());
+        let result = make_where_acls_persist(
+            || {
+                calls.borrow_mut().push(VolumeCall::Asked);
+                flags
+            },
+            || {
+                calls.borrow_mut().push(VolumeCall::Made);
+                made
+            },
+        );
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn a_directory_is_made_only_where_the_volume_keeps_access_lists() {
+        assert_eq!(
+            FILE_PERSISTENT_ACLS, 0x0000_0008,
+            "the flag has its documented value"
+        );
+
+        for flags in [FILE_PERSISTENT_ACLS, u32::MAX] {
+            for (made, expected) in [
+                (Ok(()), Ok(())),
+                (
+                    Err(ERROR_ACCESS_DENIED),
+                    Err(MakeEnd::Failed(ERROR_ACCESS_DENIED)),
+                ),
+            ] {
+                assert_eq!(
+                    made_on_volume(Ok(flags), made),
+                    (expected, vec![VolumeCall::Asked, VolumeCall::Made]),
+                    "with the flags {flags:#010x}, the volume is asked once, then the directory \
+                     is made once, and its answer {made:?} comes back"
+                );
+            }
+        }
+
+        for flags in [0, !FILE_PERSISTENT_ACLS] {
+            assert_eq!(
+                made_on_volume(Ok(flags), Ok(())),
+                (Err(MakeEnd::NoAccessLists), vec![VolumeCall::Asked]),
+                "with the flags {flags:#010x}, the volume is asked once and no directory is made"
+            );
+        }
+    }
+
+    #[test]
+    fn a_volume_that_cannot_be_asked_gets_no_directory() {
+        for code in FAILURE_CODES {
+            assert_eq!(
+                made_on_volume(Err(code), Ok(())),
+                (Err(MakeEnd::Failed(code)), vec![VolumeCall::Asked]),
+                "a question that fails with {code} is asked once, and no directory is made"
+            );
+        }
+        // A volume that answers without the flag gets no directory either, and
+        // its answer is not that of a failed question.
+        assert_eq!(
+            made_on_volume(Ok(0), Ok(())),
+            (Err(MakeEnd::NoAccessLists), vec![VolumeCall::Asked]),
+            "a volume that keeps no access lists is told apart from one that cannot be asked"
+        );
     }
 
     #[test]
