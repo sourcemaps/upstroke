@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::UpstrokeError;
@@ -45,9 +45,6 @@ const LINKS_LISTED: usize = 10;
 
 /// How many bytes of a name or a target the worker is shown.
 const NAME_BYTES: usize = 200;
-
-/// How many letters make a name that no system takes.
-const TOO_MANY_LETTERS: usize = 65_536;
 
 /// The failure of `gate`, the first one, when the change leads a link out of `checkout`.
 ///
@@ -156,36 +153,55 @@ fn shown(name: &OsStr) -> String {
     head(&format!("{name:?}"), NAME_BYTES)
 }
 
-/// What the system says is at a path.
+/// What the system says is under a name of the checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LookedAt {
     Entry(fs::FileType),
     Nothing,
-    /// The system takes no such name, so no entry has it.
+    /// The checkout's file system takes no such name, so no entry has it.
     NoSuchName,
 }
 
-/// What is at `path`. A link there is not followed.
-fn look_at(path: &Path) -> Result<LookedAt, UpstrokeError> {
-    let error = match fs::symlink_metadata(path) {
-        Ok(entry) => return Ok(LookedAt::Entry(entry.file_type())),
+/// What kind of entry is at `path`. A link there is not followed.
+fn kind_at(path: &Path) -> io::Result<fs::FileType> {
+    fs::symlink_metadata(path).map(|entry| entry.file_type())
+}
+
+/// What `lookup` finds under `name`, which counts from the top of `checkout`. `listed` is whether
+/// the checkout lists an entry of exactly that name. No part of `name` is one that
+/// [`starts_with_a_prefix`], so every path that is asked for lies in the checkout: another folder
+/// can be on a file system that takes other names.
+fn look_at(
+    checkout: &Path,
+    name: &Path,
+    listed: bool,
+    lookup: impl Fn(&Path) -> io::Result<fs::FileType>,
+) -> Result<LookedAt, UpstrokeError> {
+    let path = checkout.join(name);
+    let error = match lookup(&path) {
+        Ok(kind) => return Ok(LookedAt::Entry(kind)),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(LookedAt::Nothing),
         Err(error) => error,
     };
-    // `ErrorKind::InvalidFilename` is not stable in Rust 1.85, so a name that is too long for every
-    // system shows which kind it is. A path that is too long is refused with the same kind though
-    // each name in it is a good one. An entry can be there, and a program finds it from a folder on
-    // the way. So the last name has to be refused alone too.
-    let refused_alike = |name: &OsStr| {
-        fs::symlink_metadata(name).is_err_and(|refusal| refusal.kind() == error.kind())
+    // Systems refuse a name with different errors, and give the same ones for other reasons. A path
+    // that is too long is refused though each name in it is a good one: an entry can be there, and
+    // a program finds it from a folder on the way. So the last name has to be refused in the same
+    // way at the top of the checkout too, where the path to it is short. That tells nothing when
+    // the checkout itself cannot be looked up. And a listed entry is never a name that no system
+    // takes, whatever its lookup says.
+    let number = error.raw_os_error();
+    let refused_at_the_top = |last: &OsStr| {
+        lookup(&checkout.join(last)).is_err_and(|refusal| refusal.raw_os_error() == number)
     };
-    if refused_alike(OsStr::new(&"n".repeat(TOO_MANY_LETTERS)))
-        && path.file_name().is_some_and(refused_alike)
+    if !listed
+        && number.is_some()
+        && name.file_name().is_some_and(refused_at_the_top)
+        && lookup(checkout).is_ok()
     {
         return Ok(LookedAt::NoSuchName);
     }
     Err(UpstrokeError::Io {
-        path: path.to_path_buf(),
+        path,
         source: error,
     })
 }
@@ -198,11 +214,29 @@ fn target_of(path: &Path) -> Result<PathBuf, UpstrokeError> {
     })
 }
 
-/// Whether the file system finds something under a name of `checkout`, by whatever spelling.
+/// Whether the file system finds something under a name of `checkout`, by whatever spelling. It is
+/// asked only for names that are not listed.
 fn finds_in(checkout: &Path) -> impl Fn(&OsStr) -> Result<bool, UpstrokeError> {
     move |name: &OsStr| {
-        look_at(&checkout.join(name)).map(|found| matches!(found, LookedAt::Entry(_)))
+        let name = Path::new(name);
+        // Joined to the checkout, such a part would lead out of it.
+        if name
+            .components()
+            .any(|part| starts_with_a_prefix(part.as_os_str()))
+        {
+            return Ok(false);
+        }
+        look_at(checkout, name, false, kind_at).map(|found| matches!(found, LookedAt::Entry(_)))
     }
+}
+
+/// Whether `part` of a path itself starts with a drive or another Windows prefix. Joined to a path,
+/// such a part replaces all of it. No other system knows prefixes.
+fn starts_with_a_prefix(part: &OsStr) -> bool {
+    matches!(
+        Path::new(part).components().next(),
+        Some(Component::Prefix(_))
+    )
 }
 
 /// What stands under a name of the checkout.
@@ -446,7 +480,8 @@ fn plain(part: &[u8]) -> bool {
 
 /// One step of a walk.
 enum Step {
-    /// A target that starts at a root or a drive.
+    /// A target that starts at a root or a drive, or a part inside a target that starts with a
+    /// drive.
     Away,
     /// `..`
     Up,
@@ -506,6 +541,8 @@ fn steps_back_from(target: &Path, way: Way) -> Vec<Step> {
                     steps.push(Step::Up);
                 }
             }
+            // It is no name, so a `..` after it does not take it away by the text either.
+            Component::Normal(part) if starts_with_a_prefix(part) => steps.push(Step::Away),
             Component::Normal(name) => steps.push(Step::Into(name.to_owned())),
         }
     }
@@ -571,14 +608,12 @@ fn way_out(
         {
             continue;
         }
-        if counted.is_none() {
-            let name = slashed(&at);
-            if names.counts(&name)? {
-                counted = Some(name);
-            }
+        let name = slashed(&at);
+        let listed = names.entries.contains_key(&name);
+        if counted.is_none() && names.counts(&name)? {
+            counted = Some(name);
         }
-        let here = checkout.join(&at);
-        match look_at(&here)? {
+        match look_at(checkout, &at, listed, kind_at)? {
             LookedAt::Entry(kind) if kind.is_symlink() => {
                 // Only a link puts steps ahead, so here is soon enough to drop those that are done.
                 within.retain(|(_, steps)| ahead.len() >= *steps);
@@ -600,7 +635,7 @@ fn way_out(
                     }));
                 }
                 followed += 1;
-                let target = target_of(&here)?;
+                let target = target_of(&checkout.join(&at))?;
                 within.push((at.clone(), ahead.len()));
                 at.pop();
                 ahead.extend(steps_back_from(&target, way));
@@ -716,7 +751,6 @@ mod tests {
     }
 
     /// Asserts that `answer` is the error of a lookup at `path`.
-    #[cfg(unix)]
     fn assert_refused_at<T>(answer: Result<T, UpstrokeError>, path: &Path, case: &str) {
         match answer {
             // One of the paths is too long to be shown.
@@ -1455,13 +1489,103 @@ mod tests {
     #[test]
     fn a_name_no_system_takes_is_no_error() {
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-no-such-name");
+        let look = |name: &OsStr| {
+            look_at(&checkout, Path::new(name), false, kind_at)
+                .unwrap_or_else(|error| panic!("{name:?}: {error}"))
+        };
+        let with_a_star = if cfg!(windows) {
+            LookedAt::NoSuchName
+        } else {
+            LookedAt::Nothing
+        };
         for (name, expected) in [
             ("n".repeat(300), LookedAt::NoSuchName),
             ("nowhere/file.txt".to_owned(), LookedAt::Nothing),
+            ("any*.txt".to_owned(), with_a_star),
         ] {
-            let found = look_at(&checkout.join(&name)).expect("no error");
-            assert_eq!(found, expected, "{name}");
+            assert_eq!(look(OsStr::new(&name)), expected, "{name}");
         }
+
+        // macOS refuses this name, and other systems only find nothing.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let found = look(OsStr::from_bytes(b"\xff"));
+            assert!(!matches!(found, LookedAt::Entry(_)), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_name_is_looked_up_in_the_checkout() {
+        /// Two error numbers that mean "not found" on no system.
+        const ONE: Option<i32> = Some(36);
+        const OTHER: Option<i32> = Some(40);
+
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-refused-name");
+        let folder = kind_at(&checkout).expect("the checkout is there");
+        let name = Path::new("deep/refused");
+        let in_its_place = checkout.join(name);
+        let at_the_top = checkout.join("refused");
+        // The error number of the name in its place, the one at the top of the checkout, whether an
+        // entry of that name is listed, whether the checkout is refused itself, and whether that
+        // makes it a name that no system takes.
+        for (case, first, top, listed, checkout_refused, no_such_name) in [
+            ("refused in both places", ONE, ONE, false, false, true),
+            ("another number at the top", ONE, OTHER, false, false, false),
+            ("no numbers", None, None, false, false, false),
+            ("a listed entry", ONE, ONE, true, false, false),
+            ("a refused checkout", ONE, ONE, false, true, false),
+        ] {
+            let asked = RefCell::new(Vec::new());
+            let lookup = |path: &Path| {
+                asked.borrow_mut().push(path.to_path_buf());
+                if path == checkout && !checkout_refused {
+                    return Ok(folder);
+                }
+                let number = if path == at_the_top { top } else { first };
+                Err(match number {
+                    Some(number) => io::Error::from_raw_os_error(number),
+                    None => io::Error::other("refused"),
+                })
+            };
+            let found = look_at(&checkout, name, listed, lookup);
+            if no_such_name {
+                assert_eq!(found.expect(case), LookedAt::NoSuchName, "{case}");
+            } else {
+                assert_refused_at(found, &in_its_place, case);
+            }
+            let asked = asked.into_inner();
+            assert_eq!(asked.first(), Some(&in_its_place), "{case}");
+            assert!(
+                asked.iter().all(|path| path.starts_with(&checkout)),
+                "{case}: {asked:?}"
+            );
+        }
+    }
+
+    // The names of this file system can be longer than a path the system takes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_that_is_too_long_is_an_error_where_its_names_are_not() {
+        let checkout = Path::new("/proc/self");
+        let name = "n".repeat(300);
+        let found = look_at(checkout, Path::new(&name), false, kind_at).expect("no error");
+        assert_eq!(found, LookedAt::Nothing, "the name alone is only missing");
+
+        let link = PathBuf::from(format!("{}{name}", "n/".repeat(3_000)));
+        let refused = checkout.join(&link);
+        // This finds nothing itself, so the error is the one of the walk.
+        let names = Names::new(&paths(&[]), &[], Entries::new(), |_: &OsStr| Ok(false))
+            .expect("no lookup fails");
+        for way in [Way::System, Way::Text] {
+            assert_refused_at(
+                way_out(checkout, &link, &names, way),
+                &refused,
+                &format!("way_out, {way:?}"),
+            );
+        }
+        assert_refused_at(finds_in(checkout)(link.as_os_str()), &refused, "finds_in");
     }
 
     #[cfg(unix)]
@@ -1475,7 +1599,11 @@ mod tests {
             ("too long a path", tree.path().join("n/".repeat(65_536))),
         ] {
             let went = checkout.join("went");
-            assert_refused_at(look_at(&went), &went, &format!("{case}, look_at"));
+            assert_refused_at(
+                look_at(&checkout, Path::new("went"), false, kind_at),
+                &went,
+                &format!("{case}, look_at"),
+            );
 
             let names = Names::new(&paths(&[]), &[], listed.clone(), finds_in(&checkout))
                 .expect("nothing was taken away, so nothing is looked up");
@@ -1501,6 +1629,45 @@ mod tests {
 
         let file = real.join("file.txt");
         assert_refused_at(target_of(&file), &file, "target_of an ordinary file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_that_is_not_text_is_followed() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-target-not-text");
+        for (link, target) in [
+            ("down", &b"\xff/file.txt"[..]),
+            ("up", b"\xff/../../outside"),
+        ] {
+            link_directory(Path::new(OsStr::from_bytes(target)), &checkout.join(link));
+        }
+        for changed in ["down", "file.txt"] {
+            let failed = found(&checkout, &paths(&[changed]));
+            assert!(failed.is_none(), "{changed}: {failed:?}");
+        }
+
+        let failed = found(&checkout, &PathSet::RepoWide).expect("the older link leads out");
+        assert_eq!(list_in(&failed), [r#""up" -> "\xFF/../../outside""#]);
+    }
+
+    #[test]
+    fn a_drive_inside_a_target_leads_out() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-drive-inside");
+        for target in ["sub/C:foo", "sub/C:", "a/b/C:foo/../../bar"] {
+            for way in [Way::System, Way::Text] {
+                let away = steps_back_from(Path::new(target), way)
+                    .iter()
+                    .any(|step| matches!(step, Step::Away));
+                assert_eq!(away, cfg!(windows), "{target}, {way:?}");
+            }
+        }
+        // On Windows a lookup of the last one, joined to the checkout, finds a folder outside it.
+        for name in ["sub/C:foo", "sub/C:", "C:"] {
+            let found = finds_in(&checkout)(OsStr::new(name)).expect("no lookup fails");
+            assert!(!found, "{name}");
+        }
     }
 
     // Other systems refuse such a name.
