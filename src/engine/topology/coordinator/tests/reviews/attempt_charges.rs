@@ -874,6 +874,19 @@ fn kinds_and_attempts(events: &[TopologyEvent]) -> Vec<(&'static str, Option<Tas
         .collect()
 }
 
+/// The detail of each `attempt_interrupted` of this task.
+fn interruption_details(events: &[TopologyEvent], key: TaskKey) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::AttemptInterrupted { data } if data.key == key => {
+                Some(data.detail.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub(super) fn a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption() {
     let (alpha, beta) = (TaskKey(0), TaskKey(1));
     let mut wide = halting_on_gamma("coordinator-halt-charges");
@@ -900,6 +913,15 @@ pub(super) fn a_halt_records_what_a_cancelled_attempt_had_reported_before_its_in
             ("run_finished", None),
         ],
         "alpha's worker had returned at the halt and beta's had not: {kinds:?}"
+    );
+    assert_eq!(
+        interruption_details(&events, alpha),
+        vec![
+            "the run halted while this attempt was in flight: the coordinator cancelled its \
+             pipeline and the Runner terminated its processes before this was appended; what it \
+             spent beyond any `attempt_charged` before this is unknown"
+        ],
+        "the interruption leaves unknown only what the charge before it does not hold"
     );
     assert_eq!(charged_attempts(&events), vec![first_attempt_of(alpha, 0)]);
     live_total_is_the_logs(&wide, alpha);
@@ -935,6 +957,13 @@ pub(super) fn a_shutdown_records_what_a_running_attempt_had_reported() {
             && error.to_string().contains("the run is resumable"),
         "{error}"
     );
+    assert!(
+        error.to_string().contains(
+            "nothing was appended but the record of the review passes a verification had charged \
+             and of what each attempt had been charged"
+        ),
+        "the refusal names both records the end of a command may append: {error}"
+    );
     let events = wide.env.durable_events();
     let kinds = kinds_of(&events);
     assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
@@ -968,6 +997,14 @@ pub(super) fn a_shutdown_records_what_a_running_attempt_had_reported() {
         interrupted,
         vec![Some(alpha), Some(TaskKey(1)), Some(TaskKey(2))],
         "the resume settles the charged attempt as interrupted, like the others: {kinds:?}"
+    );
+    assert_eq!(
+        interruption_details(&events, alpha),
+        vec![
+            "the coordinator that started this attempt did not survive it; recovery step (d) \
+             settles every in-flight identity interrupted before any resume"
+        ],
+        "the resume's detail does not call the spend the log holds unknown"
     );
     let replayed = resumed.run.spend().run_usd();
     assert!(

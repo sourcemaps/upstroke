@@ -148,7 +148,9 @@ pub fn verified(
         // registration still in the way refuses as `UpstrokeError::RegistryRefused`,
         // so the command ends resumably, with the transaction open and nothing
         // appended for the transaction itself (any already-charged review passes
-        // are still recorded via `merge_verification_charged` before returning;
+        // are still recorded via `merge_verification_charged` before returning, and
+        // what each attempt the ending command cancels had reported as charged via
+        // `attempt_charged`;
         // `PR11-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`). A genuine
         // checkout failure after takeover also refuses
         // (`PR329-A-GENUINE-CHECKOUT-FAILURE-AFTER-THE-TAKEOVER-REFUSES`). What still
@@ -157,7 +159,8 @@ pub fn verified(
         // add (`PR329-AN-EXTERNAL-PRUNE-DELETES-AN-ENGINE-WORKTREES-REGISTRATION`,
         // e.g. `PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD`). An attempt's judgement
         // is not mapped here: its Git error is the pipeline's, and the command ends
-        // resumably.
+        // resumably, after an `attempt_charged` for whatever the attempt had
+        // reported as charged.
         Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {
             kind: InfrastructureKind::Other {
                 detail: format!(

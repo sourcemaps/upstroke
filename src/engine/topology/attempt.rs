@@ -246,12 +246,13 @@ impl AttemptOutcome {
     const fn detail(self) -> &'static str {
         match self {
             Self::Interrupted => {
-                "a coordinator died holding this attempt; the spend is unknown and nothing was \
-                 judged"
+                "a coordinator died holding this attempt; what it spent beyond any \
+                 `attempt_charged` before this is unknown, and no judgement of the attempt was \
+                 recorded"
             }
             Self::Cancelled => {
                 "the run halted while this attempt was in flight; its invocations were cancelled \
-                 and the spend is unknown"
+                 and what it spent beyond any `attempt_charged` before this is unknown"
             }
         }
     }
