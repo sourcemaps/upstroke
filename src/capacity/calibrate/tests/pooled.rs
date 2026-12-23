@@ -721,6 +721,36 @@ pub(super) fn run_prop_14_laminar_shared_coupling_matches_brute_force_and_reject
     }
 }
 
+pub(super) fn run_astra_6_3_shares_codex_windows_and_efforts_without_adding_capacity() {
+    let model = "gpt-6.3-astra";
+    let codex = PoolSpec {
+        agent: "codex".into(),
+        ..test_pool("codex", None)
+    };
+    let reply = window_report(&codex, POOLED_NOW, 0, 3_000);
+    let report = pooled_report(&[codex], vec![reply]);
+    let astra = model_row(&report, model);
+    assert_eq!(astra.standing, model_row(&report, "gpt-6.2-sol").standing);
+    assert_eq!(astra.standing.burst.total_accounts, 1);
+    assert!(astra.strata.is_empty());
+    for effort in Effort::ALL {
+        assert!(route_supports_stratum("codex", model, effort), "{effort}");
+    }
+    let shared: Vec<_> = report
+        .coupling
+        .iter()
+        .filter_map(|item| match item {
+            CouplingDisclosure::Shared { models, joint } if models.contains(&model) => Some(*joint),
+            _ => None,
+        })
+        .collect();
+    let [joint] = shared.as_slice() else {
+        panic!("expected a single shared Codex quota");
+    };
+    assert_eq!(joint.left_bp, 7_000);
+    assert_eq!(astra.standing.budget, Some(*joint));
+}
+
 pub(super) fn run_burst_readiness_and_xhigh_max_strata_appear_only_when_routes_differ() {
     let held = PoolSpec {
         reserve_bp: BP_SCALE,
