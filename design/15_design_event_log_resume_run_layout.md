@@ -385,19 +385,36 @@ some other time nor records one, and rerere state is no longer an input to it; a
 changes the repository's format; and a command that needs an object a partial clone lacks fails,
 naming it, until the operator fetches it.
 
-**A repository inside a worker's worktree.** The engine's own Git runs on the host under either
-runner, over the files a role left behind. A repository among them is more than data, because Git
-started inside one obeys that repository's configuration, which can name programs. So a schema 4
-capture never lets Git enter one. Before it stages anything, it asks, with commands that neither
-look inside a repository nor run a filter, whether the slot's index records a repository (a
-submodule), whether one stands in the worktree where Git does not ignore it, in a tracked file's
-place included, and whether a clean or smudge filter covers a path it could stage. If so, it stages
-nothing. It reads the index again after staging a repair's declared resolutions, and the
-review-input read looks for a submodule in the captured tree and in the index before it runs
-`git status`. A repository that Git ignores is neither recorded nor entered. A container is given a
-copy of the index (§26) and is gone before the capture starts, so a worker there cannot change the
-answer. On the host runner a process that outlives its worker can still write between the question
-and the staging; it already runs as the user, and that runner is no boundary against it.
+**Repositories and configured programs in a slot.** The engine's own Git runs on the host under
+either runner, over the files a role left behind and over merged candidates. A repository among
+them is more than data, because Git started inside one obeys that repository's configuration, which
+can name programs. An attribute is more than data too: it can select a filter or a merge driver the
+user configured, and that program can be a script a task has changed.
+
+So a schema 4 capture never lets Git enter a repository. Before it stages anything it asks, with
+commands that neither look inside a repository nor run a filter, whether the slot's index records a
+repository (a submodule), whether one stands in the worktree where Git does not ignore it, in a
+tracked file's place included, and whether a clean or smudge filter covers a path whose content it
+would stage. If so, it stages nothing. A repair's declared resolutions change the index and can
+uncover any of these, so after staging them the capture asks again, and on a hit it stages nothing
+more. It also refuses a worktree in which it may not look at a path the index records. A
+repository that Git ignores is neither recorded nor entered. A `.git` in a directory in which the
+index still records a file is no repository to Git, and the capture completes. The review-input
+read looks for a submodule in the captured tree and in the index before it runs `git status`.
+
+On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
+the workspace manager also switches off by name each filter and merge driver that the configuration
+read in that slot names. A file under a filter is then stored as it stands, and the task parks
+because the captured tree names the filter. A path under a merge driver gets Git's three-way merge.
+A name that holds `=` cannot be switched off, and the command fails before Git runs.
+`git worktree add` runs at the managed base and is not covered: no run starts over a path under a
+filter, and no capture or verification accepts one, so the commits it checks out have none. The
+engine's cherry-picks use the `ort` strategy and are not signed, whatever the configuration says.
+
+A container is given a copy of the index (§26) and is gone before the capture starts, so a worker
+there cannot change the answers. On the host runner a process that outlives its worker can still
+write between the question and the staging; it already runs as the user, and that runner is no
+boundary against it.
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
