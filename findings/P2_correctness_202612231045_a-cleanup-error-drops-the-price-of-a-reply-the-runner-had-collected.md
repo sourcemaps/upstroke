@@ -30,7 +30,9 @@ places:
 
 `RunnerError` has no place for output, so neither the attempt nor `ask_twice` can read the price and
 no `attempt_charged` can hold it. After a resume the run's ceiling does not count it, and the run can
-spend past that ceiling. The report marks the total as a lower bound.
+spend past that ceiling. The report marks the total as a lower bound, except where the call that
+failed is the second of a review pass and the pass settles with the first call's price
+(`PR809-SETTLED-REASK-FLOOR`).
 
 ## What the change that takes this up should do
 
