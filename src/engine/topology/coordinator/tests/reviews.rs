@@ -385,8 +385,23 @@ fn a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once() {
 }
 
 #[test]
+fn a_verifications_first_call_is_recorded_when_its_re_ask_ends_unresolved() {
+    attempt_charges::a_verifications_first_call_is_recorded_when_its_re_ask_ends_unresolved();
+}
+
+#[test]
+fn a_verifications_first_call_is_recorded_when_its_re_ask_panics() {
+    attempt_charges::a_verifications_first_call_is_recorded_when_its_re_ask_panics();
+}
+
+#[test]
 fn a_panic_after_the_worker_returned_keeps_its_price() {
     attempt_charges::a_panic_after_the_worker_returned_keeps_its_price();
+}
+
+#[test]
+fn a_panic_in_a_re_ask_keeps_the_price_of_the_first_call() {
+    attempt_charges::a_panic_in_a_re_ask_keeps_the_price_of_the_first_call();
 }
 
 #[test]

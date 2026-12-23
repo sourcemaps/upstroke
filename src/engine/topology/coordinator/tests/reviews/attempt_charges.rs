@@ -963,6 +963,102 @@ pub(super) fn a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged
     );
 }
 
+/// The run of [`stale_at_width_one`], whose next step verifies beta's candidate as sequence 2, with
+/// one reviewer that is asked again.
+fn verified_without_a_verdict_at_first(tag: &str) -> Wide {
+    let mut wide = stale_at_width_one(tag, 1, unlimited());
+    wide.env.runner = Arc::new(giving_no_verdict_at_first(&two()));
+    wide.env.adapters = pricing_replies();
+    wide
+}
+
+/// Asserts that the verification `sequence`, which ended in its re-ask, left one record at the end
+/// of the log with what its first call cost, and that the live total rose from `before` by that.
+fn its_first_call_is_recorded_last(wide: &Wide, sequence: SequenceId, before: f64) {
+    assert_eq!(
+        wide.env.runner.ran().last().map(|ran| &ran.invocation),
+        Some(&SequenceIdentities::new(sequence).review_reask(0, 0)),
+        "the first call returned, and the reviewer was asked again"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(
+        kinds.last(),
+        Some(&"merge_verification_charged"),
+        "the record is the last append: {kinds:?}"
+    );
+    let records = charged_records(&events);
+    let recorded: Vec<_> = records
+        .iter()
+        .map(|(sequence, reviews)| (*sequence, passes_of(reviews)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(
+            sequence,
+            vec![(
+                crate::review::Lens::Acceptance.name(),
+                Some(REPLY_PRICE),
+                crate::events::ReviewPassOutcome::Unavailable
+            )]
+        )],
+        "the one record holds the pass that was still running: {kinds:?}"
+    );
+    no_second_offer(wide);
+    live_total_is_the_logs(wide, started_key(&events, sequence));
+    let added = wide.run.spend().run_usd() - before;
+    assert!(
+        (added - REPLY_PRICE).abs() < 1e-9,
+        "the live total holds the first call once: {added}"
+    );
+    assert!(
+        verifying(wide.run.fold(), sequence),
+        "the fold still holds the sequence open: {:?}",
+        wide.run.fold().transaction()
+    );
+    replay_equals_live(wide);
+}
+
+pub(super) fn a_verifications_first_call_is_recorded_when_its_re_ask_ends_unresolved() {
+    let sequence = SequenceId(2);
+    let mut wide = verified_without_a_verdict_at_first("coordinator-verification-unresolved");
+    wide.env
+        .runner
+        .ending_unresolved(SequenceIdentities::new(sequence).review_reask(0, 0));
+    let before = wide.run.spend().run_usd();
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect_err("the re-ask ends unresolved")
+        .to_string();
+    assert!(
+        error.contains("could not establish"),
+        "the re-ask's own error ends the step: {error}"
+    );
+    its_first_call_is_recorded_last(&wide, sequence, before);
+}
+
+pub(super) fn a_verifications_first_call_is_recorded_when_its_re_ask_panics() {
+    let sequence = SequenceId(2);
+    let mut wide = verified_without_a_verdict_at_first("coordinator-verification-panic");
+    let runner = Arc::clone(&wide.env.runner);
+    runner.hold();
+    runner.panic_when_released(SequenceIdentities::new(sequence).review_reask(0, 0));
+    let before = wide.run.spend().run_usd();
+    let mut scheduler = Scheduler::first(&runner);
+    let error = drive(&mut wide, Some(&mut scheduler))
+        .expect_err("the panic ends the command")
+        .to_string();
+    drop(scheduler);
+    assert!(
+        error.contains("a pipeline panicked") && error.contains("fell over"),
+        "the verification's own completion ends the command: {error}"
+    );
+    its_first_call_is_recorded_last(&wide, sequence, before);
+}
+
 /// Drives a run at width three until the first gate of `of`, whose worker has returned, panics
 /// inside its pipeline. No other worker is released. Gives the command's error.
 fn ended_by_the_panic_of_a_gate(
@@ -1022,6 +1118,77 @@ pub(super) fn a_panic_after_the_worker_returned_keeps_its_price() {
     assert!(
         (spent - WORKER_PRICE).abs() < 1e-9,
         "the run total is that worker's price: {spent}"
+    );
+    replay_equals_live(&wide);
+}
+
+pub(super) fn a_panic_in_a_re_ask_keeps_the_price_of_the_first_call() {
+    let tasks = three();
+    let beta = TaskKey(1);
+    let runner = giving_no_verdict_at_first(&tasks);
+    runner.hold();
+    runner.panic_when_released(
+        AttemptIdentities::new(beta, GenerationId(0), AttemptNumber(1)).review_reask(0, 0),
+    );
+    let mut wide = Wide::started_with(
+        "coordinator-panic-in-re-ask",
+        &tasks,
+        3,
+        WidePlans::default(),
+        runner,
+    );
+    wide.env.adapters = Arc::new(
+        crate::engine::topology::scaffold::ScaffoldAdapters::pricing_what_is_printed(
+            Some(WORKER_PRICE),
+            Some(REPLY_PRICE),
+        ),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(move |view: &Quiescent<'_>| {
+            released(view, |invocation| attempt_key(invocation) == Some(beta.0))
+        }),
+    );
+    let error = drive(&mut wide, Some(&mut scheduler))
+        .expect_err("the panic ends the command")
+        .to_string();
+    drop(scheduler);
+    assert!(
+        error.contains("a pipeline panicked") && error.contains("fell over"),
+        "beta's own completion ends the command: {error}"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
+    assert!(
+        kinds.ends_with(&["attempt_started", "attempt_charged"]),
+        "the charge is the one event after the panic: {kinds:?}"
+    );
+    assert_eq!(
+        charged_attempts(&events),
+        vec![first_attempt_of(beta, 0)],
+        "it is beta's, whose worker had returned"
+    );
+    let Some(TopologyEventBody::AttemptCharged { data: charged }) =
+        events.last().map(|event| &event.body)
+    else {
+        panic!("the last event is not the charge: {kinds:?}");
+    };
+    assert_eq!(
+        passes_of(&charged.reviews),
+        vec![(
+            crate::review::Lens::Acceptance.name(),
+            Some(REPLY_PRICE),
+            crate::events::ReviewPassOutcome::Unavailable
+        )],
+        "the pass that was still running is charged what its first call cost"
+    );
+    live_total_is_the_logs(&wide, beta);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - (WORKER_PRICE + REPLY_PRICE)).abs() < 1e-9,
+        "the run total is the worker's price and the first call's: {spent}"
     );
     replay_equals_live(&wide);
 }
