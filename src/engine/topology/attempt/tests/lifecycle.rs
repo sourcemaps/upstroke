@@ -1234,7 +1234,7 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     let emptied = r#""emptied" -> "old/../../outside" (the change added "old", on its way, or replaced or removed everything in it)"#;
     let by_switched = r#""by-switched" -> "switched/../../outside" (the change added "switched", on its way, or replaced or removed everything in it)"#;
     let by_turned = r#""by-turned" -> "turned/link/../../outside" (the change altered "turned/link", on its way)"#;
-    let rows: [Row<'_>; 14] = [
+    let rows: [Row<'_>; 15] = [
         (
             "one file of `folder` edited",
             &|| write(&["folder/one.txt"], "changed\n"),
@@ -1327,6 +1327,11 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
                 link("turned/link", "../folder");
             },
             &[by_turned],
+        ),
+        (
+            "a new link inside the checkout with a `..` after a name in its target",
+            &|| link("new-inside", "folder/../old"),
+            &[r#""new-inside" -> "folder/../old""#],
         ),
         (
             "a newer commit in the submodule `module`",

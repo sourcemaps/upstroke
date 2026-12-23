@@ -4,6 +4,15 @@
 //! judge asks here before it starts the first one. The answer is about the change: a link that
 //! led out before it, with nothing on its way altered, is the operator's own.
 //!
+//! Programs agree on where a link goes while its target climbs only from the folder the link is in.
+//! A `..` after a name, as in `a/../b`, each of them reads in its own way. A change can always write
+//! its target without that. So a link the change added or altered counts when its own target has
+//! such a `..`, wherever it leads.
+//!
+//! A link from before the change is not the change's to write anew, so what its target looks like is
+//! no reason to refuse the change. It is followed instead, and so is a link of the change that has
+//! no such `..` itself, because it can go through one that has.
+//!
 //! There are two ways to follow a link, and it has to stay inside the checkout on both. The system
 //! takes a target name by name and goes through each link it meets. A program that follows links
 //! itself, as Node's `realpathSync` and `require` do, can first shorten a target by its text, where
@@ -64,6 +73,17 @@ pub(super) fn failure(
         if *kind != Kind::Link {
             continue;
         }
+        if names.counts(link)? && up_after_a_name(&target_of(&checkout.join(link))?) {
+            out.push((
+                link,
+                WayOut {
+                    counted: link.clone(),
+                    way: None,
+                    reason: Reason::UpAfterAName,
+                },
+            ));
+            continue;
+        }
         for way in [Way::System, Way::Text] {
             if let Some(way_out) = way_out(checkout, Path::new(link), &names, way)? {
                 out.push((link, way_out));
@@ -95,7 +115,10 @@ pub(super) fn failure(
     if out.len() > LINKS_LISTED {
         lines.push(format!("and {} more", out.len() - LINKS_LISTED));
     }
-    let by_text = if out.iter().any(|(_, way_out)| way_out.way == Way::Text) {
+    let by_text = if out
+        .iter()
+        .any(|(_, way_out)| way_out.way == Some(Way::Text))
+    {
         " A link also leads out when it does so once each name and the `..` after it are taken out \
          of its target: some programs read a target like that."
     } else {
@@ -116,16 +139,22 @@ pub(super) fn failure(
     } else {
         ""
     };
+    let by_step_up = if one_counts_for(Reason::UpAfterAName) {
+        " A link this change made also counts when its target has a `..` after a name, wherever it \
+         leads: programs read that in different ways. Write the target without it."
+    } else {
+        ""
+    };
     let untold = match &names.untold {
         None => String::new(),
         Some(Untold::NoList) => " The change holds a file whose name has a backslash in it or is \
-                                 not UTF-8, so which links it altered cannot be told, and every \
-                                 link that leads out counts. Give that file another name, or put \
-                                 it back if it was there before."
+                                 not UTF-8, so which links it altered cannot be told, and each of \
+                                 them counts as altered. Give that file another name, or put it \
+                                 back if it was there before."
             .to_owned(),
         Some(Untold::Spelling(name)) => format!(
             " The change names {}, and this file system has that entry under another spelling, so \
-             which links the change altered cannot be told, and every link that leads out counts. \
+             which links the change altered cannot be told, and each of them counts as altered. \
              Give it one spelling throughout, or put it back if it was there before.",
             shown(name)
         ),
@@ -141,7 +170,7 @@ pub(super) fn failure(
              that follows such a link reads or changes files that are not part of the change. \
              Remove each link this change made, or point it at a path inside the checkout. Leave a \
              link that was there before as it is, and put back what the change altered on its \
-             way.{by_text}{by_limit}{by_loop}{untold}",
+             way.{by_text}{by_limit}{by_loop}{by_step_up}{untold}",
             lines.join("\n")
         ),
     }))
@@ -400,7 +429,8 @@ impl<F: Fn(&OsStr) -> Result<bool, UpstrokeError>> Names<F> {
         self.changed.contains(name) || self.folders.contains(name)
     }
 
-    /// Whether `name`, on the way of a link that leads out, makes that link the change's.
+    /// Whether `name`, on the way of a link that leads out, makes that link the change's. Asked of a
+    /// link's own name, whether the change added or altered that link.
     fn counts(&self, name: &OsStr) -> Result<bool, UpstrokeError> {
         if self.untold.is_some() {
             return Ok(true);
@@ -507,15 +537,24 @@ enum Way {
 /// Programs that go on past a loop leave it at different places, so a `..` after it leads each of
 /// them somewhere else. Such a link counts too, whoever made it and wherever it leads. Without a
 /// `..` after the loop all of them stay below it, and the link stays inside.
+///
+/// A link the change added or altered counts when its own target has a `..` after a name, wherever
+/// it leads. Programs read that in more ways than the two that are walked, and the change can write
+/// the target without it. The target alone tells this, so no walk is made.
+///
+/// The two ways stay for the links from before the change. They are the operator's, and counting
+/// them by their targets would refuse changes that did nothing to them. A link of the change that
+/// has no such `..` itself can go through one of them, so it is walked in both ways too.
 struct WayOut {
     /// The first name on the way that counts. When there is none and the way does not leave the
-    /// checkout, the link's own.
+    /// checkout, the link's own. The link's own too when no walk was made.
     counted: OsString,
-    way: Way,
+    /// How the walk read the targets. None when no walk was made.
+    way: Option<Way>,
     reason: Reason,
 }
 
-/// Why a link counts, and where its walk ended.
+/// Why a link counts, and where its walk ended if one was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reason {
     /// The way leaves the checkout.
@@ -525,6 +564,16 @@ enum Reason {
     /// The walk met a link again while it was still in that link's own target, and a `..` was still
     /// ahead.
     LoopThenUp,
+    /// The change added or altered the link, and its own target has a `..` after a name.
+    UpAfterAName,
+}
+
+/// Whether `target` has a `..` with a name anywhere before it. Its text alone tells that.
+fn up_after_a_name(target: &Path) -> bool {
+    target
+        .components()
+        .skip_while(|part| !matches!(part, Component::Normal(_)))
+        .any(|part| matches!(part, Component::ParentDir))
 }
 
 /// The steps of a link's target, the last one first.
@@ -583,7 +632,7 @@ fn way_out(
     let leaves = |counted: Option<OsString>| {
         counted.map(|counted| WayOut {
             counted,
-            way,
+            way: Some(way),
             reason: Reason::Leaves,
         })
     };
@@ -626,7 +675,7 @@ fn way_out(
                 if looped || followed == LINKS_FOLLOWED {
                     return Ok(Some(WayOut {
                         counted: counted.unwrap_or_else(|| slashed(link)),
-                        way,
+                        way: Some(way),
                         reason: if looped {
                             Reason::LoopThenUp
                         } else {
@@ -677,6 +726,12 @@ mod tests {
     #[cfg(unix)]
     const BY_TEXT: &str = "A link also leads out when it does so once each name and the `..` after \
                            it are taken out of its target: some programs read a target like that.";
+
+    /// What the worker reads when a link of the change has a `..` after a name in its target.
+    #[cfg(unix)]
+    const BY_STEP_UP: &str = "A link this change made also counts when its target has a `..` after \
+                              a name, wherever it leads: programs read that in different ways. \
+                              Write the target without it.";
 
     /// A checkout with a file in it, and a folder with a file beside it.
     fn checkout_beside_a_folder(tag: &str) -> (ScratchTree, PathBuf, PathBuf) {
@@ -952,9 +1007,87 @@ mod tests {
              part of the change. Remove each link this change made, or point it at a path inside \
              the checkout. Leave a link that was there before as it is, and put back what the \
              change altered on its way. The change holds a file whose name has a backslash in it \
-             or is not UTF-8, so which links it altered cannot be told, and every link that leads \
-             out counts. Give that file another name, or put it back if it was there before."
+             or is not UTF-8, so which links it altered cannot be told, and each of them counts as \
+             altered. Give that file another name, or put it back if it was there before."
         );
+    }
+
+    #[test]
+    fn a_step_up_after_a_name_is_told_from_the_target_alone() {
+        for (target, expected) in [
+            ("a/../b", true),
+            ("../a/../c", true),
+            ("a/b/../file", true),
+            ("to-b/../../outside", true),
+            ("../a", false),
+            ("../..", false),
+            ("./../a", false),
+            ("..", false),
+            ("file.txt", false),
+            ("/no-such-folder", false),
+        ] {
+            assert_eq!(up_after_a_name(Path::new(target)), expected, "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_link_with_a_step_up_after_a_name_counts() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-step-up");
+        create_dir(&checkout.join("a/b"));
+        create_dir(&checkout.join("c"));
+        // All of them stay inside, on both ways.
+        let links = [
+            ("to-b", "a/b"),
+            ("one-up", "a/../b"),
+            ("two-up", "a/b/../file"),
+            ("a/over", "../a/../c"),
+            ("by-link-up", "to-b/../c"),
+            ("a/up", "../a"),
+            ("a/b/top", "../.."),
+            ("a/dot", "./../a"),
+            ("plain", "file.txt"),
+        ];
+        for (link, target) in links {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+
+        let every = links.map(|(link, _)| link);
+        let one_up = r#""one-up" -> "a/../b""#;
+        let with_a_step_up = [
+            r#""a/over" -> "../a/../c""#,
+            r#""by-link-up" -> "to-b/../c""#,
+            one_up,
+            r#""two-up" -> "a/b/../file""#,
+        ];
+        for (case, changed, edited, expected) in [
+            ("all changed", paths(&every), &[][..], &with_a_step_up[..]),
+            ("all edited", paths(&every), &every, &with_a_step_up),
+            ("no list", PathSet::RepoWide, &[], &with_a_step_up),
+            ("one-up changed", paths(&["one-up"]), &[], &[one_up]),
+        ] {
+            let failed = found_edited(&checkout, &changed, edited)
+                .unwrap_or_else(|| panic!("{case}: a link counts"));
+            assert_eq!(list_in(&failed), expected, "{case}");
+            assert_eq!(
+                failed.log_tail.matches(BY_STEP_UP).count(),
+                1,
+                "{case}: {failed:?}"
+            );
+        }
+
+        for (changed, edited) in [
+            ("file.txt", &[][..]),
+            ("file.txt", &["file.txt"]),
+            // `by-link-up` goes through this one, and is itself as it was.
+            ("to-b", &[]),
+        ] {
+            let failed = found_edited(&checkout, &paths(&[changed]), edited);
+            assert!(
+                failed.is_none(),
+                "{changed}, edited: {edited:?}: {failed:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1164,16 +1297,21 @@ mod tests {
             );
         }
 
-        // The sentence stands between the one about 64 links and the one about the list.
+        // Each link above that counts for its loop has a `..` after a name itself. This one has none,
+        // so it alone counts for a loop when every link counts as altered.
+        link_directory(Path::new("stays-inside"), &checkout.join("to-a-loop"));
+        // The sentence stands between the one about 64 links and the one about a `..` after a name,
+        // which the one about the list follows.
         for number in 0..=64 {
             link_directory(
                 Path::new(&format!("link-{:02}", number + 1)),
                 &checkout.join(format!("link-{number:02}")),
             );
         }
-        let failed = found(&checkout, &PathSet::RepoWide).expect("seven links count");
-        let between =
-            format!(" but some programs do. {BY_LOOP} The change holds a file whose name has ");
+        let failed = found(&checkout, &PathSet::RepoWide).expect("eight links count");
+        let between = format!(
+            " but some programs do. {BY_LOOP} {BY_STEP_UP} The change holds a file whose name has "
+        );
         assert!(failed.log_tail.contains(&between), "{failed:?}");
     }
 
@@ -1196,24 +1334,27 @@ mod tests {
         create_dir(&checkout.join("a/b"));
         for (link, target) in [
             ("to-b", "a/b"),
-            ("one", "to-b/../../outside"),
-            ("other", "to-b/../../outside"),
+            ("by-text", "to-b/../../outside"),
+            ("one", "by-text"),
+            ("other", "by-text/theirs.txt"),
             ("up", "../outside"),
         ] {
             link_directory(Path::new(target), &checkout.join(link));
         }
 
-        let failed = found(&checkout, &PathSet::RepoWide).expect("three links lead out");
+        let failed = found(&checkout, &PathSet::RepoWide).expect("four links count");
         assert_eq!(
             list_in(&failed),
             [
-                r#""one" -> "to-b/../../outside""#,
-                r#""other" -> "to-b/../../outside""#,
+                r#""by-text" -> "to-b/../../outside""#,
+                r#""one" -> "by-text""#,
+                r#""other" -> "by-text/theirs.txt""#,
                 r#""up" -> "../outside""#,
             ]
         );
         assert_eq!(failed.log_tail.matches(BY_TEXT).count(), 1, "{failed:?}");
-        let between = format!(" on its way. {BY_TEXT} The change holds a file whose name has ");
+        let between =
+            format!(" on its way. {BY_TEXT} {BY_STEP_UP} The change holds a file whose name has ");
         assert!(failed.log_tail.contains(&between), "{failed:?}");
     }
 
@@ -1270,12 +1411,15 @@ mod tests {
             Some(r#""link-00" -> "link-01" (the change altered "link-10", on its way)"#)
         );
 
-        // The sentence stands between the one about the second way and the one about the list.
+        // The sentence stands between the one about the second way and the one about a `..` after a
+        // name, which the one about the list follows.
         create_dir(&checkout.join("a/b"));
         link("to-b", "a/b");
         link("by-text", "to-b/../../outside");
-        let failed = found(&checkout, &PathSet::RepoWide).expect("five links count");
-        let between = format!(" {BY_TEXT} {BY_LIMIT} The change holds a file whose name has ");
+        link("to-by-text", "by-text");
+        let failed = found(&checkout, &PathSet::RepoWide).expect("six links count");
+        let between =
+            format!(" {BY_TEXT} {BY_LIMIT} {BY_STEP_UP} The change holds a file whose name has ");
         assert!(failed.log_tail.contains(&between), "{failed:?}");
     }
 
@@ -1321,7 +1465,7 @@ mod tests {
             let sentence = format!(
                 " on its way. The change names \"{changed}\", and this file system has that entry \
                  under another spelling, so which links the change altered cannot be told, and \
-                 every link that leads out counts. Give it one spelling throughout, or put it back \
+                 each of them counts as altered. Give it one spelling throughout, or put it back \
                  if it was there before."
             );
             assert!(failed.log_tail.ends_with(&sentence), "{failed:?}");
@@ -1762,6 +1906,61 @@ mod tests {
                 "{end}"
             );
         }
+
+        // Ten links with long names, at least one for each reason to count, and no list of the
+        // changed paths. The three with short names do not count.
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-bounded-reasons");
+        create_dir(&checkout.join("a/b"));
+        create_dir(&checkout.join(&folder));
+        let long = |first: char| format!("{first}{}", "\u{1f}".repeat(254));
+        for (link, target) in [("to-b", "a/b"), ("loop", "loop"), ("same", ".")] {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+        for (first, target) in [
+            // Out as the system follows it.
+            ('A', format!("../outside/{folder}")),
+            ('B', format!("../outside/{folder}")),
+            // A `..` after a name.
+            ('C', format!("{folder}/../../outside")),
+            ('D', "to-b/../../outside".to_owned()),
+            ('E', "loop/../file.txt".to_owned()),
+            // Out only by the text of a target.
+            ('F', long('D')),
+            ('G', format!("{}/{folder}", long('D'))),
+            // More than 64 links.
+            ('H', format!("{}{folder}", "same/".repeat(64))),
+            ('I', format!("{}{folder}", "same/".repeat(64))),
+            // A loop and then up.
+            ('J', long('E')),
+        ] {
+            link_directory(Path::new(&target), &checkout.join(long(first)));
+        }
+        let failed = found(&checkout, &PathSet::RepoWide).expect("ten links count");
+        let listed: Vec<String> = ('A'..='J')
+            .map(|first| {
+                let target = fs::read_link(checkout.join(long(first))).expect("a link");
+                format!(
+                    "{} -> {}",
+                    name(&first.to_string()),
+                    shown(target.as_os_str())
+                )
+            })
+            .collect();
+        assert_eq!(list_in(&failed), listed);
+        for sentence in [
+            BY_TEXT,
+            "A link also counts when it takes more than 64 links to come to its end, ",
+            "A link also counts, whoever made it, when it goes round in a loop and then up: ",
+            BY_STEP_UP,
+            "The change holds a file whose name has a backslash in it or is not UTF-8, ",
+        ] {
+            assert!(failed.log_tail.contains(sentence), "{sentence}: {failed:?}");
+        }
+        assert!(
+            failed.log_tail.len() < crate::gates::FEEDBACK_TAIL_BYTES,
+            "{} bytes",
+            failed.log_tail.len()
+        );
 
         // The name of the link has a line break where the name of the folder has a space.
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-line-break");
