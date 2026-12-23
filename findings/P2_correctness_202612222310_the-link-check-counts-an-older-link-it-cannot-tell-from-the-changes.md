@@ -43,6 +43,24 @@ fails.
 Case 3 was found by reading, and unit tests pin it with a made-up file system. No run on Windows or
 macOS has shown it.
 
+## A link that leaves only by the text of its target
+
+The check follows each link twice: as the system does, and with a name and the `..` after it dropped
+from every target first, as Node does. A target such as `d/../../outside`, where `d` is a link to a
+folder two levels down, stays inside for the system and leaves only the second way. A change that
+adds or alters such a link fails, also in a repository where no gate runs a program that reads a
+target like that. This is meant: the check cannot know what a gate runs. The worker is told of the
+second way, and gets out of it with a target that has no `..` after a name.
+
+## A link that takes more than 64 links to come to its end
+
+A walk ends after 64 links, the link itself included, and the link counts then. It does so also when
+the operator committed it and no change altered it, because the check does not know where it leads.
+No system follows as many, so only a program that follows links itself can use such a link. This is
+meant: a few links that each go through the next one twice take more steps than there is time for.
+In a repository that holds such a link, every change fails until the link is taken out or made to
+take fewer.
+
 ## How a run gets out of it
 
 The worker is told the link, the name and what to do, and tries again.
