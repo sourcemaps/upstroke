@@ -159,11 +159,15 @@ disallowed-methods = [
     # to: the A forms take their name in another encoding, `DisconnectNamedPipe`
     # throws away the bytes the peer has not read, and `CallNamedPipeW`,
     # `TransactNamedPipe` and `ImpersonateNamedPipeClient` are not part of this
-    # transport. `CreatePipe`, `SetNamedPipeHandleState`, `CreateFileW`,
-    # `ReadFile` and `WriteFile` are deliberately absent. Like the entries above,
-    # these resolve only where windows_sys is linked: the msvc-target clippy run
-    # enforces them, and `effects::tests::
+    # transport. Like the entries above, these resolve only where windows_sys is
+    # linked: the msvc-target clippy run enforces them, and `effects::tests::
     # socket_denials_refuse_types_and_constructors` proves each refusal on Windows.
+    #
+    # Five calls that a pipe is used with are deliberately absent. Three of them,
+    # `CreatePipe`, `CreateFileW` and `WriteFile`, are effects that are not
+    # denied: their `[[windows_sys.undenied_effect]]` rows in
+    # `effects/wrappers.toml` say why, and hold the files that may name them. The
+    # other two, `SetNamedPipeHandleState` and `ReadFile`, are no effects.
     #
     # A denial says nothing in a module whose allow covers this lint. There the
     # `[windows_sys]` table of `effects/wrappers.toml` holds: it has a row for

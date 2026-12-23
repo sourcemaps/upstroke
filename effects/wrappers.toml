@@ -2925,23 +2925,39 @@ not_an_effect = [
 # does not classify, on a `not_an_effect` path the tree no longer names, and on
 # a source whose paths it cannot read whole.
 #
-# An item is an EFFECT when `clippy.toml` denies it: the 24 functions it names
-# under `windows_sys::`, the process, job and file-lock calls and those of the
-# named-pipe transport. Each has one `[[windows_sys.effect]]` row. The test
-# holds the rows and those denials to one set, in both directions, and refuses
-# a second row for a path. Every other path the tree names is in
-# `not_an_effect`, most of them constants, types and records.
+# An effect can change a file, another process or process-wide state, reach
+# another process, or open, signal or close a kernel object others can depend
+# on. It is judged by what the function can do, not by today's callers or by
+# `clippy.toml`. Reading, querying, cancelling one's own request and setting
+# one's own handle's mode are not effects.
 #
-# A row's `files` are the source files, tests included, that may name the
-# function, and each of them does. The same test holds the tree to them: a file
-# that names the function and is not in its row fails it, and so does a file in
-# the row that does not name the function or is not among the scanned sources.
-# So a module whose allowance covers `clippy::disallowed_methods` still cannot
-# call an effect that another file's row holds. A file names a function when its
-# code holds the last part of the path as a whole word: in an import, a full
-# path, a path through `super::`, or a declaration by hand under that name.
-# Because the comparison goes by the name, no file, listed or not, may import an
-# effect with a public `use` or rename it with `as`.
+# The table has three classes:
+#   * `effect`: an effect that `clippy.toml` denies. Each has one
+#     `[[windows_sys.effect]]` row: the process, job and file-lock calls, and
+#     those of the named-pipe transport.
+#   * `undenied_effect`: an effect that `clippy.toml` does not deny. Each has
+#     one `[[windows_sys.undenied_effect]]` row, whose `why_not_denied` gives
+#     the reason in one sentence.
+#   * `not_an_effect`: everything else the tree names, in a plain list, most of
+#     it constants, types and records.
+# Review, and no test, decides which class an item is in: the test only holds an
+# item to the class it was given. It wants every path in exactly one class, and
+# once in it. It holds the `effect` rows and the denials under `windows_sys::`
+# to one set, in both directions, so a denied `undenied_effect` fails it, and it
+# refuses an `undenied_effect` row with no file or with a blank sentence.
+#
+# In both effect classes a row's `files` are the source files, tests included,
+# that may name the function, and each of them does. They bind every file, also
+# one with a lint allowance, which a denial does not. The same test holds the
+# tree to them: a file that names the function and is not in its row fails it,
+# and so does a file in the row that does not name the function or is not among
+# the scanned sources. So a module whose allowance covers
+# `clippy::disallowed_methods` still cannot call an effect that another file's
+# row holds. A file names a function when its code holds the last part of the
+# path as a whole word: in an import, a full path, a path through `super::`, or
+# a declaration by hand under that name. Because the comparison goes by the
+# name, no file, listed or not, may import an effect of either class with a
+# public `use` or rename it with `as`.
 # `effects::tests::a_win32_effect_is_named_only_in_the_files_its_row_lists`
 # shows the comparison each of these cases.
 #
@@ -2949,29 +2965,14 @@ not_an_effect = [
 # under another name, with `link_name`, is seen neither by this comparison nor
 # by the Clippy denials.
 #
-# Some functions in `not_an_effect` look like effects:
-#   * `CreatePipe` makes an anonymous pair of pipe handles that only the
-#     caller holds.
-#   * `SetNamedPipeHandleState`, and the calls that read, write, flush, wait
-#     for, cancel or close a handle (`ReadFile`, `WriteFile`,
-#     `FlushFileBuffers`, `WaitForSingleObject`, `WaitForMultipleObjects`,
-#     `GetOverlappedResult`, `CancelIoEx`, `CloseHandle`), act on a handle the
-#     caller already has.
-#   * `SetFileInformationByHandle` also acts on a handle the caller already
-#     has, but with `FileDispositionInfoEx` it deletes the file behind that
-#     handle. Only tests call it today: one in `src/runner/container/tests.rs`
-#     and one in `src/workspace_manager/tests.rs`.
-#   * `DeviceIoControl` sends a control code to a handle the caller already
-#     has, and its one caller, a test of the workspace manager, sets a reparse
-#     point on a directory that the test made itself.
-#   * `CreateFileW` can create a file. It is not denied because each of its
-#     present callers passes `OPEN_EXISTING`, which opens only what exists:
-#     `windows_fsync_dir` in `src/util.rs`, `open_directory` and `open_pipe` in
-#     `src/capacity_serve/win_pipe.rs`, and `source_identity` in
-#     `src/runner/container/resolve.rs`.
+# Some functions in `not_an_effect` could look like effects:
+#   * `SetNamedPipeHandleState` sets the mode of a handle the caller has.
+#   * `CancelIoEx` cancels the caller's own request.
+#   * `ReadFile` reads.
+#   * `WaitForSingleObject`, `WaitForMultipleObjects` and `GetOverlappedResult`
+#     only wait and read a result.
 [windows_sys]
 not_an_effect = [
-    "Win32::Foundation::CloseHandle",
     "Win32::Foundation::ERROR_ACCESS_DENIED",
     "Win32::Foundation::ERROR_ALREADY_EXISTS",
     "Win32::Foundation::ERROR_ARITHMETIC_OVERFLOW",
@@ -3038,7 +3039,6 @@ not_an_effect = [
     "Win32::Security::TokenOwner",
     "Win32::Security::TokenUser",
     "Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION",
-    "Win32::Storage::FileSystem::CreateFileW",
     "Win32::Storage::FileSystem::DELETE",
     "Win32::Storage::FileSystem::FILE_ATTRIBUTE_DEVICE",
     "Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY",
@@ -3065,7 +3065,6 @@ not_an_effect = [
     "Win32::Storage::FileSystem::FILE_WRITE_DATA",
     "Win32::Storage::FileSystem::FileDispositionInfoEx",
     "Win32::Storage::FileSystem::FileIdInfo",
-    "Win32::Storage::FileSystem::FlushFileBuffers",
     "Win32::Storage::FileSystem::GetFileInformationByHandle",
     "Win32::Storage::FileSystem::GetFileInformationByHandleEx",
     "Win32::Storage::FileSystem::GetFileType",
@@ -3080,9 +3079,7 @@ not_an_effect = [
     "Win32::Storage::FileSystem::SECURITY_IDENTIFICATION",
     "Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT",
     "Win32::Storage::FileSystem::SYNCHRONIZE",
-    "Win32::Storage::FileSystem::SetFileInformationByHandle",
     "Win32::Storage::FileSystem::VOLUME_NAME_DOS",
-    "Win32::Storage::FileSystem::WriteFile",
     "Win32::System::Console::CTRL_BREAK_EVENT",
     "Win32::System::Console::CTRL_CLOSE_EVENT",
     "Win32::System::Console::CTRL_C_EVENT",
@@ -3093,7 +3090,6 @@ not_an_effect = [
     "Win32::System::Diagnostics::ToolHelp::Thread32First",
     "Win32::System::Diagnostics::ToolHelp::Thread32Next",
     "Win32::System::IO::CancelIoEx",
-    "Win32::System::IO::DeviceIoControl",
     "Win32::System::IO::GetOverlappedResult",
     "Win32::System::IO::OVERLAPPED",
     "Win32::System::JobObjects::IsProcessInJob",
@@ -3103,7 +3099,6 @@ not_an_effect = [
     "Win32::System::JobObjects::JobObjectBasicAccountingInformation",
     "Win32::System::JobObjects::JobObjectExtendedLimitInformation",
     "Win32::System::JobObjects::QueryInformationJobObject",
-    "Win32::System::Pipes::CreatePipe",
     "Win32::System::Pipes::PIPE_NOWAIT",
     "Win32::System::Pipes::PIPE_READMODE_BYTE",
     "Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS",
@@ -3111,23 +3106,20 @@ not_an_effect = [
     "Win32::System::Pipes::PIPE_WAIT",
     "Win32::System::Pipes::SetNamedPipeHandleState",
     "Win32::System::Threading::CREATE_SUSPENDED",
-    "Win32::System::Threading::CreateEventW",
     "Win32::System::Threading::GetCurrentProcess",
     "Win32::System::Threading::GetProcessTimes",
     "Win32::System::Threading::GetThreadIOPendingFlag",
     "Win32::System::Threading::OpenProcessToken",
-    "Win32::System::Threading::OpenThread",
     "Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION",
-    "Win32::System::Threading::SetEvent",
     "Win32::System::Threading::THREAD_SUSPEND_RESUME",
     "Win32::System::Threading::WaitForMultipleObjects",
     "Win32::System::Threading::WaitForSingleObject",
 ]
 
-# An effect has a row because `clippy.toml` denies it, whether or not the tree
-# names it. An empty `files` says that no file may name the function: so it is
-# for `CreateProcessW`, `TerminateProcess`, `OpenJobObjectW` and the seven pipe
-# calls `clippy.toml` says the transport never makes.
+# The class `effect` has a row for each function `clippy.toml` denies, whether or
+# not the tree names it. An empty `files` says that no file may name the
+# function: so it is for `CreateProcessW`, `TerminateProcess`, `OpenJobObjectW`
+# and the seven pipe calls `clippy.toml` says the transport never makes.
 [[windows_sys.effect]]
 path = "Win32::Storage::FileSystem::CreateDirectoryW"
 files = ["src/capacity_serve/win_pipe.rs"]
@@ -3224,3 +3216,60 @@ files = ["src/agent/proc.rs"]
 path = "Win32::System::Threading::TerminateProcess"
 files = []
 
+# The class `undenied_effect` has a row for each effect the tree names and
+# `clippy.toml` does not deny. "The lint allowance" in a sentence is the
+# module's own allowance of `clippy::disallowed_methods`, recorded in
+# `effects/allowlist.toml`, under which a denial says nothing.
+[[windows_sys.undenied_effect]]
+path = "Win32::Foundation::CloseHandle"
+files = ["src/agent/proc.rs", "src/util.rs"]
+why_not_denied = "It gives back a handle, and both files in its row have the lint allowance, so a denial would stop neither."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::CreateFileW"
+files = [
+    "src/capacity_serve/win_pipe.rs",
+    "src/runner/container/resolve.rs",
+    "src/util.rs",
+]
+why_not_denied = "`source_identity` in `runner::container::resolve` reads the identity of a mount source through this call, and that module forbids `clippy::disallowed_methods` outside tests, so a denial would take that fence down."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::FlushFileBuffers"
+files = ["src/util.rs"]
+why_not_denied = "Its one caller, `windows_fsync_dir`, syncs a directory it opened itself, in a module that has the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::SetFileInformationByHandle"
+files = ["src/runner/container/tests.rs", "src/workspace_manager/tests.rs"]
+why_not_denied = "Only tests call it, to leave a file or a directory pending deletion, and their modules have the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::WriteFile"
+files = ["src/agent/proc/pipe_io.rs", "src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Both files in its row have the lint allowance, so a denial would stop neither."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::IO::DeviceIoControl"
+files = ["src/workspace_manager/tests.rs"]
+why_not_denied = "Only one test reaches it, through its helper `plant_foreign_reparse_point`, to set a reparse point on a directory it made, and its module has the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Pipes::CreatePipe"
+files = ["src/agent/proc/pipe_io.rs"]
+why_not_denied = "Its one file has the lint allowance, and the pipe it makes has no name that another process could open."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::CreateEventW"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `manual_reset_event`, makes the event of the transport's `StopSignal::create` and of the overlapped operations behind `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, and `clippy.toml` denies all four as wrappers."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::OpenThread"
+files = ["src/agent/proc.rs"]
+why_not_denied = "Its one file has the lint allowance, and `SuspendThread` and `ResumeThread`, which act on the handle, are denied."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::SetEvent"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller is the transport's `StopSignal::stop`, which `clippy.toml` denies as a wrapper."

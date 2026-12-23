@@ -9,6 +9,7 @@ pub(super) mod checks {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
+    use crate::effects::tests::records::{WindowsSysClassification, WindowsSysUndeniedEffect};
     use crate::effects::tests::{
         ClippyToml, ModuleClassification, WindowsSysEffect, Wrappers, denylist, denylist_from,
         repo_root, scanned_sources, wrappers, wrappers_from,
@@ -1077,80 +1078,238 @@ pub(super) mod checks {
             used.len()
         );
 
-        let mut effect: BTreeSet<&str> = BTreeSet::new();
-        let doubled: Vec<&str> = record
-            .windows
-            .effect
-            .iter()
-            .map(|row| row.path.as_str())
-            .filter(|path| !effect.insert(path))
-            .collect();
-        assert!(
-            doubled.is_empty(),
-            "{WRAPPERS_TOML} gives these more than one `[[windows_sys.effect]]` row: {doubled:?}"
-        );
-        let not_an_effect: BTreeSet<&str> = record
-            .windows
-            .not_an_effect
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let unclassified: Vec<&String> = used
-            .iter()
-            .filter(|path| {
-                !effect.contains(path.as_str()) && !not_an_effect.contains(path.as_str())
-            })
-            .collect();
-        assert!(
-            unclassified.is_empty(),
-            "these `windows_sys::` paths are named and unclassified: {unclassified:?}"
-        );
-        let overlap: Vec<&&str> = effect.intersection(&not_an_effect).collect();
-        assert!(overlap.is_empty(), "classified both ways: {overlap:?}");
-        let stale: Vec<&&str> = not_an_effect
-            .iter()
-            .filter(|path| !used.contains(**path))
-            .collect();
-        assert!(
-            stale.is_empty(),
-            "{WRAPPERS_TOML} classifies {stale:?} not an effect, and the tree no longer \
-             names them"
-        );
-
-        let denied_toml = denylist();
-        let denied = denied_toml.paths();
-        let undenied: Vec<String> = effect
-            .iter()
-            .map(|path| format!("windows_sys::{path}"))
-            .filter(|path| !denied.contains(path.as_str()))
-            .collect();
-        assert!(
-            undenied.is_empty(),
-            "{WRAPPERS_TOML} classifies these an effect and {CLIPPY_TOML} does not deny them: \
-             {undenied:?}"
-        );
-        let unclassified_denials: Vec<&str> = denied
-            .iter()
-            .filter_map(|path| path.strip_prefix("windows_sys::"))
-            .filter(|path| !effect.contains(path))
-            .collect();
-        assert!(
-            unclassified_denials.is_empty(),
-            "{CLIPPY_TOML} denies these below `windows_sys::` and {WRAPPERS_TOML} does not \
-             classify them an effect: {unclassified_denials:?}"
-        );
-
-        let faults = win32_effect_faults(&record.windows.effect, &sources);
+        assert_each_win32_class_fault_is_found();
+        let faults = win32_class_faults(&record.windows, &used, &denylist().paths());
         assert!(
             faults.is_empty(),
-            "the `files` of the `[[windows_sys.effect]]` rows and the tree disagree:\n{}",
+            "the classes of the `[windows_sys]` table do not hold:\n{}",
+            faults.join("\n")
+        );
+
+        let faults = win32_effect_faults(&record.windows, &sources);
+        assert!(
+            faults.is_empty(),
+            "the `files` of the `[[windows_sys.effect]]` and `[[windows_sys.undenied_effect]]` \
+             rows and the tree disagree:\n{}",
             faults.join("\n")
         );
     }
 
-    /// What `rows`, each a denied function and the files that may name it, and
-    /// `sources`, each a file and its text, disagree about, one entry for each
-    /// fault.
+    /// Where the classes of `windows` do not hold, one entry for each fault.
+    /// `used` has the paths below `windows_sys::` that the tree names, and
+    /// `denied` every path `clippy.toml` denies.
+    ///
+    /// A path is in one class, and once in it, and one that the tree names is in
+    /// a class. The class `effect` and the denials below `windows_sys::` are one
+    /// set, so no path of another class is denied. An `undenied_effect` row
+    /// lists a file and gives a reason. A `not_an_effect` path is one the tree
+    /// names.
+    fn win32_class_faults(
+        windows: &WindowsSysClassification,
+        used: &BTreeSet<String>,
+        denied: &BTreeSet<&str>,
+    ) -> Vec<String> {
+        const EFFECT: &str = "effect";
+        const UNDENIED_EFFECT: &str = "undenied_effect";
+        const NOT_AN_EFFECT: &str = "not_an_effect";
+
+        let effect = windows.effect.iter().map(|row| (&row.path, EFFECT));
+        let undenied_effect = windows
+            .undenied_effect
+            .iter()
+            .map(|row| (&row.path, UNDENIED_EFFECT));
+        let not_an_effect = windows
+            .not_an_effect
+            .iter()
+            .map(|path| (path, NOT_AN_EFFECT));
+        let mut classes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (path, class) in effect.chain(undenied_effect).chain(not_an_effect) {
+            classes.entry(path).or_default().push(class);
+        }
+        let denied: BTreeSet<&str> = denied
+            .iter()
+            .filter_map(|path| path.strip_prefix("windows_sys::"))
+            .collect();
+
+        let mut faults = Vec::new();
+        for path in used {
+            if !classes.contains_key(path.as_str()) {
+                faults.push(format!(
+                    "the tree names `{path}`, and {WRAPPERS_TOML} does not classify it"
+                ));
+            }
+        }
+        for (path, classes) in &classes {
+            if classes.len() > 1 {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` more than once: {}",
+                    classes.join(", ")
+                ));
+            }
+            if classes.contains(&EFFECT) && !denied.contains(path) {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` as `{EFFECT}`, and {CLIPPY_TOML} does \
+                     not deny it"
+                ));
+            }
+            if classes.contains(&NOT_AN_EFFECT) && !used.contains(*path) {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` as `{NOT_AN_EFFECT}`, and the tree does \
+                     not name it"
+                ));
+            }
+        }
+        for path in &denied {
+            let given = classes.get(path).map(Vec::as_slice).unwrap_or_default();
+            if !given.contains(&EFFECT) {
+                faults.push(format!(
+                    "{CLIPPY_TOML} denies `{path}`, and its classes in {WRAPPERS_TOML} are \
+                     {given:?}, without `{EFFECT}`"
+                ));
+            }
+        }
+        for row in &windows.undenied_effect {
+            let path = &row.path;
+            if row.files.is_empty() {
+                faults.push(format!(
+                    "the `{UNDENIED_EFFECT}` row of `{path}` in {WRAPPERS_TOML} lists no file"
+                ));
+            }
+            if row.why_not_denied.trim().is_empty() {
+                faults.push(format!(
+                    "the `{UNDENIED_EFFECT}` row of `{path}` in {WRAPPERS_TOML} gives no reason"
+                ));
+            }
+        }
+        faults
+    }
+
+    /// Shows [`win32_class_faults`] a table that holds, then the same table with
+    /// one change at a time, and compares every fault it finds.
+    fn assert_each_win32_class_fault_is_found() {
+        const DENIED: &str = "Win32::System::Pipes::ConnectNamedPipe";
+        const UNDENIED: &str = "Win32::System::Pipes::CreatePipe";
+        const PLAIN: &str = "Win32::System::Pipes::PIPE_WAIT";
+        const LISTED: &str = "src/listed.rs";
+
+        let used = BTreeSet::from([DENIED, UNDENIED, PLAIN].map(str::to_owned));
+        let connect_denial = format!("windows_sys::{DENIED}");
+        let pipe_denial = format!("windows_sys::{UNDENIED}");
+        let denials = BTreeSet::from(["libc::kill", connect_denial.as_str()]);
+        let denied_row = || WindowsSysEffect {
+            path: DENIED.to_owned(),
+            files: vec![LISTED.to_owned()],
+        };
+        let undenied_row = || WindowsSysUndeniedEffect {
+            path: UNDENIED.to_owned(),
+            files: vec![LISTED.to_owned()],
+            why_not_denied: "The pipe has no name.".to_owned(),
+        };
+        let table = || WindowsSysClassification {
+            effect: vec![denied_row()],
+            undenied_effect: vec![undenied_row()],
+            not_an_effect: vec![PLAIN.to_owned()],
+        };
+        let faults_after = |change: fn(&mut WindowsSysClassification)| {
+            let mut windows = table();
+            change(&mut windows);
+            win32_class_faults(&windows, &used, &denials)
+        };
+        let twice = |path: &str, classes: &str| {
+            format!("{WRAPPERS_TOML} classifies `{path}` more than once: {classes}")
+        };
+        let unclassified = |path: &str| {
+            format!("the tree names `{path}`, and {WRAPPERS_TOML} does not classify it")
+        };
+        let denied_as = |path: &str, classes: &str| {
+            format!(
+                "{CLIPPY_TOML} denies `{path}`, and its classes in {WRAPPERS_TOML} are {classes}, \
+                 without `effect`"
+            )
+        };
+
+        assert_eq!(faults_after(|_| {}), Vec::<String>::new());
+
+        assert_eq!(
+            faults_after(|windows| windows.undenied_effect.clear()),
+            [unclassified(UNDENIED)]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.clear()),
+            [unclassified(PLAIN)]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.effect.clear()),
+            [unclassified(DENIED), denied_as(DENIED, "[]")]
+        );
+
+        let mut windows = table();
+        windows.effect.push(denied_row());
+        windows.undenied_effect.push(undenied_row());
+        windows.not_an_effect.push(PLAIN.to_owned());
+        assert_eq!(
+            win32_class_faults(&windows, &used, &denials),
+            [
+                twice(DENIED, "effect, effect"),
+                twice(UNDENIED, "undenied_effect, undenied_effect"),
+                twice(PLAIN, "not_an_effect, not_an_effect"),
+            ]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push(UNDENIED.to_owned())),
+            [twice(UNDENIED, "undenied_effect, not_an_effect")]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push(DENIED.to_owned())),
+            [twice(DENIED, "effect, not_an_effect")]
+        );
+
+        assert_eq!(
+            win32_class_faults(&table(), &used, &BTreeSet::from(["libc::kill"])),
+            [format!(
+                "{WRAPPERS_TOML} classifies `{DENIED}` as `effect`, and {CLIPPY_TOML} does not \
+                 deny it"
+            )]
+        );
+        assert_eq!(
+            win32_class_faults(
+                &table(),
+                &used,
+                &BTreeSet::from([connect_denial.as_str(), pipe_denial.as_str()])
+            ),
+            [denied_as(UNDENIED, "[\"undenied_effect\"]")]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push("Win32::Gone".to_owned())),
+            [format!(
+                "{WRAPPERS_TOML} classifies `Win32::Gone` as `not_an_effect`, and the tree does \
+                 not name it"
+            )]
+        );
+
+        assert_eq!(
+            faults_after(|windows| windows
+                .undenied_effect
+                .iter_mut()
+                .for_each(|row| row.files.clear())),
+            [format!(
+                "the `undenied_effect` row of `{UNDENIED}` in {WRAPPERS_TOML} lists no file"
+            )]
+        );
+        assert_eq!(
+            faults_after(|windows| windows
+                .undenied_effect
+                .iter_mut()
+                .for_each(|row| row.why_not_denied = " \n".to_owned())),
+            [format!(
+                "the `undenied_effect` row of `{UNDENIED}` in {WRAPPERS_TOML} gives no reason"
+            )]
+        );
+    }
+
+    /// What the rows of both effect classes of `windows`, each a function and the
+    /// files that may name it, and `sources`, each a file and its text, disagree
+    /// about, one entry for each fault.
     ///
     /// A file names a function when its code, comments and strings blanked, holds
     /// the last part of the function's path as a whole word: in an import, a full
@@ -1159,16 +1318,24 @@ pub(super) mod checks {
     /// Because the comparison goes by the name, a `use` that makes a function
     /// public or renames it is a fault in any file. So is a source whose
     /// `windows_sys` paths cannot be read, since it could hold such a `use`.
-    fn win32_effect_faults(rows: &[WindowsSysEffect], sources: &[(String, String)]) -> Vec<String> {
-        let effects: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+    fn win32_effect_faults(
+        windows: &WindowsSysClassification,
+        sources: &[(String, String)],
+    ) -> Vec<String> {
+        let denied = windows.effect.iter().map(|row| (&row.path, &row.files));
+        let undenied = windows
+            .undenied_effect
+            .iter()
+            .map(|row| (&row.path, &row.files));
+        let rows: Vec<(&String, &Vec<String>)> = denied.chain(undenied).collect();
+        let effects: Vec<&str> = rows.iter().map(|(path, _)| path.as_str()).collect();
         let mut faults = Vec::new();
         for (file, source) in sources {
             let text = blank_comments_and_strings(source);
-            for row in rows {
-                let path = &row.path;
+            for (path, files) in &rows {
                 let name = last_part(path);
                 let names_it = word_starts(&text, name).next().is_some();
-                let listed = row.files.contains(file);
+                let listed = files.contains(file);
                 if names_it && !listed {
                     faults.push(format!(
                         "{file} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does \
@@ -1213,13 +1380,12 @@ pub(super) mod checks {
                 }
             }
         }
-        for row in rows {
-            for file in &row.files {
+        for (path, files) in &rows {
+            for file in *files {
                 if !sources.iter().any(|(scanned, _)| scanned == file) {
                     faults.push(format!(
-                        "{file} is not among the scanned sources, and the row of `{}` in \
-                         {WRAPPERS_TOML} lists it",
-                        row.path
+                        "{file} is not among the scanned sources, and the row of `{path}` in \
+                         {WRAPPERS_TOML} lists it"
                     ));
                 }
             }
@@ -1234,16 +1400,33 @@ pub(super) mod checks {
         const OTHER: &str = "src/other.rs";
         const IMPORTS_AND_CALLS: &str = "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
              fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n";
-        let rows = [
-            WindowsSysEffect {
-                path: CONNECT.to_owned(),
-                files: vec![LISTED.to_owned()],
-            },
-            WindowsSysEffect {
-                path: TERMINATE.to_owned(),
-                files: Vec::new(),
-            },
-        ];
+        let rows = || {
+            [
+                (CONNECT.to_owned(), vec![LISTED.to_owned()]),
+                (TERMINATE.to_owned(), Vec::new()),
+            ]
+            .into_iter()
+        };
+        // The same rows in one effect class and then in the other: the
+        // comparison is the same for both.
+        let in_effect = WindowsSysClassification {
+            effect: rows()
+                .map(|(path, files)| WindowsSysEffect { path, files })
+                .collect(),
+            undenied_effect: Vec::new(),
+            not_an_effect: Vec::new(),
+        };
+        let in_undenied_effect = WindowsSysClassification {
+            effect: Vec::new(),
+            undenied_effect: rows()
+                .map(|(path, files)| WindowsSysUndeniedEffect {
+                    path,
+                    files,
+                    why_not_denied: String::new(),
+                })
+                .collect(),
+            not_an_effect: Vec::new(),
+        };
         let unlisted = |name: &str, path: &str| {
             vec![format!(
                 "{OTHER} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does not list \
@@ -1418,11 +1601,16 @@ pub(super) mod checks {
                 .into_iter()
                 .map(|(file, text)| (file.to_owned(), text.to_owned()))
                 .collect();
-            assert_eq!(
-                win32_effect_faults(&rows, &sources),
-                expected,
-                "{what}: {sources:#?}"
-            );
+            for (class, windows) in [
+                ("effect", &in_effect),
+                ("undenied_effect", &in_undenied_effect),
+            ] {
+                assert_eq!(
+                    win32_effect_faults(windows, &sources),
+                    expected,
+                    "{what}, with the rows in `{class}`: {sources:#?}"
+                );
+            }
         }
     }
 
