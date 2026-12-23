@@ -216,15 +216,14 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
 
 /// Keeps one row for each known model, where that model's first row stood.
 ///
-/// The document's reader refuses a pool with two rows for one model. The higher use is the safe
-/// one to report, and an unreadable row could hold any use, so it outranks every figure. Rows of
-/// unknown models may be of different models, and the reader skips them, so all of them stay.
+/// The document's reader refuses a pool with two rows for one model. It skips an unreadable row, so
+/// a readable one is kept over it. Rows that are the same are one limit under two names and keep
+/// their reset. Rows that differ may be two limits, so the one row has the highest use and no
+/// reset: with the earlier reset, a limit that still runs would be gone once that reset passes, and
+/// a caller that compares two readings takes rows with the same reset for one limit. The cost is
+/// that `upstroke capacity --windows` gives no reset time for such a model. Rows of unknown models
+/// may be of different models, and the reader skips them, so all of them stay.
 fn one_row_per_known_model(listed: Vec<Window>) -> Vec<Window> {
-    let use_of = |state: &WindowState| match state {
-        WindowState::Unreadable => Some(f64::INFINITY),
-        WindowState::Read { used_percent, .. } => used_percent.as_f64(),
-        WindowState::Absent => None,
-    };
     let mut rows: Vec<Window> = Vec::with_capacity(listed.len());
     for window in listed {
         let earlier = match window.model {
@@ -234,12 +233,37 @@ fn one_row_per_known_model(listed: Vec<Window>) -> Vec<Window> {
             Model::ThirdParty | Model::Unknown => None,
         };
         match earlier {
-            Some(row) if use_of(&window.state) > use_of(&row.state) => *row = window,
-            Some(_) => {}
+            Some(row) => merge_state(&mut row.state, window.state),
             None => rows.push(window),
         }
     }
     rows
+}
+
+/// Merges a later row of a model into its one row. A reset once dropped never comes back, so the
+/// order of the rows does not matter.
+fn merge_state(kept: &mut WindowState, later: WindowState) {
+    match (kept, later) {
+        (
+            WindowState::Read {
+                used_percent,
+                resets_at,
+            },
+            WindowState::Read {
+                used_percent: later_use,
+                resets_at: later_reset,
+            },
+        ) => {
+            if used_percent.as_f64() != later_use.as_f64() || *resets_at != later_reset {
+                *resets_at = None;
+            }
+            if later_use.as_f64() > used_percent.as_f64() {
+                *used_percent = later_use;
+            }
+        }
+        (kept, later @ WindowState::Read { .. }) => *kept = later,
+        (_, WindowState::Unreadable | WindowState::Absent) => {}
+    }
 }
 
 fn is_string(value: Option<&Value>, wanted: &str) -> bool {
@@ -304,7 +328,13 @@ pub(super) fn time_in_range(value: &Value) -> Option<u64> {
 mod tests {
     use super::super::{Account, Document, PoolReading, PoolState, Reading};
     use super::*;
-    use crate::capacity::calibrate::{SnapshotDefect, WindowsSnapshot, decode_cli_windows_json};
+    use crate::capacity::PoolKind;
+    use crate::capacity::calibrate::{
+        self, BucketPeriod, BucketScope, BurnEvidence, Calibrator, ClosedGrantView, LedgerView,
+        ModelScope, PollCapture, PoolSpec, SnapshotDefect, WindowObservation, WindowsSnapshot,
+        decode_cli_windows_json,
+    };
+    use crate::capacity::protocol::{Name, Outcome};
 
     const CAMLCLAUDE_RECEIVED: u64 = 1_796_214_048;
     const CL84CLAUDE_RECEIVED: u64 = 1_796_214_049;
@@ -1103,7 +1133,7 @@ mod tests {
         let cases = [
             (
                 vec![model_entry(fable, "37"), model_entry(fable, "12")],
-                vec![row(Model::Fable, read_at("37", reset))],
+                vec![row(Model::Fable, read_at("37", None))],
             ),
             (
                 vec![model_entry(fable, "12"), no_reset("\"claude fable\"", "37")],
@@ -1111,15 +1141,15 @@ mod tests {
             ),
             (
                 vec![model_entry(fable, "20"), no_reset(fable, "20")],
-                vec![row(Model::Fable, read_at("20", reset))],
+                vec![row(Model::Fable, read_at("20", None))],
             ),
             (
                 vec![model_entry(fable, "99"), model_entry(fable, "100.5")],
-                vec![row(Model::Fable, WindowState::Unreadable)],
+                vec![row(Model::Fable, read_at("99", reset))],
             ),
             (
                 vec![model_entry(fable, "100.5"), model_entry(fable, "99")],
-                vec![row(Model::Fable, WindowState::Unreadable)],
+                vec![row(Model::Fable, read_at("99", reset))],
             ),
             (
                 vec![
@@ -1128,7 +1158,7 @@ mod tests {
                     model_entry(fable, "37"),
                 ],
                 vec![
-                    row(Model::Fable, read_at("37", reset)),
+                    row(Model::Fable, read_at("37", None)),
                     row(Model::Opus, read_at("5", reset)),
                 ],
             ),
@@ -1157,6 +1187,160 @@ mod tests {
         assert_eq!(listed.len(), 15);
         let back = read_back(judged);
         assert!(back.is_ok(), "{back:?}");
+    }
+
+    const EARLY: &str = "\"2026-12-02T12:21:48Z\"";
+    const LATE: &str = "\"2026-12-07T12:00:00.354717+00:00\"";
+    const FABLE_WEEK: (BucketPeriod, BucketScope) =
+        (BucketPeriod::Week, BucketScope::Model(ModelScope::Fable));
+
+    // The use and the reset of each row, as JSON.
+    type Rows = &'static [(&'static str, &'static str)];
+
+    fn fable_entries(rows: Rows) -> Vec<String> {
+        let names = ["\"Fable\"", "\"claude fable\""].into_iter().cycle();
+        rows.iter()
+            .zip(names)
+            .map(|(&(used, reset), name)| swap_once(&model_entry(name, used), LATE, reset))
+            .collect()
+    }
+
+    type Expected = (calibrate::WindowState, Option<u32>, Option<u64>);
+
+    fn assert_one_fable_row(rows: Rows, (state, used_bp, resets_at): Expected) {
+        let mut entries = fable_entries(rows);
+        let (period, scope) = FABLE_WEEK;
+        let expected = WindowObservation {
+            period,
+            scope,
+            state,
+            used_bp,
+            resets_at,
+        };
+        for _ in 0..2 {
+            let list = format!("[{}]", entries.join(","));
+            let mut back = read_back(judged_with("model_scoped", &list)).expect("reads back");
+            let rows = &mut back.pools[0].windows;
+            rows.retain(|window| matches!(window.scope, BucketScope::Model(_)));
+            assert_eq!(rows.as_slice(), std::slice::from_ref(&expected), "{list}");
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn rows_of_a_known_model_that_differ_are_one_row_with_the_highest_use_and_no_reset() {
+        let late = Some(WEEK_RESET);
+        let cases: [(Rows, u32, Option<u64>); 8] = [
+            (&[("90", EARLY), ("85", LATE)], 9_000, None),
+            (&[("90", LATE), ("85", LATE)], 9_000, None),
+            (&[("100", EARLY), ("100", LATE)], 10_000, None),
+            (&[("100", EARLY), ("100", "null")], 10_000, None),
+            (&[("90", LATE), ("90", LATE)], 9_000, late),
+            (&[("90", LATE), ("90.0", LATE)], 9_000, late),
+            (&[("90", EARLY), ("85", LATE), ("40", "null")], 9_000, None),
+            (&[("90", LATE), ("90", LATE), ("85", EARLY)], 9_000, None),
+        ];
+        for (rows, used_bp, resets_at) in cases {
+            let expected = (calibrate::WindowState::Read, Some(used_bp), resets_at);
+            assert_one_fable_row(rows, expected);
+        }
+    }
+
+    #[test]
+    fn a_readable_row_of_a_known_model_is_kept_over_an_unreadable_one() {
+        use calibrate::WindowState::{Read, Unreadable};
+        const OVER: (&str, &str) = ("100.5", LATE);
+        const PASSED: (&str, &str) = ("100", "\"2026-12-02T12:20:48Z\"");
+        let late = Some(WEEK_RESET);
+        let cases: [(Rows, Expected); 4] = [
+            (&[("100", LATE), OVER], (Read, Some(10_000), late)),
+            (&[("85", LATE), PASSED], (Read, Some(8_500), late)),
+            (
+                &[OVER, ("85", LATE), ("90", EARLY)],
+                (Read, Some(9_000), None),
+            ),
+            (&[OVER, PASSED], (Unreadable, None, None)),
+        ];
+        for (rows, expected) in cases {
+            assert_one_fable_row(rows, expected);
+        }
+    }
+
+    #[test]
+    fn two_readings_of_a_model_listed_twice_never_mix_the_movement_of_two_limits() {
+        const A: &str = LATE;
+        const B: &str = "\"2026-12-07T12:01:00Z\"";
+        let cases: [(&str, Rows, Rows, &[u32]); 5] = [
+            (
+                "A under both names",
+                &[("40", A), ("40", A)],
+                &[("60", A), ("60", A)],
+                &[2_000],
+            ),
+            (
+                "B overtakes A",
+                &[("50", A), ("40", B)],
+                &[("52", A), ("60", B)],
+                &[],
+            ),
+            ("B appears", &[("50", A)], &[("52", A), ("60", B)], &[]),
+            ("A goes", &[("50", A), ("40", B)], &[("60", B)], &[]),
+            (
+                "A and B start at zero",
+                &[("0", A), ("0", B)],
+                &[("5", A), ("20", B)],
+                &[2_000],
+            ),
+        ];
+        let pools = [PoolSpec {
+            name: String::from("work"),
+            agent: String::from("claude-code"),
+            kind: PoolKind::SubscriptionWindow,
+            profile: None,
+            reserve_bp: 0,
+            monthly_allowance_micros: None,
+            monthly_spent_micros: None,
+            usable: true,
+            held: false,
+        }];
+        let ledger = LedgerView {
+            closed: vec![ClosedGrantView {
+                seq: 1,
+                agent: String::from("claude-code"),
+                pool_sha256: None,
+                model: Name::of("claude-fable-5-2"),
+                grant_at: CAMLCLAUDE_RECEIVED + 10,
+                closed_at: CAMLCLAUDE_RECEIVED + 20,
+                expected_micros: None,
+                evidence: BurnEvidence::Complete(1_000_000),
+                outcome: Outcome::Held,
+            }],
+            ..LedgerView::default()
+        };
+        for (case, first, second, expected) in cases {
+            let mut calibrator = Calibrator::new();
+            let mut poll = |rows: Rows, at: u64| {
+                let list = format!("[{}]", fable_entries(rows).join(","));
+                let mut back = read_back(judged_with("model_scoped", &list)).expect("reads back");
+                back.asked_at = at;
+                back.pools[0].received_at = Some(at);
+                back.pools[0].as_of = Some(at);
+                let capture = PollCapture {
+                    windows: Some(back),
+                };
+                calibrator.ingest_poll(&capture, &ledger, &pools, at)
+            };
+            poll(first, CAMLCLAUDE_RECEIVED);
+            let calibration = poll(second, CAMLCLAUDE_RECEIVED + 900).calibration;
+            let bucket = calibration
+                .buckets
+                .iter()
+                .find(|bucket| (bucket.key.period, bucket.key.scope) == FABLE_WEEK)
+                .expect("the week of Fable has a bucket");
+            let samples = bucket.sampler.samples.iter();
+            let moved: Vec<u32> = samples.map(|sample| sample.moved_bp).collect();
+            assert_eq!(moved, expected, "{case}");
+        }
     }
 
     #[test]

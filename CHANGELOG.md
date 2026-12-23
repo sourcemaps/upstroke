@@ -73,11 +73,12 @@
   that window `unreadable` without voiding its sibling.
 - Three cases are repaired in which `upstroke capacity --windows` printed a document that Upstroke's
   own strict reader of saved window documents refuses whole; no command uses that reader yet. A
-  known model that Claude Code lists more than once is now one row: unreadable if any of its rows
-  is, and otherwise the row with the highest use. A share below 0.005 percent prints as `0`, where a
-  very small one printed as `1e-8` and negative zero as `-0.0`. A pool in the pools file whose
-  `agent` is empty or blank is now refused like one with no `agent`, where it loaded with a warning
-  before: give it its agent's name, such as `claude-code`.
+  known model that Claude Code lists more than once is now one row. An unreadable row never replaces
+  one that can be read. If the rows that can be read differ, the one row has the highest use and
+  `resets_at` is `null`, so the document gives no reset time for such a model. A share below 0.005
+  percent prints as `0`, where a very small one printed as `1e-8` and negative zero as `-0.0`. A
+  pool in the pools file whose `agent` is empty or blank is now refused like one with no `agent`,
+  where it loaded with a warning before: give it its agent's name, such as `claude-code`.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
