@@ -4,7 +4,6 @@
     clippy::disallowed_macros
 )]
 
-#[cfg(unix)]
 use super::*;
 
 /// A worker that notes, for about five seconds, whether another stub worker is
@@ -595,4 +594,87 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
             .all(|asked| asked.question.context.contains(ORDER)),
         "the question a person is asked holds the refusal: {report:#?}"
     );
+}
+
+/// The topology stub under the Antigravity adapter's id, which counts the commands it builds.
+struct AntigravityStub {
+    stub: TopologyStub,
+    built: Mutex<usize>,
+}
+
+impl AgentAdapter for AntigravityStub {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+
+    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
+        self.stub.probe(runner)
+    }
+
+    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        *self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        self.stub.build(run)
+    }
+
+    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        self.stub.parse(out)
+    }
+}
+
+struct BorrowedAntigravityStub<'a>(&'a AntigravityStub);
+
+impl AdapterSource for BorrowedAntigravityStub<'_> {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == self.0.id()).then_some(self.0 as &dyn AgentAdapter)
+    }
+}
+
+pub(super) fn run_a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder()
+ {
+    let (_tree, repo) = temp_engine_repo("antigravity-worker");
+    seed(
+        &repo,
+        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nMake it.\n",
+        Some(
+            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\
+             review = { enabled = false }\n\n\
+             [[pins]]\ntier = \"small\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n",
+        ),
+    );
+    let stub = AntigravityStub {
+        stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 0),
+        built: Mutex::default(),
+    };
+    let ended = run_with(&topology_options(&repo), &BorrowedAntigravityStub(&stub));
+    let built = *stub
+        .built
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let run_id = rundir::latest_run(&repo).expect("the run has a record");
+    let log = fs::read_to_string(rundir::public_dir(&repo, &run_id).join("events.jsonl"))
+        .expect("the run's log");
+    let attempts = log.matches("\"attempt_started\"").count();
+
+    if cfg!(windows) || fs::symlink_metadata(repo.join(".GIT")).is_ok() {
+        let refused = ended.expect_err("another spelling names a folder here");
+        let expected = "task `t1` cannot run at tier `small`: an Antigravity worker cannot edit \
+                        files here";
+        assert!(refused.to_string().contains(expected), "{refused}");
+        assert_eq!(
+            (built, attempts),
+            (0, 0),
+            "refused before its first attempt"
+        );
+    } else {
+        let report = ended.expect("every name has one spelling here");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        assert_eq!(
+            (built, attempts),
+            (1, 1),
+            "the worker ran once: {report:#?}"
+        );
+    }
 }

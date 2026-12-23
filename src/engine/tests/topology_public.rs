@@ -222,6 +222,11 @@ fn a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happe
     parallel_slots_and_announcements::run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening();
 }
 
+#[test]
+fn a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder() {
+    parallel_slots_and_announcements::run_a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_resumed_schema_4_run_acts_on_todays_slot_limits() {
