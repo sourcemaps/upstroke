@@ -1265,15 +1265,25 @@ fn retained_draw(
     evidence: BurnEvidence,
 ) -> Option<u128> {
     let forecast = u128::from(expected_burn(&closed.request));
+    // Complete counts without a cost leave unknown only how long the writes were kept
+    // and how large each request was, so the highest listed Standard price bounds the
+    // spend from above. A cost over that price counts only up to it.
+    let counted = closed.close.tokens().zip(rates).filter(|(tokens, _)| {
+        closed.close.cost().is_none_or(
+            |cost| matches!(evidence, BurnEvidence::Complete(burn) if burn < cost.get()),
+        ) && calibrate::tokens_complete(closed.grant.agent.as_str(), tokens)
+    });
+    if let Some((tokens, rates)) = counted {
+        return calibrate::max_price_tokens_u128(&tokens, rates);
+    }
     match evidence {
         BurnEvidence::NotStarted => Some(0),
         BurnEvidence::Complete(burn) => Some(u128::from(burn)),
-        BurnEvidence::LowerBound(burn) => Some(forecast.max(u128::from(burn))),
-        BurnEvidence::Unknown => {
+        BurnEvidence::LowerBound(_) | BurnEvidence::Unknown => {
             // Each amount bounds the same grant from below, so take the largest.
             let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
             let subtotal = match closed.close.tokens().zip(rates) {
-                Some((tokens, rates)) => calibrate::price_tokens_u128(&tokens, rates)?,
+                Some((tokens, rates)) => calibrate::min_draw_tokens_u128(&tokens, rates)?,
                 None => 0,
             };
             Some(forecast.max(cost).max(subtotal))

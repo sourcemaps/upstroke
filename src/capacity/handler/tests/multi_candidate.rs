@@ -252,6 +252,30 @@ fn multi_candidate_failover_does_not_block_resuming_earlier_agent_session() {
 }
 
 #[test]
+fn codex_and_copilot_tie_on_breadth_so_warmth_then_candidate_order_decide() {
+    let pools = [
+        listed("codex", "pool-x", None),
+        listed("copilot", "pool-c", None),
+    ];
+    let codex = ("codex", "gpt-6.3-astra");
+    let copilot = ("copilot", "gpt-5-mini");
+    for [first, second] in [[codex, copilot], [copilot, codex]] {
+        let ask = request_candidates("ask", &[first, second], None).render();
+        let assert_winner = |ledger: &Ledger, now, (agent, _): (&str, &str)| {
+            let line = ledger.decide(ask.as_bytes(), ts(now), &pools).line();
+            assert!(line.contains(r#""type":"grant""#), "{line}");
+            assert!(line.contains(&format!(r#""agent":"{agent}""#)), "{line}");
+        };
+        let mut ledger = Ledger::new();
+        assert_winner(&ledger, T1, first);
+        let seed = request_candidates("seed", &[second], None).render();
+        let _ = decide_and_apply(&mut ledger, &seed, T1, &pools);
+        assert_winner(&ledger, T1 + 1, second);
+        assert_winner(&ledger, T2, first);
+    }
+}
+
+#[test]
 fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
     // Both synthetic agents have the same capability breadth.
     let claude_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
@@ -388,6 +412,36 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
         let waited = reverse.decide(req.render().as_bytes(), ts(T3), &two_pools);
         assert_eq!(waited.line(), expected_wait);
     }
+}
+
+#[test]
+fn an_antigravity_digest_of_an_unlisted_model_does_not_outrank_codex() {
+    let pools = [
+        listed("codex", "pool-x", None),
+        listed("antigravity", "pool-g", None),
+    ];
+    let digest = Name::from_sha256(&Name::of("claude-opus-5-6").sha256()).expect("a digest");
+    let candidates = Candidates::new(vec![
+        Candidate {
+            agent: tok("codex"),
+            model: Name::of("gpt-6-astra"),
+        },
+        Candidate {
+            agent: tok("antigravity"),
+            model: digest,
+        },
+    ])
+    .expect("two candidates");
+    let asked =
+        Request::new(tok("w-1"), tok("build"), candidates, None, None).expect("a listed request");
+
+    let granted = Ledger::new().decide(asked.render().as_bytes(), ts(T1), &pools);
+    let expected_codex = concat!(
+        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"codex","#,
+        r#""pool":"pool-x","pool_sha256":null,"profile":null,"#,
+        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+    );
+    assert_eq!(granted.line(), expected_codex);
 }
 
 #[test]

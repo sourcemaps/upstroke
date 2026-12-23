@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
+  `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
+  change that pool's `kind` to `api-key` and restart the capacity handler.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -38,8 +41,9 @@
   `request` and `tokens` plus `session`/`session_sha256` on `close`, and `Ledger::apply` and
   `Ledger::replay` verify `grant.agent` membership, unbound first-candidate binding, active holds,
   and session placement without consulting live pool lists or window readings.
-  `upstroke capacity serve`, its connection transport, Upstroke's own client, live window readings,
-  and cost or token ranking are not built yet, and no run asks for capacity.
+  On Unix, `upstroke capacity serve` answers over a local socket; `upstroke capacity ask` sends it
+  a request and `upstroke capacity close` a close. Windows refuses all three. The command takes no
+  live window readings, so it does not rank pools by them. No run asks for capacity yet.
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself
@@ -60,7 +64,8 @@
   `buckets` are malformed, without voiding valid primary Gemini `windows`, while failing closed as
   `cli-answer-unrecognised` if a group matches both Gemini and third-party predicates; other
   unrelated groups are ignored, and `as_of` and `age_seconds` stay `null`).
-  Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  Unlike Claude Code and Codex (whose reported used percentages pass through as given, except that a
+  Claude Code share below 0.005 prints as `0`),
   Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
   hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
   decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero
@@ -69,6 +74,14 @@
   and voids the whole read (`cli-answer-unrecognised`). An absent, `null`, or empty `reset_time`
   yields `resets_at: null`, while an invalid, out-of-range, or non-future `reset_time` marks only
   that window `unreadable` without voiding its sibling.
+- Three cases are repaired in which `upstroke capacity --windows` printed a document that Upstroke's
+  own strict reader of saved window documents refuses whole; no command uses that reader yet. A
+  known model that Claude Code lists more than once is now one row. An unreadable row never replaces
+  one that can be read. If the rows that can be read differ, the one row has the highest use and
+  `resets_at` is `null`, so the document gives no reset time for such a model. A share below 0.005
+  percent prints as `0`, where a very small one printed as `1e-8` and negative zero as `-0.0`. A
+  pool in the pools file whose `agent` is empty or blank is now refused like one with no `agent`,
+  where it loaded with a warning before: give it its agent's name, such as `claude-code`.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
@@ -154,15 +167,22 @@
   It tracks up to 4,096 open grants and 4,096 closed grants. A `limited` close holds
   the pool until reset, or for 600 seconds if the reset time is unknown. A session stays with its
   pool. The ledger can `apply` and `replay` decision records. Its own reason codes are `pools-busy`,
-  `session-pool-busy`, `session-pool-gone` and `grants-full`. It reports `as_of: null` because
-  it holds no window readings. `upstroke capacity serve`, its connection transport and Upstroke's
-  own client do not exist yet, and no run asks for capacity.
+  `session-pool-busy`, `session-pool-gone` and `grants-full`. On Unix, `upstroke capacity serve`
+  answers from the ledger, and `upstroke capacity ask` and `upstroke capacity close` are its
+  clients. It holds no window readings, so it reports `as_of: null`. No run asks for capacity yet.
 - When the machine-level settings file and the repository's are read together, a warning the
   machine-level file raises whose own text holds that file's path, in a key or a value, is given
   once, against the machine-level file, where the settings laid together raise it in the same
   words; it could be given twice. A repository warning is no longer left out for holding its own
   file's path, or for a `[[gates]]` entry's unknown keys that, joined into one list, read like the
   machine-level entry's. No warning's wording changes.
+- The engine's own Git commands now sync the objects and refs they write
+  (`core.fsync=committed,reference`), before a schema-4 run's log records a merge. Until now, a
+  power cut or a kernel crash shortly after a merge could lose the merged work although the log
+  named it. Whether both survive still depends on the file system and the drive; `design/19` has
+  examples. Not covered: a file that another Git command, such as a gate's own `git add`, wrote just
+  before the cut. The pull request that adds this line has the steps for a repository that an
+  earlier version left damaged.
 - A question is shown with its control characters made visible wherever `upstroke` prints it to a
   terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
   detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
@@ -222,6 +242,12 @@
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
+- `upstroke plan --out <file> --dry-run` is new. Give it a brief, as text or with `--brief <file>`.
+  It checks what drafting a plan would use: the output path, the brief and the settings. It prints
+  the agent, model and effort that would be asked, and the pool if there is one. It asks no model,
+  writes nothing and spends nothing. Drafting a plan is not built yet; without `--dry-run` the
+  command refuses. A real run may still refuse the pool named, because the dry run does not check
+  the pool's `profile` or the agent's sign-in.
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the

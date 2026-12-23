@@ -222,3 +222,74 @@ fn review_disabled_leaves_an_unsupported_antigravity_effort_unchecked() {
         .expect("no reviewer runs, so no review effort applies");
     assert_eq!(planned.primary, None);
 }
+
+#[test]
+fn the_primary_binding_is_the_tiers_pin_or_its_example() {
+    let primary_of = |name: &str, body: &str| primary_binding(&scratch_config(name, body));
+    let example = |tier| {
+        let entry = catalog::example_binding(tier);
+        binding(entry.agent, entry.model)
+    };
+    assert_ne!(example(Tier::Mid), example(Tier::Frontier));
+
+    assert_eq!(
+        primary_of("primarybindingpin.toml", NEON_REVIEWER),
+        binding("antigravity", "gemini-4-neon"),
+        "a pin for the frontier tier, which review uses unless one is named"
+    );
+    assert_eq!(
+        primary_of("primarybindingexample.toml", MID_CHAIN_MAX_REVIEW),
+        example(Tier::Frontier),
+        "no pin for the frontier tier"
+    );
+
+    let mid_review = "[routing]\nreview = { tier = \"mid\" }\n\n";
+    assert_eq!(
+        primary_of("primarybindingmidpin.toml", CARBON_REVIEWER),
+        binding("antigravity", "gemini-4-carbon"),
+        "a pin for the configured mid tier"
+    );
+    assert_eq!(
+        primary_of("primarybindingmidexample.toml", mid_review),
+        example(Tier::Mid),
+        "no pin at all for the configured mid tier"
+    );
+    let frontier_pin_only = format!("{mid_review}{NEON_REVIEWER}");
+    assert_eq!(
+        primary_of("primarybindingmidonly.toml", frontier_pin_only.as_str()),
+        example(Tier::Mid),
+        "a frontier pin does not answer for the configured mid tier"
+    );
+}
+
+#[test]
+fn the_primary_binding_and_its_effort_check_answer_with_review_disabled() {
+    let body = format!(
+        "[routing]\nreview = {{ enabled = false }}\n\n\
+         [routing.effort]\nreview = \"max\"\n\n{NEON_REVIEWER}"
+    );
+    let cfg = scratch_config("primarybindingoff.toml", &body);
+    assert!(!cfg.review_enabled, "{body}");
+    let primary = primary_binding(&cfg);
+    assert_eq!(primary, binding("antigravity", "gemini-4-neon"));
+
+    let effort = cfg.review_effort();
+    assert_eq!(effort, Effort::Max);
+    let refused = refused_result(check_primary_effort(&primary, effort), "effort `max`");
+    assert!(
+        refused.starts_with("the `primary` review role cannot run: "),
+        "{refused}"
+    );
+    assert_names(
+        &refused,
+        &[
+            "`primary` review role",
+            "`gemini-4-neon`",
+            "effort `max`",
+            "supported levels: low, medium, high, xhigh.",
+        ],
+    );
+
+    let accepted = check_primary_effort(&primary, Effort::XHigh);
+    assert!(accepted.is_ok(), "{accepted:?}");
+}

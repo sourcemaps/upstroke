@@ -1050,6 +1050,36 @@ fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
 }
 
 #[test]
+fn a_burn_under_a_micro_dollar_leaves_the_default_need() {
+    let (agent, model) = ("claude-code", "claude-opus-5-6");
+    let prior = request_with("prior", "build", agent, model, None, None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, T1, &[], &[]);
+    ledger.apply(&granted).expect("the unbound grant applies");
+    // One cache read is worth 0.2 micros, so the burn rounds down to zero.
+    let count = TokenCount::new;
+    let tokens = TokenUsage::new(count(0), count(0), count(0), count(1), None);
+    let close = close_full("g-0001", Outcome::Held, UsdMicros::new(2), tokens, None);
+    let closed = closed_record(close, "g-0001", T1);
+    ledger.apply(&closed).expect("the held close applies");
+
+    let (agent, model) = ("codex", "gpt-6-astra");
+    let pools = [listed(agent, "early", None), listed(agent, "large", None)];
+    let [early, large] = &pools;
+    let ask = request_with("fit", "build", agent, model, None, None);
+    let need = DEFAULT_NEED_MICROS;
+    // `early` resets first, so it wins only if it covers the need.
+    for (capacity, winner) in [(need, "early"), (need - 1, "large")] {
+        let windows = [(early, capacity, T3 + 60), (large, need, T3 + 120)];
+        let standings = windows.map(|(pool, size, reset)| {
+            let week = meter(BucketPeriod::Week, BucketScope::All, 0, size, Some(reset));
+            fresh_standing(pool, vec![week], Some(T2), T2)
+        });
+        assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
 fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
     let (agent, model) = ("codex", "gpt-6.2-astra");
     let forecast = UsdMicros::new(5_000_000);
@@ -1057,7 +1087,7 @@ fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
     let mut partial = Ledger::new();
     let granted = route(&partial, &prior, T1, &[], &[]);
     partial.apply(&granted).expect("lower-bound grant applies");
-    let tokens = TokenUsage::new(TokenCount::new(600_000), None, None, None, None)
+    let tokens = TokenUsage::new(TokenCount::new(187_500), None, None, None, None)
         .expect("lower-bound input count");
     let close = close_full("g-0001", Outcome::Held, None, Some(tokens), None);
     let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
@@ -2041,14 +2071,14 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
             "forecast over lower bound",
             "codex",
             "gpt-6.2-astra",
-            (200_000, None, 40_000),
+            (200_000, None, 12_500),
             BurnEvidence::LowerBound(100_000),
         ),
         (
             "lower bound over forecast",
             "codex",
             "gpt-6.2-astra",
-            (100_000, None, 80_000),
+            (100_000, None, 25_000),
             BurnEvidence::LowerBound(200_000),
         ),
         (
@@ -2091,7 +2121,7 @@ fn a_retained_close_draws_its_largest_amount_and_never_the_sum() {
     let granted = route(&ledger, &prior, 1_000, &pools, &readings);
     assert_eq!(granted, granted_on(&prior, "g-0001", 1_000), "{case}");
     ledger.apply(&granted).expect(case);
-    let input = TokenUsage::new(TokenCount::new(40_000), None, None, None, None).expect(case);
+    let input = TokenUsage::new(TokenCount::new(12_500), None, None, None, None).expect(case);
     let close = close_full("g-0001", Outcome::Held, None, Some(input), session.clone());
     let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
     assert_eq!(evidence, BurnEvidence::LowerBound(100_000), "{case}");
@@ -2121,10 +2151,10 @@ fn two_partial_closes_on_one_budget_each_draw_their_own_largest_amount() {
     // The first close draws its forecast and the second its lower bound, 200,000
     // each. Taking the larger of the summed forecasts and the summed lower bounds
     // instead would draw 300,000 and leave room.
-    let closes = [(200_000, None, 1), (100_000, None, 80_000)];
+    let closes = [(200_000, None, 1), (100_000, None, 25_000)];
     let (ledger, evidence) = replay_budget_closes(agent, model, &closes);
     let expected = [
-        BurnEvidence::LowerBound(2),
+        BurnEvidence::LowerBound(8),
         BurnEvidence::LowerBound(200_000),
     ];
     assert_eq!(evidence, expected, "{case}");
@@ -2136,7 +2166,7 @@ fn a_partial_close_draws_nothing_once_its_spend_settles() {
     let (agent, model) = ("codex", "gpt-6.2-astra");
     // The forecast is the whole allowance, and the close at 1,001 settles at 1,301.
     let (ledger, evidence) = replay_budget_closes(agent, model, &[(400_000, None, 1)]);
-    assert_eq!(evidence, [BurnEvidence::LowerBound(2)], "partial close");
+    assert_eq!(evidence, [BurnEvidence::LowerBound(8)], "partial close");
     for (case, instant, admitted) in [
         ("unsettled partial close", (1_300, 1_300, 0), false),
         ("settled partial close", (1_301, 1_301, 399_999), true),
@@ -2144,6 +2174,204 @@ fn a_partial_close_draws_nothing_once_its_spend_settles() {
     ] {
         assert_budget_placements_case(case, &ledger, agent, model, instant, admitted);
     }
+}
+
+#[test]
+fn a_complete_close_with_cache_writes_draws_its_one_hour_price() {
+    let agent = "claude-code";
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let count = TokenCount::new;
+    // Every close was forecast at the whole allowance and reports no cost.
+    let retain = |model: &str, tokens: Option<TokenUsage>| {
+        let session = Some(Name::of("retained"));
+        let close = close_full("g-0001", Outcome::Held, None, tokens, session);
+        let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+        let forecast = UsdMicros::new(SUB_DOLLAR_ALLOWANCE_MICROS);
+        let prior = request_with("prior", "build", agent, model, forecast, None);
+        let readings = [budget_reading(pool, 999, 0)];
+        let mut ledger = Ledger::new();
+        let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+        ledger.apply(&granted).expect("the budget grant applies");
+        let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+        ledger.apply(&closed).expect("the budget close applies");
+        (ledger, evidence)
+    };
+
+    // Worth 74,000 micros if the writes were kept for five minutes, 104,000 for an hour.
+    let model = "claude-opus-5-6";
+    let tokens = TokenUsage::new(count(1_000), count(1_000), count(10_000), count(0), None);
+    let (ledger, evidence) = retain(model, tokens);
+    assert_eq!(evidence, BurnEvidence::LowerBound(74_000));
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 295_999), true);
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 296_000), false);
+
+    // Both prices are over the burn cap: $1.25M for five minutes, $2M for an hour.
+    let model = "claude-opus-5-5";
+    let writes = count(250_000_000_000);
+    let tokens = TokenUsage::new(count(0), count(0), writes, count(0), None);
+    let (ledger, evidence) = retain(model, tokens);
+    assert_eq!(evidence, BurnEvidence::Unknown);
+    for (allowance, admitted) in [(2_000_000_000_000, false), (2_000_000_000_001, true)] {
+        let bucket = BucketStanding {
+            monthly_spent_micros: Some(0),
+            ..meter(BucketPeriod::Month, BucketScope::Budget, 0, allowance, None)
+        };
+        let readings = [PoolStanding {
+            policy: PoolRoutePolicy::Budgeted,
+            ..fresh_standing(pool, vec![bucket], None, 999)
+        }];
+        // The expected records do not depend on the allowance the helper reads.
+        let (_, expected) = budget_placements(&ledger, agent, model, (1_010, 999, 0), admitted);
+        let actual = expected.each_ref().map(|record| {
+            let Record::Asked { request, .. } = record else {
+                panic!("expected a placement, got {record:?}");
+            };
+            route(&ledger, request, 1_010, &pools, &readings)
+        });
+        assert_eq!(actual, expected, "allowance {allowance}");
+    }
+}
+
+#[test]
+fn a_close_over_the_request_limit_draws_its_long_request_price() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let (codex, gemini) = (("codex", "gpt-6.3-astra"), ("copilot", "gemini-3.1-pro"));
+    let count = TokenCount::new;
+    // Cache writes, cache reads, evidence and the highest spend that still grants. Each
+    // pair of closes is at its model's limit, then one cache read over it. The prices over
+    // the limits have a fraction of a micro-dollar.
+    for ((agent, model), writes, reads, expected, spend) in [
+        (codex, 0, 271_000, Complete(116_800), 283_199),
+        (codex, 0, 271_001, LowerBound(116_800), 166_598),
+        (codex, 1_000, 270_000, LowerBound(126_400), 263_599),
+        (codex, 1_000, 270_001, LowerBound(126_400), 127_398),
+        (gemini, 0, 199_000, Complete(41_920), 358_079),
+        (gemini, 0, 199_001, LowerBound(41_920), 316_218),
+    ] {
+        let case = format!("{model}, {writes} cache writes, {reads} cache reads");
+        let pools = [listed(agent, "budget", None)];
+        let [pool] = &pools;
+        let tokens = TokenUsage::new(count(1_000), count(10), count(writes), count(reads), None);
+        let session = Some(Name::of("retained"));
+        let close = close_full("g-0001", Outcome::Held, None, tokens, session);
+        let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+        assert_eq!(evidence, expected, "{case}");
+
+        // Every close was forecast at the whole allowance and reports no cost.
+        let forecast = UsdMicros::new(SUB_DOLLAR_ALLOWANCE_MICROS);
+        let prior = request_with("prior", "build", agent, model, forecast, None);
+        let readings = [budget_reading(pool, 999, 0)];
+        let mut ledger = Ledger::new();
+        let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+        ledger.apply(&granted).expect("the budget grant applies");
+        let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+        ledger.apply(&closed).expect("the budget close applies");
+        for (spend, admitted) in [(spend, true), (spend + 1, false)] {
+            let reading = (1_010, 999, spend);
+            assert_budget_placements_case(&case, &ledger, agent, model, reading, admitted);
+        }
+    }
+}
+
+#[test]
+fn a_draw_rounds_a_token_price_up_and_evidence_rounds_it_down() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    let (codex, gemini) = (("codex", "gpt-6.3-astra"), ("copilot", "gemini-3.1-pro"));
+    let count = TokenCount::new;
+    // `rest` is the input, output and cache-write count.
+    let usage = |reads, rest| TokenUsage::new(rest, rest, rest, count(reads), None);
+
+    // Complete counts within the request limit are worth 200.8 micros.
+    let tokens = usage(1_004, count(0));
+    assert_close_draws(gemini, None, tokens, Complete(200), 201);
+
+    // Complete counts over the limit are worth 217,600.8 micros at the long-request rates.
+    let tokens = usage(272_001, count(0));
+    assert_close_draws(codex, None, tokens, LowerBound(108_800), 217_601);
+
+    // Partial counts are worth at least 400.4 micros.
+    let tokens = usage(1_001, None);
+    assert_close_draws(codex, None, tokens, LowerBound(400), 401);
+
+    // Partial counts are worth at least 1,000.2 micros, more than the reported cost.
+    let opus = ("claude-code", "claude-opus-5-6");
+    let tokens = usage(5_001, None);
+    assert_close_draws(opus, Some(999), tokens, Unknown, 1_001);
+
+    // One cache read is worth 0.2 micros, which caps the reported cost.
+    let tokens = usage(1, count(0));
+    assert_close_draws(opus, Some(2), tokens, Complete(0), 1);
+}
+
+#[test]
+fn a_partial_close_draws_reasoning_tokens_as_output_when_the_total_is_missing() {
+    let count = TokenCount::new;
+    // The input is worth 320,000 micros and the reasoning tokens at least 80,000, which is
+    // the whole allowance.
+    let tokens = TokenUsage::new(count(160_000), None, count(0), count(0), count(8_000));
+    let expected = BurnEvidence::LowerBound(400_000);
+    assert_close_draws(("codex", "gpt-6.2-sol"), None, tokens, expected, 400_000);
+}
+
+// Checks the evidence of one held close, then that it draws exactly `draw` micros.
+fn assert_close_draws(
+    (agent, model): (&str, &str),
+    cost: Option<u64>,
+    tokens: Option<TokenUsage>,
+    expected: BurnEvidence,
+    draw: u64,
+) {
+    let case = format!("{agent}, {model}, cost {cost:?}, counts {tokens:?}");
+    let cost = cost.map(|micros| UsdMicros::new(micros).expect("a listed cost"));
+    let session = Some(Name::of("retained"));
+    let close = close_full("g-0001", Outcome::Held, cost, tokens, session);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, expected, "{case}");
+
+    // The forecast is one micro, so only the close can draw more.
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, 999, 0)];
+    let prior = request_with("prior", "build", agent, model, UsdMicros::new(1), None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    ledger.apply(&granted).expect(&case);
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    ledger.apply(&closed).expect(&case);
+
+    let left = SUB_DOLLAR_ALLOWANCE_MICROS - draw;
+    assert_budget_placements_case(&case, &ledger, agent, model, (1_010, 999, left), false);
+    if left != 0 {
+        let reading = (1_010, 999, left - 1);
+        assert_budget_placements_case(&case, &ledger, agent, model, reading, true);
+    }
+}
+
+#[test]
+fn a_retained_close_draws_its_cache_writes_at_the_lowest_listed_rate() {
+    let (agent, model) = ("claude-code", "claude-opus-5-6");
+    // The writes are worth at least 250,000 micros, one more than the reported cost.
+    let cost = UsdMicros::new(249_999);
+    let writes = TokenUsage::new(None, None, TokenCount::new(50_000), None, None);
+    let session = Some(Name::of("retained"));
+    let close = close_full("g-0001", Outcome::Held, cost, writes, session);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, BurnEvidence::Unknown);
+
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, 999, 0)];
+    let prior = request_with("prior", "build", agent, model, UsdMicros::new(1), None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    ledger.apply(&granted).expect("the budget grant applies");
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    ledger.apply(&closed).expect("the budget close applies");
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 149_999), true);
+    assert_budget_placements(&ledger, agent, model, (1_010, 999, 150_000), false);
 }
 
 #[test]

@@ -148,6 +148,63 @@ fn the_offer_is_printed_through_a_write_that_can_fail() {
 }
 
 #[test]
+fn the_plan_report_is_printed_through_a_write_that_can_fail() {
+    struct OneByte(Vec<u8>);
+
+    impl std::io::Write for OneByte {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match buf.first() {
+                Some(byte) => {
+                    self.0.push(*byte);
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Fails {
+        on_flush: bool,
+    }
+
+    impl std::io::Write for Fails {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.on_flush {
+                Ok(buf.len())
+            } else {
+                Err(std::io::Error::other("the report's reader went away"))
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.on_flush {
+                Err(std::io::Error::other("the report's reader went away"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let text = "Prompt: 2048 bytes, brief: 12 bytes\nNothing was asked, written, or spent.\n";
+    let mut one_byte = OneByte(Vec::new());
+    print_plan_report(&mut one_byte, text).expect("one byte a call takes the report");
+    assert_eq!(one_byte.0, text.as_bytes());
+    for on_flush in [false, true] {
+        let error = print_plan_report(&mut Fails { on_flush }, text)
+            .expect_err("a write that fails is an error");
+        assert_eq!(
+            error_text(&error),
+            "error: printing the plan report: the report's reader went away",
+            "on_flush {on_flush}"
+        );
+    }
+}
+
+#[test]
 fn capacity_ask_and_close_map_outcomes_and_unreached_to_exact_exit_codes() {
     use upstroke::capacity::protocol::{
         self, Binding, CloseDeny, Closed, Deny, Grant, Name, Profile, Refusal, Time, Token, Wait,

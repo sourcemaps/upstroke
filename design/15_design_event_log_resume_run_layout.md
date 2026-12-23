@@ -378,12 +378,16 @@ or resume reclaims what it then finds.
 **Engine Git children.** Every Git child the workspace manager starts runs with automatic
 maintenance off and attached (`maintenance.auto=false`, `gc.auto=0`, `gc.autoDetach=false`,
 `maintenance.autoDetach=false`), with rerere off (`rerere.enabled=false`), with
-`worktree.useRelativePaths=false`, and with `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty and
-`GIT_TERMINAL_PROMPT=0`. So an engine command never starts maintenance that could prune a
-registration from a detached process; an engine cherry-pick neither applies a resolution recorded at
-some other time nor records one, and rerere state is no longer an input to it; an engine add never
-changes the repository's format; and a command that needs an object a partial clone lacks fails,
-naming it, until the operator fetches it.
+`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, and with
+`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty, `GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`.
+So an engine command never starts maintenance that could prune a registration from a detached
+process; an engine cherry-pick neither applies a resolution recorded at some other time nor records
+one, and rerere state is no longer an input to it; an engine add never changes the repository's
+format; and a command that needs an object a partial clone lacks fails, naming it, until the
+operator fetches it. Git is told to sync the objects and refs an engine command writes before it
+returns, and so before any event the engine appends after it; on Git for Windows, a user's
+`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
+syncs (`core.fsyncMethod`) stays the user's setting (§19).
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
@@ -469,15 +473,17 @@ a role that creates or is handed a repository of its own lost that repository's 
 (`PR326-SCHEMA4-ROLE-ENVIRONMENT-REFUSES-REPLACEMENTS-EVERYWHERE`). A host role reads the managed
 repository's recorded graph through the run's conditional include, the mechanism the next paragraph
 describes for the v0.1 conductor, with its conditions spelled from the workspace manager's own common
-directory and with the residual spellings that paragraph names (root's Q1, open). A container role
-reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
-view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
-accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
-Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
-that depended on one would not be reproducible from the record; an operator who wants the replaced
-history judged rewrites it, and the run judges what the repository then holds. The variable is one
-constant, `NO_REPLACEMENT_OBJECTS` in `src/workspace_manager.rs`, named at each boundary that sets it.
+directory and with the residual spellings that paragraph names (root's Q1, an accepted risk). A
+container role reads it through its projected Git view, whose own `config` sets
+`core.useReplaceRefs = false`; the view is writable and higher-precedence configuration outranks a
+repository's, so that is the policy of the view and not a tamper-proof boundary
+(`src/runner/container/view.rs`; root's Q2, accepted only in its host-witnessed scope). A
+repository a role creates, clones or is handed keeps Git's own semantics, with the two exceptions
+the next paragraph names. A replacement graph is a ref outside the recorded inputs of a run, so
+a verdict that depended on one would not be reproducible from the record; an operator who wants
+the replaced history judged rewrites it, and the run judges what the repository then holds. The
+variable is one constant, `NO_REPLACEMENT_OBJECTS` in `src/workspace_manager.rs`, named at each
+boundary that sets it.
 
 **Exact snapshots are §5's; the recorded graph is every run's.** The released v0.1 path has no exact
 snapshot: its workspace and its ephemeral gate snapshots come from `src/workspace.rs`, frozen at
@@ -489,21 +495,36 @@ conductor installs keeps its gates, reviewers and implementers on the recorded g
 repository the run manages. For every role it appends two conditional includes to
 `GIT_CONFIG_PARAMETERS`, after every entry the role inherits or its overlay sets —
 `includeIf.gitdir:<common dir>.path` and `includeIf.gitdir:<common dir>/worktrees/*.path` — both
-naming a file that holds `[core] useReplaceRefs = false`. Each component of those paths, `worktrees`
-included, is matched with case unless the directory holding it finds it under the other case, and
-then with either case of each ASCII letter; a letter outside ASCII is matched as the canonical path
-spells it. Git reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted
-`GIT_CONFIG_*` pairs, so in the managed repository's main worktree and in every linked one, the
-run's snapshots included, that setting comes last wherever Git names the Git directory in a
-spelling those conditions match. A spelling the filesystem equates with the stored one that they do
-not match, such as a letter outside ASCII in its other case or Unicode normalization, or a character
-the filesystem folds onto an ASCII letter, reads the replaced graph, and a gate over an untouched
+naming a file that holds `[core] useReplaceRefs = false`. Where `worktrees` is itself a link, Git
+resolves it before it matches, so the second condition names a path Git never sees, and a role in
+a linked work tree of such a repository reads the replaced graph
+(`PR781-A-LINKED-REGISTRY-ESCAPES-THE-INCLUDES-OF-A-HOST-ROLE`, deferred). Each component of
+those paths, `worktrees` included, is matched with case unless the directory holding it finds it
+under the other case, and then with either case of each ASCII letter. In a component that holds a
+byte outside ASCII, each run of such bytes, with the ASCII character before it unless that is a dot,
+is written as `*[! -~]*`, any text that holds a byte outside printable ASCII,
+and every other character as in an all-ASCII component: a filesystem may find such a name in a
+spelling its bytes do not give, a letter in its other case or another Unicode normalization. A run
+that is all ASCII once put in lower case and then in upper case, such as `ß`, `ẞ` or the Kelvin
+sign, is written as `?*`, or as `[!.]*` where it starts the name or follows the dot that does,
+because a filesystem may find it under ASCII letters alone. A repository whose path differs from
+the managed one's only in names that fit the same pattern, `cafè` beside `café`, or any name that
+does not start with a dot beside `ß`, is then read as recorded too
+(`PR781-A-NEIGHBOUR-THAT-DIFFERS-IN-AN-ACCENTED-COMPONENT-LOSES-ITS-REPLACEMENTS`, deferred). Git
+reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted `GIT_CONFIG_*`
+pairs, so in the managed repository's main worktree and in every linked one, the run's snapshots
+included, that setting comes last wherever Git names the Git directory in a spelling those
+conditions match. What they still miss, where the filesystem equates it, is another spelling of a
+character they match as itself, such as the Kelvin sign for `k`, the long s for `s` or `ß` for
+`ss`, a run whose only character outside ASCII stands for an ASCII one or for nothing, and a
+character the filesystem ignores, such as a zero-width joiner, added where no wildcard takes it
+up: a role that names the Git directory so reads the replaced graph, and a gate over an untouched
 snapshot then fails
-(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, deferred:
-which spellings name one directory is the filesystem's decision, not Git's and not this code's). A
-repository a role creates for itself matches neither condition
-and keeps its replacements. So does a repository whose path differs from the managed one's only in
-the ASCII case of components held by directories that keep case, unless such a directory also holds
+(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, an accepted
+risk: its record lists the four kinds and gives the reasons). A repository
+a role creates for itself anywhere else matches neither condition and keeps its replacements. So
+does a repository whose path differs from the managed one's only in the case of all-ASCII components
+held by directories that keep case, unless such a directory also holds
 an alias of the managed path's component named with each ASCII letter's case swapped: a junction or
 a bind mount then makes that directory look as though it folds, and the conditions reach the other
 repository too (`PR326-A-JUNCTION-MAKES-A-CASE-SENSITIVE-DIRECTORY-READ-AS-FOLDING`, deferred). Nothing

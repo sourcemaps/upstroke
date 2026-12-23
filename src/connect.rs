@@ -1749,7 +1749,7 @@ mod tests {
         let codex = ConfiguredCodex::new(&tree.path().join("cli"));
         let operator_keys = "[pools.codex]\r\nmonthly_allowance = 275\r\n\
                              endpoint = \"http://localhost:11434/v1\"\r\n";
-        for mismatch in [Roster::Earlier, Roster::AddedEffortMissing] {
+        for mismatch in Roster::UPGRADES {
             codex.roster(mismatch);
             for saved in [operator_keys, "[pools.codex]\nreserve = 0.47\n"] {
                 fs::write(&path, saved).expect("save partial Codex settings without an agent");
@@ -1938,7 +1938,7 @@ mod tests {
     fn force_preserves_saved_codex_pool_bytes_on_roster_upgrade_and_allows_restored_retry() {
         use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
 
-        for mismatch in [Roster::Earlier, Roster::AddedEffortMissing] {
+        for mismatch in Roster::UPGRADES {
             let tree = scratch("codex-roster-pool");
             let path = tree.path().join("pools.toml");
             let codex = ConfiguredCodex::new(&tree.path().join("cli"));

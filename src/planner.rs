@@ -4,6 +4,7 @@
     clippy::disallowed_macros
 )]
 
+pub mod prepare;
 pub mod reply;
 pub mod request;
 
