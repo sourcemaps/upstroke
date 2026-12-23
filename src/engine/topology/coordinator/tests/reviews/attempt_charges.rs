@@ -238,15 +238,8 @@ fn charged_when_the_second_reviews_snapshot_fails(
         error.contains("was made to fail"),
         "the attempt's own error ends the step: {error}"
     );
-    let ran: Vec<AttemptRole> = wide
-        .env
-        .runner
-        .ran()
-        .iter()
-        .filter_map(|ran| role_of(&ran.invocation))
-        .collect();
     assert_eq!(
-        ran,
+        roles_ran(wide),
         vec![
             AttemptRole::Worker,
             AttemptRole::Gate(0),
@@ -254,6 +247,21 @@ fn charged_when_the_second_reviews_snapshot_fails(
         ],
         "the first review ran, and the second did not"
     );
+    charge_that_ends_the_log(wide)
+}
+
+/// The role of each process of an attempt this run's runner was given, in order.
+fn roles_ran(wide: &Wide) -> Vec<AttemptRole> {
+    wide.env
+        .runner
+        .ran()
+        .iter()
+        .filter_map(|ran| role_of(&ran.invocation))
+        .collect()
+}
+
+/// The charge of a run's first attempt, which is the last event of the log.
+fn charge_that_ends_the_log(wide: &Wide) -> crate::topology::events::AttemptCharged {
     let mut events = wide.env.durable_events();
     assert_eq!(
         kinds_of(&events),
@@ -271,12 +279,11 @@ fn charged_when_the_second_reviews_snapshot_fails(
     }
 }
 
-/// The passes of a charge: the lens, the price and the outcome of each.
+/// The lens, the price and the outcome of each pass.
 fn passes_of(
-    charged: &crate::topology::events::AttemptCharged,
+    reviews: &[ReviewRecord],
 ) -> Vec<(&str, Option<f64>, crate::events::ReviewPassOutcome)> {
-    charged
-        .reviews
+    reviews
         .iter()
         .map(|review| (review.pass.as_str(), review.cost_usd, review.outcome))
         .collect()
@@ -478,7 +485,7 @@ pub(super) fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_
         "the charge holds the worker's price, for the attempt that paid it"
     );
     assert_eq!(
-        passes_of(&charged),
+        passes_of(&charged.reviews),
         vec![(
             crate::review::Lens::Acceptance.name(),
             Some(REVIEW_PRICE),
@@ -564,7 +571,7 @@ pub(super) fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
         "the record states the unknown price as `null`: {line}"
     );
     assert_eq!(
-        passes_of(&charged),
+        passes_of(&charged.reviews),
         vec![(
             crate::review::Lens::Acceptance.name(),
             Some(REVIEW_PRICE),
@@ -741,6 +748,219 @@ pub(super) fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempt
         "a charge whose append failed is not in the live total: {live}"
     );
     live_total_is_the_logs(&wide, key);
+}
+
+/// The price a reviewer reports for each reply under [`pricing_replies`].
+const REPLY_PRICE: f64 = 0.25;
+
+/// Adapters of a run whose workers report no price and whose reviewers report [`REPLY_PRICE`] for
+/// each reply, with or without a verdict.
+fn pricing_replies() -> Arc<crate::engine::topology::scaffold::ScaffoldAdapters> {
+    Arc::new(
+        crate::engine::topology::scaffold::ScaffoldAdapters::pricing_what_is_printed(
+            None,
+            Some(REPLY_PRICE),
+        ),
+    )
+}
+
+/// Answers as [`wide_responder`] does, but the first call of every review prints no verdict.
+fn giving_no_verdict_at_first(tasks: &[WideTask]) -> RecordingRunner {
+    use crate::engine::topology::scaffold::{AnsweringAdapter, exited};
+    use crate::runner::invocation::SequenceRole;
+    let respond = wide_responder(tasks, &[]);
+    RecordingRunner::new().answering(Box::new(move |request| match &request.invocation {
+        InvocationId::Attempt {
+            role: AttemptRole::ReviewPass(_),
+            ..
+        }
+        | InvocationId::Sequence {
+            role: SequenceRole::ReviewPass(_),
+            ..
+        } => Ok(exited(0, AnsweringAdapter::NO_VERDICT.to_owned())),
+        _ => respond(request),
+    }))
+}
+
+/// A durable run of one task at width one whose worker reports no price and whose reviewer is
+/// asked again.
+fn reviewed_without_a_verdict_at_first(tag: &str) -> Wide {
+    let tasks = [WideTask::independent("alpha")];
+    let runner = giving_no_verdict_at_first(&tasks);
+    let mut wide = Wide::durable(tag, &tasks, 1, WidePlans::default(), runner);
+    wide.env.adapters = pricing_replies();
+    wide
+}
+
+pub(super) fn a_first_call_whose_re_ask_ends_unresolved_is_charged_and_counts_against_the_ceiling()
+{
+    let key = TaskKey(0);
+    let mut wide = reviewed_without_a_verdict_at_first("coordinator-unresolved-re-ask");
+    wide.env.runner.ending_unresolved(
+        AttemptIdentities::new(key, GenerationId(0), AttemptNumber(1)).review_reask(0, 0),
+    );
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect_err("the re-ask ends unresolved")
+        .to_string();
+    assert!(
+        error.contains("could not establish"),
+        "the re-ask's own error ends the step: {error}"
+    );
+    assert_eq!(
+        roles_ran(&wide),
+        vec![
+            AttemptRole::Worker,
+            AttemptRole::Gate(0),
+            AttemptRole::ReviewPass(0),
+            AttemptRole::ReviewReask(0)
+        ],
+        "the first call returned, and the reviewer was asked again"
+    );
+    let charged = charge_that_ends_the_log(&wide);
+    assert_eq!(
+        charged_attempts(&wide.env.durable_events()),
+        vec![(key, GenerationId(0), AttemptNumber(1), None)],
+        "the worker's price is unknown"
+    );
+    assert_eq!(
+        passes_of(&charged.reviews),
+        vec![(
+            crate::review::Lens::Acceptance.name(),
+            Some(REPLY_PRICE),
+            crate::events::ReviewPassOutcome::Unavailable
+        )],
+        "the pass that was still running is charged what its first call cost"
+    );
+    live_total_is_the_logs(&wide, key);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - REPLY_PRICE).abs() < 1e-9,
+        "the run total is the first call's price: {spent}"
+    );
+
+    let ceiling = crate::engine::topology::select::Ceiling {
+        run_usd: Some(REPLY_PRICE),
+        task_usd: None,
+    };
+    let answering = giving_no_verdict_at_first(&[WideTask::independent("alpha")]);
+    let (_, mut wide) = wide
+        .resume("inc-2", answering, ceiling)
+        .expect("the next process resumes");
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let progress = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect("the ceiling is reported, not refused");
+    assert!(
+        matches!(progress, Progress::BudgetExceeded),
+        "the ceiling stops the run: {progress:?}"
+    );
+    assert_eq!(workers_started(&wide), 0, "no second worker starts");
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 1, "{kinds:?}");
+    assert_eq!(count(&events, "attempt_charged"), 1, "{kinds:?}");
+}
+
+pub(super) fn a_re_ask_that_answers_is_charged_once() {
+    let key = TaskKey(0);
+    let mut wide = reviewed_without_a_verdict_at_first("coordinator-answered-re-ask");
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let progress = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect("the re-ask's verdict settles the attempt");
+    assert!(
+        matches!(progress, Progress::Settled { accepted: true, .. }),
+        "the attempt is promoted: {progress:?}"
+    );
+    assert_eq!(
+        roles_ran(&wide).last(),
+        Some(&AttemptRole::ReviewReask(0)),
+        "the reviewer was asked again"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_charged"), 0, "{kinds:?}");
+    let recorded: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::CandidatePrepared { data } => {
+                Some((data.attempt.cost_usd, passes_of(&data.attempt.reviews)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(
+            None,
+            vec![(
+                crate::review::Lens::Acceptance.name(),
+                Some(2.0 * REPLY_PRICE),
+                crate::events::ReviewPassOutcome::Passed
+            )]
+        )],
+        "the candidate's record holds one pass, at the price of both calls: {kinds:?}"
+    );
+    live_total_is_the_logs(&wide, key);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - 2.0 * REPLY_PRICE).abs() < 1e-9,
+        "the run total holds each call once: {spent}"
+    );
+}
+
+pub(super) fn a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once() {
+    let sequence = SequenceId(2);
+    let mut wide = stale_at_width_one("coordinator-verification-re-ask", 1, unlimited());
+    let runner = giving_no_verdict_at_first(&two());
+    runner.ending_unresolved(SequenceIdentities::new(sequence).review_reask(0, 0));
+    wide.env.runner = Arc::new(runner);
+    wide.env.adapters = pricing_replies();
+    let before = wide.run.spend().run_usd();
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect_err("the re-ask ends unresolved")
+        .to_string();
+    assert!(
+        error.contains("could not establish"),
+        "the re-ask's own error ends the step: {error}"
+    );
+    let events = wide.env.durable_events();
+    let records = charged_records(&events);
+    let recorded: Vec<_> = records
+        .iter()
+        .map(|(sequence, reviews)| (*sequence, passes_of(reviews)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(
+            sequence,
+            vec![(
+                crate::review::Lens::Acceptance.name(),
+                Some(REPLY_PRICE),
+                crate::events::ReviewPassOutcome::Unavailable
+            )]
+        )],
+        "the record holds the pass that was still running: {:?}",
+        kinds_of(&events)
+    );
+    live_total_is_the_logs(&wide, started_key(&events, sequence));
+    let added = wide.run.spend().run_usd() - before;
+    assert!(
+        (added - REPLY_PRICE).abs() < 1e-9,
+        "the live total holds the first call once: {added}"
+    );
 }
 
 /// Drives a run at width three until the first gate of `of`, whose worker has returned, panics

@@ -14,9 +14,11 @@ use super::super::identity::SequenceIdentities;
 use super::super::integrate::{IntegrationJournal, Verification, Verified, VerifyRequest};
 use super::super::preflight::Carried;
 use super::super::seams::TopologyHooks;
-use super::super::select::{Spend, Standing};
+use super::super::select::Standing;
 use super::emitter::IntegrationCx;
 use super::operator::Driver;
+
+pub use super::super::attempt::SpendAccount;
 
 pub(in crate::engine::topology) struct DrivenJournal<'d, D: ?Sized>(pub &'d mut D);
 
@@ -78,7 +80,7 @@ impl Verification for IntegrationCx<'_, '_> {
     fn verify(&mut self, request: &VerifyRequest<'_>) -> Result<Verified, UpstrokeError> {
         let decisions = self.brief.decisions(request.candidate.key);
         let job = VerificationJob::of(self.emitter.state.fold, request, decisions)?;
-        let mut charged = Vec::new();
+        let mut account = SpendAccount::default();
         let outcome = {
             let ledger = std::sync::Mutex::new(&mut *self.invocations);
             let carried = Carried::default();
@@ -99,13 +101,10 @@ impl Verification for IntegrationCx<'_, '_> {
                 reviews: self.seams.reviews,
                 input_policy: self.seams.input_policy,
             };
-            let mut account = SpendAccount {
-                spend: Some(&mut *self.spend),
-                key: request.candidate.key,
-                charged: &mut charged,
-            };
             verification_body(&mut work, &job, &mut account)
         };
+        let charged = account.into_passes();
+        self.spend.record_reviews(request.candidate.key, &charged);
         self.charged.clone_from(&charged);
         verified(outcome, charged, request.sequence)
     }
@@ -328,21 +327,6 @@ pub fn verification_body(
         },
         account,
     )
-}
-
-pub struct SpendAccount<'a> {
-    pub spend: Option<&'a mut Spend>,
-    pub key: TaskKey,
-    pub charged: &'a mut Vec<crate::events::ReviewRecord>,
-}
-
-impl ReviewAccount for SpendAccount<'_> {
-    fn charge(&mut self, review: &crate::events::ReviewRecord) {
-        if let Some(spend) = self.spend.as_deref_mut() {
-            spend.record_review_cost(self.key, review.cost_usd);
-        }
-        self.charged.push(review.clone());
-    }
 }
 
 pub(in crate::engine::topology) struct Charged {

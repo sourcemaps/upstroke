@@ -217,10 +217,11 @@ pub struct AttemptInterrupted4 {
     pub detail: String,
 }
 
-/// What an attempt spent, recorded on its own: the price its worker reported and the review
-/// passes that returned, in order. An `attempt_finished` or a `candidate_prepared` carries the
-/// same spend; this is its record for an attempt whose judgement failed before either was
-/// written.
+/// What an attempt spent, recorded on its own: the price its worker reported and its review
+/// passes, in order. A pass that was still running when the attempt ended is among them, last,
+/// once one of its processes had returned. An `attempt_finished` or a `candidate_prepared`
+/// carries the same spend; this is its record for an attempt whose judgement failed before either
+/// was written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptCharged {

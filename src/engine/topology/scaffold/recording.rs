@@ -752,8 +752,14 @@ pub(in crate::engine::topology) struct AnsweringAdapter {
 }
 
 impl AnsweringAdapter {
-    /// This adapter with other prices: `review_usd` for the output of a process that answered
-    /// with the scaffold's verdict, which its reviewers do, and `worker_usd` for any other.
+    /// A reviewer's reply that holds no verdict. The review is asked again for it, where the
+    /// adapter hands back what its process printed.
+    pub(in crate::engine::topology) const NO_VERDICT: &'static str =
+        "the scaffold's reviewer read the diff and gave no verdict";
+
+    /// This adapter with other prices: `review_usd` for the output of a process that answered as
+    /// the scaffold's reviewers do, with the verdict or with [`Self::NO_VERDICT`], and
+    /// `worker_usd` for any other.
     pub(in crate::engine::topology) const fn pricing(
         self,
         worker_usd: Option<f64>,
@@ -872,7 +878,7 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
             }),
             session_id: Some(format!("{}-session", self.id)),
             usage: None,
-            cost_usd: if out.stdout == PASSING_VERDICT {
+            cost_usd: if out.stdout == PASSING_VERDICT || out.stdout == Self::NO_VERDICT {
                 self.review_usd
             } else {
                 self.worker_usd
@@ -945,6 +951,18 @@ impl ScaffoldAdapters {
     ) -> Self {
         Self {
             primary: AnsweringAdapter::passing(AGENT).pricing(worker_usd, review_usd),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// [`Self::pricing`] with a primary that hands back what its process printed, so what a
+    /// test's responder prints for a review decides whether the reply holds a verdict.
+    pub(in crate::engine::topology) const fn pricing_what_is_printed(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter::echoing(AGENT).pricing(worker_usd, review_usd),
             second: AnsweringAdapter::passing(REVIEW_AGENT),
         }
     }

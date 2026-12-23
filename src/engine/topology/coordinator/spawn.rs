@@ -287,8 +287,7 @@ impl Coordinator<'_> {
             },
         );
         let handle = self.runtime.spawn_blocking(move || {
-            let mut charged = Vec::new();
-            let key = job.candidate.key;
+            let mut account = SpendAccount::default();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut work = Work {
                     manager: &seams.manager,
@@ -303,11 +302,6 @@ impl Coordinator<'_> {
                     reviews: &*seams.reviews,
                     input_policy: &*seams.input_policy,
                 };
-                let mut account = SpendAccount {
-                    spend: None,
-                    key,
-                    charged: &mut charged,
-                };
                 verification_body(&mut work, &job, &mut account)
             }))
             .unwrap_or_else(|panic| Err(JudgeError::Other(panicked(panic.as_ref()))));
@@ -315,7 +309,7 @@ impl Coordinator<'_> {
                 pipeline,
                 identity: sent,
                 outcome: Box::new(outcome),
-                charged,
+                charged: account.into_passes(),
             });
         });
         self.handles.push(handle);

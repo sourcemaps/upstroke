@@ -29,7 +29,7 @@ pub use self::judge::{
 pub use self::types::{
     AttemptPlan, AttemptPlans, AttemptRun, AttemptSpend, Capture, GatePlan, InputsRequest,
     NoReviewAccount, PlanRequest, ReviewAccount, ReviewInputPolicy, ReviewInputs, ReviewPasses,
-    ReviewerPlan, VerificationPlan, VerificationRequest,
+    ReviewerPlan, SpendAccount, VerificationPlan, VerificationRequest,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -650,8 +650,8 @@ impl Work<'_> {
 }
 
 /// Runs one attempt's worker and judges what it left. The worker's price is in `spend` as soon as
-/// the worker's output is parsed, and each review pass as soon as it returns, so a caller that
-/// gets an error from a later step still has them.
+/// the worker's output is parsed, and each review pass as soon as one of its processes has
+/// returned, so a caller that gets an error from a later step still has them.
 pub fn attempt_body(
     work: &mut Work<'_>,
     job: &AttemptJob,

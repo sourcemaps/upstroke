@@ -370,6 +370,21 @@ fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_
 }
 
 #[test]
+fn a_first_call_whose_re_ask_ends_unresolved_is_charged_and_counts_against_the_ceiling() {
+    attempt_charges::a_first_call_whose_re_ask_ends_unresolved_is_charged_and_counts_against_the_ceiling();
+}
+
+#[test]
+fn a_re_ask_that_answers_is_charged_once() {
+    attempt_charges::a_re_ask_that_answers_is_charged_once();
+}
+
+#[test]
+fn a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once() {
+    attempt_charges::a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once();
+}
+
+#[test]
 fn a_panic_after_the_worker_returned_keeps_its_price() {
     attempt_charges::a_panic_after_the_worker_returned_keeps_its_price();
 }
