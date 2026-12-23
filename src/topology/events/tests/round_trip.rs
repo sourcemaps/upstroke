@@ -902,12 +902,22 @@ fn a_line_that_says_the_same_in_another_spelling_is_read() {
             citation
         )
     };
+    let snapshot = canonical_events()
+        .into_iter()
+        .find(|event| event["event"] == "capacity_snapshot")
+        .expect("an informational kind")
+        .to_string();
+    let every_value = r#""data":{"zz":[null,false,-1,18446744073709551616,[[2],{"a":"b"}]],"#;
+    let unknown = snapshot.replacen(r#""data":{"#, every_value, 1);
+    assert_ne!(unknown, snapshot);
     let mut reads = vec![
+        ("an unknown column with every kind of value", unknown),
         (
             "a dollar amount of 17 digits",
             spent(23.220_184_556_389_782),
         ),
         ("another one", spent(1.016_139_299_999_999_9)),
+        ("one far below a cent", spent(5.924_227_831_275_747e-10)),
         ("a limit of 5.00", limit.replace("5.0", "5.00")),
         ("a limit of 5e0", limit.replace("5.0", "5e0")),
         ("spaces around the colons", limit.replace("\":", "\" : ")),
@@ -938,7 +948,7 @@ fn a_line_that_says_the_same_in_another_spelling_is_read() {
             reads.push(("an empty list of mounts", value.to_string()));
         }
     }
-    assert_eq!(reads.len(), 10, "both run records name a runner");
+    assert_eq!(reads.len(), 12, "both run records name a runner");
     for (name, text) in &reads {
         assert_eq!(
             from_a_log(text).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}")),
