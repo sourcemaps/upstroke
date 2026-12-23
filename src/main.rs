@@ -2422,11 +2422,11 @@ mod tests {
     enum Kind {
         Folder,
         File(Vec<u8>),
-        Link,
+        Link(PathBuf),
         Other,
     }
 
-    /// Everything under `root`, sorted by path. Links are listed and not followed.
+    /// Everything under `root`, sorted by path. Links are listed with their target and not followed.
     fn listing(root: &std::path::Path) -> Vec<(PathBuf, Kind)> {
         let mut found = Vec::new();
         let mut folders = vec![root.to_path_buf()];
@@ -2435,7 +2435,7 @@ mod tests {
                 let path = entry.expect("read an entry").path();
                 let looked = std::fs::symlink_metadata(&path).expect("look at an entry");
                 let kind = if looked.is_symlink() {
-                    Kind::Link
+                    Kind::Link(std::fs::read_link(&path).expect("read a link"))
                 } else if looked.is_dir() {
                     folders.push(path.clone());
                     Kind::Folder
@@ -2477,6 +2477,65 @@ mod tests {
         SkillCommand::Uninstall {
             agent: SkillAgent::ClaudeCode,
             force,
+        }
+    }
+
+    /// Install and uninstall, each without and with force.
+    const fn all_four_changes() -> [(&'static str, SkillCommand); 4] {
+        [
+            ("install", install(false)),
+            ("install --force", install(true)),
+            ("uninstall", uninstall(false)),
+            ("uninstall --force", uninstall(true)),
+        ]
+    }
+
+    /// Makes a link at `link`: a symbolic link on Unix, and on Windows a junction, which needs no
+    /// privilege but leads to a folder only.
+    fn make_link(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("make a symbolic link");
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(
+                output.status.success(),
+                "making a junction failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let made = std::fs::symlink_metadata(link).expect("look at the link");
+        assert!(made.is_symlink());
+    }
+
+    /// Checks that `status` says "not managed" because of `problem`, that all four changes refuse
+    /// and name it, and that none of the five changes anything. `problem` is a path and what is
+    /// wrong with it.
+    fn assert_left_alone(scratch: &Scratch, problem: &str) {
+        let shown = scratch.place(SkillAgent::ClaudeCode).shown();
+        let before = listing(&scratch.root);
+        let report = scratch
+            .run(SkillCommand::Status)
+            .expect("status reports what it finds");
+        assert!(
+            report.contains(&format!("{shown}: not managed: {problem}\n")),
+            "{report}"
+        );
+        assert_eq!(listing(&scratch.root), before, "status");
+
+        for (what, action) in all_four_changes() {
+            let error = scratch.run(action).expect_err(what);
+            let text = error_text(&error);
+            assert!(
+                text.starts_with(&format!("error: {problem}, so upstroke leaves it")),
+                "{what}: {text}"
+            );
+            assert_eq!(listing(&scratch.root), before, "{what}");
         }
     }
 
@@ -2845,5 +2904,192 @@ mod tests {
         assert!(out.contains(&format!("deleted {shown}\n")), "{out}");
         assert!(listing(place.dir()).is_empty());
         status_names("not installed");
+    }
+
+    #[test]
+    fn a_link_at_the_skill_folder_is_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let target = scratch.root.join("target");
+        std::fs::create_dir(&target).expect("create the link's target");
+        std::fs::write(target.join("SKILL.md"), skill::text()).expect("write the exact text");
+        let skills = place.dir().parent().expect("a folder of skills");
+        std::fs::create_dir_all(skills).expect("create the folder of skills");
+        make_link(place.dir(), &target);
+
+        let dir = one_line(place.dir().display().to_string());
+        assert_left_alone(&scratch, &format!("{dir} is a link"));
+    }
+
+    #[test]
+    fn a_link_at_the_skill_file_is_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let problem = format!("{} is a link", place.shown());
+        let target = scratch.root.join("target");
+        #[cfg(unix)]
+        std::fs::write(&target, skill::text()).expect("write the exact text");
+        #[cfg(windows)]
+        std::fs::create_dir(&target).expect("create the junction's target");
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        make_link(place.file(), &target);
+        assert_left_alone(&scratch, &problem);
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&target).expect("delete the link's target");
+            assert_left_alone(&scratch, &problem);
+        }
+    }
+
+    #[test]
+    fn a_folder_at_the_file_and_a_file_at_the_folder_are_left_alone() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.file()).expect("create a folder at SKILL.md");
+        let shown = place.shown();
+        assert_left_alone(&scratch, &format!("{shown} is not an ordinary file"));
+
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let skills = place.dir().parent().expect("a folder of skills");
+        std::fs::create_dir_all(skills).expect("create the folder of skills");
+        std::fs::write(place.dir(), "mine\n").expect("write a file at the folder's name");
+        let dir = one_line(place.dir().display().to_string());
+        assert_left_alone(&scratch, &format!("{dir} is not a folder"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_at_the_skill_file_does_not_block() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        std::fs::create_dir_all(place.dir()).expect("create the skill's directory");
+        let path = std::ffi::CString::new(place.file().as_os_str().as_bytes())
+            .expect("the path holds no NUL");
+        // SAFETY: `path` is a live NUL-terminated string, and `mkfifo` only reads it.
+        let made = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        let problem = format!("{} is not an ordinary file", place.shown());
+        let (done, answer) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert_left_alone(&scratch, &problem);
+            let _ = done.send(());
+        });
+        // A failed check in the thread closes the channel, and the join then reports it.
+        let waited = answer.recv_timeout(Duration::from_secs(30));
+        assert_ne!(
+            waited,
+            Err(RecvTimeoutError::Timeout),
+            "a command blocked on the pipe"
+        );
+        worker.join().expect("the pipe is left alone");
+    }
+
+    #[test]
+    fn a_linked_parent_is_followed() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        let target = scratch.root.join("target");
+        std::fs::create_dir(&target).expect("create the link's target");
+        let link = scratch.home.join(".claude");
+        make_link(&link, &target);
+
+        let report = scratch.run(install(false)).expect("the link is followed");
+        assert!(
+            report.starts_with(&format!("installed {shown}\n")),
+            "{report}"
+        );
+        let landed = target.join("skills").join("upstroke");
+        assert_eq!(
+            listing(&landed),
+            [(
+                landed.join("SKILL.md"),
+                Kind::File(skill::text().into_bytes())
+            )]
+        );
+
+        let report = scratch.run(SkillCommand::Status).expect("status reports");
+        assert!(
+            report.contains(&format!("{shown}: installed\n")),
+            "{report}"
+        );
+
+        let report = scratch.run(uninstall(false)).expect("a match is deleted");
+        assert!(
+            report.starts_with(&format!("deleted {shown}\n")),
+            "{report}"
+        );
+        assert!(listing(&landed).is_empty());
+        let kept = std::fs::symlink_metadata(&link).expect("the link is still there");
+        assert!(kept.is_symlink());
+    }
+
+    #[test]
+    fn an_unusable_home_stops_every_skill_command_and_makes_nothing() {
+        let scratch = Scratch::new();
+        let missing = scratch.root.join("missing");
+        let file = scratch.root.join("file");
+        std::fs::write(&file, "mine\n").expect("write a file");
+        let before = listing(&scratch.root);
+
+        for (home, problem) in [(missing, "does not exist"), (file, "is not a directory")] {
+            let shown = one_line(home.display().to_string());
+            let message =
+                format!("error: the home directory \"{shown}\" {problem}. Nothing was changed");
+            let status = [("status", SkillCommand::Status)];
+            for (what, action) in status.into_iter().chain(all_four_changes()) {
+                let mut out = Vec::new();
+                let outcome = run_skill(&mut out, action, Some(home.clone()));
+                assert_eq!(error_text(outcome.as_ref().expect_err(what)), message);
+                assert_eq!(report_exit(outcome).code(), 1, "{what}: {message}");
+                assert!(out.is_empty(), "{what}: {message}");
+                assert_eq!(listing(&scratch.root), before, "{what}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_parent_that_is_a_file_stops_the_install() {
+        let scratch = Scratch::new();
+        let place = scratch.place(SkillAgent::ClaudeCode);
+        let shown = place.shown();
+        std::fs::write(scratch.home.join(".claude"), "mine\n").expect("write a file");
+        // Windows reports a path through a file as "not found", so the look finds nothing there.
+        #[cfg(unix)]
+        let (state, problem) = (
+            "cannot be read: ",
+            format!(
+                "{} cannot be read: ",
+                one_line(place.dir().display().to_string())
+            ),
+        );
+        #[cfg(windows)]
+        let (state, problem) = (
+            "not installed\n",
+            format!("making the folder of {shown} failed: "),
+        );
+
+        let before = listing(&scratch.root);
+        let report = scratch.run(SkillCommand::Status).expect("status reports");
+        assert!(report.contains(&format!("{shown}: {state}")), "{report}");
+        assert_eq!(listing(&scratch.root), before);
+
+        for force in [false, true] {
+            let error = scratch
+                .run(install(force))
+                .expect_err("there is no folder to install into");
+            let text = error_text(&error);
+            assert!(
+                text.starts_with(&format!("error: {problem}")),
+                "force {force}: {text}"
+            );
+            assert_eq!(listing(&scratch.root), before, "force {force}");
+        }
     }
 }
