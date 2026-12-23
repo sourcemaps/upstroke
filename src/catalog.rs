@@ -139,6 +139,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         Tier::Mid,
         Family::Anthropic,
     ),
+    entry("codex", "gpt-6.3-astra", Tier::Frontier, Family::OpenAI),
 ];
 
 pub fn lookup(agent: &str, model: &str) -> Option<CatalogEntry> {
@@ -482,14 +483,20 @@ mod tests {
     }
 
     #[test]
-    fn the_two_6_2_codex_models_are_catalogued_last_and_change_no_pick() {
-        for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
-            let found = lookup("codex", model).expect("the Codex 6.2 model is catalogued");
+    fn codex_frontier_models_are_appended_without_changing_the_default_partner() {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let found = lookup("codex", model).expect("the Codex model is catalogued");
             assert_eq!((found.tier, found.family), (Tier::Frontier, Family::OpenAI));
         }
         assert_eq!(
             known_models("codex"),
-            ["gpt-6-astra", "gpt-5.6-sol", "gpt-6.2-sol", "gpt-6.2-astra"]
+            [
+                "gpt-6-astra",
+                "gpt-5.6-sol",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.3-astra",
+            ]
         );
         assert_eq!(
             different_family_at(Tier::Frontier, Family::Anthropic, everything)
@@ -500,6 +507,10 @@ mod tests {
             ("codex", "gpt-6.2"),
             ("codex", "gpt-6-2-sol"),
             ("claude-code", "gpt-6.2-sol"),
+            ("codex", "gpt-6.3"),
+            ("codex", "gpt-6.3-astra-xhigh"),
+            ("codex", "gpt-6.3-sol"),
+            ("copilot", "gpt-6.3-astra"),
         ] {
             assert!(
                 lookup(agent, model).is_none(),

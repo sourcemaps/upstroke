@@ -29,7 +29,7 @@ pub(super) fn run_a_roster_upgrade_preserves_sequential_review_identity_until_a_
     use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
 
     for (schema, recorded) in [(3, true), (2, true), (2, false)] {
-        for mismatch in [Roster::Earlier, Roster::AddedEffortMissing] {
+        for mismatch in Roster::UPGRADES {
             let (tree, repo) = temp_engine_repo("roster-resume");
             seed(
                 &repo,
@@ -123,7 +123,7 @@ pub(super) fn run_a_roster_upgrade_preserves_sequential_review_identity_until_a_
                     sleeper: None,
                 },
             )
-            .expect("subsequent four-model resume replays the preserved plan");
+            .expect("subsequent full-roster resume replays the preserved plan");
             assert_eq!(completed.outcome(), RunOutcome::Complete);
             assert_eq!(task(&completed, "t1").review_models, ["gpt-6-astra"]);
             assert!(codex.calls().contains("--model gpt-6-astra"));
@@ -221,19 +221,21 @@ pub(super) fn run_schema_four_replays_its_codex_reviewer_after_roster_restoratio
         first["data"]["probed_agents"],
         serde_json::json!(["claude-code", "codex"])
     );
-    codex.roster(Roster::Earlier);
     let worker = CountedStub::new();
-    let error = resume_with(
-        &resume_options(&repo, &initial.run_id),
-        &RosterAdapters {
-            worker: &worker,
-            codex: &codex,
-        },
-    )
-    .expect_err("schema 4 still requires its recorded probe set")
-    .to_string();
-    assert!(error.contains("codex roster upgrade"), "{error}");
-    assert_eq!(worker.asked().1, 0);
+    for mismatch in Roster::UPGRADES {
+        codex.roster(mismatch);
+        let error = resume_with(
+            &resume_options(&repo, &initial.run_id),
+            &RosterAdapters {
+                worker: &worker,
+                codex: &codex,
+            },
+        )
+        .expect_err("schema 4 still requires its recorded probe set")
+        .to_string();
+        assert!(error.contains("codex roster upgrade"), "{error}");
+        assert_eq!(worker.asked().1, 0);
+    }
     codex.roster(Roster::Full);
     let answers = ScriptedAnswers::new(vec![Answer::Answered {
         text: "continue".to_owned(),

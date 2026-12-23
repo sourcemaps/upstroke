@@ -159,9 +159,10 @@ pub(super) fn parse_login_status(out: &ProcessOutput) -> Discovery {
              metered dollars",
         );
     } else if text.contains("api key") {
+        discovery.shape = Some(PoolKind::ApiKey);
         discovery = discovery.with_note(
-            "signed in with an API key; the pool kind below is a default rather than something \
-             detected",
+            "signed in with an API key, so this pool is metered dollars rather than a rate-limit \
+             window",
         );
     }
     discovery
