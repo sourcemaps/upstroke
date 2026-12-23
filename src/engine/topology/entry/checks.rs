@@ -280,7 +280,7 @@ fn checkout_mount_context(
         std::env::var_os(crate::workspace_manager::COMMON_DIR).as_deref(),
     )?;
     MountContext::bind(
-        repo_root,
+        workspace.root(),
         RepositoryGit {
             git_dir: &git_dir,
             common_dir: &common_dir,
