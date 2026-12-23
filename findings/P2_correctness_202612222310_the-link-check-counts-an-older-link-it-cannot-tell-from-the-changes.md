@@ -46,11 +46,11 @@ macOS has shown it.
 ## A link that leaves only by the text of its target
 
 The check follows each link twice: as the system does, and with a name and the `..` after it dropped
-from every target first, as Node does. A target such as `d/../../outside`, where `d` is a link to a
-folder two levels down, stays inside for the system and leaves only the second way. A change that
-adds or alters such a link fails, also in a repository where no gate runs a program that reads a
-target like that. This is meant: the check cannot know what a gate runs. The worker is told of the
-second way, and gets out of it with a target that has no `..` after a name.
+from every target first, as Node's `realpathSync` does. A target such as `d/../../outside`, where
+`d` is a link to a folder two levels down, stays inside for the system and leaves only the second
+way. A change that adds or alters such a link fails, also in a repository where no gate runs a
+program that reads a target like that. This is meant: the check cannot know what a gate runs. The
+worker is told of the second way, and gets out of it with a target that has no `..` after a name.
 
 ## A link that takes more than 64 links to come to its end
 
