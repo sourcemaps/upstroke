@@ -164,6 +164,16 @@ disallowed-methods = [
     # these resolve only where windows_sys is linked: the msvc-target clippy run
     # enforces them, and `effects::tests::
     # socket_denials_refuse_types_and_constructors` proves each refusal on Windows.
+    #
+    # A denial says nothing in a module whose allow covers this lint. There the
+    # `[windows_sys]` table of `effects/wrappers.toml` holds: it has a row for
+    # each function denied under `windows_sys::`, here and above, and the row's
+    # `files` are the source files that may name the function. `effects::tests::
+    # every_windows_sys_item_the_tree_names_is_classified_and_the_effects_are_denied`
+    # fails on a file that names one and is not in its row, and on a file in the
+    # row that no longer names it. One limit stays: a function that a file
+    # declares by hand in an `extern` block under another name, with
+    # `link_name`, is seen neither by that comparison nor by these denials.
     { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeW", reason = "UPSTROKE-EFFECT: creates an instance of a named pipe, a server end any local process can open by its name; only upstroke::capacity_serve::win_pipe may call it" },
     { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeA", reason = "UPSTROKE-EFFECT: creates an instance of a named pipe whose name is in the ANSI code page; only upstroke::capacity_serve::win_pipe may call it, and it names its pipe in UTF-16" },
     { path = "windows_sys::Win32::System::Pipes::ConnectNamedPipe", reason = "UPSTROKE-EFFECT: waits for a client to open a pipe instance and connects the server end to it; only upstroke::capacity_serve::win_pipe may call it" },

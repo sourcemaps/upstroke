@@ -2927,9 +2927,27 @@ not_an_effect = [
 #
 # An item is an EFFECT when `clippy.toml` denies it: the 24 functions it names
 # under `windows_sys::`, the process, job and file-lock calls and those of the
-# named-pipe transport. The test holds this list and those denials to one set,
-# in both directions. Every other path the tree names is in `not_an_effect`,
-# most of them constants, types and records.
+# named-pipe transport. Each has one `[[windows_sys.effect]]` row. The test
+# holds the rows and those denials to one set, in both directions, and refuses
+# a second row for a path. Every other path the tree names is in
+# `not_an_effect`, most of them constants, types and records.
+#
+# A row's `files` are the source files, tests included, that may name the
+# function, and each of them does. The same test holds the tree to them: a file
+# that names the function and is not in its row fails it, and so does a file in
+# the row that does not name the function or is not among the scanned sources.
+# So a module whose allowance covers `clippy::disallowed_methods` still cannot
+# call an effect that another file's row holds. A file names a function when its
+# code holds the last part of the path as a whole word: in an import, a full
+# path, a path through `super::`, or a declaration by hand under that name.
+# Because the comparison goes by the name, no file, listed or not, may import an
+# effect with a public `use` or rename it with `as`.
+# `effects::tests::a_win32_effect_is_named_only_in_the_files_its_row_lists`
+# shows the comparison each of these cases.
+#
+# One limit stays: a function that a file declares by hand in an `extern` block
+# under another name, with `link_name`, is seen neither by this comparison nor
+# by the Clippy denials.
 #
 # Some functions in `not_an_effect` look like effects:
 #   * `CreatePipe` makes an anonymous pair of pipe handles that only the
@@ -2952,36 +2970,6 @@ not_an_effect = [
 #     `src/capacity_serve/win_pipe.rs`, and `source_identity` in
 #     `src/runner/container/resolve.rs`.
 [windows_sys]
-# No code in the tree names `CreateProcessW`, `TerminateProcess`,
-# `OpenJobObjectW` or the seven pipe calls `clippy.toml` says the transport
-# never makes: an effect is in this list because `clippy.toml` denies it,
-# whether or not the tree names it.
-effect = [
-    "Win32::Storage::FileSystem::CreateDirectoryW",
-    "Win32::Storage::FileSystem::LockFileEx",
-    "Win32::Storage::FileSystem::UnlockFileEx",
-    "Win32::System::Console::SetConsoleCtrlHandler",
-    "Win32::System::JobObjects::AssignProcessToJobObject",
-    "Win32::System::JobObjects::CreateJobObjectW",
-    "Win32::System::JobObjects::OpenJobObjectW",
-    "Win32::System::JobObjects::SetInformationJobObject",
-    "Win32::System::JobObjects::TerminateJobObject",
-    "Win32::System::Pipes::CallNamedPipeA",
-    "Win32::System::Pipes::CallNamedPipeW",
-    "Win32::System::Pipes::ConnectNamedPipe",
-    "Win32::System::Pipes::CreateNamedPipeA",
-    "Win32::System::Pipes::CreateNamedPipeW",
-    "Win32::System::Pipes::DisconnectNamedPipe",
-    "Win32::System::Pipes::ImpersonateNamedPipeClient",
-    "Win32::System::Pipes::TransactNamedPipe",
-    "Win32::System::Pipes::WaitNamedPipeA",
-    "Win32::System::Pipes::WaitNamedPipeW",
-    "Win32::System::Threading::CreateProcessW",
-    "Win32::System::Threading::OpenProcess",
-    "Win32::System::Threading::ResumeThread",
-    "Win32::System::Threading::SuspendThread",
-    "Win32::System::Threading::TerminateProcess",
-]
 not_an_effect = [
     "Win32::Foundation::CloseHandle",
     "Win32::Foundation::ERROR_ACCESS_DENIED",
@@ -3135,4 +3123,104 @@ not_an_effect = [
     "Win32::System::Threading::WaitForMultipleObjects",
     "Win32::System::Threading::WaitForSingleObject",
 ]
+
+# An effect has a row because `clippy.toml` denies it, whether or not the tree
+# names it. An empty `files` says that no file may name the function: so it is
+# for `CreateProcessW`, `TerminateProcess`, `OpenJobObjectW` and the seven pipe
+# calls `clippy.toml` says the transport never makes.
+[[windows_sys.effect]]
+path = "Win32::Storage::FileSystem::CreateDirectoryW"
+files = ["src/capacity_serve/win_pipe.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::Storage::FileSystem::LockFileEx"
+files = ["src/rundir/locks.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::Storage::FileSystem::UnlockFileEx"
+files = ["src/rundir/locks.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Console::SetConsoleCtrlHandler"
+files = ["src/capacity_serve/win_pipe.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::JobObjects::AssignProcessToJobObject"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::JobObjects::CreateJobObjectW"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::JobObjects::OpenJobObjectW"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::JobObjects::SetInformationJobObject"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::JobObjects::TerminateJobObject"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::CallNamedPipeA"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::CallNamedPipeW"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::ConnectNamedPipe"
+files = ["src/capacity_serve/win_pipe.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::CreateNamedPipeA"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::CreateNamedPipeW"
+files = ["src/capacity_serve/win_pipe.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::DisconnectNamedPipe"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::ImpersonateNamedPipeClient"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::TransactNamedPipe"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::WaitNamedPipeA"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Pipes::WaitNamedPipeW"
+files = ["src/capacity_serve/win_pipe.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Threading::CreateProcessW"
+files = []
+
+[[windows_sys.effect]]
+path = "Win32::System::Threading::OpenProcess"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Threading::ResumeThread"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Threading::SuspendThread"
+files = ["src/agent/proc.rs"]
+
+[[windows_sys.effect]]
+path = "Win32::System::Threading::TerminateProcess"
+files = []
 

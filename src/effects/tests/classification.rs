@@ -10,8 +10,8 @@ pub(super) mod checks {
     use std::fs;
 
     use crate::effects::tests::{
-        ClippyToml, ModuleClassification, Wrappers, denylist, denylist_from, repo_root,
-        scanned_sources, wrappers, wrappers_from,
+        ClippyToml, ModuleClassification, WindowsSysEffect, Wrappers, denylist, denylist_from,
+        repo_root, scanned_sources, wrappers, wrappers_from,
     };
     use crate::effects::{
         CLASSIFIED_MODULES, CLIPPY_TOML, OwnerHeader, OwnerScope, RUSTC_WHITESPACE, WRAPPERS_TOML,
@@ -1059,8 +1059,9 @@ pub(super) mod checks {
         let record = wrappers();
         let mut used: BTreeSet<String> = BTreeSet::new();
         let mut unread: Vec<String> = Vec::new();
-        for (file, source) in scanned_sources() {
-            match windows_sys_paths(&blank_comments_and_strings(&source)) {
+        let sources = scanned_sources();
+        for (file, source) in &sources {
+            match windows_sys_paths(&blank_comments_and_strings(source)) {
                 Ok(paths) => used.extend(paths),
                 Err(error) => unread.push(format!("{file}:\n{error}")),
             }
@@ -1076,7 +1077,18 @@ pub(super) mod checks {
             used.len()
         );
 
-        let effect: BTreeSet<&str> = record.windows.effect.iter().map(String::as_str).collect();
+        let mut effect: BTreeSet<&str> = BTreeSet::new();
+        let doubled: Vec<&str> = record
+            .windows
+            .effect
+            .iter()
+            .map(|row| row.path.as_str())
+            .filter(|path| !effect.insert(path))
+            .collect();
+        assert!(
+            doubled.is_empty(),
+            "{WRAPPERS_TOML} gives these more than one `[[windows_sys.effect]]` row: {doubled:?}"
+        );
         let not_an_effect: BTreeSet<&str> = record
             .windows
             .not_an_effect
@@ -1127,6 +1139,291 @@ pub(super) mod checks {
             "{CLIPPY_TOML} denies these below `windows_sys::` and {WRAPPERS_TOML} does not \
              classify them an effect: {unclassified_denials:?}"
         );
+
+        let faults = win32_effect_faults(&record.windows.effect, &sources);
+        assert!(
+            faults.is_empty(),
+            "the `files` of the `[[windows_sys.effect]]` rows and the tree disagree:\n{}",
+            faults.join("\n")
+        );
+    }
+
+    /// What `rows`, each a denied function and the files that may name it, and
+    /// `sources`, each a file and its text, disagree about, one entry for each
+    /// fault.
+    ///
+    /// A file names a function when its code, comments and strings blanked, holds
+    /// the last part of the function's path as a whole word: in an import, a full
+    /// path, a path through `super::`, or a declaration by hand under that name.
+    /// The files that name a function have to be exactly those in its row.
+    /// Because the comparison goes by the name, a `use` that makes a function
+    /// public or renames it is a fault in any file. So is a source whose
+    /// `windows_sys` paths cannot be read, since it could hold such a `use`.
+    fn win32_effect_faults(rows: &[WindowsSysEffect], sources: &[(String, String)]) -> Vec<String> {
+        let effects: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+        let mut faults = Vec::new();
+        for (file, source) in sources {
+            let text = blank_comments_and_strings(source);
+            for row in rows {
+                let path = &row.path;
+                let name = last_part(path);
+                let names_it = word_starts(&text, name).next().is_some();
+                let listed = row.files.contains(file);
+                if names_it && !listed {
+                    faults.push(format!(
+                        "{file} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does \
+                         not list it"
+                    ));
+                }
+                if listed && !names_it {
+                    faults.push(format!(
+                        "{file} does not name `{name}`, and the row of `{path}` in \
+                         {WRAPPERS_TOML} lists it"
+                    ));
+                }
+            }
+            let named = windows_sys_names(&text, &effects).unwrap_or_else(|error| {
+                faults.push(format!(
+                    "{file} names `windows_sys` paths that cannot be read: {error}"
+                ));
+                Vec::new()
+            });
+            for Named { path, import } in named {
+                let path = path.join("::");
+                let Some(import) = import.filter(|_| effects.contains(&path.as_str())) else {
+                    continue;
+                };
+                if import.visibility == Visibility::Public {
+                    push_once(
+                        &mut faults,
+                        format!(
+                            "{file} imports `{path}` with a public `use`, which hands it on to \
+                             other files"
+                        ),
+                    );
+                }
+                if let Some(alias) = import.binding.filter(|name| name != last_part(&path)) {
+                    push_once(
+                        &mut faults,
+                        format!(
+                            "{file} renames `{path}` to `{alias}` in a `use`, which hides the \
+                             name its row goes by"
+                        ),
+                    );
+                }
+            }
+        }
+        for row in rows {
+            for file in &row.files {
+                if !sources.iter().any(|(scanned, _)| scanned == file) {
+                    faults.push(format!(
+                        "{file} is not among the scanned sources, and the row of `{}` in \
+                         {WRAPPERS_TOML} lists it",
+                        row.path
+                    ));
+                }
+            }
+        }
+        faults
+    }
+
+    pub(in crate::effects::tests) fn win32_effects_are_named_only_where_their_rows_list() {
+        const CONNECT: &str = "Win32::System::Pipes::ConnectNamedPipe";
+        const TERMINATE: &str = "Win32::System::Threading::TerminateProcess";
+        const LISTED: &str = "src/listed.rs";
+        const OTHER: &str = "src/other.rs";
+        const IMPORTS_AND_CALLS: &str = "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+             fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n";
+        let rows = [
+            WindowsSysEffect {
+                path: CONNECT.to_owned(),
+                files: vec![LISTED.to_owned()],
+            },
+            WindowsSysEffect {
+                path: TERMINATE.to_owned(),
+                files: Vec::new(),
+            },
+        ];
+        let unlisted = |name: &str, path: &str| {
+            vec![format!(
+                "{OTHER} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does not list \
+                 it"
+            )]
+        };
+        let public = || {
+            vec![format!(
+                "{LISTED} imports `{CONNECT}` with a public `use`, which hands it on to other files"
+            )]
+        };
+        let renamed = |alias: &str| {
+            vec![format!(
+                "{LISTED} renames `{CONNECT}` to `{alias}` in a `use`, which hides the name its \
+                 row goes by"
+            )]
+        };
+        let cases = [
+            (
+                "the listed file imports the function and calls it",
+                vec![(LISTED, IMPORTS_AND_CALLS)],
+                Vec::new(),
+            ),
+            (
+                "another file names it only in a comment and in a string",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "// `ConnectNamedPipe` waits for a client.\n\
+                         const OPERATION: &str = \"ConnectNamedPipe\";\n",
+                    ),
+                ],
+                Vec::new(),
+            ),
+            (
+                "another file has a longer name that begins with the function's",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn wait() { ConnectNamedPipeOrStop(pipe) }\n"),
+                ],
+                Vec::new(),
+            ),
+            (
+                "a second file names it by its full path",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 {\n\
+                         \x20   windows_sys::Win32::System::Pipes::ConnectNamedPipe(pipe, overlapped)\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it by an import",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, PIPE_WAIT};\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it through `super::`",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 { super::ConnectNamedPipe(pipe, overlapped) }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file declares it by hand",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "extern \"system\" {\n\
+                         \x20   fn ConnectNamedPipe(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> i32;\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "the listed file no longer names it",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::PIPE_WAIT;\n",
+                )],
+                vec![format!(
+                    "{LISTED} does not name `ConnectNamedPipe`, and the row of `{CONNECT}` in \
+                     {WRAPPERS_TOML} lists it"
+                )],
+            ),
+            (
+                "the listed file is not among the sources",
+                vec![(OTHER, "fn other() {}\n")],
+                vec![format!(
+                    "{LISTED} is not among the scanned sources, and the row of `{CONNECT}` in \
+                     {WRAPPERS_TOML} lists it"
+                )],
+            ),
+            (
+                "a file names a function whose list is empty",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn stop() -> i32 { TerminateProcess(process, 1) }\n"),
+                ],
+                unlisted("TerminateProcess", TERMINATE),
+            ),
+            (
+                "the listed file imports it with `pub(crate) use`",
+                vec![(
+                    LISTED,
+                    "pub(crate) use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `pub use`, inside a nested group",
+                vec![(
+                    LISTED,
+                    "pub use windows_sys::Win32::{\n\
+                     \x20   Foundation::HANDLE,\n\
+                     \x20   System::{IO::OVERLAPPED, Pipes::{ConnectNamedPipe, PIPE_WAIT}},\n\
+                     };\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `as` and another name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as connect;\n\
+                     fn wait() -> i32 { connect(pipe, overlapped) }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file renames its own import, in a second `use`",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     use self::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file holds a `windows_sys` path that cannot be read",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     use windows_sys::Win32::Foundation::*;\n",
+                )],
+                vec![format!(
+                    "{LISTED} names `windows_sys` paths that cannot be read: \
+                     `windows_sys::Win32::Foundation::*` is a glob import, so the items it brings \
+                     in cannot be seen"
+                )],
+            ),
+        ];
+        for (what, sources, expected) in cases {
+            let sources: Vec<(String, String)> = sources
+                .into_iter()
+                .map(|(file, text)| (file.to_owned(), text.to_owned()))
+                .collect();
+            assert_eq!(
+                win32_effect_faults(&rows, &sources),
+                expected,
+                "{what}: {sources:#?}"
+            );
+        }
     }
 
     const WINDOWS_SYS: &str = "windows_sys";
@@ -1146,15 +1443,26 @@ pub(super) mod checks {
     /// that the text neither calls nor continues as a path to a function, a glob,
     /// and a group that never closes.
     fn windows_sys_paths(text: &str) -> Result<BTreeSet<String>, String> {
+        let named = windows_sys_names(text, &[])?;
+        Ok(named.iter().map(|name| name.path.join("::")).collect())
+    }
+
+    /// Every path [`windows_sys_paths`] reads in `text`, under the same refusals,
+    /// each time it is named and with what the `use` that names it makes of it.
+    ///
+    /// A `use` can reach an item through another path than the crate's, such as
+    /// `self::` or `super::`. One whose name is the last part of a path in
+    /// `effects` is read too, as naming that path.
+    fn windows_sys_names(text: &str, effects: &[&str]) -> Result<Vec<Named>, String> {
         let mut trees = UseTrees::default();
         for at in word_starts(text, WINDOWS_SYS) {
-            let in_use = in_a_use(text.get(..at).unwrap_or_default());
+            let held_by = use_around(text.get(..at).unwrap_or_default());
             let mut cursor = Cursor {
                 text,
                 at: at + WINDOWS_SYS.len(),
             };
             let read = if cursor.eat("::") {
-                trees.tree(&mut cursor, Vec::new(), in_use)
+                trees.tree(&mut cursor, Vec::new(), held_by)
             } else {
                 Err(ends_at_a_namespace(&[]))
             };
@@ -1162,19 +1470,51 @@ pub(super) mod checks {
                 push_once(&mut trees.errors, error);
             }
         }
+        for effect in effects {
+            let name = last_part(effect);
+            for at in word_starts(text, name) {
+                let held_by = use_around(text.get(..at).unwrap_or_default());
+                let mut cursor = Cursor {
+                    text,
+                    at: at + name.len(),
+                };
+                if held_by.is_none() || trees.read_to.contains(&cursor.at) {
+                    continue;
+                }
+                let path = effect.split("::").map(str::to_owned).collect();
+                if let Err(error) = trees.leaf(&mut cursor, path, held_by) {
+                    push_once(&mut trees.errors, error);
+                }
+            }
+        }
         trees.finish(text)
     }
 
-    /// A path a reading named and, in a `use`, the name it binds there.
+    /// A path a reading named and, in a `use`, what that makes of the item.
     struct Named {
         path: Vec<String>,
+        import: Option<Import>,
+    }
+
+    struct Import {
+        /// The name the `use` binds, which is none for `as _`.
         binding: Option<String>,
+        visibility: Visibility,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visibility {
+        Private,
+        /// `pub`, or `pub(…)` whatever the parentheses hold.
+        Public,
     }
 
     #[derive(Default)]
     struct UseTrees {
         named: Vec<Named>,
         namespaces: BTreeSet<Vec<String>>,
+        /// Where the last part of each path read ends in the text.
+        read_to: BTreeSet<usize>,
         errors: Vec<String>,
     }
 
@@ -1184,7 +1524,7 @@ pub(super) mod checks {
             &mut self,
             cursor: &mut Cursor<'_>,
             mut path: Vec<String>,
-            in_use: bool,
+            held_by: Option<Visibility>,
         ) -> Result<(), String> {
             loop {
                 self.namespaces.insert(path.clone());
@@ -1195,7 +1535,7 @@ pub(super) mod checks {
                     ));
                 }
                 if cursor.eat("{") {
-                    return self.group(cursor, &path, in_use);
+                    return self.group(cursor, &path, held_by);
                 }
                 let Some(part) = cursor.ident() else {
                     return Err(ends_at_a_namespace(&path));
@@ -1203,7 +1543,7 @@ pub(super) mod checks {
                 path.push(part.to_owned());
                 let mut ahead = *cursor;
                 if !ahead.eat("::") || ahead.next_is("<") {
-                    return self.leaf(cursor, path, in_use);
+                    return self.leaf(cursor, path, held_by);
                 }
                 *cursor = ahead;
             }
@@ -1214,7 +1554,7 @@ pub(super) mod checks {
             &mut self,
             cursor: &mut Cursor<'_>,
             prefix: &[String],
-            in_use: bool,
+            held_by: Option<Visibility>,
         ) -> Result<(), String> {
             let never_closes =
                 || format!("`{}::{{` opens a group that never closes", spelled(prefix));
@@ -1232,13 +1572,13 @@ pub(super) mod checks {
                 }
                 if cursor.eat_word("self") {
                     let module = prefix.last().map_or(WINDOWS_SYS, String::as_str);
-                    let binding = renamed(cursor, prefix, module, in_use)?;
+                    let import = imported(cursor, prefix, module, held_by)?;
                     self.named.push(Named {
                         path: prefix.to_vec(),
-                        binding,
+                        import,
                     });
                 } else {
-                    self.tree(cursor, prefix.to_vec(), in_use)?;
+                    self.tree(cursor, prefix.to_vec(), held_by)?;
                 }
                 empty = false;
                 if !cursor.eat(",") && !cursor.next_is("}") {
@@ -1252,14 +1592,15 @@ pub(super) mod checks {
             &mut self,
             cursor: &mut Cursor<'_>,
             path: Vec<String>,
-            in_use: bool,
+            held_by: Option<Visibility>,
         ) -> Result<(), String> {
+            self.read_to.insert(cursor.at);
             let a_function = continues_as_a_function(*cursor);
             let last = path.last().map_or("", String::as_str);
             let capital = last.starts_with(char::is_uppercase);
-            let binding = renamed(cursor, &path, last, in_use)?;
+            let import = imported(cursor, &path, last, held_by)?;
             if capital || a_function {
-                self.named.push(Named { path, binding });
+                self.named.push(Named { path, import });
             } else {
                 push_once(
                     &mut self.errors,
@@ -1273,26 +1614,25 @@ pub(super) mod checks {
             Ok(())
         }
 
-        fn finish(self, text: &str) -> Result<BTreeSet<String>, String> {
+        fn finish(self, text: &str) -> Result<Vec<Named>, String> {
             let Self {
                 named,
                 namespaces,
+                read_to: _,
                 mut errors,
             } = self;
-            let mut paths = BTreeSet::new();
-            for Named { path, binding } in named {
+            for Named { path, import } in &named {
+                let binding = import.as_ref().and_then(|import| import.binding.as_ref());
                 let a_namespace = path.is_empty()
-                    || namespaces.contains(&path)
-                    || is_an_area(&path)
-                    || binding.is_some_and(|name| heads_a_path(text, &name));
+                    || namespaces.contains(path)
+                    || is_an_area(path)
+                    || binding.is_some_and(|name| heads_a_path(text, name));
                 if a_namespace {
-                    push_once(&mut errors, ends_at_a_namespace(&path));
-                } else {
-                    paths.insert(path.join("::"));
+                    push_once(&mut errors, ends_at_a_namespace(path));
                 }
             }
             if errors.is_empty() {
-                Ok(paths)
+                Ok(named)
             } else {
                 Err(errors.join("\n"))
             }
@@ -1374,45 +1714,76 @@ pub(super) mod checks {
             })
     }
 
-    /// Whether the text `before` an occurrence ends in a `use` declaration that
-    /// holds it: walking back over what a use tree can hold reaches the keyword.
-    /// Outside one, `as` is a cast and binds nothing.
-    fn in_a_use(before: &str) -> bool {
+    /// The visibility of the `use` declaration that the text `before` an
+    /// occurrence ends in, if one holds it: walking back over what a use tree can
+    /// hold reaches the keyword. Outside one, `as` is a cast and binds nothing.
+    fn use_around(before: &str) -> Option<Visibility> {
         let in_a_tree = |character: char| {
             is_ident_char(character)
                 || is_rustc_whitespace(character)
                 || matches!(character, ':' | '{' | '}' | ',' | '*')
         };
         let outside = before.trim_end_matches(in_a_tree).len();
-        before
-            .get(outside..)
-            .unwrap_or_default()
-            .split(|character: char| !is_ident_char(character))
-            .any(|word| word == "use")
+        let keyword = word_starts(before.get(outside..).unwrap_or_default(), "use").last()?;
+        let declared = before.get(..outside + keyword).unwrap_or_default();
+        Some(visibility_at_the_end_of(declared))
     }
 
-    /// The name a `use` binds: `name`, or what `as` renames it to; nothing for
-    /// `as _`, or outside a `use`, where `as` is a cast the caller does not read.
-    fn renamed(
+    /// Whether `declared`, the text up to an item's keyword, ends in `pub` or in
+    /// `pub` and its parentheses.
+    fn visibility_at_the_end_of(declared: &str) -> Visibility {
+        let declared = declared.trim_end_matches(is_rustc_whitespace);
+        let unrestricted = declared
+            .strip_suffix(')')
+            .and_then(|restricted| restricted.rsplit_once('('))
+            .map_or(declared, |(head, _)| {
+                head.trim_end_matches(is_rustc_whitespace)
+            });
+        let is_public = unrestricted
+            .strip_suffix("pub")
+            .is_some_and(|head| !head.ends_with(is_ident_char));
+        if is_public {
+            Visibility::Public
+        } else {
+            Visibility::Private
+        }
+    }
+
+    /// What the `use` of visibility `held_by` makes of the item `path` names: it
+    /// binds `name`, or what `as` renames it to. Nothing outside a `use`, where
+    /// `as` is a cast the caller does not read.
+    fn imported(
         cursor: &mut Cursor<'_>,
         path: &[String],
         name: &str,
-        in_use: bool,
-    ) -> Result<Option<String>, String> {
-        if !in_use {
+        held_by: Option<Visibility>,
+    ) -> Result<Option<Import>, String> {
+        let Some(visibility) = held_by else {
             return Ok(None);
-        }
-        if !cursor.eat_word("as") {
-            return Ok(Some(name.to_owned()));
-        }
-        match cursor.ident() {
-            Some("_") => Ok(None),
-            Some(alias) => Ok(Some(alias.to_owned())),
-            None => Err(format!(
-                "`{}` is renamed by an `as` that names nothing",
-                spelled(path)
-            )),
-        }
+        };
+        let binding = if cursor.eat_word("as") {
+            match cursor.ident() {
+                Some("_") => None,
+                Some(alias) => Some(alias.to_owned()),
+                None => {
+                    return Err(format!(
+                        "`{}` is renamed by an `as` that names nothing",
+                        spelled(path)
+                    ));
+                }
+            }
+        } else {
+            Some(name.to_owned())
+        };
+        Ok(Some(Import {
+            binding,
+            visibility,
+        }))
+    }
+
+    /// The last part of a path, which is the name of the item.
+    fn last_part(path: &str) -> &str {
+        path.rsplit_once("::").map_or(path, |(_, name)| name)
     }
 
     /// Whether what follows a last part shows a function or a macro, which no

@@ -695,7 +695,7 @@ pub(super) struct Wrappers {
     /// reader of `windows_sys` paths reads this file too, and refuses the
     /// crate's name where no `::` follows it.
     #[serde(rename = "windows_sys")]
-    pub(super) windows: LibcClassification,
+    pub(super) windows: WindowsSysClassification,
 }
 
 #[derive(Debug, Deserialize)]
@@ -720,6 +720,24 @@ pub(super) struct ModuleClassification {
 pub(super) struct LibcClassification {
     pub(super) effect: Vec<String>,
     pub(super) not_an_effect: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowsSysClassification {
+    pub(super) effect: Vec<WindowsSysEffect>,
+    pub(super) not_an_effect: Vec<String>,
+}
+
+/// A denied Win32 function and the source files that may name it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowsSysEffect {
+    /// The path below the crate.
+    pub(super) path: String,
+    /// Relative to the repository root, with `/` between the parts. Empty when
+    /// no file may name the function.
+    pub(super) files: Vec<String>,
 }
 
 pub(super) fn wrappers() -> Wrappers {

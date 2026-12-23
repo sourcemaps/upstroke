@@ -33,8 +33,8 @@ use crate_under_test::{extern_dependencies, has_arg_pair, scratch_dir};
 use denylist::FACADE_ALLOW_OF_306;
 use modules::is_the_literal_mod_tests_form;
 use records::{
-    Allowlist, AllowlistEntry, ClippyToml, ModuleClassification, Wrappers, allowlist, denylist,
-    denylist_from, repo_root, scanned_sources, wrappers, wrappers_from,
+    Allowlist, AllowlistEntry, ClippyToml, ModuleClassification, WindowsSysEffect, Wrappers,
+    allowlist, denylist, denylist_from, repo_root, scanned_sources, wrappers, wrappers_from,
 };
 
 mod policy;
@@ -923,6 +923,11 @@ fn the_windows_sys_reader_expands_groups_nesting_self_and_aliases() {
 #[test]
 fn every_windows_sys_item_the_tree_names_is_classified_and_the_effects_are_denied() {
     checks::windows_sys_items_are_classified_and_denied();
+}
+
+#[test]
+fn a_win32_effect_is_named_only_in_the_files_its_row_lists() {
+    checks::win32_effects_are_named_only_where_their_rows_list();
 }
 
 mod artifacts;
