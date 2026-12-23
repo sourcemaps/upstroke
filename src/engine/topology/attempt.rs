@@ -502,7 +502,9 @@ fn capture_tree(
     })
 }
 
-/// A worker's run and the outcome its adapter read in the run's output.
+/// A worker's run and the outcome its adapter read in the run's output, with the price as unknown
+/// if it is no amount. The attempt's settlement, its charge and the live totals all start from
+/// that price.
 struct Worked<'a> {
     run: &'a AttemptRun,
     outcome: crate::ir::Outcome,
@@ -522,7 +524,8 @@ impl<'a> Worked<'a> {
                     plan.agent.as_str()
                 ),
             })?;
-        let outcome = adapter.parse(&run.worker)?;
+        let mut outcome = adapter.parse(&run.worker)?;
+        outcome.cost_usd = crate::ir::usable_price(outcome.cost_usd);
         Ok(Self { run, outcome })
     }
 }

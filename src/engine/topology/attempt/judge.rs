@@ -356,13 +356,16 @@ impl Judge<'_> {
                     ),
                 })
             })?;
+            // Read before the pass starts. `record_of` runs between a reply's price and its charge,
+            // where a panic in the adapter would lose the price, so it does not call the adapter.
+            let adapter_id = adapter.id();
             let inputs = subject.inputs;
             let record_of = |cost_usd: Option<f64>, unavailable: bool, failed: bool| {
                 super::super::super::classify::ReviewPassFacts {
                     pass: reviewer.lens.name(),
                     agent: &reviewer.profile.agent,
                     model: &reviewer.profile.model,
-                    adapter: adapter.id(),
+                    adapter: adapter_id,
                     preflight_cli_version: reviewer.preflight_cli_version.clone(),
                     effort: reviewer.profile.effort,
                     pool: crate::engine::attempt::pool_option(&reviewer.profile.pool),

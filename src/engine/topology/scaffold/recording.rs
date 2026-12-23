@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -749,6 +751,9 @@ pub(in crate::engine::topology) struct AnsweringAdapter {
     probes: bool,
     worker_usd: Option<f64>,
     review_usd: Option<f64>,
+    /// Whether this adapter has parsed a review's reply, where its `id()` panics from then on.
+    /// `None` for an adapter that can always name itself.
+    unnamed_after_a_review: Option<AtomicBool>,
 }
 
 impl AnsweringAdapter {
@@ -803,6 +808,7 @@ impl AnsweringAdapter {
             probes: false,
             worker_usd: Some(0.25),
             review_usd: Some(0.25),
+            unnamed_after_a_review: None,
         }
     }
 
@@ -823,6 +829,13 @@ impl AnsweringAdapter {
 
 impl crate::agent::AgentAdapter for AnsweringAdapter {
     fn id(&self) -> &'static str {
+        if let Some(reviewed) = &self.unnamed_after_a_review {
+            assert!(
+                !reviewed.load(Ordering::SeqCst),
+                "the scaffold's `{}` adapter cannot name itself after a review",
+                self.id
+            );
+        }
         self.id
     }
 
@@ -868,6 +881,10 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
         &self,
         out: &crate::agent::ProcessOutput,
     ) -> Result<crate::ir::Outcome, UpstrokeError> {
+        let review = out.stdout == PASSING_VERDICT || out.stdout == Self::NO_VERDICT;
+        if let (true, Some(reviewed)) = (review, &self.unnamed_after_a_review) {
+            reviewed.store(true, Ordering::SeqCst);
+        }
         Ok(crate::ir::Outcome {
             status: self.status,
             diff: String::new(),
@@ -878,7 +895,7 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
             }),
             session_id: Some(format!("{}-session", self.id)),
             usage: None,
-            cost_usd: if out.stdout == PASSING_VERDICT || out.stdout == Self::NO_VERDICT {
+            cost_usd: if review {
                 self.review_usd
             } else {
                 self.worker_usd
@@ -963,6 +980,21 @@ impl ScaffoldAdapters {
     ) -> Self {
         Self {
             primary: AnsweringAdapter::echoing(AGENT).pricing(worker_usd, review_usd),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// [`Self::pricing_what_is_printed`] with a primary whose `id()` panics once it has parsed a
+    /// review's reply.
+    pub(in crate::engine::topology) const fn unnamed_after_a_review(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter {
+                unnamed_after_a_review: Some(AtomicBool::new(false)),
+                ..AnsweringAdapter::echoing(AGENT).pricing(worker_usd, review_usd)
+            },
             second: AnsweringAdapter::passing(REVIEW_AGENT),
         }
     }

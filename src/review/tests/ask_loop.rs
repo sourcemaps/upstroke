@@ -511,6 +511,26 @@ fn an_unusable_price_counts_as_unknown_in_either_call() {
 }
 
 #[test]
+fn a_caller_that_is_told_no_cost_leaves_out_an_unusable_price_too() {
+    let tree = review_tree("review-untold-cost");
+    let root = tree.path().to_path_buf();
+    let helper = scripted(vec![priced("no", Some(0.25)), priced("yes", Some(-0.25))]);
+    let budget = Duration::from_secs(60);
+    let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+    let outcome = asked.expect("a price is not an error");
+    assert!(
+        matches!(outcome.result, Asked::Accepted(())),
+        "the re-ask's yes is accepted: {outcome:?}"
+    );
+    assert_eq!((outcome.invocations, judged), (2, 2), "both replies count");
+    assert_eq!(
+        (outcome.cost_usd, outcome.cost_reports),
+        (Some(0.25), 1),
+        "the re-ask's price is no amount, so the first reply's is the only one"
+    );
+}
+
+#[test]
 fn a_pass_tells_its_cost_after_each_reply_and_before_a_re_ask_that_never_returns() {
     use crate::error::ProcessFate;
 

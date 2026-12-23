@@ -360,6 +360,11 @@ fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
 }
 
 #[test]
+fn a_settled_attempts_unusable_worker_price_is_unknown() {
+    attempt_charges::a_settled_attempts_unusable_worker_price_is_unknown();
+}
+
+#[test]
 fn a_promotion_that_fails_after_candidate_prepared_adds_no_charge() {
     attempt_charges::a_promotion_that_fails_after_candidate_prepared_adds_no_charge();
 }
@@ -407,6 +412,11 @@ fn a_panic_after_the_worker_returned_keeps_its_price() {
 #[test]
 fn a_panic_in_a_re_ask_keeps_the_price_of_the_first_call() {
     attempt_charges::a_panic_in_a_re_ask_keeps_the_price_of_the_first_call();
+}
+
+#[test]
+fn an_adapter_that_fails_to_name_itself_after_a_reply_keeps_the_replys_price() {
+    attempt_charges::an_adapter_that_fails_to_name_itself_after_a_reply_keeps_the_replys_price();
 }
 
 #[test]

@@ -625,6 +625,55 @@ pub(super) fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
     );
 }
 
+pub(super) fn a_settled_attempts_unusable_worker_price_is_unknown() {
+    const PRICE: f64 = 2.5;
+    let key = TaskKey(0);
+    let (mut wide, _) = alone_at_width_one("coordinator-unusable-settled-price");
+    wide.env.adapters = Arc::new(
+        crate::engine::topology::scaffold::ScaffoldAdapters::pricing(Some(-PRICE), Some(PRICE)),
+    );
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let progress = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect("a price does not keep the attempt from settling");
+    assert!(
+        matches!(progress, Progress::Settled { accepted: true, .. }),
+        "the attempt is promoted: {progress:?}"
+    );
+    let events = wide.env.durable_events();
+    let recorded: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::CandidatePrepared { data } => {
+                Some((data.attempt.cost_usd, passes_of(&data.attempt.reviews)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(
+            None,
+            vec![(
+                crate::review::Lens::Acceptance.name(),
+                Some(PRICE),
+                crate::events::ReviewPassOutcome::Passed
+            )]
+        )],
+        "the candidate's record has the worker's price as unknown, beside the paid pass: {:?}",
+        kinds_of(&events)
+    );
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - PRICE).abs() < 1e-9,
+        "the live total holds the pass alone: {spent}"
+    );
+    live_total_is_the_logs(&wide, key);
+    replay_equals_live(&wide);
+}
+
 pub(super) fn a_promotion_that_fails_after_candidate_prepared_adds_no_charge() {
     let key = TaskKey(0);
     let (mut wide, answering) = alone_at_width_one("coordinator-undeleted-pin");
@@ -1221,6 +1270,70 @@ pub(super) fn a_panic_in_a_re_ask_keeps_the_price_of_the_first_call() {
         "the run total is the worker's price and the first call's: {spent}"
     );
     replay_equals_live(&wide);
+}
+
+/// The lens and the price of each review pass the log holds for an attempt, in the event that
+/// settles the attempt or in its `attempt_charged`.
+fn passes_of_attempts(events: &[TopologyEvent]) -> Vec<(&str, Option<f64>)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::AttemptCharged { data } => Some(&data.reviews),
+            TopologyEventBody::AttemptFinished { data } => Some(&data.record.reviews),
+            TopologyEventBody::CandidatePrepared { data } => Some(&data.attempt.reviews),
+            _ => None,
+        })
+        .flatten()
+        .map(|review| (review.pass.as_str(), review.cost_usd))
+        .collect()
+}
+
+pub(super) fn an_adapter_that_fails_to_name_itself_after_a_reply_keeps_the_replys_price() {
+    use crate::agent::AdapterSource;
+
+    let tasks = [WideTask::independent("alpha")];
+    // A reply with a verdict ends the pass. After one without, the reviewer is asked again.
+    for (tag, runner) in [
+        (
+            "coordinator-unnamed-after-verdict",
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+        ),
+        (
+            "coordinator-unnamed-at-re-ask",
+            giving_no_verdict_at_first(&tasks),
+        ),
+    ] {
+        let mut wide = Wide::started_with(tag, &tasks, 3, WidePlans::default(), runner);
+        wide.env.adapters = Arc::new(
+            crate::engine::topology::scaffold::ScaffoldAdapters::unnamed_after_a_review(
+                Some(WORKER_PRICE),
+                Some(REPLY_PRICE),
+            ),
+        );
+        let ended = drive(&mut wide, None);
+        let reviewer = wide
+            .env
+            .adapters
+            .get(crate::engine::topology::scaffold::AGENT)
+            .expect("the reviewer's adapter");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reviewer.id()))
+            .expect_err("the adapter has parsed a review, so it cannot name itself");
+        let events = wide.env.durable_events();
+        let kinds = kinds_of(&events);
+        assert_eq!(count(&events, "attempt_started"), 1, "{tag}: {kinds:?}");
+        assert_eq!(
+            passes_of_attempts(&events),
+            vec![(crate::review::Lens::Acceptance.name(), Some(REPLY_PRICE))],
+            "{tag}: the log holds the pass once, at its reply's price: {kinds:?}, {ended:?}"
+        );
+        live_total_is_the_logs(&wide, TaskKey(0));
+        let spent = wide.run.spend().run_usd();
+        assert!(
+            (spent - (WORKER_PRICE + REPLY_PRICE)).abs() < 1e-9,
+            "{tag}: the run total is the worker's price and the reply's: {spent}"
+        );
+        replay_equals_live(&wide);
+    }
 }
 
 pub(super) fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt() {
