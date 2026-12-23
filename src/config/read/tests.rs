@@ -108,6 +108,42 @@ fn a_missing_agent_is_refused() {
 }
 
 #[test]
+fn a_blank_agent_is_refused_like_a_missing_one() {
+    let missing = refusal_of_pools_file("[pools.p]\nkind = \"credits\"\n");
+    assert_eq!(missing, "[pools.p] has no `agent`");
+    let p = |agent: &str| format!("[pools.p]\nkind = \"credits\"\nagent = \"{agent}\"\n");
+    let q = "[pools.q]\nkind = \"credits\"\nagent = \"claude-code\"\n";
+    for blank in ["", " ", "\\t\\n"] {
+        let alone = p(blank);
+        for text in [&alone, &format!("{alone}{q}"), &format!("{q}{alone}")] {
+            assert_eq!(refusal_of_pools_file(text), missing, "{text}");
+        }
+    }
+
+    let kept = p(" claude-code");
+    for (text, expected) in [
+        (kept.clone(), vec![("p", " claude-code")]),
+        (
+            format!("{kept}{q}"),
+            vec![("p", " claude-code"), ("q", "claude-code")],
+        ),
+    ] {
+        let mut warnings = Vec::new();
+        let pools = read_pools(
+            Some(&holding("pools.toml", &text)),
+            &any_adapter,
+            &mut warnings,
+        )
+        .expect("an agent that is not blank is accepted");
+        let loaded: Vec<(&str, &str)> = pools
+            .iter()
+            .map(|pool| (pool.name.as_str(), pool.agent.as_str()))
+            .collect();
+        assert_eq!(loaded, expected, "{text}");
+    }
+}
+
+#[test]
 fn an_unparseable_window_is_refused() {
     let path = Path::new("pools.toml");
     let mut warnings = Vec::new();

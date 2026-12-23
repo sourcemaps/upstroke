@@ -1736,8 +1736,17 @@ covers the two calls the binary exists to make, `engine::run` and \
 modules (`PR306-FACADE-INLINE-ESCAPE`), and a denial binds a call through the \
 facade's re-export as it binds any other. The binary is the legitimate caller, \
 the attribute is the one it already carried, and its crate path stays empty in \
-`effects/wrappers.toml`: nothing in this file is nameable from the library."""
-shrinks_when = "the CLI reports through a sink the engine owns rather than through the print macros."
+`effects/wrappers.toml`: nothing in this file is nameable from the library. \
+Since `upstroke skill`, its `disallowed_methods` also covers file calls of its \
+own, the first in its production part: `write_skill` makes the missing folders, \
+then stages, syncs and renames one `SKILL.md`, and deletes the staged file when \
+that fails; `delete_skill` deletes `SKILL.md`. Both change the user's own file, \
+outside any run and outside every resource row, as `src/connect.rs` does. \
+`src/skill.rs`, which decides what they do, forbids all three lints. The same \
+lint covers the calls to `answer::answer`, `tracker::read_windows`, \
+`tracker::refresh`, `capacity_serve::serve`, `capacity_serve::ask` and \
+`capacity_serve::close`, whose files have rows of their own."""
+shrinks_when = "the CLI reports through a sink the engine owns rather than through the print macros, and the skill installer's file calls move to a module with a row of its own."
 # `disallowed_types` is the union-over-platforms case this file's header
 # predicts: `src/main.rs`'s Windows-only test
 # `a_write_command_establishes_the_ambient_job_and_a_read_only_command_does_not`

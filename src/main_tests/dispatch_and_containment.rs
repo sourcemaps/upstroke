@@ -25,8 +25,8 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
         declared, tabled,
         "the dispatch and this table name different commands"
     );
-    assert_eq!(declared.len(), 10, "ten subcommands");
-    assert_eq!(DISPATCH.len(), 10, "ten rows, one per subcommand");
+    assert_eq!(declared.len(), 11, "eleven subcommands");
+    assert_eq!(DISPATCH.len(), 11, "eleven rows, one per subcommand");
 
     for (name, argv, expected) in DISPATCH {
         let cli = Cli::try_parse_from(*argv)
@@ -53,7 +53,7 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
             .iter()
             .filter(|(_, _, class)| *class == CommandClass::ReadOnly)
             .count(),
-        8
+        9
     );
 }
 
@@ -170,8 +170,8 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
     ));
     assert_eq!(
         argvs.len(),
-        14,
-        "ten subcommands, the dry-run preview, and `capacity serve`/`ask`/`close`"
+        15,
+        "eleven subcommands, the dry-run preview, and `capacity serve`/`ask`/`close`"
     );
 
     let mut joined = 0_usize;
@@ -215,8 +215,29 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
         "`run`, `resume`, the dry-run preview, and `capacity serve`"
     );
     assert_eq!(
-        skipped, 10,
-        "the eight read-only subcommands plus `capacity ask` and `capacity close`"
+        skipped, 11,
+        "the nine read-only subcommands plus `capacity ask` and `capacity close`"
+    );
+}
+
+#[test]
+fn every_skill_form_is_read_only() {
+    let class = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("{argv:?} does not parse: {error}"));
+        command_class(&cli.command)
+    };
+    assert_eq!(
+        class(&["upstroke", "skill", "status"]),
+        CommandClass::ReadOnly
+    );
+    assert_eq!(
+        class(&["upstroke", "skill", "install", "--agent", "codex"]),
+        CommandClass::ReadOnly
+    );
+    assert_eq!(
+        class(&["upstroke", "skill", "uninstall", "--agent", "codex"]),
+        CommandClass::ReadOnly
     );
 }
 
