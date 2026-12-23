@@ -216,13 +216,13 @@
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
+- `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
+  changes to its tasks' text, and appends and writes nothing.
 - A Codex attempt, a reviewer's included, no longer gets Codex's built-in web tool, the apps
   connected to your ChatGPT account or any Codex plugin, your own included, whatever your own Codex
   configuration says. An MCP server in that configuration still applies; one that a plugin brings
   does not. Measured on Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a
   stand-in for the account.
-- `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
-  changes to its tasks' text, and appends and writes nothing.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
