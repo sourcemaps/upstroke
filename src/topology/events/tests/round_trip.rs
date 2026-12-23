@@ -877,6 +877,33 @@ fn a_line_changed_at_one_place_is_refused_where_the_writer_would_not_write_that(
     );
 }
 
+/// With its `raw_value` feature serde_json takes the text under this key for the value itself, so a
+/// record could stand behind it in a form this program never writes.
+#[test]
+fn a_private_key_of_the_json_reader_is_refused() {
+    const PRIVATE: &str = "$serde_json::private::RawValue";
+    let line = |kind: &str| {
+        canonical_events()
+            .into_iter()
+            .find(|event| event["event"] == kind)
+            .expect("the kind")
+    };
+    let mut review = line("merge_verification_charged");
+    review["data"]["reviews"][0] =
+        serde_json::json!({PRIVATE: r#"["p","a","m",null,null,null,null,5,"unavailable"]"#});
+    let mut column = line("capacity_snapshot");
+    column["data"][PRIVATE] = "1".into();
+    for text in [review.to_string(), column.to_string()] {
+        assert!(
+            matches!(
+                from_a_log(&text),
+                Err(FoldError::RewrittenLog { line: 1, .. })
+            ),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_line_that_says_the_same_in_another_spelling_is_read() {
     let spent = |spent_usd: f64| {

@@ -97,7 +97,9 @@ where
 
 /// Reads one line of a schema-4 log and refuses it when it is not in the form this program
 /// writes: a value of another shape or spelling, or a key written twice in one object. It judges
-/// the form, never the content. A key only one side has, the typed reader has already judged.
+/// the form, never the content. A key only one side has, the typed reader has already judged; a
+/// private key of serde_json is refused there, because with the `raw_value` feature that reader
+/// takes the key's text for the value itself.
 pub(crate) fn line<T>(text: &str) -> Result<T, serde_json::Error>
 where
     T: DeserializeOwned + Serialize,
@@ -132,7 +134,10 @@ fn rewritten(read: &Value, written: &Value, at: &str) -> Option<String> {
             } else {
                 format!("{at}.{key}")
             };
-            rewritten(value, written.get(key)?, &path)
+            match written.get(key) {
+                Some(mirror) => rewritten(value, mirror, &path),
+                None => key.starts_with("$serde_json::private::").then_some(path),
+            }
         }),
         (Value::Array(read), Value::Array(written)) if read.len() == written.len() => read
             .iter()
