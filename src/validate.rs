@@ -109,10 +109,12 @@ pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
 /// chain and the gates.
 ///
 /// Along the way it checks the task graph and the pins. On a fresh run (`EngineLimits::Fresh` or
-/// `EngineLimits::Topology`) it also checks the Antigravity worker efforts. A resume skips that
-/// check: it keeps the bindings and efforts its run recorded, which today's configuration may no
-/// longer match, and the adapter still checks each command it builds. Gates come from the
-/// configuration when it defines them, else `gates::derive` finds them under `opts.config_root`.
+/// `EngineLimits::Topology`) it also checks the Antigravity worker efforts, and for
+/// `EngineLimits::Topology` that no task with an output artifact can reach an Antigravity worker.
+/// A resume skips both checks: it keeps the bindings and efforts its run recorded, which today's
+/// configuration may no longer match, and the adapter still checks each command it builds. Gates
+/// come from the configuration when it defines them, else `gates::derive` finds them under
+/// `opts.config_root`.
 /// Every warning gathered on the way is returned in the result.
 ///
 /// # Errors
@@ -125,7 +127,8 @@ pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
 /// - `UpstrokeError::Config`, naming the repository configuration path, when a pin names an
 ///   agent with no adapter in this build.
 /// - `UpstrokeError::Refused` when, on a fresh run, an Antigravity model in a task's routing
-///   chain does not support the implementation effort of its tier.
+///   chain does not support the implementation effort of its tier, or, for
+///   `EngineLimits::Topology`, stands in the chain of a task that writes an output artifact.
 ///
 /// A parse refusal, and every error after the plan parses, carries the warnings gathered so far
 /// as `UpstrokeError::WithWarnings` when there are any.
@@ -1168,7 +1171,7 @@ mod tests {
     fn refused<T: std::fmt::Debug>(outcome: Result<T, UpstrokeError>) -> String {
         match outcome {
             Err(UpstrokeError::Refused { message }) => message,
-            other => panic!("an unsupported effort must be refused: {other:?}"),
+            other => panic!("not refused: {other:?}"),
         }
     }
 
@@ -1302,6 +1305,82 @@ mod tests {
             assert_eq!(
                 analysis.chains[0].rungs[0].binding.model, "gemini-4-hydrogen",
                 "{limits:?}"
+            );
+        }
+    }
+
+    const ANTIGRAVITY_FRONTIER: &str = "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n\
+                                        model = \"gemini-4-neon\"\n";
+
+    #[test]
+    fn a_task_that_writes_an_artifact_is_refused_when_an_antigravity_worker_could_get_it() {
+        let declared = "## Note it down\n<!-- upstroke: id=note kind=docs depends= -->\n\n\
+                        ## Implement a widget\n\
+                        <!-- upstroke: id=widget kind=implement depends= out=widget-notes -->\n";
+        let undeclared = "## Implement a widget\n\
+                          <!-- upstroke: id=widget kind=implement depends= -->\n\n\
+                          ## Design the gadget\n\
+                          <!-- upstroke: id=gadget kind=design depends= -->\n";
+        for (plan, task, artifact, rung) in [
+            (declared, "widget", "`widget-notes`", 1),
+            (undeclared, "gadget", "`conventions-brief`", 0),
+        ] {
+            let mut options = opts_with(
+                plan,
+                &format!(
+                    "[routing]\nimplement = {{ chain = [\"mid\", \"frontier\"] }}\n\n\
+                     {ANTIGRAVITY_FRONTIER}"
+                ),
+            );
+            let captured = CapturedInputs::capture(&options);
+            assert_names(
+                &refused(analyze_captured(&captured, &options)),
+                &[
+                    &format!("task `{task}` cannot run at tier `frontier`"),
+                    artifact,
+                    "Pin another agent for that tier (`[[pins]]`)",
+                    "remove `out=`",
+                ],
+            );
+
+            options.engine_limits = config::EngineLimits::TopologyResume;
+            let resumed = analyze_captured(&captured, &options)
+                .unwrap_or_else(|error| panic!("a resume re-checked today's pin: {error}"));
+            let agents: Vec<&str> = resumed
+                .chains
+                .iter()
+                .zip(&resumed.plan.tasks)
+                .filter(|(_, entry)| entry.id.as_str() == task)
+                .flat_map(|(chain, _)| &chain.rungs)
+                .map(|rung| rung.binding.agent.as_str())
+                .collect();
+            assert_eq!(
+                agents.iter().position(|agent| *agent == "antigravity"),
+                Some(rung),
+                "the premise, which rung of `{task}` has Antigravity: {agents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_whose_artifacts_no_antigravity_worker_writes_passes_validation() {
+        let read_only = "## Design the gadget\n\
+                         <!-- upstroke: id=gadget kind=design depends= out=gadget-notes -->\n\n\
+                         ## Note it down\n\
+                         <!-- upstroke: id=note kind=docs depends=gadget needs=gadget-notes -->\n";
+        let not_a_design = "## Design the gadget\n\
+                            <!-- upstroke: id=gadget kind=implement depends= -->\n";
+        for (plan, tier) in [(read_only, "mid"), (not_a_design, "frontier")] {
+            let config = ANTIGRAVITY_FRONTIER.replace("frontier", tier);
+            let analysis = analyze(&opts_with(plan, &config))
+                .unwrap_or_else(|error| panic!("{plan}: {error}"));
+            assert!(
+                analysis
+                    .chains
+                    .iter()
+                    .flat_map(|chain| &chain.rungs)
+                    .any(|rung| rung.binding.agent == "antigravity"),
+                "the premise, an Antigravity worker can get a task: {plan}"
             );
         }
     }
