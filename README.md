@@ -128,11 +128,14 @@ cmd = "cargo test"
   which drops a name and the `..` after it from a target without looking at what the name is. When
   the change added or altered a link that leads out either way, or altered a name on that way, it
   fails instead: `npm ci` through a link to your `node_modules` would empty that folder. This also
-  covers two changes that lead a link out only together. Each link is read from the folder it stands
-  in: a program that copies it elsewhere, or joins its target to a path that goes through another
-  link, can still be led out. A link that a gate's own script makes is not looked at. A link that
-  takes more than 64 links to come to its end always counts. Any other link you committed yourself
-  does not count while no change alters it or a name on its way; when that cannot be told, it does.
+  covers two changes that lead a link out only together. A link the change made also fails when its
+  target has a `..` after a name, as in `a/../b`, because programs read that in different ways. Each
+  link is read from the folder it stands in: a program that copies it elsewhere, or joins its target
+  to a path that goes through another link, can still be led out. A link that a gate's own script
+  makes is not looked at. A link that takes more than 64 links to come to its end always counts,
+  whoever made it, and so does one that goes round in a loop and then up. Any other link you
+  committed yourself does not count while no change alters it or a name on its way; when that cannot
+  be told, it does.
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file

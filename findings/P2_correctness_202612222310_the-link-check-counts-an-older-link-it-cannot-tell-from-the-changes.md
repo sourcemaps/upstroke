@@ -23,16 +23,19 @@ whether the change altered a name. Then the older link counts, and a change that
 fails.
 
 1. **The list cannot be read.** It holds a file whose name has a backslash in it or is not UTF-8.
-   Every link that leads out counts.
-2. **The change altered every file of a folder on the link's way,** and the link goes into that
-   folder and out of it again, as in `folder/../../outside`. One changed file is enough where the
-   folder has only one. The list looks the same when the change made the folder. This departs from
-   the approach that was set for the check: there an edited file in a folder on the way was not to
-   count.
+   Every link that leads out counts, and so does every one whose target has a `..` after a name: a
+   link the change made counts for that wherever it leads, and the check cannot tell whether the
+   change made it.
+2. **The change brought everything there is in a folder on the link's way,** and the link goes into
+   that folder and out of it again, as in `folder/../../outside`. A file the change only edited was
+   there before, and so was its folder. One new file is enough where the folder holds nothing else.
+   The check does not look at what the folder held before, so a change that replaced or removed
+   every file of it counts like one that made it.
 3. **A name is spelled in another way than the file system lists it.**
    - The change names an entry by a name the file system finds but does not list. Every link that
-     leads out counts. A rename that changes only the case of a name does this on Windows and
-     macOS, and so does a changed name beyond ASCII on a volume that stores another Unicode form.
+     leads out counts, and every one whose target has a `..` after a name. A rename that changes
+     only the case of a name does this on Windows and macOS, and so does a changed name beyond ASCII
+     on a volume that stores another Unicode form.
    - The link's own target spells a name on its way like that: in another case, in another Unicode
      form, or as a short name of Windows. That link counts.
    - Nothing is under a name on the way, and the change took something away in the same folder. The
@@ -50,7 +53,7 @@ from every target first, as Node's `realpathSync` does. A target such as `d/../.
 `d` is a link to a folder two levels down, stays inside for the system and leaves only the second
 way. A change that adds or alters such a link fails, also in a repository where no gate runs a
 program that reads a target like that. This is meant: the check cannot know what a gate runs. The
-worker is told of the second way, and gets out of it with a target that has no `..` after a name.
+worker is told so, and gets out of it with a target that has no `..` after a name.
 
 ## A link that takes more than 64 links to come to its end
 
@@ -61,12 +64,17 @@ meant: a few links that each go through the next one twice take more steps than 
 In a repository that holds such a link, every change fails until the link is taken out or made to
 take fewer.
 
+The same holds for a link that goes round in a loop with a `..` still to come, such as
+`loop/../file.txt` where `loop` is a link to itself. Programs leave a loop at different places, so
+the check cannot know which names they pass after it. No system opens such a link. In a repository
+that holds one, every change that has gates fails until the operator takes it out.
+
 ## How a run gets out of it
 
 The worker is told the link, the name and what to do, and tries again.
 
 - Case 1: give the file another name, or leave it as it was.
-- Case 2: leave one file of the folder as it was, or put the change's files into another folder.
+- Case 2: keep one file of the folder under its name, or put the change's files into another folder.
 - Case 3: spell the name as it was before, or leave the entry as it was.
 
 Where the task needs exactly that change, the run cannot do it. The operator then points the link at
@@ -76,6 +84,6 @@ a path inside the repository, or makes that commit by hand.
 
 - Read the changed paths with their raw bytes, so that the list always exists.
 - Ask the head the change was made on whether it had the folder, instead of concluding it from the
-  files that were left alone.
+  files that were left alone or only edited.
 - Keep the third case as it is unless the file system can say which entry a name stands for. A name
   that is not understood must not let a link through.
