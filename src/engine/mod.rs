@@ -16,6 +16,7 @@ pub use coordinator::{run, run_harness, run_with};
 pub use options::{
     DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_MAX_DEFERS, Harness, ResumeOptions, RunOptions,
 };
+pub(crate) use report::cut_off_pass;
 pub use report::{PoolDrainRow, RunOutcome, RunReport, TaskReport, TaskRunStatus, topo_order};
 pub use resume::{resume, resume_harness, resume_with};
 

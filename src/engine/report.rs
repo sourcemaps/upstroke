@@ -27,6 +27,7 @@ use crate::ladder::FailureKind;
 pub(super) use self::build::task_report;
 pub use self::build::topo_order;
 pub(super) use self::build::{ReportHeader, build_report, last_reason, sum_opt, total_of};
+pub(crate) use self::topology::cut_off_pass;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

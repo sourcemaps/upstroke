@@ -487,7 +487,7 @@ pub(super) fn interrupted_record(
 /// A pass that was still running is recorded that way, at what its processes had reported so far,
 /// and so is one that had ended without a verdict. The log does not say which it was, so either
 /// one's price is taken for a lower bound. A pass without a price is already marked as unknown.
-fn cut_off_pass(reviews: &[ReviewRecord]) -> Option<&ReviewRecord> {
+pub(crate) fn cut_off_pass(reviews: &[ReviewRecord]) -> Option<&ReviewRecord> {
     reviews
         .last()
         .filter(|pass| pass.outcome == ReviewPassOutcome::Unavailable && pass.cost_usd.is_some())

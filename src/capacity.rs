@@ -732,8 +732,8 @@ fn estimate_one(
                     notes.push(format!("a ceiling, not a measurement: {}", basis.unseen()));
                     if spend.unpriced > 0 {
                         notes.push(format!(
-                            "{} attempt(s) on this pool reported no spend, so even the draw behind that \
-                             ceiling is a floor (§13)",
+                            "{} attempt(s) on this pool reported no spend, or only part of it, so \
+                             even the draw behind that ceiling is a floor (§13)",
                             spend.unpriced
                         ));
                     }
