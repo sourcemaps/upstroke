@@ -93,6 +93,7 @@ fn a_run(agent: &str) -> TaskRun {
         gate_cmds: Vec::new(),
         resume_session: None,
         settings_path: None,
+        ordered_artifacts: Vec::new(),
     }
 }
 

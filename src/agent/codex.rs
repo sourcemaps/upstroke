@@ -716,6 +716,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             gate_cmds: vec!["cargo test".to_owned()],
             resume_session: resume.map(str::to_owned),
             settings_path: None,
+            ordered_artifacts: Vec::new(),
         }
     }
 

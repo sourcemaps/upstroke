@@ -621,6 +621,7 @@ fn ask_twice<T>(
             gate_cmds: Vec::new(),
             resume_session: resume,
             settings_path: settings_path.clone(),
+            ordered_artifacts: Vec::new(),
         };
         let command = match ask.adapter.build(&task_run) {
             Ok(command) => command,
