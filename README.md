@@ -44,7 +44,8 @@ directory (`~/.cargo/bin` unless you set another root), which must be on your `P
 Linux. A default run also needs the Codex CLI: its review plan names an alternative reviewer from
 another model family, which is probed before the run is created, unless
 `[routing] review = { cross_family = false }` ([design/17](design/17_design_configuration_reference.md), "Which CLIs a schema-4 run needs").
-On Windows, Codex can review but not implement.
+On Windows, Codex and Antigravity can review but not implement. The same holds for Antigravity on a
+file system that ignores letter case, as macOS usually has.
 
 ## Quick start
 | Command | What it does |
@@ -117,10 +118,12 @@ cmd = "cargo test"
   captured.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
-  holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
-  writes inside the working directory or turn off its built-in web search
-  ([design/20](design/20_design_safety_and_permissions.md)). An Antigravity attempt, a reviewer's
+  plus exactly your gate commands. Antigravity workers may run only your gate commands, with or
+  without further arguments (one holding `*`, `)` or a line break is refused), but Antigravity's
+  settings do not confine what a gate command writes, and do not turn off its built-in web search
+  ([design/20](design/20_design_safety_and_permissions.md)). A run is refused if an Antigravity
+  worker could get a task that writes an output artifact: one with `out=` or, in a plan that
+  declares none, the first design task. An Antigravity attempt, a reviewer's
   included, is refused if the repository's `.agents` folder, or one named `.agent`, `_agents` or
   `_agent`, holds anything but `skills` and `rules`: that CLI starts the programs such a folder
   names, and no setting found stops them all. On the host runner
