@@ -467,36 +467,31 @@ pub(super) fn run_linked_registry_topology_helper() {
     );
 }
 
-/// How many folders deep the link of the two changes goes before it comes back: more than any
-/// scratch checkout lies below the root, and with the link itself fewer links than Linux follows.
+/// How many names `e` the link `d` of the two changes goes down, and how many folders the operator's
+/// link goes up after it: more than any scratch checkout lies below the root. When each `e` is a
+/// link, they are fewer links than Linux follows, `d` and the operator's link included.
 #[cfg(unix)]
 const FOLDERS_DOWN: usize = 32;
 
-/// Slot `k0`'s worker makes `packages`, a link that goes [`FOLDERS_DOWN`] folders `d` down, as
-/// many up, and on along `outside`: inside the checkout while there is no `d`. Slot `k1`'s makes
-/// `d` a link to the top, which sends `packages` to `outside`. Each waits until the other has
-/// started, so both begin at one base. Any later worker repairs: it removes `packages`.
+/// Slot `k0`'s worker makes `d`, a link that goes [`FOLDERS_DOWN`] folders `e` down, and slot
+/// `k1`'s makes `e`, a link to the folder it is in. The operator's `packages` goes to `d`, as many
+/// folders up, and on along a path from the root. With `d` alone that ends inside the checkout, and
+/// with `e` alone there is no `d`. With both, `d` is the top, and `packages` leads out. Each worker
+/// waits until the other has started, so both begin at one base. Any later worker repairs: it
+/// removes `e`.
 #[cfg(unix)]
-fn together_leading_out(markers: &Path, outside: &Path) -> String {
-    let below_the_root = outside
-        .strip_prefix("/")
-        .expect("a canonical path starts at the root");
-    let target = shell_word(&format!(
-        "{}{}{}",
-        "d/".repeat(FOLDERS_DOWN),
-        "../".repeat(FOLDERS_DOWN),
-        below_the_root.display()
-    ));
+fn together_leading_out(markers: &Path) -> String {
     format!(
         "m={markers}; \
          both() {{ : > \"$m/$1\"; i=0; while [ ! -e \"$m/$2\" ] && [ \"$i\" -lt 1000 ]; do \
          sleep 0.05; i=$((i+1)); done; [ -e \"$m/$2\" ]; }}; \
          case \"$(basename \"$PWD\")\" in \
-         k0-g0*) both one two && ln -s {target} packages && f=widget ;; \
-         k1-g0*) both two one && ln -s . d && f=gadget ;; \
-         *) rm -f packages && f=repaired ;; \
+         k0-g0*) both one two && ln -s {down} d && f=widget ;; \
+         k1-g0*) both two one && ln -s . e && f=gadget ;; \
+         *) rm -f e && f=repaired ;; \
          esac && mkdir -p \"$f\" && echo edited by the topology stub>> \"$f/out.txt\"",
-        markers = shell_word(&markers.display().to_string())
+        markers = shell_word(&markers.display().to_string()),
+        down = ["e"; FOLDERS_DOWN].join("/")
     )
 }
 
@@ -572,12 +567,28 @@ pub(super) fn run_a_new_folder_that_leads_older_links_out_fails_the_attempt_befo
     assert!(second["failure"].is_null(), "{second:#}");
 }
 
-/// Two changes each pass alone, and together they lead a link out. The second one's merge is
-/// rejected before a gate follows the link, and its repair completes the run.
+/// A link the operator committed leads nowhere. Two changes that do not touch it each pass alone,
+/// and together they lead it out. The second one's merge is rejected before a gate follows the
+/// link, and its repair, which takes one of the two new links away, completes the run.
 #[cfg(unix)]
 pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_no_gate_follows_it()
 {
     let (tree, repo) = temp_engine_repo("topology-link-together");
+    let outside = tree.path().join("outside");
+    fs_create_dir(&outside).expect("a folder beside the checkout");
+    let theirs = outside.join("theirs.txt");
+    fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
+    let outside = fs::canonicalize(&outside).expect("the folder's own path");
+    let target = Path::new("d").join("../".repeat(FOLDERS_DOWN)).join(
+        outside
+            .strip_prefix("/")
+            .expect("a canonical path starts at the root"),
+    );
+    fs_symlink(target, repo.join("packages")).expect("the operator's link through `d`");
+    assert!(
+        !repo.join("packages").exists(),
+        "the premise: `packages` leads nowhere while there is no `d`"
+    );
     seed(
         &repo,
         TWO_INDEPENDENT_TASKS,
@@ -587,17 +598,10 @@ pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_n
              [[gates]]\nname = \"install\"\ncmd = 'rm -rf packages/*'\n",
         ),
     );
-    let outside = tree.path().join("outside");
-    fs_create_dir(&outside).expect("a folder beside the checkout");
-    let theirs = outside.join("theirs.txt");
-    fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
     let markers = tree.path().join("markers");
     fs_create_dir(&markers).expect("the marker directory");
     let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
-        &together_leading_out(
-            &markers,
-            &fs::canonicalize(&outside).expect("the folder's own path"),
-        ),
+        &together_leading_out(&markers),
         0,
     )));
     let mut opts = topology_options(&repo);
@@ -639,7 +643,7 @@ pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_n
     );
     let merged: Vec<&str> = merged.lines().collect();
     assert!(
-        merged.contains(&"d") && !merged.contains(&"packages"),
-        "the repair removed the link and kept the other change: {merged:?}"
+        merged.contains(&"d") && merged.contains(&"packages") && !merged.contains(&"e"),
+        "the repair removed `e` alone, and kept `d` and the operator's link: {merged:?}"
     );
 }
