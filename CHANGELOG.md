@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Release archives and the crate are now built from scratch. The jobs that make them used to start
+  from a build cache kept between runs.
 - `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
   `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
   change that pool's `kind` to `api-key` and restart the capacity handler.

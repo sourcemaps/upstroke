@@ -4249,6 +4249,150 @@ def run_d2c_maintaining_negative_controls(maint_text):
     return nc_errors
 
 
+# A job whose whole name matches only tests. Every other job counts as one that
+# ships, also a job that is added later.
+TEST_JOB_RE = re.compile(r"verify|test-.+|build-tests-.+")
+
+
+def check_shipping_jobs_restore_no_cache(rel_dict):
+    """No job that ships may restore a cache.
+
+    A tag's run can read a cache that a run on `master` saved, and nothing
+    verifies it. A bad entry in a test job could falsify a test, not a shipped
+    file. This reads each action's name and its `cache` input, not what an
+    action or a script does by itself.
+    """
+    cache_errors = []
+    cache_jobs = rel_dict.get("jobs") if isinstance(rel_dict, dict) else None
+    if not isinstance(cache_jobs, dict):
+        return cache_errors
+    for job_id, job in cache_jobs.items():
+        if TEST_JOB_RE.fullmatch(job_id) or not isinstance(job, dict):
+            continue
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            action = step.get("uses")
+            if isinstance(action, str) and "cache" in action.split("@", 1)[0].lower():
+                cache_errors.append(
+                    f"{job_id} job must not restore a cache into a shipped file, found {action!r}"
+                )
+            inputs = step.get("with")
+            cache_input = inputs.get("cache") if isinstance(inputs, dict) else None
+            if cache_input is not None and str(cache_input).lower() not in ("", "false"):
+                cache_errors.append(
+                    f"{job_id} job must not restore a cache into a shipped file, found the input cache: {cache_input!r}"
+                )
+    return cache_errors
+
+
+def run_shipping_jobs_cache_negative_controls(rel_raw_text):
+    """Deterministic in-memory mutation tests for check_shipping_jobs_restore_no_cache."""
+    nc_errors = []
+
+    # (case, text in the workflow, text that replaces it, message it must cause)
+    cases = [
+        (
+            "binaries-rust-cache",
+            "      - name: Record toolchain version\n",
+            (
+                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
+                "      - name: Record toolchain version\n"
+            ),
+            "binaries job must not restore a cache into a shipped file, "
+            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+        ),
+        (
+            "crates-io-rust-cache",
+            "      - name: Authenticate to crates.io\n",
+            (
+                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
+                "      - name: Authenticate to crates.io\n"
+            ),
+            "crates-io job must not restore a cache into a shipped file, "
+            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+        ),
+        (
+            "github-release-actions-cache",
+            "      - name: Verify all release archives before publication\n",
+            (
+                "      - uses: actions/cache@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          path: target\n"
+                "          key: release\n"
+                "      - name: Verify all release archives before publication\n"
+            ),
+            "github-release job must not restore a cache into a shipped file, "
+            "found 'actions/cache@0000000000000000000000000000000000000000'",
+        ),
+        (
+            "npm-actions-cache-restore",
+            "      - name: Setup Node.js\n",
+            (
+                "      - uses: actions/cache/restore@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          path: ~/.npm\n"
+                "          key: npm\n"
+                "      - name: Setup Node.js\n"
+            ),
+            "npm job must not restore a cache into a shipped file, "
+            "found 'actions/cache/restore@0000000000000000000000000000000000000000'",
+        ),
+        (
+            "binaries-setup-python-cache-input",
+            "      - name: Record toolchain version\n",
+            (
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          cache: pip\n"
+                "      - name: Record toolchain version\n"
+            ),
+            "binaries job must not restore a cache into a shipped file, found the input cache: 'pip'",
+        ),
+        (
+            "new-job-rust-cache",
+            "jobs:\n",
+            (
+                "jobs:\n"
+                "  another-archive:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
+            ),
+            "another-archive job must not restore a cache into a shipped file, "
+            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+        ),
+    ]
+    for case_name, old, new, wanted in cases:
+        count = rel_raw_text.count(old)
+        if count != 1:
+            nc_errors.append(
+                f"negative control {case_name!r}: expected exactly 1 occurrence of target anchor, found {count}"
+            )
+            continue
+        try:
+            mut_rel, _ = parse_workflow_yaml_text(
+                rel_raw_text.replace(old, new, 1), f"<negative-control:{case_name}>"
+            )
+        except Exception as exc:
+            nc_errors.append(
+                f"negative control {case_name!r}: mutated workflow failed to parse: {exc}"
+            )
+            continue
+        got_errors = check_shipping_jobs_restore_no_cache(mut_rel)
+        if not any(wanted in got for got in got_errors):
+            nc_errors.append(
+                f"negative control {case_name!r}: expected diagnostic containing {wanted!r}, got {got_errors!r}"
+            )
+
+    return nc_errors
+
+
+errors.extend(check_shipping_jobs_restore_no_cache(rel))
+errors.extend(run_shipping_jobs_cache_negative_controls(rel_raw))
 errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
 errors.extend(check_d2c_release_invariants(rel, rel_raw))
