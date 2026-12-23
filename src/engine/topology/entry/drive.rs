@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::agent::{Caps, antigravity};
+use crate::agent::Caps;
 use crate::capacity::Pool;
 use crate::engine::assembly::{FrozenPlans, SharedPlans};
 use crate::engine::attempt::{LegacyReviewInputPolicy, LegacyReviewPasses};
@@ -29,9 +29,7 @@ use super::super::identity::SlotLimits;
 use super::super::prelock::PreLockChecked;
 use super::super::run::{Progress, RunSeams, TopologyRun};
 use super::super::seams::{NoTopologyHooks, RealIds, SystemClock, TopologyHooks};
-use super::case_policy::{
-    CaseObservation, observe_case_at, recorded_ignorecase, resolve_case_fold,
-};
+use super::case_policy::{observe_case_at, recorded_ignorecase, resolve_case_fold};
 use super::checks::reported_outcome;
 
 pub(super) struct FreshRecord<'a> {
@@ -160,33 +158,6 @@ pub(super) type HandedAmendment<'a> = (
     PlanAmended,
 );
 
-/// Refuses a run that could give an Antigravity worker a task where another spelling can name a
-/// folder its settings deny: where the execution root folds case, and anywhere on Windows. The
-/// adapter refuses such an attempt too, but other agents may have been paid by then.
-pub(super) fn refuse_antigravity_workers(
-    entries: &[TaskEntry],
-    observed: &CaseObservation,
-    windows: bool,
-) -> Result<(), UpstrokeError> {
-    if !windows && *observed != CaseObservation::Folds {
-        return Ok(());
-    }
-    for entry in entries {
-        let mut rungs = entry.ladder.rungs.iter();
-        if let Some(rung) = rungs.find(|rung| rung.agent == antigravity::ADAPTER_ID) {
-            return Err(UpstrokeError::Refused {
-                message: format!(
-                    "task `{}` cannot run at tier `{}`: {}",
-                    entry.display_id,
-                    rung.tier,
-                    antigravity::EDIT_REFUSAL
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn finish(
     mut run: TopologyRun,
     driving: &Driving,
@@ -194,11 +165,6 @@ pub(super) fn finish(
     mut warnings: Vec<String>,
     amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunReport, UpstrokeError> {
-    refuse_antigravity_workers(
-        run.fold().registry().map_or(&[], TaskRegistry::entries),
-        &observe_case_at(driving.manager.execution_root(), "tasks"),
-        cfg!(windows),
-    )?;
     for (agent, caps) in &driving.caps {
         let adapter = harness.adapters.get(agent);
         warnings.extend(adapter.and_then(|adapter| adapter.version_warning(caps)));

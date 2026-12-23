@@ -139,7 +139,9 @@ fn parked_on_two_questions(
     source: &dyn AdapterSource,
     tag: &str,
 ) -> String {
-    let parked = run_with(&topology_options(repo), source).expect("the run parks");
+    let mut opts = topology_options(repo);
+    opts.interaction = Some(interaction::InteractionMode::Never);
+    let parked = run_with(&opts, source).expect("the run parks");
     assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
     for entry in fs::read_dir(markers).expect("the marker directory") {
         fs_remove_file(entry.expect("a marker").path()).expect("a clean marker directory");
@@ -479,10 +481,12 @@ fn beside_a_waiting_start(
         let run_id = parked_on_two_questions(&repo, &markers, &asking, tag);
         let mut opts = resume_options(&repo, &run_id);
         opts.private_root = None;
+        opts.interaction = Some(interaction::InteractionMode::Never);
         resume_with(&opts, &source)
     } else {
         let mut opts = topology_options(&repo);
         opts.max_defers = 0;
+        opts.interaction = Some(interaction::InteractionMode::Never);
         run_with(&opts, &source)
     };
     let left = fs::read_dir(&markers)
@@ -596,10 +600,33 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
     );
 }
 
-/// The topology stub under the Antigravity adapter's id, which counts the commands it builds.
+/// The topology stub under the Antigravity adapter's id, which notes what a run asks of it.
 struct AntigravityStub {
     stub: TopologyStub,
-    built: Mutex<usize>,
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl AntigravityStub {
+    fn new() -> Self {
+        Self {
+            stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 0),
+            asked: Mutex::default(),
+        }
+    }
+
+    fn note(&self, what: &'static str) {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(what);
+    }
+
+    fn asked(&self) -> Vec<&'static str> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl AgentAdapter for AntigravityStub {
@@ -608,73 +635,172 @@ impl AgentAdapter for AntigravityStub {
     }
 
     fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
-        self.stub.probe(runner)
+        self.note("probe");
+        let program = shell_spec("exit 0");
+        let request = crate::agent::probe_request(self.id(), program, 0, Duration::from_secs(60))?;
+        let output = runner.run_blocking(&request)?;
+        assert_eq!(output.code, Some(0), "the stub's probe");
+        Ok(Caps {
+            version: "0.0.0-antigravity-stub".to_owned(),
+            json_output: true,
+            session_resume: false,
+            cost_reporting: true,
+            read_only_mode: true,
+            acp: false,
+            model_list: false,
+        })
     }
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
-        *self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        self.note(match run.profile.permissions {
+            PermissionMode::ReadOnly => "review",
+            PermissionMode::Edit => "work",
+        });
         self.stub.build(run)
     }
 
     fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
         self.stub.parse(out)
     }
-}
 
-struct BorrowedAntigravityStub<'a>(&'a AntigravityStub);
-
-impl AdapterSource for BorrowedAntigravityStub<'_> {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == self.0.id()).then_some(self.0 as &dyn AgentAdapter)
+    fn version_warning(&self, caps: &Caps) -> Option<String> {
+        Some(format!("nobody measured the stub's {}", caps.version))
     }
 }
 
-pub(super) fn run_a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder()
- {
-    let (_tree, repo) = temp_engine_repo("antigravity-worker");
-    seed(
-        &repo,
-        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nMake it.\n",
-        Some(
-            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\
-             review = { enabled = false }\n\n\
-             [[pins]]\ntier = \"small\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n",
-        ),
-    );
-    let stub = AntigravityStub {
-        stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 0),
-        built: Mutex::default(),
-    };
-    let ended = run_with(&topology_options(&repo), &BorrowedAntigravityStub(&stub));
-    let built = *stub
-        .built
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let run_id = rundir::latest_run(&repo).expect("the run has a record");
-    let log = fs::read_to_string(rundir::public_dir(&repo, &run_id).join("events.jsonl"))
-        .expect("the run's log");
-    let attempts = log.matches("\"attempt_started\"").count();
+/// The Antigravity stub, and beside it the topology stub under its own id.
+struct BesideAntigravity<'a>(&'a AntigravityStub);
 
-    if cfg!(windows) || fs::symlink_metadata(repo.join(".GIT")).is_ok() {
-        let refused = ended.expect_err("another spelling names a folder here");
-        let expected = "task `t1` cannot run at tier `small`: an Antigravity worker cannot edit \
-                        files here";
+impl AdapterSource for BesideAntigravity<'_> {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        let antigravity = self.0;
+        [antigravity as &dyn AgentAdapter, &antigravity.stub]
+            .into_iter()
+            .find(|adapter| adapter.id() == id)
+    }
+}
+
+const ONE_TASK: &str =
+    "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nMake it.\n";
+
+/// The only task goes to an Antigravity worker, and nobody reviews.
+const ANTIGRAVITY_WORKS: &str = "\
+    [routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\
+    review = { enabled = false }\n\n\
+    [[pins]]\ntier = \"small\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n";
+
+/// The only task goes to the topology stub, which leaves its review to the agent of another family.
+const ANTIGRAVITY_REVIEWS: &str =
+    "[routing]\nimplement = { chain = [\"frontier\"], attempts_per = 1 }\n";
+
+/// Checks that a refused run asked nothing of Antigravity and left neither a record nor a branch.
+fn assert_nothing_started(tag: &str, repo: &Path, stub: &AntigravityStub) {
+    assert_eq!(stub.asked(), Vec::<&str>::new(), "{tag}");
+    assert_eq!(rundir::latest_run(repo), None, "{tag}");
+    let branches = git_in(repo, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(branches, "refs/heads/main\n", "{tag}");
+}
+
+pub(super) fn run_a_run_with_an_antigravity_worker_starts_nothing_where_its_settings_cannot_close_a_folder()
+ {
+    let expected = "task `t1` cannot run at tier `small`: an Antigravity worker cannot edit files \
+                    here";
+    let (_tree, repo) = temp_engine_repo("antigravity-worker");
+    seed(&repo, ONE_TASK, Some(ANTIGRAVITY_WORKS));
+    let mut opts = topology_options(&repo);
+    let stub = AntigravityStub::new();
+    let refused = run_with(&opts, &BesideAntigravity(&stub))
+        .expect_err("the checkouts would lie in the temporary folder");
+    assert!(refused.to_string().contains(expected), "{refused}");
+    assert_nothing_started("in the temporary folder", &repo, &stub);
+
+    let tests = std::env::current_exe().expect("the path of this test program");
+    let folder = tests.parent().expect("the folder of this test program");
+    let outside = crate::rundir::scratch_tree::acquire(folder, "antigravity-outside")
+        .unwrap_or_else(|refusal| panic!("a folder beside the tests: {refusal:?}"));
+    let private = outside.path().join("home");
+    fs_create_dir(&private).expect("the explicit private root");
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temporary = [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .iter()
+        .any(|folder| real(&private).starts_with(real(folder)));
+    let folds = fs::symlink_metadata(outside.path().join("HOME")).is_ok();
+    opts.private_root = Some(private);
+    let ended = run_with(&opts, &BesideAntigravity(&stub));
+    if cfg!(windows) || folds || temporary {
+        let refused = ended.expect_err("the settings cannot close every folder here");
         assert!(refused.to_string().contains(expected), "{refused}");
-        assert_eq!(
-            (built, attempts),
-            (0, 0),
-            "refused before its first attempt"
-        );
+        assert_nothing_started("beside the tests", &repo, &stub);
     } else {
         let report = ended.expect("every name has one spelling here");
         assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        assert_eq!(stub.asked(), ["probe", "work"], "{report:#?}");
+    }
+}
+
+pub(super) fn run_a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule()
+ {
+    let with_submodule = |tag: &str, config: &str| {
+        let (tree, repo) = temp_engine_repo(tag);
+        seed(&repo, ONE_TASK, Some(config));
+        let head = git_in(&repo, &["rev-parse", "HEAD"]);
+        let entry = format!("160000,{},vendor/sub", head.trim());
+        git_in(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+        git_in(&repo, &["commit", "-q", "-m", "a submodule"]);
+        fs_create_dir_all(repo.join("vendor/sub")).expect("the submodule's folder");
+        (tree, repo)
+    };
+
+    for (tag, config) in [
+        ("submodule-worker", ANTIGRAVITY_WORKS),
+        ("submodule-reviewer", ANTIGRAVITY_REVIEWS),
+    ] {
+        let (_tree, repo) = with_submodule(tag, config);
+        let stub = AntigravityStub::new();
+        let ended = run_with(&topology_options(&repo), &BesideAntigravity(&stub));
+        match ended {
+            Err(UpstrokeError::Refused { message }) => assert_eq!(
+                message,
+                "an Antigravity agent cannot work in this repository: its commit records \
+                 `vendor/sub` as a Git repository of its own (a submodule). The Antigravity CLI \
+                 runs Git in a checkout, and Git can then start programs that a submodule's own \
+                 configuration names, outside the limits upstroke sets. Upstroke cannot finish a \
+                 task in such a repository with another agent either.",
+                "{tag}"
+            ),
+            other => panic!("{tag}: the run was not refused: {other:#?}"),
+        }
+        assert_nothing_started(tag, &repo, &stub);
+    }
+
+    let (_tree, repo) = with_submodule("submodule-other-agent", ANTIGRAVITY_REVIEWS);
+    let stub = TopologyStub::new(TOPOLOGY_STUB_EDIT, 0);
+    let ended = run_with(&topology_options(&repo), &BorrowedTopologyStub(&stub));
+    assert!(
+        rundir::latest_run(&repo).is_some(),
+        "a run without Antigravity starts: {ended:#?}"
+    );
+}
+
+pub(super) fn run_a_run_reports_the_version_warning_of_an_agent_that_only_reviews() {
+    for (tag, legacy) in [("warned-legacy", true), ("warned-topology", false)] {
+        let (_tree, repo) = temp_engine_repo(tag);
+        seed(&repo, ONE_TASK, Some(ANTIGRAVITY_REVIEWS));
+        let opts = if legacy {
+            options(&repo)
+        } else {
+            topology_options(&repo)
+        };
+        let stub = AntigravityStub::new();
+        let report = run_with(&opts, &BesideAntigravity(&stub))
+            .unwrap_or_else(|error| panic!("{tag}: {error}"));
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
+        assert_eq!(stub.asked(), ["probe", "review"], "{tag}: {report:#?}");
+        let warned = |warning: &&String| warning.starts_with("nobody measured the stub's ");
         assert_eq!(
-            (built, attempts),
-            (1, 1),
-            "the worker ran once: {report:#?}"
+            report.warnings.iter().filter(warned).count(),
+            1,
+            "{tag}: {report:#?}"
         );
     }
 }

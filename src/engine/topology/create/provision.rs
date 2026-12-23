@@ -1,6 +1,8 @@
 use std::path::Path;
 
+use crate::agent::antigravity;
 use crate::error::UpstrokeError;
+use crate::events::ChainSummary;
 use crate::events::log::EventLog;
 use crate::rundir::{
     CreatingMarker, MARKER_STAGED, OWNER_RECORD_STAGED, OwnerRecord, RunLock, RunPaths,
@@ -8,6 +10,7 @@ use crate::rundir::{
     publish_owner_record, stage_marker, stage_owner_record, write_plan,
 };
 use crate::topology::effects::EventSite;
+use crate::topology::events::RunnerKind;
 use crate::workspace_manager::FreshRootFailure;
 
 use super::super::identity::PreflightIdentities;
@@ -143,6 +146,10 @@ pub(super) fn p3b_publish_owner_record(
 ///
 /// The case policy is observed at the root just made, never at an ancestor:
 /// the witness carries it to P5b, which stamps it into the record.
+///
+/// A run that could give an Antigravity worker a task is refused here where
+/// that worker could not edit ([`refuse_antigravity_workers`]): the root shows
+/// it, and no agent has started yet.
 pub(super) fn p3c_create_execution_root(
     p3b: OwnerRecordPublished,
     request: &Request<'_>,
@@ -159,7 +166,47 @@ pub(super) fn p3c_create_execution_root(
         }
     }
     let case_fold = request.root.case_fold(warnings);
-    Ok(ExecutionRootCreated::new(p3b, case_fold))
+    let p3c = ExecutionRootCreated::new(p3b, case_fold);
+    let on_the_host = p3c.owner().runner.kind == RunnerKind::Host;
+    let checkouts = on_the_host.then(|| request.root.path());
+    match refuse_antigravity_workers(
+        &request.record.chains,
+        case_fold || cfg!(windows),
+        checkouts,
+    ) {
+        Ok(()) => Ok(p3c),
+        Err(error) => Err(p3c.abort(Prefix::P3c, error)),
+    }
+}
+
+/// Refuses a run whose `chains` could give an Antigravity worker a task, where
+/// that worker could not edit: where `spellings` says that another spelling may
+/// name a folder its settings close, or where they close the folder `checkouts`,
+/// which holds every checkout of a run on the host and is `None` in a container.
+///
+/// The adapter refuses the first kind of attempt too, but other agents may have
+/// been paid by then.
+pub(super) fn refuse_antigravity_workers(
+    chains: &[ChainSummary],
+    spellings: bool,
+    checkouts: Option<&Path>,
+) -> Result<(), UpstrokeError> {
+    let worker = chains.iter().find_map(|chain| {
+        let mut bindings = chain.bindings.iter().flatten();
+        let worker = bindings.find(|binding| binding.agent == antigravity::ADAPTER_ID)?;
+        Some((&chain.task, worker.tier))
+    });
+    let why = if spellings {
+        Some(antigravity::OTHER_SPELLINGS.to_owned())
+    } else {
+        checkouts.and_then(antigravity::closed_to_workers)
+    };
+    match (worker, why) {
+        (Some((task, tier)), Some(why)) => Err(UpstrokeError::Refused {
+            message: format!("task `{task}` cannot run at tier `{tier}`: {why}"),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// `Ok` when nothing is at the execution root's path, read with

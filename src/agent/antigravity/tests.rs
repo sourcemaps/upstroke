@@ -525,15 +525,67 @@ mod suite {
             else {
                 panic!("a rule that names nothing keeps the file tools out of nothing: {named:?}");
             };
-            assert_eq!(
-                message,
-                format!(
-                    "an Antigravity worker cannot edit files here: its file tools must stay out \
-                     of {named:?}, and no rule can name that path, because it is not absolute or \
-                     not UTF-8. Antigravity can still review. Change the path, or pin another \
-                     agent for this tier (`[[pins]]`), and start a new run."
-                )
+            assert_eq!(message, format!("{}.", unnameable(&named)));
+        }
+    }
+
+    #[cfg(unix)]
+    fn unnameable(path: &Path) -> String {
+        format!(
+            "an Antigravity worker cannot edit files here: its file tools must stay out of \
+             {path:?}, and no rule can name that path, because it is not absolute or not UTF-8. \
+             Antigravity can still review. Change the path, or pin another agent for this tier \
+             (`[[pins]]`), and start a new run"
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_whose_checkouts_would_lie_in_a_closed_folder_is_closed_to_workers() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        use crate::workspace_manager::fixture::{create_dir, link_directory, scratch};
+
+        let tree = scratch("antigravity-closed-root");
+        let (real, link) = (tree.path().join("real"), tree.path().join("link"));
+        create_dir(&real.join("runs"));
+        link_directory(&real, &link);
+        let home = Path::new("/home/someone");
+        let worktrees = home.join(".gemini/antigravity-cli/worktrees");
+        let scratch = Path::new("/scratch");
+        for (root, temporary, folder) in [
+            (Path::new("/scratch"), scratch, scratch),
+            (Path::new("/scratch/runs/1"), scratch, scratch),
+            (Path::new("/tmp/runs/1"), scratch, Path::new("/tmp")),
+            (&worktrees.join("1"), scratch, &worktrees),
+            (&real.join("runs"), &link, &link),
+            (&link.join("runs"), &real, &real),
+        ] {
+            let folder = folder.display();
+            let expected = format!(
+                "an Antigravity worker cannot edit files here: its checkout would lie in \
+                 `{folder}`, which its file tools may not write to. upstroke keeps its checkouts \
+                 in `~/.upstroke`, or in the system's temporary folder if no home folder is set. \
+                 Set `HOME` to a folder outside `{folder}`, or pin another agent for this tier \
+                 (`[[pins]]`), and start a new run"
             );
+            assert_eq!(closed_below(root, Some(home), temporary), Some(expected));
+        }
+
+        let runs = Path::new("/upstroke/runs");
+        for outside in [runs, Path::new("/scratch-2/runs"), home] {
+            assert_eq!(closed_below(outside, Some(home), scratch), None);
+        }
+        let bytes = Path::new(std::ffi::OsStr::from_bytes(b"/a\xffb"));
+        let relative = Path::new(".gemini/antigravity-cli/worktrees");
+        for (root, home, temporary, named) in [
+            (bytes, Some(home), scratch, bytes),
+            (Path::new("runs"), Some(home), scratch, Path::new("runs")),
+            (runs, None, scratch, relative),
+            (runs, Some(home), Path::new(""), Path::new("")),
+        ] {
+            let why = closed_below(root, home, temporary);
+            assert_eq!(why, Some(unnameable(named)));
         }
     }
 

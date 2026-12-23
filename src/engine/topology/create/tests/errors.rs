@@ -1,4 +1,7 @@
 use super::*;
+use crate::events::{BindingSummary, ChainSummary};
+use crate::ir::Tier;
+use crate::workspace_manager::EffectHooks;
 
 #[test]
 fn the_fake_refs_refuse_a_null_new_value_as_the_real_primitive_does() {
@@ -306,6 +309,228 @@ fn a_run_with_configured_mounts_records_one_runner_in_its_marker_owner_record_an
         marker.runner_policy_sha256,
         "and the marker's digest is that record's"
     );
+}
+
+/// An execution root at `path` that nothing makes, where `folds` says whether case folds.
+struct RootAt {
+    path: PathBuf,
+    folds: bool,
+}
+
+impl UnpublishedRoot for RootAt {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn remove(&self, _hooks: &mut dyn EffectHooks) -> Result<bool, UpstrokeError> {
+        Ok(false)
+    }
+}
+
+impl RootCreation for RootAt {
+    fn create(&self, _hooks: &mut dyn EffectHooks) -> Result<(), FreshRootFailure> {
+        Ok(())
+    }
+
+    fn case_fold(&self, _warnings: &mut Vec<String>) -> bool {
+        self.folds
+    }
+}
+
+/// A folder that no Antigravity worker's settings close. Nothing need be there.
+fn open_folder() -> PathBuf {
+    PathBuf::from(if cfg!(windows) {
+        r"C:\upstroke\runs"
+    } else {
+        "/upstroke/runs"
+    })
+}
+
+#[test]
+fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_could_not_edit() {
+    let chain = |task: &str, agents: Option<&[&str]>| {
+        let tiers = [Tier::Small, Tier::Mid, Tier::Frontier];
+        let bindings = agents.map(|agents| {
+            let bound = tiers
+                .iter()
+                .zip(agents)
+                .map(|(tier, agent)| BindingSummary {
+                    tier: *tier,
+                    agent: (*agent).to_owned(),
+                    model: "a-model".to_owned(),
+                    pinned: false,
+                });
+            bound.collect()
+        });
+        ChainSummary {
+            task: task.to_owned(),
+            tiers: tiers.to_vec(),
+            attempts_per: 1,
+            bindings,
+        }
+    };
+    let (open, temporary) = (open_folder(), std::env::temp_dir().join("runs"));
+    let spelled = "another spelling, such as `.Agents`, may name a folder";
+    let around = "its checkout would lie in `";
+    for (chains, worker) in [
+        (
+            vec![chain("alpha", Some(&["antigravity", AGENT]))],
+            Some("task `alpha` cannot run at tier `small`: "),
+        ),
+        (
+            vec![
+                chain("alpha", Some(&[AGENT])),
+                chain("beta", Some(&[AGENT, SECOND_AGENT, "antigravity"])),
+            ],
+            Some("task `beta` cannot run at tier `frontier`: "),
+        ),
+        (vec![chain("alpha", Some(&[AGENT, SECOND_AGENT]))], None),
+        (vec![chain("alpha", None)], None),
+        (Vec::new(), None),
+    ] {
+        for (spellings, checkouts, closed) in [
+            (true, None, Some(spelled)),
+            (true, Some(&*open), Some(spelled)),
+            (false, Some(&*temporary), Some(around)),
+            (false, Some(&*open), None),
+            (false, None, None),
+        ] {
+            let answer = provision::refuse_antigravity_workers(&chains, spellings, checkouts);
+            match (worker, closed, answer) {
+                (Some(worker), Some(closed), Err(UpstrokeError::Refused { message })) => {
+                    let why = message.strip_prefix(worker);
+                    assert!(why.is_some_and(|why| why.contains(closed)), "{message}");
+                }
+                (None, _, Ok(())) | (_, None, Ok(())) => {}
+                (_, _, answer) => panic!("{worker:?}, {closed:?}: {answer:?}"),
+            }
+        }
+    }
+}
+
+/// Creates a run whose only task goes to an Antigravity worker, with its execution root at `root`,
+/// up to the shell's probe, which refuses. Returns that refusal and the probes that were asked for.
+fn created_for_an_antigravity_worker(
+    fixture: &Fixture,
+    checked: PreLockChecked,
+    root: &RootAt,
+) -> (Refused, Vec<String>) {
+    let policy = checked.runner_policy().clone();
+    let mut probes = RecordingProbes::new(checked.runner_policy_sha256());
+    probes.refuse_shell = true;
+    let refs = FakeRefs::empty();
+    let mut hooks = TestHooks::new();
+    let execution = RecordingRunner::default();
+    let ledger = std::sync::Mutex::new(InvocationLedger::new());
+    let plan_bytes = normalized_plan();
+    let clock = Fixed::default();
+    let agents = agents();
+    let mut record = record(&agents, policy);
+    for binding in record.chains[0].bindings.iter_mut().flatten() {
+        "antigravity".clone_into(&mut binding.agent);
+    }
+    let request = Request {
+        repo_root: &fixture.repo,
+        repo_key: fixture.repo_key.clone(),
+        normalized_plan: &plan_bytes,
+        inputs: inputs(),
+        record,
+        root,
+        agents: &agents,
+        probes: &probes,
+        refs: &refs,
+        clock: &clock,
+        runner: &execution,
+        pair: ProbePair::grant(&ledger),
+    };
+    let refused = create_run(checked, request, &mut hooks, &mut Vec::new())
+        .expect_err("the shell's probe refuses at the latest");
+    assert!(
+        matches!(*refused.disposition, Disposition::BothHalvesRemoved { .. }),
+        "{:?}",
+        refused.disposition
+    );
+    assert!(!fixture.private().exists() && !fixture.public().exists());
+    assert_eq!(refs.created(), Vec::<(String, String)>::new());
+    (refused, probes.calls())
+}
+
+#[test]
+fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
+    for (tag, path, folds, why) in [
+        (
+            "worker-in-temporary",
+            std::env::temp_dir().join("upstroke-runs"),
+            false,
+            Some("its checkout would lie in `"),
+        ),
+        (
+            "worker-where-case-folds",
+            open_folder(),
+            true,
+            Some("another spelling, such as `.Agents`, may name a folder"),
+        ),
+        ("worker-that-can-edit", open_folder(), false, None),
+    ] {
+        let why = if cfg!(windows) {
+            Some("another spelling, such as `.Agents`, may name a folder")
+        } else {
+            why
+        };
+        let fixture = Fixture::new(tag);
+        let root = RootAt { path, folds };
+        let (refused, probes) =
+            created_for_an_antigravity_worker(&fixture, fixture.checked(), &root);
+        let reached = refused.reached;
+        let message = refused.into_error().to_string();
+        if let Some(why) = why {
+            assert_eq!(
+                (reached, probes.len()),
+                (Prefix::P3c, 0),
+                "{tag}: {message}"
+            );
+            assert!(
+                message.contains("task `alpha` cannot run at tier `small`: ")
+                    && message.contains(why),
+                "{tag}: {message}"
+            );
+        } else {
+            assert_eq!(probes.len(), 1, "{tag}: {message}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_container_run_with_an_antigravity_worker_may_keep_its_checkouts_in_a_temporary_folder() {
+    use crate::runner::container::resolve::MountContext;
+
+    let fixture = Fixture::new("worker-in-container");
+    create_private_dir(&fixture.repo.join(".git"), &mut NoRunDirHooks)
+        .expect("the repository's .git");
+    let selection = container_selection();
+    let runtime = container_runtime();
+    let context = MountContext::bind_with(
+        &fixture.repo,
+        crate::runner::container::resolve::fixtures::plain_checkout(&fixture.repo.join(".git")),
+        &fixture.private_root,
+        &[],
+    )
+    .expect("the fixture binds a mount context");
+    let checked = super::super::super::prelock::check(&super::super::super::prelock::PreLock {
+        selection: &selection,
+        runtime: Some(&runtime),
+        private_root: &fixture.private_root,
+        ids: &Fixed::default(),
+        mounts: &context,
+    })
+    .expect("the container policy resolves before the lock");
+    let root = RootAt {
+        path: std::env::temp_dir().join("upstroke-runs"),
+        folds: false,
+    };
+    let (refused, probes) = created_for_an_antigravity_worker(&fixture, checked, &root);
+    assert_eq!(probes.len(), 1, "{:?}", refused.into_error());
 }
 
 #[test]

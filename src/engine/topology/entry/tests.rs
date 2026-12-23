@@ -4,11 +4,7 @@ use super::case_policy::{
     CaseObservation, IgnoreCase, case_policy_holds, observe_case_at, resolve_case_fold,
 };
 use super::checks::effective_common_dir;
-use super::drive::refuse_antigravity_workers;
 use super::*;
-use crate::agent::antigravity::EDIT_REFUSAL;
-use crate::engine::topology::scaffold::Run;
-use crate::review::PassBinding;
 use crate::rundir::scratch_tree::{ScratchTree, acquire};
 use crate::runner::container::FakeRuntime;
 use crate::runner::container::runtime::RuntimeOp;
@@ -316,60 +312,6 @@ fn the_case_observation_answers_only_what_one_directory_shows() {
         observed, expected,
         "the observation agrees with a lookup of the other case in the same directory"
     );
-}
-
-#[test]
-fn a_run_with_an_antigravity_rung_is_refused_only_where_another_spelling_can_name_a_folder() {
-    let run = Run::started("entry-antigravity-rungs");
-    let registry = run.emitter.fold().registry().expect("a registry");
-    let nowhere = registry.entries().to_vec();
-    let at = |task: usize, rung: usize| {
-        let mut entries = nowhere.clone();
-        entries[task].ladder.rungs[rung].agent = "antigravity".to_owned();
-        entries
-    };
-    let mut reviewing = nowhere.clone();
-    for entry in &mut reviewing {
-        let reviewer = Some(PassBinding::new("antigravity", "gemini-4-neon"));
-        entry.reviews.primary.clone_from(&reviewer);
-        entry.reviews.alternative.clone_from(&reviewer);
-        entry.reviews.second_opinion = reviewer;
-    }
-    let unknown = CaseObservation::Unknown("TASKS could not be looked up: denied".to_owned());
-    for (shape, entries, named) in [
-        (
-            "on the first rung",
-            at(0, 0),
-            Some("task `alpha` cannot run at tier `mid`: "),
-        ),
-        (
-            "on the last rung",
-            at(1, 1),
-            Some("task `beta` cannot run at tier `frontier`: "),
-        ),
-        ("only as reviewer", reviewing, None),
-        ("nowhere", nowhere.clone(), None),
-    ] {
-        for (observed, windows, passable) in [
-            (&CaseObservation::Folds, false, true),
-            (&CaseObservation::Sensitive, false, false),
-            (&unknown, false, false),
-            (&CaseObservation::Folds, true, true),
-            (&CaseObservation::Sensitive, true, true),
-            (&unknown, true, true),
-        ] {
-            let answer = refuse_antigravity_workers(&entries, observed, windows)
-                .map_err(|refused| refused.to_string());
-            let expected = named.filter(|_| passable).map_or(Ok(()), |task| {
-                let message = format!("{task}{EDIT_REFUSAL}");
-                Err(UpstrokeError::Refused { message }.to_string())
-            });
-            assert_eq!(
-                answer, expected,
-                "{shape}: {observed:?}, on Windows: {windows}"
-            );
-        }
-    }
 }
 
 /// P12-W9 (D7). The whole table from observations to `case_fold`, with injected

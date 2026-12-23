@@ -114,11 +114,19 @@ const GIT_SETTINGS: [(&str, &str); 3] = [
 const MEASURED_VERSIONS: [&str; 2] = ["1.6.2", "1.6.3"];
 
 /// Why no Antigravity worker may edit where another spelling can name one of `CLOSED_ENTRIES`.
-pub(crate) const EDIT_REFUSAL: &str = "\
+const EDIT_REFUSAL: &str = "\
      an Antigravity worker cannot edit files here: this file system can take another spelling, such \
      as `.Agents`, for the same folder, so the rule that keeps the worker's file tools out of \
      `.agents` and the other folders its CLI starts programs from can be passed. Antigravity can \
      still review. Pin another agent for this tier (`[[pins]]`) and start a new run.";
+
+/// Why no Antigravity worker may edit in a run where one path can stand for another; no period
+/// ends it.
+pub(crate) const OTHER_SPELLINGS: &str = "\
+     an Antigravity worker cannot edit files here: on Windows, and where a run treats paths that \
+     differ only in letter case as one, another spelling, such as `.Agents`, may name a folder that \
+     the worker's file tools must stay out of. Antigravity can still review. Pin another agent for \
+     this tier (`[[pins]]`) and start a new run";
 
 const MAX_INLINE_SETTINGS_BYTES: usize = 8_192;
 
@@ -683,6 +691,39 @@ fn outer_folders(home: Option<&Path>, temporary: &Path) -> Vec<PathBuf> {
         folders.push(PathBuf::from("/tmp"));
     }
     folders
+}
+
+/// Why an Antigravity worker could not edit in a checkout below `root`, whatever the checkout
+/// holds, or `None`: `root` lies in a folder that the settings close, or no rule can name it or one
+/// of those folders. No period ends the text. Links are followed where the paths exist.
+pub(crate) fn closed_to_workers(root: &Path) -> Option<String> {
+    let home = crate::util::user_upstroke_dir();
+    closed_below(
+        root,
+        home.as_deref().and_then(Path::parent),
+        &std::env::temp_dir(),
+    )
+}
+
+fn closed_below(root: &Path, home: Option<&Path>, temporary: &Path) -> Option<String> {
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let folders = outer_folders(home, temporary);
+    let place = resolved(root);
+    let around = folders
+        .iter()
+        .find(|folder| folder.is_absolute() && place.starts_with(resolved(folder)));
+    if let Some(folder) = around {
+        let folder = folder.display();
+        return Some(format!(
+            "an Antigravity worker cannot edit files here: its checkout would lie in `{folder}`, \
+             which its file tools may not write to. upstroke keeps its checkouts in \
+             `~/.upstroke`, or in the system's temporary folder if no home folder is set. Set \
+             `HOME` to a folder outside `{folder}`, or pin another agent for this tier \
+             (`[[pins]]`), and start a new run"
+        ));
+    }
+    let named = folders.iter().map(PathBuf::as_path).chain([root]);
+    named.map(path_rule).find_map(Result::err)
 }
 
 /// The rule that names `path`, without a separator at its end, or why there is none. No character

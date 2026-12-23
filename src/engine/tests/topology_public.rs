@@ -223,8 +223,18 @@ fn a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happe
 }
 
 #[test]
-fn a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder() {
-    parallel_slots_and_announcements::run_a_run_with_an_antigravity_worker_starts_nothing_where_another_spelling_names_a_folder();
+fn a_run_with_an_antigravity_worker_starts_nothing_where_its_settings_cannot_close_a_folder() {
+    parallel_slots_and_announcements::run_a_run_with_an_antigravity_worker_starts_nothing_where_its_settings_cannot_close_a_folder();
+}
+
+#[test]
+fn a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule() {
+    parallel_slots_and_announcements::run_a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule();
+}
+
+#[test]
+fn a_run_reports_the_version_warning_of_an_agent_that_only_reviews() {
+    parallel_slots_and_announcements::run_a_run_reports_the_version_warning_of_an_agent_that_only_reviews();
 }
 
 #[cfg(unix)]
