@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
+  `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
+  change that pool's `kind` to `api-key` and restart the capacity handler.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
