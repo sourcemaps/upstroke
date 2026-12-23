@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use super::super::super::run_exclusion::refuse_unusable_run_exclusion;
+use super::super::super::run_exclusion::make_missing_run_exclusion;
 use super::super::*;
 use super::{ExclusionState, assert_admitted_and_published, public_snapshot, put_exclusion};
 
@@ -155,11 +155,12 @@ const NOTES: &str = "notes nobody else has\n";
 #[cfg(unix)]
 fn commit_all(repo: &Path) {
     git_in(repo, &["add", "-A", "-f"]);
-    git_in(repo, &["commit", "-q", "-m", "a link"]);
+    git_in(repo, &["commit", "-q", "-m", "the ignore file"]);
 }
 
 /// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the fresh run: a repository that commits a link
-/// at `.upstroke/.gitignore` gets no byte written where the link leads.
+/// at `.upstroke/.gitignore` gets no byte written where the link leads. Repaired as the refusal says,
+/// the repository runs.
 #[cfg(unix)]
 pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_it_leads_to() {
     for shape in ["relative", "absolute", "leading nowhere"] {
@@ -198,53 +199,79 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
             rundir::run_dir_names(&repo).is_empty(),
             "{shape}: no run directory was made"
         );
+
+        assert!(
+            refused.contains("Remove it, or add a line `*` if the file is yours, and commit that change if Git tracks the file."),
+            "{shape}: {refused}"
+        );
+        fs_remove_file(&exclusion).expect("the link, removed as the refusal says");
+        commit_all(&repo);
+        let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
+            .expect("the repaired repository runs");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "{shape}: {report:#?}"
+        );
+        until_released(&repo, &report.run_id);
     }
 }
 
-/// The same defect through a schema-4 resume, with the link put there while the run was parked.
-/// Once the link is gone the same resume completes the run.
+/// The same defect through a schema-4 resume, with the link put there while the run was parked, and
+/// perhaps committed. Once the link is moved out, as the refusal says, the same resume completes
+/// the run, also when nobody commits that.
 #[cfg(unix)]
 pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked() {
-    let (tree, repo) = temp_engine_repo("topology-resume-ignore-link");
-    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
-        TOPOLOGY_STUB_EDIT,
-        1,
-    )));
-    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
-    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
-    until_released(&repo, &parked.run_id);
-    let [asked] = parked.questions.as_slice() else {
-        panic!("one question: {parked:#?}");
-    };
-    submit_answer(
-        &repo,
-        &asked.question.id.to_string(),
-        crate::answer::Reply::Text("the first".to_owned()),
-    )
-    .expect("the answer is recorded");
-    let target = tree.path().join("notes.txt");
-    fs_write(&target, NOTES).expect("the user's file");
-    let exclusion = repo.join(".upstroke").join(".gitignore");
-    fs_remove_file(&exclusion).expect("the fresh run made the exclusion");
-    fs_symlink(&target, &exclusion).expect("the link");
+    for tracked in [false, true] {
+        let (tree, repo) = temp_engine_repo("topology-resume-ignore-link");
+        let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+            TOPOLOGY_STUB_EDIT,
+            1,
+        )));
+        let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("one question: {parked:#?}");
+        };
+        submit_answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("the first".to_owned()),
+        )
+        .expect("the answer is recorded");
+        let target = tree.path().join("notes.txt");
+        fs_write(&target, NOTES).expect("the user's file");
+        let exclusion = repo.join(".upstroke").join(".gitignore");
+        fs_remove_file(&exclusion).expect("the fresh run made the exclusion");
+        fs_symlink(&target, &exclusion).expect("the link");
+        if tracked {
+            git_in(&repo, &["add", "-f", ".upstroke/.gitignore"]);
+            git_in(&repo, &["commit", "-q", "-m", "a link"]);
+        }
 
-    let mut resume = resume_options(&repo, &parked.run_id);
-    resume.private_root = None;
-    let refused = resume_with(&resume, &source)
-        .expect_err("a link at the ignore file is refused")
-        .to_string();
-    assert!(refused.contains("it is a link"), "{refused}");
-    assert_eq!(
-        fs::read_to_string(&target).expect("the user's file"),
-        NOTES,
-        "the resume wrote through the link"
-    );
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        let refused = resume_with(&resume, &source)
+            .expect_err("a link at the ignore file is refused")
+            .to_string();
+        assert!(refused.contains("it is a link"), "{refused}");
+        assert!(
+            refused.contains("Move it out of the checkout, or add a line `*` if the file is yours, then resume again."),
+            "{refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("the user's file"),
+            NOTES,
+            "the resume wrote through the link"
+        );
 
-    until_released(&repo, &parked.run_id);
-    fs_remove_file(&exclusion).expect("the link, removed as the refusal says");
-    let report = resume_with(&resume, &source).expect("the resume completes the run");
-    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
-    until_released(&repo, &parked.run_id);
+        until_released(&repo, &parked.run_id);
+        fs_rename(&exclusion, tree.path().join("moved")).expect("the link, moved out");
+        let report = resume_with(&resume, &source).expect("the resume completes the run");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        until_released(&repo, &parked.run_id);
+    }
 }
 
 /// A repository may commit `.upstroke` itself as a link, and a run works through it. An ignore
@@ -283,8 +310,10 @@ pub(super) fn a_run_through_a_committed_upstroke_link_keeps_the_ignore_file_it_f
     until_released(&repo, &report.run_id);
 }
 
-/// The look itself, for everything that can stand at the ignore file. It writes nothing in any
-/// case, and it answers at a named pipe, where a read would wait for ever.
+/// The look itself, for everything that can stand at the ignore file: whether it has the file made.
+/// It must not where the file serves, because the maker reads it again and replaces it when that
+/// read fails. The look writes nothing in any case, and it answers at a named pipe, where a read
+/// would wait for ever.
 pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
     let (tree, repo) = temp_engine_repo("topology-ignore-look");
     let namespace = repo.join(".upstroke");
@@ -294,7 +323,13 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         let root = repo.clone();
         std::thread::spawn(move || {
             let workspace = Workspace::open(&root).expect("the workspace");
-            let _ = sender.send(refuse_unusable_run_exclusion(&workspace));
+            let made = std::cell::Cell::new(false);
+            let answered = make_missing_run_exclusion(&workspace, "Do this.", || {
+                made.set(true);
+                Ok(())
+            });
+            assert!(answered.is_ok() || !made.get(), "refused and made");
+            let _ = sender.send(answered.map(|()| made.get()));
         });
         receiver
             .recv_timeout(Duration::from_secs(60))
@@ -309,12 +344,14 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         answered
     };
 
-    assert_eq!(look("no namespace"), Ok(()));
+    assert_eq!(look("no namespace"), Ok(true));
     fs_create_dir(&namespace).expect("the namespace");
-    assert_eq!(look("no file"), Ok(()));
-    for usable in ["", "*\n", "# mine\ntarget/\n*\n"] {
+    assert_eq!(look("no file"), Ok(true));
+    fs_write(&exclusion, "").expect("an empty file");
+    assert_eq!(look("an empty file"), Ok(true));
+    for usable in ["*\n", "# mine\ntarget/\n*\n"] {
         fs_write(&exclusion, usable).expect("a usable file");
-        assert_eq!(look(usable), Ok(()));
+        assert_eq!(look(usable), Ok(false));
     }
 
     fs_write(&exclusion, "target/\n").expect("a file without `*`");
@@ -328,8 +365,7 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         Err(format!(
             "`{}` can't serve as upstroke's ignore file: it holds no `*`. upstroke keeps a run's \
              files out of Git with a plain file there that holds `*`, and never replaces what it \
-             finds. Remove it, or add a line `*` if the file is yours, and commit that change if \
-             Git tracks the file. No worker was started and nothing was overwritten.",
+             finds. Do this. This command started no worker and left that file as it was.",
             path.display()
         ))
     );

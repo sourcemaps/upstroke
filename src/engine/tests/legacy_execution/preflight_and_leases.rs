@@ -175,25 +175,58 @@ fn a_refused_ceiling_beats_the_lease_rather_than_racing_it() {
     );
 }
 
-/// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the resume of a schema 1 to 3 run. It goes with
-/// the engine that drives those runs.
+/// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the resume of a schema 1 to 3 run, with the ignore
+/// file made by the run and with one the repository tracks. Once the link is moved out and nothing
+/// is committed, as the refusal says, the same resume completes the run and a tracked file is back.
+/// It goes with the engine that drives those runs.
 #[cfg(unix)]
 #[test]
 fn a_sequential_resume_refuses_a_link_at_the_ignore_file_and_leaves_what_it_leads_to() {
-    let (tree, repo, run_id) = parked_run("sequential-ignore-link");
-    let target = tree.path().join("notes.txt");
-    fs_write(&target, "notes nobody else has\n").expect("the user's file");
-    let exclusion = repo.join(".upstroke").join(".gitignore");
-    fs_remove_file(&exclusion).expect("the fresh run made the exclusion");
-    fs_symlink(&target, &exclusion).expect("the link");
+    for tracked in [None, Some("# ours\n*\n")] {
+        let (tree, repo) = temp_engine_repo("sequential-ignore-link");
+        let exclusion = repo.join(".upstroke").join(".gitignore");
+        if let Some(ours) = tracked {
+            fs_create_dir(repo.join(".upstroke")).expect("the namespace");
+            fs_write(&exclusion, ours).expect("the repository's ignore file");
+            git_in(&repo, &["add", "-f", ".upstroke/.gitignore"]);
+        }
+        seed(
+            &repo,
+            "## Doomed\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+            Some(PARKED_RUN_CONFIG),
+        );
+        let mut opts = options(&repo);
+        opts.config_path = Some(repo.join("upstroke.toml"));
+        let source = source(vec![Effect::NoEdit], vec![ReviewBehavior::Pass]);
+        let parked = run_with(&opts, &source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+        let target = tree.path().join("notes.txt");
+        fs_write(&target, "notes nobody else has\n").expect("the user's file");
+        fs_remove_file(&exclusion).expect("the ignore file");
+        fs_symlink(&target, &exclusion).expect("the link");
 
-    let refused = resume_err(&repo, &run_id);
-    assert!(refused.contains("it is a link"), "{refused}");
-    assert_eq!(
-        fs::read_to_string(&target).expect("the user's file"),
-        "notes nobody else has\n",
-        "the resume wrote through the link"
-    );
+        let refused = resume_err(&repo, &parked.run_id);
+        assert!(refused.contains("it is a link"), "{refused}");
+        assert!(
+            refused.contains(
+                "Otherwise move it out of the checkout, commit nothing, and resume again."
+            ),
+            "{refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("the user's file"),
+            "notes nobody else has\n",
+            "the resume wrote through the link"
+        );
+
+        fs_rename(&exclusion, tree.path().join("moved")).expect("the link, moved out");
+        let report = resume_answering(&repo, &parked.run_id, Effect::EditFile);
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        assert_eq!(
+            fs::read_to_string(&exclusion).expect("the ignore file"),
+            tracked.unwrap_or("*\n")
+        );
+    }
 }
 
 #[test]

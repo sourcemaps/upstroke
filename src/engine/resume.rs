@@ -28,7 +28,9 @@ use super::preflight::{
     preflight_with_recorded, validate_inputs,
 };
 use super::report::{RunReport, last_reason};
-use super::run_exclusion::refuse_unusable_run_exclusion;
+use super::run_exclusion::{
+    BEFORE_A_RESUME, BEFORE_A_SEQUENTIAL_RESUME, make_missing_run_exclusion,
+};
 use crate::topology::effects::EventSite;
 
 pub fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
@@ -51,8 +53,9 @@ pub fn resume_harness(
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
         let workspace = Workspace::open(&opts.repo_root)?;
-        refuse_unusable_run_exclusion(&workspace)?;
-        workspace.ensure_run_exclusions()?;
+        make_missing_run_exclusion(&workspace, BEFORE_A_RESUME, || {
+            workspace.ensure_run_exclusions()
+        })?;
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
     }
@@ -444,8 +447,9 @@ pub(super) fn resume_harness_inner_on(
         ));
     }
     workspace.ensure_execution_prerequisites()?;
-    refuse_unusable_run_exclusion(&workspace)?;
-    workspace.ensure_run_exclusions()?;
+    make_missing_run_exclusion(&workspace, BEFORE_A_SEQUENTIAL_RESUME, || {
+        workspace.ensure_run_exclusions()
+    })?;
     if !workspace.branch_exists(&started.branch)? {
         return Err(refuse(format!(
             "the run branch `{}` no longer exists. Its commits are what this run's record \
