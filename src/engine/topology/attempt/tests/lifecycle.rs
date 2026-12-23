@@ -1061,3 +1061,247 @@ fn a_refused_slot_acquisition_settles_the_registration_it_took() {
         "and the Runner was never reached"
     );
 }
+
+/// What the judge says of `snapshot` in an integration whose one gate passes and which has no
+/// reviewer.
+#[cfg(unix)]
+fn judged_with_one_gate(run: &mut Run, snapshot: SnapshotOf) -> Judgement {
+    const SEQUENCE: u32 = 1;
+
+    let mut process = Process::new();
+    let gates = run.attempt_plan(ALPHA, 1).gates;
+    let inputs = run.review_inputs();
+    let identities = SequenceIdentities::new(crate::topology::events::SequenceId(SEQUENCE));
+    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
+    Judge {
+        manager: &run.fixture.manager,
+        hooks: &mut run.hooks,
+        runner: &run.runner,
+        standing: Standing::of(run.emitter.fold(), &identities.gate(0, 0)),
+        registrar: &std::sync::Mutex::new(&mut process.ledger),
+        carried: &crate::engine::topology::preflight::Carried::default(),
+        adapters: &adapters,
+        paths: &run.paths,
+        reviews: &crate::engine::attempt::LegacyReviewPasses,
+    }
+    .judge(
+        &Subject {
+            snapshot,
+            // So that the next snapshot of the same sequence finds its place free.
+            disposal: SnapshotDisposal::AsEachRoleFinishes,
+            names: JudgeNames::Integration {
+                sequence: u64::from(SEQUENCE),
+            },
+            identities: JudgeIdentities::Sequence(identities),
+            stem: format!("integration-s{SEQUENCE}"),
+            gates: &gates,
+            reviewers: &[],
+            inputs: &inputs,
+            prior_failure: None,
+            invocations: &move |pass| review::ReviewInvocations {
+                pass: identities.review_pass(pass, 0),
+                reask: identities.review_reask(pass, 0),
+            },
+        },
+        &mut NoReviewAccount,
+    )
+    .expect("the change is judged")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
+    use crate::workspace_manager::fixture::{create_dir, link_directory};
+
+    /// The row's name, the change, and the lines the worker is shown for it.
+    type Row<'r> = (&'r str, &'r dyn Fn(), &'r [&'r str]);
+
+    let mut run = Run::started("older-links");
+    let base = run.fixture.base.clone();
+    let write = |names: &[&str], text: &str| {
+        for name in names {
+            write_file(&base.join(name), text.as_bytes());
+        }
+    };
+    let link = |name: &str, target: &str| {
+        link_directory(std::path::Path::new(target), &base.join(name));
+    };
+    let submodule = |name: &str| {
+        let folder = base.join(name);
+        create_dir(&folder);
+        for args in [
+            &["init", "-q", "--object-format=sha1"][..],
+            &["config", "user.email", "tests@upstroke.local"],
+            &["config", "user.name", "upstroke tests"],
+            &["commit", "-q", "--allow-empty", "-m", "a submodule"],
+        ] {
+            git(&folder, args);
+        }
+    };
+    let commit = |message: &str| {
+        git(&base, &["add", "-A"]);
+        git(&base, &["commit", "-q", "-m", message]);
+        git(&base, &["rev-parse", "HEAD"])
+    };
+
+    // The run's own files are in the checkout too, and belong to no commit.
+    write(&[".git/info/exclude"], ".upstroke/\n");
+    write(
+        &["folder/one.txt", "folder/two.txt", "old/one.txt"],
+        "the operator's\n",
+    );
+    submodule("module");
+    submodule("modules/inner");
+    for (name, target) in [
+        ("absolute", "/no-such-folder"),
+        ("by-module", "module/../../outside"),
+        ("by-modules", "modules/../../outside"),
+        ("dead", "made/../../outside"),
+        ("emptied", "old/../../outside"),
+        ("first", "second"),
+        ("second", "chained/../../outside"),
+        ("through", "folder/../../outside"),
+    ] {
+        link(name, target);
+    }
+    let head = commit("the operator's files and links");
+
+    let mut wrong = Vec::new();
+    let mut check = |row: &str, commit: &str, expected: &[&str]| {
+        let object = |id: &str| ObjectId::new(id.to_owned()).expect("Git printed an object id");
+        let tree = tree_of(&run, commit);
+        for (kind, snapshot) in [
+            (
+                "tree",
+                SnapshotOf::Tree {
+                    tree: object(&tree),
+                    parent: object(&head),
+                },
+            ),
+            (
+                "commit",
+                SnapshotOf::Commit {
+                    commit: object(commit),
+                    onto: object(&head),
+                },
+            ),
+        ] {
+            let judgement = judged_with_one_gate(&mut run, snapshot);
+            let told = judgement
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.feedback.as_deref())
+                .unwrap_or_default();
+            let shown: Vec<&str> = told
+                .lines()
+                .skip(1)
+                .take_while(|line| !line.starts_with("No gate was run"))
+                .collect();
+            let passes = expected.is_empty();
+            if shown != expected
+                || judgement.gates.len() != usize::from(passes)
+                || judgement.accepted() != passes
+            {
+                wrong.push(format!(
+                    "{row}, judged as a {kind}: expected {expected:#?}, and {} gate(s) ran with \
+                     the failure {:#?}",
+                    judgement.gates.len(),
+                    judgement.failure
+                ));
+            }
+        }
+    };
+
+    // The head holds this change already, so there is nothing to commit.
+    check("no change at all", &head, &[]);
+
+    let through = r#""through" -> "folder/../../outside" (the change added "folder", on its way, or altered everything in it)"#;
+    let dead_by_file = r#""dead" -> "made/../../outside" (the change added "made", on its way, or altered everything in it)"#;
+    let dead_by_module =
+        r#""dead" -> "made/../../outside" (the change altered "made", on its way)"#;
+    let first = r#""first" -> "second" (the change added "chained", on its way, or altered everything in it)"#;
+    let second = r#""second" -> "chained/../../outside" (the change added "chained", on its way, or altered everything in it)"#;
+    let emptied = r#""emptied" -> "old/../../outside" (the change added "old", on its way, or altered everything in it)"#;
+    let rows: [Row<'_>; 9] = [
+        (
+            "one file of `folder` edited",
+            &|| write(&["folder/one.txt"], "changed\n"),
+            &[],
+        ),
+        (
+            "both files of `folder` edited",
+            &|| write(&["folder/one.txt", "folder/two.txt"], "changed\n"),
+            &[through],
+        ),
+        (
+            "new files with names like the links'",
+            &|| {
+                write(
+                    &[
+                        "not-absolute",
+                        "docs/through",
+                        "absolute\n",
+                        "dead ",
+                        "ABSOLU~1",
+                        "caf\u{e9}",
+                    ],
+                    "new\n",
+                );
+            },
+            &[],
+        ),
+        (
+            "a new file with a backslash in its name",
+            &|| write(&["a\\b"], "new\n"),
+            &[
+                r#""absolute" -> "/no-such-folder""#,
+                r#""by-module" -> "module/../../outside""#,
+                r#""by-modules" -> "modules/../../outside""#,
+                r#""dead" -> "made/../../outside""#,
+                r#""emptied" -> "old/../../outside""#,
+                r#""first" -> "second""#,
+                r#""second" -> "chained/../../outside""#,
+                r#""through" -> "folder/../../outside""#,
+            ],
+        ),
+        (
+            "a new file in `made`",
+            &|| write(&["made/new.txt"], "new\n"),
+            &[dead_by_file],
+        ),
+        (
+            "a new file in `chained`",
+            &|| write(&["chained/new.txt"], "new\n"),
+            &[first, second],
+        ),
+        (
+            "the one file of `old` removed",
+            &|| remove_file(&base.join("old/one.txt")),
+            &[emptied],
+        ),
+        (
+            "a new link to a missing folder at the root",
+            &|| link("new-link", "/no-such-folder-either"),
+            &[r#""new-link" -> "/no-such-folder-either""#],
+        ),
+        // Last, because Git leaves a submodule's folder on the disk.
+        (
+            "a submodule at `made` that Git is told to ignore",
+            &|| {
+                submodule("made");
+                write(
+                    &[".gitmodules"],
+                    "[submodule \"made\"]\n\tpath = made\n\turl = ./made\n\tignore = all\n",
+                );
+            },
+            &[dead_by_module],
+        ),
+    ];
+    for (row, change, expected) in rows {
+        change();
+        let changed = commit(row);
+        git(&base, &["reset", "-q", "--hard", &head]);
+        check(row, &changed, expected);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
