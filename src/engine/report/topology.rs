@@ -22,11 +22,12 @@ impl RunReport {
             AttemptCharged, AttemptNumber, AttemptStarted4, GenerationId, PlanAmended,
             TopologyEventBody,
         };
-        use crate::topology::fold::TaskState as Topology;
+        use crate::topology::fold::{GenerationClass, TaskState as Topology};
         use crate::topology::registry::TaskKey;
 
         let mut merged: BTreeMap<TaskKey, String> = BTreeMap::new();
         let mut records: BTreeMap<TaskKey, Vec<AttemptRecord>> = BTreeMap::new();
+        // An attempt's start leaves this map when a row is made for the attempt.
         let mut starts: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptStarted4> =
             BTreeMap::new();
         let mut charges: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptCharged> =
@@ -44,6 +45,7 @@ impl RunReport {
                     starts.insert((data.key, data.generation, data.attempt), data);
                 }
                 TopologyEventBody::AttemptFinished { data } => {
+                    starts.remove(&(data.key, data.generation, data.attempt));
                     records
                         .entry(data.key)
                         .or_default()
@@ -51,7 +53,7 @@ impl RunReport {
                 }
                 TopologyEventBody::AttemptInterrupted { data } => {
                     let identity = (data.key, data.generation, data.attempt);
-                    let started = starts.get(&identity).copied();
+                    let started = starts.remove(&identity);
                     if started.is_none() {
                         warnings.push(format!(
                             "the log settles attempt {} of task key {} (generation {}) \
@@ -71,6 +73,8 @@ impl RunReport {
                     charges.insert((data.key, data.generation, data.attempt), data);
                 }
                 TopologyEventBody::CandidatePrepared { data } => {
+                    let attempt = AttemptNumber(data.attempt.attempt);
+                    starts.remove(&(data.key, data.generation, attempt));
                     records
                         .entry(data.key)
                         .or_default()
@@ -84,7 +88,7 @@ impl RunReport {
         // Nothing but its interruption can settle a charged attempt, so a charge the log has not
         // settled yet already makes the row its interruption will.
         for (identity, charge) in charges {
-            let started = starts.get(&identity).copied();
+            let started = starts.remove(&identity);
             if started.is_none() {
                 warnings.push(format!(
                     "the log charges attempt {} of task key {} (generation {}) without recording \
@@ -104,6 +108,23 @@ impl RunReport {
                 .entry(charge.key)
                 .or_default()
                 .push(with_charge(record, Some(charge)));
+        }
+        // Only a failed lineage closes a generation over an attempt the log neither settles nor
+        // charges. An attempt that is still running has an open generation and gets no row.
+        for ((key, generation, attempt), started) in starts {
+            let closed = fold.task(key).is_some_and(|task| {
+                task.generations.iter().any(|folded| {
+                    folded.id == generation && folded.class == GenerationClass::Closed
+                })
+            });
+            if closed {
+                records.entry(key).or_default().push(unsettled_record(
+                    attempt,
+                    "the attempt's lineage failed while it ran, and what it spent is unknown"
+                        .to_owned(),
+                    Some(started),
+                ));
+            }
         }
 
         let integration = crate::engine::topology::select::IntegrationReviews::replay(events);
