@@ -423,6 +423,8 @@ fn slashed(path: &Path) -> OsString {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+
     use crate::ladder::FailureKind;
     use crate::rundir::scratch_tree::ScratchTree;
     use crate::topology::paths::GitPath;
@@ -452,6 +454,43 @@ mod tests {
     fn line_of(checkout: &Path, link: &str) -> String {
         let target = fs::read_link(checkout.join(link)).expect("a link");
         format!("\"{link}\" -> {}", head(&format!("{target:?}"), 200))
+    }
+
+    /// The lines between the first sentence and the last.
+    #[cfg(unix)]
+    fn list_in(failed: &GateFailure) -> Vec<&str> {
+        let lines: Vec<&str> = failed.log_tail.lines().collect();
+        let [_, list @ .., _] = lines.as_slice() else {
+            panic!("a list between two sentences: {failed:?}");
+        };
+        list.to_vec()
+    }
+
+    /// The entries of a made-up checkout.
+    fn entries(listed: &[(&str, Kind)]) -> Entries {
+        listed
+            .iter()
+            .map(|(name, kind)| (OsString::from(name), *kind))
+            .collect()
+    }
+
+    /// The name the worker is told when the change's list does not tell which names it altered.
+    fn told<F>(names: &Names<F>) -> Option<&OsStr> {
+        match &names.untold {
+            None => None,
+            Some(Untold::Spelling(name)) => Some(name),
+            Some(Untold::NoList) => panic!("this change has a list"),
+        }
+    }
+
+    /// The listed names that count.
+    fn counting(names: &Names<impl Fn(&OsStr) -> bool>) -> Vec<&OsStr> {
+        names
+            .entries
+            .keys()
+            .map(OsString::as_os_str)
+            .filter(|name| names.counts(name))
+            .collect()
     }
 
     #[test]
@@ -678,44 +717,227 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_name_in_another_case_counts_where_the_file_system_finds_it() {
+        let (_tree, checkout, outside) = checkout_beside_a_folder("links-other-case");
+        link_directory(&outside, &checkout.join("Packages"));
+        // Git lists no name with a slash at its end. It is here for the systems that tell case
+        // apart: they find the link by it, so the sentence is read there too.
+        for changed in ["packages", "Packages/"] {
+            let finds = fs::symlink_metadata(checkout.join(changed)).is_ok();
+            let failed = found(&checkout, &paths(&[changed]));
+            assert_eq!(failed.is_some(), finds, "{changed}: {failed:?}");
+            let Some(failed) = failed else {
+                continue;
+            };
+            let sentence = format!(
+                " on its way. The change names \"{changed}\", and this file system has that entry \
+                 under another spelling, so which links the change altered cannot be told, and \
+                 every link that leads out counts. Give it one spelling throughout, or put it back \
+                 if it was there before."
+            );
+            assert!(failed.log_tail.ends_with(&sentence), "{failed:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_name_that_is_another_entrys_leaves_no_name_told() {
+        let checkout_with = |folder: &str| {
+            entries(&[
+                (folder, Kind::Folder),
+                (&format!("{folder}/new.txt"), Kind::File),
+                (&format!("{folder}/old.txt"), Kind::File),
+                ("earlier", Kind::Link),
+                ("file.txt", Kind::File),
+            ])
+        };
+        // `second` is the name among the changed ones by which the file system finds `listed`
+        // too, and what is in it. When it does not, the listed names that count are `known`.
+        let check = |folder: &str, changed: &[&str], listed: &str, second: &str, known: &[&str]| {
+            let checkout = checkout_with(folder);
+            for finds_second in [true, false] {
+                let names = Names::new(&paths(changed), checkout.clone(), |name: &OsStr| {
+                    let below = Path::new(name).strip_prefix(second);
+                    checkout.contains_key(name)
+                        || finds_second
+                            && below.is_ok_and(|below| {
+                                checkout.contains_key(&slashed(&Path::new(listed).join(below)))
+                            })
+                });
+                let case = format!("{changed:?}, {second:?} found: {finds_second}");
+                if finds_second {
+                    assert_eq!(told(&names), Some(OsStr::new(second)), "{case}");
+                    let every: Vec<&OsStr> = checkout.keys().map(OsString::as_os_str).collect();
+                    assert_eq!(counting(&names), every, "{case}");
+                    assert!(names.counts(OsStr::new("nowhere")), "{case}");
+                } else {
+                    assert_eq!(told(&names), None, "{case}");
+                    assert_eq!(counting(&names), known, "{case}");
+                }
+            }
+        };
+        for (folder, second) in [
+            ("packages", "PACKAG~1"),
+            ("packages", "Packages"),
+            ("packages", "packages."),
+            ("caf\u{e9}", "cafe\u{301}"),
+        ] {
+            let changed = format!("{second}/new.txt");
+            check(folder, &[&changed], folder, second, &[]);
+        }
+        // Two changed paths that are one entry.
+        let listed = "packages/new.txt";
+        for (changed, first, second) in [
+            ("Packages/new.txt", "packages", "Packages"),
+            ("packages/NEW.txt", listed, "packages/NEW.txt"),
+        ] {
+            check("packages", &[listed, changed], first, second, &[listed]);
+        }
+
+        // A file took the place of a folder. This file system would find anything.
+        let looked_up = RefCell::new(Vec::new());
+        let below_a_file = paths(&["file.txt", "file.txt/old.txt", "file.txt/deep/old.txt"]);
+        let names = Names::new(&below_a_file, checkout_with("packages"), |name: &OsStr| {
+            looked_up.borrow_mut().push(name.to_owned());
+            true
+        });
+        assert_eq!(told(&names), None);
+        assert_eq!(*looked_up.borrow(), Vec::<OsString>::new());
+        assert_eq!(counting(&names), ["file.txt"]);
+
+        // Listed names, and one that was taken away.
+        let checkout = checkout_with("packages");
+        let names = Names::new(
+            &paths(&["earlier", "gone.txt", "packages/new.txt"]),
+            checkout.clone(),
+            |name: &OsStr| checkout.contains_key(name),
+        );
+        assert_eq!(told(&names), None);
+        assert_eq!(counting(&names), ["earlier", "packages/new.txt"]);
+    }
+
+    #[test]
+    fn a_name_that_can_be_another_entrys_counts() {
+        let checkout = entries(&[
+            ("kept", Kind::Folder),
+            ("kept/old.txt", Kind::File),
+            ("other", Kind::Folder),
+            ("other/old.txt", Kind::File),
+        ]);
+        // What the change took away, a name on a link's way, whether the file system finds
+        // something under that name, and whether the name counts.
+        let table: &[(&[&str], &str, bool, bool)] = &[
+            // The folder that was left alone, by its listed name and by others.
+            (&[], "kept", true, false),
+            (&["KEPT"], "kept", true, false),
+            (&[], "KEPT", true, true),
+            (&[], "KEPT~1", true, true),
+            (&[], "went", true, true),
+            // Nothing is under the name from here on.
+            (&[], "gone", false, false),
+            // It was taken away.
+            (&["gone"], "gone", false, true),
+            (&["gone/old.txt"], "gone", false, true),
+            (&["gone/old.txt"], "gone/old.txt", false, true),
+            // It differs in nothing but the case of ASCII letters.
+            (&["gone by.txt"], "Gone BY.txt", false, true),
+            (&["kept/gone"], "kept/GONE", false, true),
+            // One of the two is not plain.
+            (&["g\u{f6}ne"], "went", false, true),
+            (&["went"], "g\u{f6}ne", false, true),
+            (&["gone~1"], "went", false, true),
+            (&["went"], "gone~1", false, true),
+            (&["gone:x"], "went", false, true),
+            (&["went"], "gone:x", false, true),
+            (&["gone."], "went", false, true),
+            (&["went"], "gone.", false, true),
+            (&["gone "], "went", false, true),
+            (&["went"], "gone ", false, true),
+            // Both are plain: a dot and a space make a name another only at its end.
+            (&["gone by.txt"], "went by.txt", false, false),
+            // In another folder.
+            (&["kept/gone~1"], "other/gone~1", false, false),
+        ];
+        for &(taken_away, name, found, counts) in table {
+            let names = Names::new(&paths(taken_away), checkout.clone(), |asked: &OsStr| {
+                found && asked == name
+            });
+            let row = format!("{taken_away:?}, {name:?} found: {found}");
+            assert_eq!(told(&names), None, "{row}");
+            assert_eq!(names.counts(OsStr::new(name)), counts, "{row}");
+        }
+    }
+
+    // Other systems refuse such a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_text_are_told_apart() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-not-text");
+        let target = Path::new("../outside");
+        link_directory(target, &checkout.join(OsStr::from_bytes(b"older\xff")));
+        let changed = paths(&["older\u{fffd}"]);
+        let failed = found(&checkout, &changed);
+        assert!(failed.is_none(), "{failed:?}");
+
+        let failed = found(&checkout, &PathSet::RepoWide).expect("the link leads out");
+        assert_eq!(list_in(&failed), [r#""older\xFF" -> "../outside""#]);
+
+        link_directory(target, &checkout.join("older\u{fffd}"));
+        let failed = found(&checkout, &changed).expect("the link of the changed name leads out");
+        assert_eq!(list_in(&failed), ["\"older\u{fffd}\" -> \"../outside\""]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn what_the_worker_is_told_is_bounded_and_one_line_for_each_link() {
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-bounded");
-        let folder = "w".repeat(240);
+        // As long as a file system takes a name, and of characters that are each shown as six.
+        let folder = "\u{1f}".repeat(255);
         write_file(&checkout.join(&folder).join("new.txt"), b"in the change\n");
         let changed = paths(&[&format!("{folder}/new.txt")]);
-        let link_up_to = |links: std::ops::Range<usize>| {
-            for link in links {
+        let link_each = |firsts: std::ops::RangeInclusive<char>| {
+            for first in firsts {
                 link_directory(
                     Path::new(&format!("{folder}/../../outside")),
-                    &checkout.join(format!("{link:02}\n{}", "n".repeat(240))),
+                    &checkout.join(format!("{first}{}", "\u{1f}".repeat(254))),
                 );
             }
             found(&checkout, &changed).expect("every link leads out")
         };
-        // Two hundred bytes of each name, its first quote and its escape included.
-        let name = |link: usize| format!("\"{link:02}\\n{}\u{2026}", "n".repeat(195));
-        let way = format!("\"{}\u{2026}", "w".repeat(199));
-        let mut listed: Vec<String> = (0..10)
-            .map(|link| {
-                format!(
-                    "{} -> {way} (the change added {way}, on its way, or altered everything in it)",
-                    name(link)
-                )
-            })
-            .collect();
+        // Two hundred bytes of each name, its first quote and its escapes included.
+        let name = |first: &str| -> String {
+            format!("\"{first}{}", r"\u{1f}".repeat(255))
+                .chars()
+                .take(200)
+                .chain(['\u{2026}'])
+                .collect()
+        };
+        let way = name("");
+        let mut listed: Vec<String> = [
+            r"\u{1}", r"\u{2}", r"\u{3}", r"\u{4}", r"\u{5}", r"\u{6}", r"\u{7}", r"\u{8}", r"\t",
+            r"\n",
+        ]
+        .iter()
+        .map(|first| {
+            format!(
+                "{} -> {way} (the change added {way}, on its way, or altered everything in it)",
+                name(first)
+            )
+        })
+        .collect();
 
-        for (links, more, last) in [
-            (0..10, "(and 9 more)", None),
-            (10..12, "(and 11 more)", Some("and 2 more")),
+        for (firsts, more, last) in [
+            ('\u{1}'..='\u{a}', "(and 9 more)", None),
+            ('\u{b}'..='\u{d}', "(and 12 more)", Some("and 3 more")),
         ] {
-            let failed = link_up_to(links);
+            let failed = link_each(firsts);
             assert_eq!(
                 failed.summary,
                 format!(
                     "not run, because with this change a link leads out of its checkout: {} {more}",
-                    name(0)
+                    name(r"\u{1}")
                 )
             );
             assert!(
@@ -737,6 +959,24 @@ mod tests {
                 end.starts_with("No gate was run: ") && end.ends_with(" on its way."),
                 "{end}"
             );
+        }
+
+        // The name of the link has a line break where the name of the file has a space.
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-line-break");
+        write_file(&checkout.join("way out"), b"in the change\n");
+        link_directory(
+            Path::new("way out/../../outside"),
+            &checkout.join("way\nout"),
+        );
+        for (changed, line) in [
+            ("way\nout", r#""way\nout" -> "way out/../../outside""#),
+            (
+                "way out",
+                r#""way\nout" -> "way out/../../outside" (the change altered "way out", on its way)"#,
+            ),
+        ] {
+            let failed = found(&checkout, &paths(&[changed])).expect("the link leads out");
+            assert_eq!(list_in(&failed), [line], "{changed:?}");
         }
     }
 }
