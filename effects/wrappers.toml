@@ -2930,9 +2930,9 @@ not_an_effect = [
 #
 # An effect can change a file, another process or process-wide state, reach
 # another process, or open, signal or close a kernel object others can depend
-# on. It is judged by what the function can do, not by today's callers or by
-# `clippy.toml`. Reading, querying, cancelling one's own request and setting
-# one's own handle's mode are not effects.
+# on, or take the signal of one. It is judged by what the function can do, not
+# by today's callers or by `clippy.toml`. Reading, querying, cancelling one's
+# own request and setting one's own handle's mode are not effects by themselves.
 #
 # The table has three classes:
 #   * `effect`: an effect that `clippy.toml` denies. Each has one
@@ -2972,8 +2972,7 @@ not_an_effect = [
 #   * `SetNamedPipeHandleState` sets the mode of a handle the caller has.
 #   * `CancelIoEx` cancels the caller's own request.
 #   * `ReadFile` reads.
-#   * `WaitForSingleObject`, `WaitForMultipleObjects` and `GetOverlappedResult`
-#     only wait and read a result.
+#   * `LocalFree` frees memory the caller holds and touches no kernel object.
 [windows_sys]
 not_an_effect = [
     "Win32::Foundation::ERROR_ACCESS_DENIED",
@@ -3027,7 +3026,6 @@ not_an_effect = [
     "Win32::Security::GetAclInformation",
     "Win32::Security::GetLengthSid",
     "Win32::Security::GetSecurityDescriptorControl",
-    "Win32::Security::GetTokenInformation",
     "Win32::Security::IsValidSid",
     "Win32::Security::OWNER_SECURITY_INFORMATION",
     "Win32::Security::SECURITY_ATTRIBUTES",
@@ -3088,13 +3086,11 @@ not_an_effect = [
     "Win32::System::Console::CTRL_CLOSE_EVENT",
     "Win32::System::Console::CTRL_C_EVENT",
     "Win32::System::Console::CTRL_SHUTDOWN_EVENT",
-    "Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot",
     "Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD",
     "Win32::System::Diagnostics::ToolHelp::THREADENTRY32",
     "Win32::System::Diagnostics::ToolHelp::Thread32First",
     "Win32::System::Diagnostics::ToolHelp::Thread32Next",
     "Win32::System::IO::CancelIoEx",
-    "Win32::System::IO::GetOverlappedResult",
     "Win32::System::IO::OVERLAPPED",
     "Win32::System::JobObjects::IsProcessInJob",
     "Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION",
@@ -3113,11 +3109,8 @@ not_an_effect = [
     "Win32::System::Threading::GetCurrentProcess",
     "Win32::System::Threading::GetProcessTimes",
     "Win32::System::Threading::GetThreadIOPendingFlag",
-    "Win32::System::Threading::OpenProcessToken",
     "Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION",
     "Win32::System::Threading::THREAD_SUSPEND_RESUME",
-    "Win32::System::Threading::WaitForMultipleObjects",
-    "Win32::System::Threading::WaitForSingleObject",
 ]
 
 # The class `effect` has a row for each function `clippy.toml` denies, whether or
@@ -3230,6 +3223,11 @@ files = ["src/agent/proc.rs", "src/util.rs"]
 why_not_denied = "It gives back a handle, and both files in its row have the lint allowance, so a denial would stop neither."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::Security::GetTokenInformation"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `TokenInformation::read`, asks only for the user, the elevation and the default owner of a token, none of which opens anything, and its module has the lint allowance, so a denial would add nothing to the file list."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::Storage::FileSystem::CreateFileW"
 files = [
     "src/capacity_serve/win_pipe.rs",
@@ -3254,9 +3252,19 @@ files = ["src/agent/proc/pipe_io.rs", "src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Both files in its row have the lint allowance, so a denial would stop neither."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot"
+files = ["src/agent/proc.rs"]
+why_not_denied = "Its one caller, `primary_thread`, asks for the thread list alone, to find the first thread of a child its module has just made, and that module has the lint allowance."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::System::IO::DeviceIoControl"
 files = ["src/workspace_manager/tests.rs"]
 why_not_denied = "Only one test reaches it, through its helper `plant_foreign_reparse_point`, to set a reparse point on a directory it made, and its module has the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::IO::GetOverlappedResult"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `run_overlapped`, asks about its own operation, whose event is a manual-reset one, so it takes no signal from anyone, and other modules reach it only through `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, which `clippy.toml` denies as wrappers."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::Pipes::CreatePipe"
@@ -3269,6 +3277,11 @@ files = ["src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Its one caller, `manual_reset_event`, makes the event of the transport's `StopSignal::create` and of the overlapped operations behind `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, and `clippy.toml` denies all four as wrappers."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::OpenProcessToken"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `process_token`, opens the token of its own process, to query it only, in a module that has the lint allowance."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::System::Threading::OpenThread"
 files = ["src/agent/proc.rs"]
 why_not_denied = "Its one file has the lint allowance, and `SuspendThread` and `ResumeThread`, which act on the handle, are denied."
@@ -3277,3 +3290,13 @@ why_not_denied = "Its one file has the lint allowance, and `SuspendThread` and `
 path = "Win32::System::Threading::SetEvent"
 files = ["src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Its one caller is the transport's `StopSignal::stop`, which `clippy.toml` denies as a wrapper."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::WaitForMultipleObjects"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `run_overlapped`, waits on the event of its own operation and, when it is given a `StopSignal`, on that signal's event, both manual-reset events that keep their signal after a wait, and other modules reach it only through `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, which `clippy.toml` denies as wrappers."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Threading::WaitForSingleObject"
+files = ["src/agent/proc.rs", "src/capacity_serve/win_pipe.rs"]
+why_not_denied = "`StopSignal::is_stopped` looks at a manual-reset event and `windows_job::process_alive` at a process, neither of which loses its signal to a wait, and both files in its row have the lint allowance."
