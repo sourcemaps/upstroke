@@ -68,6 +68,13 @@ const PROGRAM_FOLDERS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 /// The entries such a folder may hold: their texts reach the model, and they start nothing.
 const PASSING_ENTRIES: [&str; 2] = ["skills", "rules"];
 
+/// Why no Antigravity worker may edit where another spelling can name one of `PROGRAM_FOLDERS`.
+pub(crate) const EDIT_REFUSAL: &str = "\
+     an Antigravity worker cannot edit files here: this file system can take another spelling, such \
+     as `.Agents`, for the same folder, so the rule that keeps the worker's file tools out of \
+     `.agents` and the other folders its CLI starts programs from can be passed. Antigravity can \
+     still review. Pin another agent for this tier (`[[pins]]`) and start a new run.";
+
 const MAX_INLINE_SETTINGS_BYTES: usize = 8_192;
 
 /// Each argument counts as its UTF-8 length plus 2. Windows quoting at most doubles that, which
@@ -135,6 +142,9 @@ impl AgentAdapter for AntigravityAdapter {
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
         refuse_named_programs(&run.workspace)?;
+        if run.profile.permissions == PermissionMode::Edit {
+            refuse_other_spellings(&run.workspace)?;
+        }
         cli().spec(&build_args(run)?)
     }
 
@@ -210,6 +220,25 @@ fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::P
     Ok(None)
 }
 
+/// Refuses `checkout` for an edit attempt if another spelling can name one of `PROGRAM_FOLDERS`
+/// there, because the deny rules of the settings list exact names. The checkout's own `.git` tells:
+/// the file system takes another spelling if it finds `.GIT`. Windows takes more spellings than
+/// that lookup shows, so there every checkout with a `.git` is refused.
+fn refuse_other_spellings(checkout: &Path) -> Result<(), UpstrokeError> {
+    let name = if cfg!(windows) { ".git" } else { ".GIT" };
+    let message = match fs::symlink_metadata(checkout.join(name)) {
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(cause) => format!(
+            "an Antigravity worker cannot edit files here: whether this file system takes another \
+             spelling for the same folder is unknown, because {name:?} could not be looked up in \
+             the checkout ({cause}). Antigravity can still review. Pin another agent for this \
+             tier (`[[pins]]`) and start a new run."
+        ),
+        Ok(_) => EDIT_REFUSAL.to_owned(),
+    };
+    Err(UpstrokeError::Refused { message })
+}
+
 /// Builds the arguments `agy` runs with for `run`; neither the program name nor the prompt is
 /// among them.
 ///
@@ -220,7 +249,8 @@ fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::P
 /// `toolPermission` to `request-review`, `agentMode` to `accept-edits` for an edit run and to the
 /// CLI's default mode for a read-only one, and `allowNonWorkspaceAccess` to `false`; they deny a
 /// read-only run every file write and command, and allow an edit run exactly its gate commands
-/// while denying `curl` and `wget`.
+/// while denying `curl`, `wget` and every write of its file tools to the folders `.agents`,
+/// `.agent`, `_agents` and `_agent`.
 ///
 /// # Errors
 ///
@@ -388,7 +418,7 @@ struct SessionSettings {
 struct Permissions {
     #[serde(skip_serializing_if = "Option::is_none")]
     allow: Option<Vec<String>>,
-    deny: [&'static str; 2],
+    deny: Vec<String>,
 }
 
 fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
@@ -398,14 +428,14 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
             "",
             Permissions {
                 allow: None,
-                deny: ["write_file(*)", "command(*)"],
+                deny: vec!["write_file(*)".to_owned(), "command(*)".to_owned()],
             },
         ),
         PermissionMode::Edit => (
             "accept-edits",
             Permissions {
                 allow: Some(rules.collect::<Result<_, _>>()?),
-                deny: ["command(curl)", "command(wget)"],
+                deny: edit_denials(),
             },
         ),
     };
@@ -429,6 +459,15 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
         });
     }
     Ok(text)
+}
+
+/// What an edit run may not do whatever else allows it. The CLI reads `PROGRAM_FOLDERS` when a
+/// conversation starts, and a sub-agent is a new conversation, so the run's own file tools may put
+/// nothing there; a rule that names a folder covers everything below it.
+fn edit_denials() -> Vec<String> {
+    let commands = ["curl", "wget"].map(|program| format!("command({program})"));
+    let folders = PROGRAM_FOLDERS.map(|name| format!("write_file({name})"));
+    [&commands[..], &folders[..]].concat()
 }
 
 fn gate_rule(gate: &str) -> Result<String, UpstrokeError> {

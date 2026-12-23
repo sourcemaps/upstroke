@@ -395,7 +395,14 @@ mod suite {
             "allowNonWorkspaceAccess": false,
             "permissions": {
                 "allow": ["command(cargo test)"],
-                "deny": ["command(curl)", "command(wget)"],
+                "deny": [
+                    "command(curl)",
+                    "command(wget)",
+                    "write_file(.agents)",
+                    "write_file(.agent)",
+                    "write_file(_agents)",
+                    "write_file(_agent)",
+                ],
             },
         });
         assert_eq!(settings, expected);
@@ -656,6 +663,73 @@ mod suite {
         }
     }
 
+    /// Whether `checkout` finds its `.git` by another spelling. Windows takes more of them than
+    /// one lookup shows, so it counts as finding it always.
+    fn finds_another_spelling(checkout: &Path) -> bool {
+        cfg!(windows) || std::fs::symlink_metadata(checkout.join(".GIT")).is_ok()
+    }
+
+    #[test]
+    fn only_an_edit_attempt_is_refused_where_another_spelling_names_the_same_folder() {
+        use crate::workspace_manager::fixture::{create_dir, scratch, write_file};
+
+        const REFUSAL: &str = "an Antigravity worker cannot edit files here: this file system can \
+                               take another spelling, such as `.Agents`, for the same folder, so \
+                               the rule that keeps the worker's file tools out of `.agents` and \
+                               the other folders its CLI starts programs from can be passed. \
+                               Antigravity can still review. Pin another agent for this tier \
+                               (`[[pins]]`) and start a new run.";
+
+        let tree = scratch("antigravity-other-spellings");
+        let other = tree.path().join("other-spelling");
+        write_file(&other.join(".GIT"), b"gitdir: elsewhere");
+        let real = tree.path().join("real");
+        write_file(&real.join(".git"), b"gitdir: elsewhere");
+        let without = tree.path().join("without");
+        create_dir(&without);
+        for (shape, checkout, passable) in [
+            ("only `.GIT`", &other, true),
+            ("only `.git`", &real, finds_another_spelling(&real)),
+            ("neither", &without, false),
+        ] {
+            for (attempt, run) in attempts(checkout) {
+                if passable && run.profile.permissions == PermissionMode::Edit {
+                    assert_eq!(answer(&run), REFUSAL, "{shape}: {attempt}");
+                } else {
+                    let spec = AntigravityAdapter
+                        .build(&run)
+                        .unwrap_or_else(|error| panic!("{shape}: {attempt}: {error}"));
+                    assert_eq!(spec.args, built(&run), "{shape}: {attempt}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_whose_other_spelling_cannot_be_looked_up_is_refused() {
+        use crate::workspace_manager::fixture::{scratch, write_file};
+
+        let tree = scratch("antigravity-unknown-spelling");
+        let file = tree.path().join("a-file");
+        write_file(&file, b"Not a folder.");
+        let cause = std::fs::symlink_metadata(file.join(".GIT"))
+            .expect_err("a file holds no entry of that name");
+        assert_ne!(cause.kind(), std::io::ErrorKind::NotFound, "{cause}");
+        let Err(UpstrokeError::Refused { message }) = refuse_other_spellings(&file) else {
+            panic!("a lookup that fails says nothing about other spellings");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "an Antigravity worker cannot edit files here: whether this file system takes \
+                 another spelling for the same folder is unknown, because \".GIT\" could not be \
+                 looked up in the checkout ({cause}). Antigravity can still review. Pin another \
+                 agent for this tier (`[[pins]]`) and start a new run."
+            )
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_checkout_that_cannot_be_read_is_refused() {
@@ -751,7 +825,7 @@ mod suite {
     #[test]
     fn settings_over_the_inline_bound_are_refused_with_their_length() {
         let mut run = task_run(PermissionMode::Edit);
-        run.gate_cmds = vec!["x".repeat(8_019)];
+        run.gate_cmds = vec!["x".repeat(7_933)];
         assert_eq!(built(&run).last().map(String::len), Some(8_192));
         run.gate_cmds[0].push('x');
         let one_over = refused(&run);
@@ -759,7 +833,7 @@ mod suite {
         run.gate_cmds = (0..160)
             .map(|index| format!("echo {index} {}", "x".repeat(900)))
             .collect();
-        for (message, length) in [(one_over, "8193"), (refused(&run), "147411")] {
+        for (message, length) in [(one_over, "8193"), (refused(&run), "147497")] {
             assert!(message.contains(length), "{message}");
             assert!(message.contains("8192"), "{message}");
         }
@@ -779,11 +853,11 @@ mod suite {
 
     #[test]
     fn arguments_are_passed_at_their_byte_bound_and_refused_one_byte_over() {
-        let emoji = "\u{1F600}".repeat(3_919);
+        let emoji = "\u{1F600}".repeat(3_898);
         for (at_the_bound, one_over) in [
-            (extra("x".repeat(15_679)), extra("x".repeat(15_680))),
-            (extra(format!("{emoji}xxx")), extra(format!("{emoji}xxxx"))),
-            (resumed("x".repeat(15_669)), resumed("x".repeat(15_670))),
+            (extra("x".repeat(15_593)), extra("x".repeat(15_594))),
+            (extra(format!("{emoji}x")), extra(format!("{emoji}xx"))),
+            (resumed("x".repeat(15_583)), resumed("x".repeat(15_584))),
         ] {
             let args = built(&at_the_bound);
             let counted: usize = args.iter().map(|arg| arg.len() + 2).sum();
@@ -811,10 +885,10 @@ mod suite {
             run
         };
         for (run, length, bound) in [
-            (extra("x".repeat(32_436)), "32757", "16000"),
-            (resumed("x".repeat(32_427)), "32758", "16000"),
-            (quoted(4_047), "16366", "8192"),
-            (quoted(4_051), "16382", "8192"),
+            (extra("x".repeat(32_350)), "32757", "16000"),
+            (resumed("x".repeat(32_341)), "32758", "16000"),
+            (quoted(4_025), "16364", "8192"),
+            (quoted(4_029), "16380", "8192"),
         ] {
             let message = refused(&run);
             assert!(message.contains(length), "{message}");
