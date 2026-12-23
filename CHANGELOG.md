@@ -2,21 +2,6 @@
 
 ## Unreleased
 
-- A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
-  left where Git does not ignore it), a file to stage under a clean or smudge filter, or a file you
-  track that Upstroke cannot look at. The task parks with a question and the worker's cost is
-  counted. Without this, Git can look inside such a repository under that repository's own
-  configuration, outside the worker's container, and one without a commit ends the run. The capture
-  asks before it stages anything, and again after a repair's declared resolutions. A `.git` in a
-  directory with files you track is no such repository.
-- In a task's or an integration's worktree, Upstroke's own Git runs no filter and no merge driver of
-  yours, because either can run a script a task has changed. Where your driver would resolve a file,
-  a lock file for instance, the change gets Git's three-way merge: it conflicts and is repaired, or
-  merges and is judged by your gates. The merge strategy is `ort` and the new commit is unsigned,
-  whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge driver whose name contains `=`
-  stops the run with a message; rename it.
-- The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
-  `diff.ignoreSubmodules` or `diff.submodule` says.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -172,6 +157,21 @@
   context and is shown as a space anywhere else, and any other control character is shown as its
   `\u{..}` escape; each was printed as it was, so a task's title, an acceptance criterion or an
   agent's words could move the cursor or clear the screen. What is recorded is unchanged.
+- A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
+  left where Git does not ignore it), a file to stage under a clean or smudge filter, or a file you
+  track that Upstroke cannot look at. The task parks with a question and the worker's cost is
+  counted. Without this, Git can look inside such a repository under that repository's own
+  configuration, outside the worker's container, and one without a commit ends the run. The capture
+  asks before it stages anything, and again after a repair's declared resolutions. A `.git` in a
+  directory with files you track is no such repository.
+- In a task's or an integration's worktree, Upstroke's own Git runs no filter and no merge driver of
+  yours, because either can run a script a task has changed. Where your driver would resolve a file,
+  a lock file for instance, the change gets Git's three-way merge: it conflicts and is repaired, or
+  merges and is judged by your gates. The merge strategy is `ort` and the new commit is unsigned,
+  whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge driver whose name contains `=`
+  stops the run with a message; rename it.
+- The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
+  `diff.ignoreSubmodules` or `diff.submodule` says.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool
