@@ -798,9 +798,13 @@ admits the record only for the open verification of its sequence; never with no 
 once for a sequence. Once a sequence has its record, no terminal that carries a verification's
 passes is admitted for it — `merge_verification_interrupted`, which carries none, still is — so its
 spend is counted once, whatever is appended after it. If the record's own append fails, that error ends the command, and what had ended the verification is kept as a warning. What
-no record carries stays unknown spend: what a reviewer process that had not returned cost, and
-whatever a coordinator that died, or a log that failed an append, could not record. A ledger row
-whose spend includes a record therefore states a lower bound.
+no record carries stays unknown spend: what a reviewer process that had not returned cost; what one
+cost whose Runner ended in an error, even if it had already printed its price, because that error
+holds none of its output; and whatever a coordinator that died, or a log that failed an append,
+could not record. Ctrl-C, a termination signal and a hang-up are such a death, and not the shutdown
+named above: the signal monitor kills the agents and ends the process, so a price that an agent had
+already reported is not recorded either, unless the log already holds it. A ledger row whose spend
+includes a record therefore states a lower bound.
 
 `attempt_charged` is the same record for an attempt. It names the attempt by its task key,
 generation and number, and holds `cost_usd`, the price the attempt's worker reported, and `reviews`,
@@ -834,12 +838,17 @@ attempt's, and the live totals take them once the append has succeeded. The live
 price as the log gives it back, so the same log always gives the same total. A run or task ceiling
 therefore counts the known part, live and after a resume. Any cost for which the log holds no price
 stays unknown spend. That is so for what a worker or reviewer process that had not returned cost,
-but not for what earlier processes of the same review pass reported; for a price nobody reported, or
-one that is negative or not finite, whether a record holds it as `null` or the attempt got no
-record; and for whatever a process that died, or a log that failed an append, could not record. It
-is so too for all that an attempt cost when a lineage failure closed its generation while it ran:
-the attempt is no longer in flight, and the fold admits no record for it. The report has a row for
-that attempt, with unknown spend. A total that includes unknown spend is therefore a lower bound.
+but not for what earlier processes of the same review pass reported; for what a worker or reviewer
+process cost whose Runner ended in an error, even if it had already printed its price, because that
+error holds none of its output; for a price nobody reported, or one that is negative or not finite,
+whether a record holds it as `null` or the attempt got no record; and for whatever a process that
+died, or a log that failed an append, could not record. (Ctrl-C, a termination signal and a hang-up
+are such a death, and not the shutdown named above: the signal monitor kills the agents and ends the
+process, so a price that an agent had already reported is not recorded either, unless the log
+already holds it.) It is so too for all that an attempt cost when a lineage failure closed its
+generation while it ran: the attempt is no longer in flight, and the fold admits no record for it.
+The report has a row for that attempt, with unknown spend. A total that includes unknown spend is
+therefore a lower bound.
 
 Each field is required, as every schema-4 payload field is: the unavailable terminal's `reviews` and
 the record's alike. Schema 4 has never shipped in a release and a run reaches this vocabulary only
