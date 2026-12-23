@@ -75,7 +75,7 @@
 #   - the newest `upstroke-ci` and `upstroke-pr-policy` check runs on the head succeeded
 #   - the latest review comment by the trusted reviewer above (the `Reviewed head:` workflow form
 #     with its fenced JSON verdict, or the `<!-- upstroke-frontier-review -->` prose form) reviewed
-#     the head itself, or a commit the head differs from only by clean merge commits (git's own
+#     the head itself, or a commit the head differs from only by clean merges of its base (git's own
 #     merge of the two parents, the branch diff byte-identical before and after, and no gate
 #     edited by the pull request) and pushes that only add finding files: each branch commit adds
 #     regular .md files under findings/ with plain ASCII names it did not hold at the merge base,
@@ -187,7 +187,7 @@
 # Other states: NEEDS-ATTEST (the head moved past the reviewed commit by more than clean merges
 # and added findings: a repair-only push the owner reads and attests under step 5; any other change
 # to the ledger, `ledger-rewrite`, which step 5 has read too and which repairs no `fixed` row; a
-# merge commit that is not git's own merge of its parents; or a new change that needs another
+# merge commit that is not git's own merge of the base; or a new change that needs another
 # pass), MANUAL
 # (the review is prose the audit cannot judge: findings without ids, or a severity token outside
 # the numbered findings, so a person reads it), and NOT-READY with the blockers listed. MANUAL is
@@ -1193,8 +1193,12 @@ audit_one() {
       if ((${#review_base} != 40)) || ! git cat-file -e "$review_base^{commit}" 2>/dev/null \
         || ! git merge-base --is-ancestor "$review_base" "$base_sha"; then
         blockers+=("review-base-not-on-$base:${review_base:0:7}")
-      elif [[ "$base" != master ]] && git merge-base --is-ancestor "$review_base" refs/remotes/origin/master; then
-        blockers+=("review-base-on-master-not-$base:${review_base:0:7}")
+      elif [[ "$base" != master ]]; then
+        # Only git's own "no", a status of 1, clears this: with no `origin/master` to ask it is 128.
+        local on_master=0
+        git merge-base --is-ancestor "$review_base" refs/remotes/origin/master || on_master=$?
+        ((on_master != 0)) || blockers+=("review-base-on-master-not-$base:${review_base:0:7}")
+        ((on_master <= 1)) || blockers+=("base-unresolved:master")
       fi
     elif [[ "$base" != master ]]; then
       blockers+=("manual:prose-review-records-no-base-and-base-is-$base")
@@ -1231,9 +1235,11 @@ audit_one() {
         [[ "$(git rev-parse "$m^{tree}")" == "$expected" ]] || { merge_edits="$m"; break; }
         # Byte-identical branch diff: the branch side against its base before the merge, and the
         # merge against the side it merged in, must be the same patch. The side merged in is the one
-        # the base has; a merge made on master has it as its first parent.
+        # the base has; a merge made on master has it as its first parent. With neither parent in the
+        # base, nothing says whose patch is whose, so the merge is not judged clean.
         own="$m^1" other="$m^2"
         if git merge-base --is-ancestor "$m^1" "$base_sha"; then own="$m^2"; other="$m^1"; fi
+        git merge-base --is-ancestor "$other" "$base_sha" || { merge_edits="$m"; break; }
         before="$(git diff "${whole[@]}" "$(git merge-base "$own" "$other")" "$own" -- | git hash-object --stdin)"
         after="$(git diff "${whole[@]}" "$other" "$m" -- | git hash-object --stdin)"
         [[ "$before" == "$after" ]] || { merge_edits="$m"; break; }
