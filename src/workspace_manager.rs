@@ -1128,21 +1128,19 @@ fn configured_program_switches(names: &[u8]) -> Result<Vec<OsString>, UpstrokeEr
     };
     let mut programs = std::collections::BTreeSet::new();
     for key in names.split(|byte| *byte == 0) {
-        let (Some(first), Some(last)) = (
-            key.iter().position(|byte| *byte == b'.'),
-            key.iter().rposition(|byte| *byte == b'.'),
-        ) else {
+        let mut at_first_dot = key.splitn(2, |byte| *byte == b'.');
+        let (Some(section), Some(rest)) = (at_first_dot.next(), at_first_dot.next()) else {
             continue;
         };
-        let section = match &key[..first] {
+        let section = match section {
             b"filter" => "filter",
             b"merge" => "merge",
             _ => continue,
         };
-        if first == last {
+        let mut at_last_dot = rest.rsplitn(2, |byte| *byte == b'.');
+        let (Some(_variable), Some(name)) = (at_last_dot.next(), at_last_dot.next()) else {
             continue;
-        }
-        let name = &key[first + 1..last];
+        };
         if name.contains(&b'=') {
             return Err(unswitchable(key, "contains an equals sign"));
         }
