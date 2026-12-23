@@ -747,9 +747,25 @@ pub(in crate::engine::topology) struct AnsweringAdapter {
     status: crate::ir::OutcomeStatus,
     echo: bool,
     probes: bool,
+    worker_usd: Option<f64>,
+    review_usd: Option<f64>,
 }
 
 impl AnsweringAdapter {
+    /// This adapter with other prices: `review_usd` for the output of a process that answered
+    /// with the scaffold's verdict, which its reviewers do, and `worker_usd` for any other.
+    pub(in crate::engine::topology) const fn pricing(
+        self,
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            worker_usd,
+            review_usd,
+            ..self
+        }
+    }
+
     pub(in crate::engine::topology) const fn erroring(id: &'static str) -> Self {
         Self {
             status: crate::ir::OutcomeStatus::AgentError,
@@ -779,6 +795,8 @@ impl AnsweringAdapter {
             status: crate::ir::OutcomeStatus::Completed,
             echo: false,
             probes: false,
+            worker_usd: Some(0.25),
+            review_usd: Some(0.25),
         }
     }
 
@@ -854,7 +872,11 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
             }),
             session_id: Some(format!("{}-session", self.id)),
             usage: None,
-            cost_usd: Some(0.25),
+            cost_usd: if out.stdout == PASSING_VERDICT {
+                self.review_usd
+            } else {
+                self.worker_usd
+            },
             transcript_path: PathBuf::new(),
             duration: out.duration,
         })
@@ -911,6 +933,18 @@ impl ScaffoldAdapters {
     pub(in crate::engine::topology) const fn new() -> Self {
         Self {
             primary: AnsweringAdapter::passing(AGENT),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// Adapters that pass everything. The primary, which runs the workers and the first review of
+    /// each judgement, reports these prices.
+    pub(in crate::engine::topology) const fn pricing(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter::passing(AGENT).pricing(worker_usd, review_usd),
             second: AnsweringAdapter::passing(REVIEW_AGENT),
         }
     }

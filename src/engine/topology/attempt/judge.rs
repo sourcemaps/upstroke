@@ -18,8 +18,7 @@ use super::super::preflight::{Carried, Registering, Registrar, Slots};
 use super::super::seams::TopologyHooks;
 use super::super::select::Standing;
 use super::types::{
-    AttemptPlan, AttemptRun, GatePlan, NoReviewAccount, ReviewAccount, ReviewInputs, ReviewPasses,
-    ReviewerPlan,
+    AttemptPlan, AttemptRun, GatePlan, ReviewAccount, ReviewInputs, ReviewPasses, ReviewerPlan,
 };
 use super::{AttemptSite, Judgement, Judging, Verdict, captured_object_id};
 
@@ -193,6 +192,7 @@ impl Judge<'_> {
         judging: Judging<'_>,
         inputs: &ReviewInputs,
         invocations: &dyn Fn(u32) -> review::ReviewInvocations,
+        account: &mut dyn ReviewAccount,
     ) -> Result<Judgement, UpstrokeError> {
         let Judging {
             run,
@@ -236,7 +236,7 @@ impl Judge<'_> {
                 ));
             }
         }
-        Ok(self.judge(&subject, &mut NoReviewAccount)?)
+        Ok(self.judge(&subject, account)?)
     }
 
     pub fn judge(

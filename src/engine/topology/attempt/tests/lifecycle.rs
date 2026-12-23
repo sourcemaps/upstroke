@@ -95,6 +95,58 @@ fn a_reported_price_that_is_no_amount_is_kept_as_unknown_and_charges_nothing() {
 }
 
 #[test]
+fn the_passes_of_a_spend_are_charged_in_order_and_an_unusable_price_as_unknown() {
+    let attempt = crate::topology::events::AttemptNumber(2);
+    let pass = |name: &str, cost_usd: Option<f64>| ReviewRecord {
+        pass: name.to_owned(),
+        agent: "reviewer".to_owned(),
+        model: "review-model".to_owned(),
+        adapter: None,
+        preflight_cli_version: None,
+        effort: None,
+        pool: None,
+        cost_usd,
+        outcome: crate::events::ReviewPassOutcome::Passed,
+    };
+    let mut spend = AttemptSpend::default();
+    for (name, reported) in [
+        ("first", Some(2.5)),
+        ("second", Some(-2.5)),
+        ("third", Some(f64::NAN)),
+        ("fourth", Some(f64::INFINITY)),
+        ("fifth", None),
+        ("sixth", Some(0.0)),
+    ] {
+        ReviewAccount::charge(&mut spend, &pass(name, reported));
+    }
+    let of_passes = |cost_usd: Option<f64>| crate::topology::events::AttemptCharged {
+        key: ALPHA,
+        generation: GENERATION,
+        attempt,
+        cost_usd,
+        reviews: vec![
+            pass("first", Some(2.5)),
+            pass("second", None),
+            pass("third", None),
+            pass("fourth", None),
+            pass("fifth", None),
+            pass("sixth", Some(0.0)),
+        ],
+    };
+    assert_eq!(
+        spend.charge(ALPHA, GENERATION, attempt),
+        Some(of_passes(None)),
+        "passes are something to record where the worker's price is unknown"
+    );
+    spend.worker_reported(Some(0.25));
+    assert_eq!(
+        spend.charge(ALPHA, GENERATION, attempt),
+        Some(of_passes(Some(0.25))),
+        "and they stand beside the worker's price where it is known"
+    );
+}
+
+#[test]
 fn every_process_of_an_attempt_is_recorded_reviewers_included() {
     let mut run = Run::started("ledger-covers-reviews");
     let dispatched = run.dispatch(ALPHA, 0);

@@ -148,21 +148,29 @@ pub struct AttemptRun {
     pub worker_common_dir: ComposedCommonDir,
 }
 
-/// What an attempt has been charged so far. [`attempt_body`](super::attempt_body) fills it for
-/// its caller, which still holds it when the attempt ends in an error.
+/// What an attempt has been charged so far: its worker's price and the review passes that
+/// returned, in order. [`attempt_body`](super::attempt_body) fills it for its caller, which still
+/// holds it when the attempt ends in an error.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttemptSpend {
     worker_usd: Option<f64>,
+    reviews: Vec<ReviewRecord>,
+}
+
+/// A reported price, or unknown where it is not finite or is below zero: that is no amount, and
+/// the fold refuses a charge that holds it.
+fn usable_price(reported: Option<f64>) -> Option<f64> {
+    reported.filter(|price| price.is_finite() && *price >= 0.0)
 }
 
 impl AttemptSpend {
-    /// Keeps the price the worker reported. One that is not finite or is below zero is no
-    /// amount: it is kept as unknown, since the fold refuses a charge that holds it.
+    /// Keeps the price the worker reported, as unknown if it is no amount.
     pub fn worker_reported(&mut self, cost_usd: Option<f64>) {
-        self.worker_usd = cost_usd.filter(|price| price.is_finite() && *price >= 0.0);
+        self.worker_usd = usable_price(cost_usd);
     }
 
-    /// The record of this spend for one attempt; `None` when there is nothing to record.
+    /// The record of this spend for one attempt; `None` when there is neither a price nor a
+    /// review pass to record.
     #[must_use]
     pub fn charge(
         &self,
@@ -170,13 +178,26 @@ impl AttemptSpend {
         generation: GenerationId,
         attempt: AttemptNumber,
     ) -> Option<AttemptCharged> {
-        self.worker_usd.map(|price| AttemptCharged {
+        if self.worker_usd.is_none() && self.reviews.is_empty() {
+            return None;
+        }
+        Some(AttemptCharged {
             key,
             generation,
             attempt,
-            cost_usd: Some(price),
-            reviews: Vec::new(),
+            cost_usd: self.worker_usd,
+            reviews: self.reviews.clone(),
         })
+    }
+}
+
+impl ReviewAccount for AttemptSpend {
+    /// Keeps a copy of a pass that returned, with its price as unknown if it is no amount.
+    fn charge(&mut self, review: &ReviewRecord) {
+        self.reviews.push(ReviewRecord {
+            cost_usd: usable_price(review.cost_usd),
+            ..review.clone()
+        });
     }
 }
 

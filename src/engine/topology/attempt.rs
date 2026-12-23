@@ -26,18 +26,10 @@ use super::select::Standing;
 pub use self::judge::{
     Judge, JudgeError, JudgeIdentities, JudgeNames, SnapshotDisposal, SnapshotOf, Subject,
 };
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "NoReviewAccount is part of the ReviewAccount API; preserve the engine::topology::attempt::NoReviewAccount path"
-    )
-)]
-pub use self::types::NoReviewAccount;
 pub use self::types::{
     AttemptPlan, AttemptPlans, AttemptRun, AttemptSpend, Capture, GatePlan, InputsRequest,
-    PlanRequest, ReviewAccount, ReviewInputPolicy, ReviewInputs, ReviewPasses, ReviewerPlan,
-    VerificationPlan, VerificationRequest,
+    NoReviewAccount, PlanRequest, ReviewAccount, ReviewInputPolicy, ReviewInputs, ReviewPasses,
+    ReviewerPlan, VerificationPlan, VerificationRequest,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -380,7 +372,14 @@ impl AttemptContext<'_> {
             paths: self.paths,
             reviews: self.reviews,
         };
-        judge.judge_attempt(site, plan, judging, inputs, invocations)
+        judge.judge_attempt(
+            site,
+            plan,
+            judging,
+            inputs,
+            invocations,
+            &mut NoReviewAccount,
+        )
     }
 
     pub fn settle_interrupted(
@@ -650,7 +649,8 @@ impl Work<'_> {
 }
 
 /// Runs one attempt's worker and judges what it left. The worker's price is in `spend` as soon as
-/// the worker's output is parsed, so a caller that gets an error from a later step still has it.
+/// the worker's output is parsed, and each review pass as soon as it returns, so a caller that
+/// gets an error from a later step still has them.
 pub fn attempt_body(
     work: &mut Work<'_>,
     job: &AttemptJob,
@@ -696,6 +696,7 @@ pub fn attempt_body(
             pass: identities.review_pass(pass, 0),
             reask: identities.review_reask(pass, 0),
         },
+        spend,
     )?;
     Ok(Judged {
         capture,

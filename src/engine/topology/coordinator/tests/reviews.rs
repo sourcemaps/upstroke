@@ -345,6 +345,21 @@ fn a_promotion_that_fails_after_its_append_records_no_charge() {
 }
 
 #[test]
+fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker() {
+    attempt_charges::a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker();
+}
+
+#[test]
+fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
+    attempt_charges::a_worker_price_that_is_unusable_is_recorded_as_unknown();
+}
+
+#[test]
+fn a_promotion_that_fails_after_candidate_prepared_adds_no_charge() {
+    attempt_charges::a_promotion_that_fails_after_candidate_prepared_adds_no_charge();
+}
+
+#[test]
 fn a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned() {
     attempt_charges::a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned();
 }

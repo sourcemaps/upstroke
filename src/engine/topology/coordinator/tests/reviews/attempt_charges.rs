@@ -79,11 +79,13 @@ fn live_total_is_the_logs(wide: &Wide, key: TaskKey) {
 }
 
 /// Settles a first attempt that fails its gate, so both totals hold a charge, then cuts off the
-/// append of `torn`, which settles the second.
+/// append of `torn`, which settles the second. `lost` is what the second reported, as the warning
+/// states it.
 fn the_second_attempts_torn_settlement_is_not_charged(
     tag: &str,
     failing_gates: &[(u32, u32)],
     torn: &str,
+    lost: &str,
 ) {
     let key = TaskKey(0);
     let tasks = [WideTask::independent("alpha")];
@@ -139,12 +141,11 @@ fn the_second_attempts_torn_settlement_is_not_charged(
     let warnings = wide.run.warnings();
     assert!(
         warnings.iter().any(|warning| {
-            warning.contains("no attempt_charged records")
-                && warning.contains("attempt 2 of task 0 generation 0")
-                && warning.contains("known price of $0.2500")
-                && warning.contains("the fold is poisoned")
+            warning.contains(&format!(
+                "no attempt_charged records the {lost} attempt 2 of task 0 generation 0 was charged"
+            )) && warning.contains("the fold is poisoned")
         }),
-        "a warning names the second attempt and the price its worker reported: {warnings:?}"
+        "a warning names the second attempt, the {lost}: {warnings:?}"
     );
 }
 
@@ -186,13 +187,99 @@ fn workers_started(wide: &Wide) -> usize {
 
 /// A durable run of one task at width one, which a later process can resume.
 fn alone_at_width_one(tag: &str) -> (Wide, impl Fn() -> RecordingRunner) {
+    alone_under(tag, WidePlans::default())
+}
+
+fn alone_under(tag: &str, plans: WidePlans) -> (Wide, impl Fn() -> RecordingRunner) {
     let tasks = [WideTask::independent("alpha")];
     let answering = {
         let tasks = tasks.clone();
         move || RecordingRunner::new().answering(wide_responder(&tasks, &[]))
     };
-    let wide = Wide::durable(tag, &tasks, 1, WidePlans::default(), answering());
+    let wide = Wide::durable(tag, &tasks, 1, plans, answering());
     (wide, answering)
+}
+
+/// [`alone_at_width_one`] with two reviews of each attempt, whose worker and first review report
+/// these prices.
+fn reviewed_twice(
+    tag: &str,
+    worker_usd: Option<f64>,
+    review_usd: Option<f64>,
+) -> (Wide, impl Fn() -> RecordingRunner) {
+    let (mut wide, answering) = alone_under(
+        tag,
+        WidePlans {
+            reviewers: 2,
+            ..WidePlans::default()
+        },
+    );
+    wide.env.adapters = Arc::new(
+        crate::engine::topology::scaffold::ScaffoldAdapters::pricing(worker_usd, review_usd),
+    );
+    (wide, answering)
+}
+
+/// Steps a [`reviewed_twice`] run whose first review returns and whose second one's snapshot
+/// fails. Gives the attempt's charge, which is the last event of the log.
+fn charged_when_the_second_reviews_snapshot_fails(
+    wide: &mut Wide,
+) -> crate::topology::events::AttemptCharged {
+    let mut hooks = CasFailing::over(wide);
+    // The snapshots of the gates and of the first review come before it.
+    hooks.effects.fail_at = Some((snapshot_add(), 2));
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect_err("the snapshot of the second review fails")
+        .to_string();
+    assert!(
+        error.contains("was made to fail"),
+        "the attempt's own error ends the step: {error}"
+    );
+    let ran: Vec<AttemptRole> = wide
+        .env
+        .runner
+        .ran()
+        .iter()
+        .filter_map(|ran| role_of(&ran.invocation))
+        .collect();
+    assert_eq!(
+        ran,
+        vec![
+            AttemptRole::Worker,
+            AttemptRole::Gate(0),
+            AttemptRole::ReviewPass(0)
+        ],
+        "the first review ran, and the second did not"
+    );
+    let mut events = wide.env.durable_events();
+    assert_eq!(
+        kinds_of(&events),
+        vec![
+            "run_started",
+            "task_dispatched",
+            "attempt_started",
+            "attempt_charged"
+        ],
+        "the charge is the attempt's only record of its spend"
+    );
+    match events.pop().map(|event| event.body) {
+        Some(TopologyEventBody::AttemptCharged { data }) => data,
+        last => panic!("the last event is not the charge: {last:?}"),
+    }
+}
+
+/// The passes of a charge: the lens, the price and the outcome of each.
+fn passes_of(
+    charged: &crate::topology::events::AttemptCharged,
+) -> Vec<(&str, Option<f64>, crate::events::ReviewPassOutcome)> {
+    charged
+        .reviews
+        .iter()
+        .map(|review| (review.pass.as_str(), review.cost_usd, review.outcome))
+        .collect()
 }
 
 pub(super) fn four_paid_workers_whose_snapshots_fail_use_up_the_ceiling_and_no_fifth_starts() {
@@ -376,6 +463,204 @@ pub(super) fn a_promotion_that_fails_after_its_append_records_no_charge() {
     live_total_is_the_logs(&wide, key);
 }
 
+pub(super) fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker() {
+    const REVIEW_PRICE: f64 = 2.5;
+    let key = TaskKey(0);
+    let (mut wide, answering) = reviewed_twice(
+        "coordinator-paid-review",
+        Some(WORKER_PRICE),
+        Some(REVIEW_PRICE),
+    );
+    let charged = charged_when_the_second_reviews_snapshot_fails(&mut wide);
+    assert_eq!(
+        charged_attempts(&wide.env.durable_events()),
+        vec![first_attempt_of(key, 0)],
+        "the charge holds the worker's price, for the attempt that paid it"
+    );
+    assert_eq!(
+        passes_of(&charged),
+        vec![(
+            crate::review::Lens::Acceptance.name(),
+            Some(REVIEW_PRICE),
+            crate::events::ReviewPassOutcome::Passed
+        )],
+        "and the one pass that returned"
+    );
+    live_total_is_the_logs(&wide, key);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - (WORKER_PRICE + REVIEW_PRICE)).abs() < 1e-9,
+        "the run total is the worker's price and the pass's: {spent}"
+    );
+
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    wide.run
+        .record_attempt_charged(charged, &seams, &mut hooks)
+        .expect("a refused second charge is a warning, not an error");
+    let warnings = wide.run.warnings();
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.contains(
+                "the known price of $2.7500 and the 1 review pass(es) attempt 1 of task 0 \
+                 generation 0 was charged",
+            )
+        }),
+        "the warning counts the pass and adds its price: {warnings:?}"
+    );
+
+    // Either price alone is below this ceiling.
+    let ceiling = crate::engine::topology::select::Ceiling {
+        run_usd: Some(WORKER_PRICE + REVIEW_PRICE - 0.1),
+        task_usd: None,
+    };
+    let (_, mut wide) = wide
+        .resume("inc-2", answering(), ceiling)
+        .expect("the next process resumes");
+    let replayed = wide.run.spend().run_usd();
+    assert!(
+        (replayed - spent).abs() < 1e-9,
+        "the next process replays what the attempt was charged: {spent} -> {replayed}"
+    );
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let progress = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect("the ceiling is reported, not refused");
+    assert!(
+        matches!(progress, Progress::BudgetExceeded),
+        "the ceiling stops the run: {progress:?}"
+    );
+    assert_eq!(workers_started(&wide), 0, "no second worker starts");
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 1, "{kinds:?}");
+    assert_eq!(count(&events, "attempt_charged"), 1, "{kinds:?}");
+}
+
+pub(super) fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
+    const REVIEW_PRICE: f64 = 2.5;
+    let key = TaskKey(0);
+    let (mut wide, _) = reviewed_twice(
+        "coordinator-unusable-price",
+        Some(-WORKER_PRICE),
+        Some(REVIEW_PRICE),
+    );
+    let charged = charged_when_the_second_reviews_snapshot_fails(&mut wide);
+    let events = wide.env.durable_events();
+    assert_eq!(
+        charged_attempts(&events),
+        vec![(key, GenerationId(0), AttemptNumber(1), None)],
+        "the worker's price is unknown"
+    );
+    let line = events
+        .last()
+        .map(|event| serde_json::to_value(event).expect("an event serializes"))
+        .expect("the log has events");
+    assert_eq!(
+        line.get("data").and_then(|data| data.get("cost_usd")),
+        Some(&serde_json::Value::Null),
+        "the record states the unknown price as `null`: {line}"
+    );
+    assert_eq!(
+        passes_of(&charged),
+        vec![(
+            crate::review::Lens::Acceptance.name(),
+            Some(REVIEW_PRICE),
+            crate::events::ReviewPassOutcome::Passed
+        )],
+        "the paid pass is recorded beside it"
+    );
+    let warnings = wide.run.warnings();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("attempt_charged")),
+        "the fold took the append: {warnings:?}"
+    );
+    replay_equals_live(&wide);
+    live_total_is_the_logs(&wide, key);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - REVIEW_PRICE).abs() < 1e-9,
+        "the total holds the pass alone: {spent}"
+    );
+}
+
+pub(super) fn a_promotion_that_fails_after_candidate_prepared_adds_no_charge() {
+    let key = TaskKey(0);
+    let (mut wide, answering) = alone_at_width_one("coordinator-undeleted-pin");
+    let mut hooks = CasFailing::over(&wide);
+    hooks.fail_the_next(crate::topology::effects::RefSite::DeleteCandidatePin);
+    let seams = wide.env.seams();
+    let error = wide
+        .run
+        .step(&seams, &mut hooks)
+        .expect_err("the candidate's pin is not deleted")
+        .to_string();
+    assert!(
+        error.contains("was made to fail"),
+        "the promotion's own error ends the step: {error}"
+    );
+    drop(hooks);
+    let events = wide.env.durable_events();
+    assert_eq!(
+        kinds_of(&events),
+        vec![
+            "run_started",
+            "task_dispatched",
+            "attempt_started",
+            "candidate_prepared",
+            "task_candidate_created"
+        ],
+        "`candidate_prepared` holds the attempt, and no `attempt_charged` holds it again"
+    );
+    let recorded: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::CandidatePrepared { data } => Some((
+                data.key,
+                data.generation,
+                data.attempt.attempt,
+                data.attempt.cost_usd,
+                data.attempt.reviews.len(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![(key, GenerationId(0), 1, Some(WORKER_PRICE), 1)],
+        "the attempt's own record has its worker's price and its pass"
+    );
+    let warnings = wide.run.warnings();
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("attempt_charged")),
+        "spend the log holds is not warned of: {warnings:?}"
+    );
+    live_total_is_the_logs(&wide, key);
+    let spent = wide.run.spend().run_usd();
+
+    let (_, wide) = wide
+        .resume("inc-2", answering(), unlimited())
+        .expect("the next process resumes and deletes the pin");
+    let events = wide.env.durable_events();
+    assert_eq!(
+        count(&events, "attempt_charged"),
+        0,
+        "{:?}",
+        kinds_of(&events)
+    );
+    let replayed = wide.run.spend().run_usd();
+    assert!(
+        (replayed - spent).abs() < 1e-9,
+        "the next process counts the attempt once: {spent} -> {replayed}"
+    );
+}
+
 pub(super) fn a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned() {
     let key = TaskKey(0);
     let (mut wide, _) = alone_at_width_one("coordinator-second-charge");
@@ -463,6 +748,7 @@ pub(super) fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
         "coordinator-torn-candidate-spend",
         &[(0, 1)],
         "candidate_prepared",
+        "known price of $0.5000 and the 1 review pass(es)",
     );
 }
 
@@ -471,5 +757,6 @@ pub(super) fn a_torn_settlement_append_leaves_the_live_total_with_the_log() {
         "coordinator-torn-settlement-spend",
         &[(0, 1), (0, 2)],
         "attempt_finished",
+        "known price of $0.2500 and the 0 review pass(es)",
     );
 }
