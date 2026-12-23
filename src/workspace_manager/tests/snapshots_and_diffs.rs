@@ -2463,11 +2463,13 @@ const INHERITED_GIT_CONFIG_DONE: &str = "UPSTROKE_INHERITED_GIT_CONFIG_HELPER_DO
 /// that file's keys and not the repository's. `inherited_git_config_staging_helper`
 /// runs with the variable naming an empty file, given by its absolute path,
 /// and does what [`staging_runs_no_filter_an_attribute_brings_back`] does
-/// with a clean command. A test name that matches nothing succeeds too, so
-/// the helper is named by its full path and writes a file at its end, and
-/// this test asserts that the file stands. The child is given a commit
-/// identity as well: the fixture's `git config user.*` writes go into the
-/// named file, and the child's global configuration is pinned empty.
+/// with a clean command, and then what
+/// [`a_read_in_a_slot_runs_no_configured_filter`] does. A test name that
+/// matches nothing succeeds too, so the helper is named by its full path and
+/// writes a file at its end, and this test asserts that the file stands. The
+/// child is given a commit identity as well: the fixture's `git config
+/// user.*` writes go into the named file, and the child's global
+/// configuration is pinned empty.
 #[cfg(unix)]
 #[test]
 fn the_names_are_read_whatever_git_config_variable_is_inherited() {
@@ -2509,12 +2511,17 @@ fn config_quoted(value: &str) -> String {
 }
 
 /// The child of [`the_names_are_read_whatever_git_config_variable_is_inherited`],
-/// under the inherited `GIT_CONFIG`. `git config` would write the filter's
+/// under the inherited `GIT_CONFIG`. In the second and the third slot, plain
+/// Git first stages the slot's files while nothing names a filter, and
+/// `docs/a` is then dated in 2001. `git config` would write the filter's
 /// setting into the file that variable names, so the setting is appended to
 /// the repository's own configuration file as text: `git config --file` reads
 /// it back from there, and a plain `git config` lists no such name. Then the
-/// staging of [`staging_runs_no_filter_an_attribute_brings_back`], and the
-/// file [`INHERITED_GIT_CONFIG_DONE`] names is written last.
+/// staging of [`staging_runs_no_filter_an_attribute_brings_back`] in the
+/// first slot, and the read of [`a_read_in_a_slot_runs_no_configured_filter`]
+/// with its premise: plain Git's `status` in the third slot, and
+/// `read_only_git` in the second. The file [`INHERITED_GIT_CONFIG_DONE`]
+/// names is written last, after both.
 ///
 /// `#[ignore]`-guarded for the reason `REPLACEMENT_WITNESS` is.
 #[cfg(unix)]
@@ -2531,7 +2538,17 @@ fn inherited_git_config_staging_helper() {
         std::env::var_os("GIT_CONFIG").is_some(),
         "this child inherits a `GIT_CONFIG`"
     );
-    let set_up = filter_brought_back("inherited-git-config-staging", "planted", &["alpha"]);
+    /// 2001-09-09T01:46:40Z.
+    const IN_2001: u64 = 1_000_000_000;
+    let set_up = filter_brought_back(
+        "inherited-git-config-staging",
+        "planted",
+        &["alpha", "bravo", "charlie"],
+    );
+    for (_, slot_checkout) in set_up.slots.iter().skip(1) {
+        git(slot_checkout, &["add", "-A"]);
+        date_file(&slot_checkout.join("docs").join("a"), IN_2001);
+    }
     let (_, checkout) = &set_up.slots[0];
     let command = set_up.planted("clean");
     let config = set_up.fixture.manager.common_git_dir().join("config");
@@ -2567,5 +2584,30 @@ fn inherited_git_config_staging_helper() {
     );
 
     set_up.assert_stages_unfiltered("the staging under an inherited `GIT_CONFIG`");
+
+    let (_, read) = &set_up.slots[1];
+    let (_, premise) = &set_up.slots[2];
+    git(premise, &["status", "--porcelain"]);
+    assert!(
+        set_up.marker.exists(),
+        "plain Git's `status` runs the filter over the file under the inherited `GIT_CONFIG` \
+         too, or the read below measures nothing"
+    );
+    super::fixture::remove_file(&set_up.marker);
+
+    let output = read_only_git(
+        ReadAt::WorkTree {
+            checkout: &set_up.fixture.base,
+        },
+        read,
+        &["status", "--porcelain"],
+    )
+    .expect("the read starts");
+    assert!(
+        output.status.success(),
+        "`read_only_git` under an inherited `GIT_CONFIG` succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    set_up.assert_no_filter_ran("`read_only_git` under an inherited `GIT_CONFIG`");
     write_file(&done, b"done\n");
 }
