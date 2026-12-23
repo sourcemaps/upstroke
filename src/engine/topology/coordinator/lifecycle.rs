@@ -113,8 +113,16 @@ impl Coordinator<'_> {
         outcome: Result<Box<Judged>, UpstrokeError>,
         charged: &AttemptSpend,
     ) -> Result<(), UpstrokeError> {
-        // An injected completion is never accepted, so none of them keeps a charge.
+        // Read before `accepts`, which may retire the pipeline.
+        let reported = origin == Origin::Pipeline
+            && self
+                .live
+                .get(&pipeline)
+                .is_some_and(|live| live.identity == *identity);
         if !self.accepts(origin, pipeline, identity) {
+            if reported {
+                self.keep_attempt_charge(identity, charged);
+            }
             return Ok(());
         }
         let judged = match outcome {
@@ -146,8 +154,8 @@ impl Coordinator<'_> {
         settled
     }
 
-    /// Keeps what an attempt that ended in an error had been charged, for
-    /// [`finish`](Self::finish) to record.
+    /// Keeps what an attempt that ended in an error, or whose completion was discarded, had been
+    /// charged, for [`finish`](Self::finish) to record.
     fn keep_attempt_charge(&mut self, identity: &Identity, charged: &AttemptSpend) {
         if let Identity::Attempt {
             key,
@@ -391,8 +399,8 @@ impl Coordinator<'_> {
                         "the coordinator was shut down: every pending request was withdrawn, \
                          every live pipeline was cancelled and its completion discarded, \
                          {}nothing was settled, nothing was appended but the record of the review \
-                         passes a verification had charged and of what an attempt that ended in \
-                         an error had been charged, and the run is resumable{}",
+                         passes a verification had charged and of what each attempt had been \
+                         charged, and the run is resumable{}",
                         if reserved {
                             "a provisional reservation still held was cancelled, "
                         } else {

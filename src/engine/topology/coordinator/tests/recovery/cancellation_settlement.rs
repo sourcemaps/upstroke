@@ -323,15 +323,22 @@ pub(super) fn run_a_halting_decline_settles_the_cancelled_verification_in_closur
             &kinds[at..],
             &[
                 carrier,
+                "attempt_charged",
                 "attempt_interrupted",
                 "merge_verification_interrupted",
                 "run_finished"
             ],
-            "{shape}: the closure settles gamma's attempt and then the cancelled \
-             verification, before the run's end: {kinds:?}"
+            "{shape}: what gamma's attempt had been charged is recorded, and the closure \
+             settles that attempt and then the cancelled verification, before the run's end: \
+             {kinds:?}"
         );
         assert!(
             matches!(&events[at + 1].body,
+                TopologyEventBody::AttemptCharged { data } if data.key == TaskKey(2)),
+            "{shape}: {kinds:?}"
+        );
+        assert!(
+            matches!(&events[at + 2].body,
                 TopologyEventBody::AttemptInterrupted { data } if data.key == TaskKey(2)),
             "{shape}: {kinds:?}"
         );

@@ -152,7 +152,8 @@ impl TopologyRun {
 // (`merge_verification_charged`) when the integration or the command ends with no
 // terminal carrying them. An attempt's completion carries what the attempt was
 // charged, a panic's too; when an accepted one is an error, or its settlement
-// fails, that charge is kept, and `finish` records it (`attempt_charged`). An
+// fails, or one from a live pipeline of this coordinator is discarded, that charge
+// is kept, and `finish` records it (`attempt_charged`). An
 // invocation is released only when its end established that its process is
 // gone: one that ended unresolved, or was never reported ended, keeps its
 // registration and pair for the rest of this process, and interrupts. Every
@@ -232,7 +233,8 @@ struct Coordinator<'s> {
 }
 
 /// What has been charged and no event of the log holds yet: the open verification's review
-/// passes, and each attempt that ended in an error, in the order their completions arrived.
+/// passes, and each attempt that ended in an error or whose completion was discarded, in the
+/// order their completions arrived.
 #[derive(Default)]
 struct Unrecorded {
     verification: Option<Charged>,

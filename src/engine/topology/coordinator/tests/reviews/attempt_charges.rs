@@ -851,6 +851,461 @@ pub(super) fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_nam
     live_total_is_the_logs(&wide, key);
 }
 
+/// Whether a gate of this task's attempt is inside the runner, so its worker has returned.
+fn gating(view: &Quiescent<'_>, key: u32) -> bool {
+    view.invoking.iter().any(|invocation| {
+        attempt_key(invocation) == Some(key)
+            && matches!(role_of(invocation), Some(AttemptRole::Gate(_)))
+    })
+}
+
+/// The kind of each event, with the task of an attempt's charge or interruption.
+fn kinds_and_attempts(events: &[TopologyEvent]) -> Vec<(&'static str, Option<TaskKey>)> {
+    events
+        .iter()
+        .map(|event| {
+            let key = match &event.body {
+                TopologyEventBody::AttemptCharged { data } => Some(data.key),
+                TopologyEventBody::AttemptInterrupted { data } => Some(data.key),
+                _ => None,
+            };
+            (event.body.kind(), key)
+        })
+        .collect()
+}
+
+pub(super) fn a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption() {
+    let (alpha, beta) = (TaskKey(0), TaskKey(1));
+    let mut wide = halting_on_gamma("coordinator-halt-charges");
+    let runner = Arc::clone(&wide.env.runner);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            let next = if gating(view, 0) { 2 } else { 0 };
+            released(view, |invocation| worker(invocation) == Some(TaskKey(next)))
+        }),
+    );
+    let progress = drive(&mut wide, Some(&mut scheduler)).expect("the halted run closes and ends");
+    drop(scheduler);
+    assert_eq!(outcome_of(&progress), RunOutcome::Halted);
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    let halted = position(&kinds, "question_answered", 0);
+    assert_eq!(
+        kinds_and_attempts(events.get(halted + 1..).unwrap_or_default()),
+        vec![
+            ("attempt_charged", Some(alpha)),
+            ("attempt_interrupted", Some(alpha)),
+            ("attempt_interrupted", Some(beta)),
+            ("run_finished", None),
+        ],
+        "alpha's worker had returned at the halt and beta's had not: {kinds:?}"
+    );
+    assert_eq!(charged_attempts(&events), vec![first_attempt_of(alpha, 0)]);
+    live_total_is_the_logs(&wide, alpha);
+    live_total_is_the_logs(&wide, beta);
+    replay_equals_live(&wide);
+}
+
+pub(super) fn a_shutdown_records_what_a_running_attempt_had_reported() {
+    let tasks = three();
+    let alpha = TaskKey(0);
+    let mut wide = Wide::durable(
+        "coordinator-shutdown-charges",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            if gating(view, 0) {
+                assert!(view.injector.inject(ToCoordinator::Shutdown));
+                return Some(Release::Injected);
+            }
+            released(view, |invocation| worker(invocation) == Some(alpha))
+        }),
+    );
+    let error = drive(&mut wide, Some(&mut scheduler)).expect_err("a shutdown ends the command");
+    drop(scheduler);
+    assert!(
+        error.to_string().contains("shut down")
+            && error.to_string().contains("the run is resumable"),
+        "{error}"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
+    assert!(
+        kinds.ends_with(&["attempt_started", "attempt_charged"]),
+        "the charge is the one event after the shutdown: {kinds:?}"
+    );
+    assert_eq!(charged_attempts(&events), vec![first_attempt_of(alpha, 0)]);
+    live_total_is_the_logs(&wide, alpha);
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - WORKER_PRICE).abs() < 1e-9,
+        "the run total is the price of the one worker that had returned: {spent}"
+    );
+    replay_equals_live(&wide);
+
+    let (recovered, mut resumed) = wide
+        .resume("inc-2", holding(&tasks, &[]), unlimited())
+        .expect("the next process resumes the shut-down run");
+    assert_eq!(recovered.interrupted, 3, "every open attempt is settled");
+    let events = resumed.env.durable_events();
+    let kinds = kinds_of(&events);
+    let charged = position(&kinds, "attempt_charged", 0);
+    let interrupted: Vec<Option<TaskKey>> =
+        kinds_and_attempts(events.get(charged + 1..).unwrap_or_default())
+            .into_iter()
+            .filter(|(kind, _)| *kind == "attempt_interrupted")
+            .map(|(_, key)| key)
+            .collect();
+    assert_eq!(
+        interrupted,
+        vec![Some(alpha), Some(TaskKey(1)), Some(TaskKey(2))],
+        "the resume settles the charged attempt as interrupted, like the others: {kinds:?}"
+    );
+    let replayed = resumed.run.spend().run_usd();
+    assert!(
+        (replayed - spent).abs() < 1e-9,
+        "the resume counts the attempt once: {spent} -> {replayed}"
+    );
+    live_total_is_the_logs(&resumed, alpha);
+
+    let runner = Arc::clone(&resumed.env.runner);
+    let mut scheduler = Scheduler::first(&runner);
+    let progress = drive(&mut resumed, Some(&mut scheduler)).expect("the resumed run completes");
+    drop(scheduler);
+    assert_eq!(outcome_of(&progress), RunOutcome::Complete);
+    assert_eq!(
+        charged_attempts(&resumed.env.durable_events()),
+        vec![first_attempt_of(alpha, 0)],
+        "nothing charges the interrupted attempt again"
+    );
+    live_total_is_the_logs(&resumed, alpha);
+    replay_equals_live(&resumed);
+}
+
+pub(super) fn another_pipelines_error_records_what_every_other_attempt_had_reported() {
+    let tasks = three();
+    let (alpha, beta, gamma) = (TaskKey(0), TaskKey(1), TaskKey(2));
+    // Alpha's first attempt fails its gate, so its second runs in the newest pipeline and its
+    // completion arrives after beta's.
+    let mut wide = Wide::started_with(
+        "coordinator-error-charges",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[(0, 1)]),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    runner.panic_when_released(
+        AttemptIdentities::new(gamma, GenerationId(0), AttemptNumber(1)).worker(),
+    );
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            if count(view.run.events(), "attempt_finished") == 0 {
+                return released(view, |invocation| attempt_key(invocation) == Some(0));
+            }
+            released(view, |invocation| worker(invocation) == Some(alpha))
+                .or_else(|| released(view, |invocation| worker(invocation) == Some(beta)))
+                .or_else(|| released(view, |invocation| worker(invocation) == Some(gamma)))
+        }),
+    );
+    let error = drive(&mut wide, Some(&mut scheduler))
+        .expect_err("gamma's panic ends the command")
+        .to_string();
+    drop(scheduler);
+    assert!(
+        error.contains("a pipeline panicked") && error.contains("fell over"),
+        "gamma's own completion ends the command: {error}"
+    );
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert!(
+        kinds.ends_with(&["attempt_started", "attempt_charged", "attempt_charged"]),
+        "the two charges are the only events after the error: {kinds:?}"
+    );
+    assert_eq!(
+        charged_attempts(&events),
+        vec![
+            first_attempt_of(beta, 0),
+            (alpha, GenerationId(0), AttemptNumber(2), Some(WORKER_PRICE)),
+        ],
+        "one charge for each worker that had returned, in the order their completions arrived"
+    );
+    for key in [alpha, beta, gamma] {
+        live_total_is_the_logs(&wide, key);
+    }
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        (spent - 3.0 * WORKER_PRICE).abs() < 1e-9,
+        "the run total is alpha's settled attempt and the two charges: {spent}"
+    );
+    replay_equals_live(&wide);
+}
+
+/// The attempts whose charge the coordinator keeps for its end, with their price.
+fn kept_charges(coordinator: &Coordinator<'_>) -> Vec<ChargedAttempt> {
+    coordinator
+        .charged
+        .iter()
+        .flat_map(|unrecorded| &unrecorded.attempts)
+        .map(|charged| {
+            (
+                charged.key,
+                charged.generation,
+                charged.attempt,
+                charged.cost_usd,
+            )
+        })
+        .collect()
+}
+
+pub(super) fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
+    let tasks = three();
+    let (alpha, beta, gamma) = (TaskKey(0), TaskKey(1), TaskKey(2));
+    let mut wide = Wide::started_with(
+        "coordinator-late-completions",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[(0, 1)]),
+    );
+    // Alpha's first attempt settles, and its second, beta's and gamma's are open at the end.
+    let runner = Arc::clone(&wide.env.runner);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            if count(view.run.events(), "attempt_finished") == 0 {
+                return released(view, |invocation| attempt_key(invocation) == Some(0));
+            }
+            assert!(view.injector.inject(ToCoordinator::Shutdown));
+            Some(Release::Injected)
+        }),
+    );
+    drive(&mut wide, Some(&mut scheduler)).expect_err("the shutdown ends the command");
+    drop(scheduler);
+    let before = wide.env.durable_events();
+    assert_eq!(count(&before, "attempt_started"), 4);
+    assert_eq!(charged_attempts(&before), Vec::new());
+
+    // The same attempts in a coordinator that takes each message as the test gives it.
+    let seams = wide.env.seams();
+    let mut hooks = wide.env.hooks();
+    let pipelines = wide.env.pipelines();
+    let of = |key: TaskKey| PipelineId(u64::from(key.0) + 1);
+    let live = [alpha, beta, gamma]
+        .into_iter()
+        .map(|key| {
+            (
+                of(key),
+                Live {
+                    identity: attempt_identity(key.0),
+                    cancel: Cancellation::new(),
+                    cancelled: false,
+                    busy: Busy::Running,
+                    running: None,
+                    job: None,
+                },
+            )
+        })
+        .collect();
+    let completed = |pipeline: PipelineId, identity: Identity, charged| ToCoordinator::Judged {
+        pipeline,
+        identity,
+        outcome: Ok(forged()),
+        charged,
+    };
+    let priced = |usd: f64| {
+        let mut charged = crate::engine::topology::attempt::AttemptSpend::default();
+        charged.worker_reported(Some(usd));
+        charged
+    };
+    // A price that would show in the log if a discarded completion's were recorded.
+    let forged_usd = 1_000.0;
+    {
+        let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, live);
+        let mut deliver = |origin: Origin, message: ToCoordinator| {
+            coordinator
+                .handle(origin, message)
+                .expect("a discarded completion is no error");
+            kept_charges(&coordinator)
+        };
+        deliver(Origin::Pipeline, ToCoordinator::Shutdown);
+        let own = || attempt_identity(beta.0);
+        let another_attempt = Identity::Attempt {
+            key: beta,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(2),
+        };
+        for (what, origin, pipeline, identity) in [
+            ("an injected completion", Origin::Injected, of(beta), own()),
+            (
+                "one that names another attempt of the task",
+                Origin::Pipeline,
+                of(beta),
+                another_attempt,
+            ),
+            (
+                "one that names another live pipeline's attempt",
+                Origin::Pipeline,
+                of(beta),
+                attempt_identity(gamma.0),
+            ),
+            (
+                "one from a pipeline that is not live",
+                Origin::Pipeline,
+                PipelineId(99),
+                own(),
+            ),
+        ] {
+            assert_eq!(
+                deliver(origin, completed(pipeline, identity, priced(forged_usd))),
+                Vec::new(),
+                "{what} adds no charge"
+            );
+        }
+        let once = vec![first_attempt_of(beta, 0)];
+        assert_eq!(
+            deliver(
+                Origin::Pipeline,
+                completed(of(beta), own(), priced(WORKER_PRICE))
+            ),
+            once,
+            "the pipeline's own completion adds the attempt's charge"
+        );
+        assert_eq!(
+            deliver(
+                Origin::Pipeline,
+                completed(of(beta), own(), priced(forged_usd))
+            ),
+            once,
+            "a duplicate of it adds none"
+        );
+        deliver(
+            Origin::Pipeline,
+            completed(
+                of(gamma),
+                attempt_identity(gamma.0),
+                crate::engine::topology::attempt::AttemptSpend::default(),
+            ),
+        );
+        // The log has alpha's first attempt settled, with its spend.
+        deliver(
+            Origin::Pipeline,
+            completed(of(alpha), attempt_identity(alpha.0), priced(forged_usd)),
+        );
+        let error = coordinator
+            .finish()
+            .expect_err("the shutdown ends the command")
+            .to_string();
+        assert!(error.contains("shut down"), "{error}");
+    }
+    let events = wide.env.durable_events();
+    assert_eq!(
+        kinds_of(events.get(before.len()..).unwrap_or_default()),
+        vec!["attempt_charged"],
+        "one event follows from the eight completions"
+    );
+    assert_eq!(charged_attempts(&events), vec![first_attempt_of(beta, 0)]);
+    for key in [alpha, beta, gamma] {
+        live_total_is_the_logs(&wide, key);
+    }
+    replay_equals_live(&wide);
+}
+
+pub(super) fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
+    let tasks = three();
+    let mut wide = Wide::started_with(
+        "coordinator-torn-charges",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    let harness = Arc::clone(&wide.env.harness);
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(move |view: &Quiescent<'_>| {
+            if (0..3).all(|key| gating(view, key)) {
+                harness
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .arm(
+                        crate::topology::effects::EffectSiteId::Event(
+                            crate::topology::effects::EventSite::Append,
+                        ),
+                        crate::topology::effects::SubEffectPoint::Written,
+                        crate::topology::effects::InjectionMode::ErrorReturn,
+                    )
+                    .expect("the Event append supports an error return while it writes");
+                assert!(view.injector.inject(ToCoordinator::Shutdown));
+                return Some(Release::Injected);
+            }
+            released(view, |invocation| worker(invocation).is_some())
+        }),
+    );
+    let error = drive(&mut wide, Some(&mut scheduler))
+        .expect_err("the append of the first charge is cut off")
+        .to_string();
+    drop(scheduler);
+    assert!(
+        error.contains("the `attempt_charged` append")
+            && error.contains("the proven prefix does not contain the line"),
+        "the failed append is the command's error: {error}"
+    );
+    let warnings = wide.run.warnings();
+    let warned = |parts: [&str; 2]| {
+        warnings
+            .iter()
+            .filter(|warning| parts.iter().all(|part| warning.contains(part)))
+            .count()
+    };
+    assert_eq!(
+        warned(["in place of what had ended the attempt", "a shutdown"]),
+        1,
+        "a warning keeps the shutdown: {warnings:?}"
+    );
+    for (key, why) in [
+        (0, "the append of that attempt_charged failed"),
+        (1, "this one was not offered to the log"),
+        (2, "this one was not offered to the log"),
+    ] {
+        let attempt = format!(
+            "known price of $0.2500 and the 0 review pass(es) attempt 1 of task {key} \
+             generation 0 was charged"
+        );
+        assert_eq!(
+            (warned([&attempt, why]), warned([&attempt, ""])),
+            (1, 1),
+            "one warning names task {key}'s attempt and says why: {warnings:?}"
+        );
+    }
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
+    assert_eq!(
+        kinds.last(),
+        Some(&"attempt_started"),
+        "the log holds no charge: {kinds:?}"
+    );
+    for key in [TaskKey(0), TaskKey(1), TaskKey(2)] {
+        live_total_is_the_logs(&wide, key);
+    }
+    let spent = wide.run.spend().run_usd();
+    assert!(
+        spent.abs() < 1e-9,
+        "no charge the log does not hold is in the live total: {spent}"
+    );
+}
+
 pub(super) fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
     the_second_attempts_torn_settlement_is_not_charged(
         "coordinator-torn-candidate-spend",

@@ -378,3 +378,28 @@ fn a_panic_after_the_worker_returned_keeps_its_price() {
 fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt() {
     attempt_charges::a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt();
 }
+
+#[test]
+fn a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption() {
+    attempt_charges::a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption();
+}
+
+#[test]
+fn a_shutdown_records_what_a_running_attempt_had_reported() {
+    attempt_charges::a_shutdown_records_what_a_running_attempt_had_reported();
+}
+
+#[test]
+fn another_pipelines_error_records_what_every_other_attempt_had_reported() {
+    attempt_charges::another_pipelines_error_records_what_every_other_attempt_had_reported();
+}
+
+#[test]
+fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
+    attempt_charges::a_late_or_duplicate_completion_of_an_attempt_charges_nothing();
+}
+
+#[test]
+fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
+    attempt_charges::a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded();
+}
