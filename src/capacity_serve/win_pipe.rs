@@ -3283,6 +3283,84 @@ mod tests {
         drop(client);
     }
 
+    /// How long a write that must expire is given. It is not
+    /// [`SHORT_DEADLINE`], because the write must still be waiting when the test
+    /// looks for it, and a busy machine may take longer than that to let the
+    /// test look.
+    #[cfg(windows)]
+    const WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// Writes on `server`, on a thread of its own, a message of four times the
+    /// size of the pipe's buffer, so that the write waits when the client reads
+    /// nothing. `deadline` or `stop` ends the write. The thread answers with
+    /// what the write gave and how long the call took.
+    ///
+    /// The thread makes that one call and does no other I/O, so what it has
+    /// pending is the write.
+    #[cfg(windows)]
+    fn write_unread(
+        mut server: PipeConnection,
+        deadline: Duration,
+        stop: &StopSignal,
+    ) -> TestThread<(Result<(), PipeError>, Duration)> {
+        let buffer = usize::try_from(PIPE_BUFFER_BYTES).expect("the buffer size fits a usize");
+        let message = vec![b'x'; 4 * buffer];
+        let writer_stop = stop.clone();
+        TestThread::new(stop, move || {
+            let began = Instant::now();
+            let written = server.send_line(&message, deadline, Some(&writer_stop));
+            (written, began.elapsed())
+        })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_ends_a_pending_write() {
+        let (_tree, served) = fresh_serve_dir("pipe-stop-write");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        // The client stays connected and never reads.
+        let (_listener, client, server) = connected_pair(&served, &stop);
+
+        let writer = write_unread(server, TEST_DEADLINE, &stop);
+        writer.wait_until_pending();
+
+        stop.stop().expect("the stop signal is stopped");
+        let (written, _took) = writer.answer();
+        assert!(
+            matches!(written, Err(PipeError::Stopped)),
+            "the stop ends the pending write: {written:?}"
+        );
+        // Dropped only once the answer is in, because a peer that leaves ends
+        // the write with another error.
+        drop(client);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deadline_ends_a_pending_write() {
+        let (_tree, served) = fresh_serve_dir("pipe-deadline-write");
+        // Nothing stops the signal while the write waits.
+        let stop = StopSignal::create().expect("a stop signal is created");
+        // The client stays connected and never reads.
+        let (_listener, client, server) = connected_pair(&served, &stop);
+
+        let writer = write_unread(server, WRITE_DEADLINE, &stop);
+        writer.wait_until_pending();
+
+        let (written, took) = writer.answer();
+        assert!(
+            matches!(written, Err(PipeError::TimedOut)),
+            "the deadline ends the pending write: {written:?}"
+        );
+        assert!(
+            took >= WRITE_DEADLINE,
+            "the write waits for its whole deadline: it took {took:?}"
+        );
+        // Dropped only once the answer is in, because a peer that leaves ends
+        // the write with another error.
+        drop(client);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_full_server_is_busy_and_recovers() {
