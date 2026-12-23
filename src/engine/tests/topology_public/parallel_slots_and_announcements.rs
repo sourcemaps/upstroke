@@ -30,22 +30,29 @@ fn overlap_observing_worker(markers: &Path) -> String {
 /// A worker that stays until two workers have been there at once, then writes a
 /// file of its own and leaves: the worker of the arms that must overlap.
 ///
-/// `overlap.*` is written only while a second `run.*` marker is there, and a
-/// worker removes its own `run.*` before it leaves, at the deadline too, so
-/// workers that ran one after another never leave the evidence. A waiting worker
-/// also leaves at the sight of an `overlap.*` marker, because the worker that
-/// wrote it may be gone before this one has looked.
+/// A second `run.*` marker alone does not prove a second worker: one killed at
+/// the `attempt_timeout` leaves its marker behind, and the task's next attempt
+/// would count it. So each worker answers every other `run.*` marker it sees with
+/// a note, `seen.<that worker>.<itself>`, and writes `overlap.*` only when
+/// another worker has answered its own marker. A dead worker answers nobody who
+/// came after it. A worker first removes the notes for its own process id, which
+/// an earlier worker may have had.
 ///
-/// Without a second worker it gives up after 45 seconds by the clock, and the
-/// caller's assertion reports the lost parallelism. The deadline is under the
-/// 60 second `attempt_timeout` these runs have: a worker killed at that limit
-/// would leave its `run.*` behind, and the next one would count it.
+/// A waiting worker also leaves at the sight of an `overlap.*` marker, because the
+/// worker that wrote it may be gone before this one has looked. Without a second
+/// worker it gives up after 45 seconds by the clock, and the caller's assertion
+/// reports the lost parallelism. The deadline is under the 60 second
+/// `attempt_timeout` these runs have, so that a worker leaves by itself and its
+/// attempt is not tried again.
 #[cfg(unix)]
 fn overlap_awaiting_worker(markers: &Path) -> String {
     format!(
-        "d='{}'; me=$$; : > \"$d/run.$me\"; end=$(($(date +%s) + 45)); \
-         while [ \"$(date +%s)\" -lt \"$end\" ]; do n=$(ls \"$d\" | grep -c '^run\\.'); \
-         if [ \"$n\" -gt 1 ]; then : > \"$d/overlap.$me\"; fi; \
+        "d='{}'; me=$$; for s in $(ls \"$d\" | grep \"^seen\\.$me\\.\"); do rm -f \"$d/$s\"; done; \
+         : > \"$d/run.$me\"; end=$(($(date +%s) + 45)); \
+         while [ \"$(date +%s)\" -lt \"$end\" ]; do \
+         for r in $(ls \"$d\" | grep '^run\\.' | grep -vx \"run\\.$me\"); do \
+         : > \"$d/seen.${{r#run.}}.$me\"; done; \
+         if ls \"$d\" | grep -q \"^seen\\.$me\\.\"; then : > \"$d/overlap.$me\"; fi; \
          if ls \"$d\" | grep -q '^overlap\\.'; then break; fi; sleep 0.1; done; \
          printf 'edited by the topology stub\\n' > \"out.$me.txt\"; rm -f \"$d/run.$me\"",
         markers.display()
