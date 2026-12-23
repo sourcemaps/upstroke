@@ -315,6 +315,11 @@ fn a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
 }
 
 #[test]
+fn reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
+    pricing::run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing();
+}
+
+#[test]
 fn every_gemini_model_is_priced_at_its_list_rates() {
     pricing::run_every_gemini_model_is_priced_at_its_list_rates();
 }

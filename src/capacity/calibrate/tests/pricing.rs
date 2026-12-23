@@ -380,6 +380,33 @@ pub(super) fn run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() 
     assert_eq!(unlimited, Complete(475_984));
 }
 
+pub(super) fn run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    // Agent, model and input.
+    let codex = ("codex", "gpt-6.2-sol", tc(160_000));
+    let opus = ("claude-code", "claude-opus-5-6", tc(1_000));
+    // Cost, output, reasoning and evidence.
+    for ((agent, model, input), cost, output, reasoning, expected) in [
+        // The input is worth 320,000 micros and 8,000 output tokens are worth 80,000.
+        (codex, None, None, tc(8_000), LowerBound(400_000)),
+        (codex, None, tc(8_000), tc(8_000), Complete(400_000)),
+        (codex, None, tc(8_000), None, Complete(400_000)),
+        // The counts are worth at least 24,000 micros, so a lower cost contradicts them.
+        (opus, Some(23_999), None, tc(1_000), Unknown),
+        (opus, Some(24_000), None, tc(1_000), Complete(24_000)),
+    ] {
+        let tokens =
+            TokenUsage::new(input, output, tc(0), tc(0), reasoning).expect("valid token usage");
+        let close = close_msg(Outcome::Held, cost, Some(tokens));
+        assert_eq!(
+            burn_evidence(agent, &Name::of(model), &close),
+            expected,
+            "{model}, cost {cost:?}, {tokens:?}"
+        );
+    }
+}
+
 pub(super) fn run_every_gemini_model_is_priced_at_its_list_rates() {
     use BurnEvidence::{Complete, LowerBound};
 

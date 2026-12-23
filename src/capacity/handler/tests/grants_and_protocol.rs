@@ -2272,6 +2272,16 @@ fn a_draw_rounds_a_token_price_up_and_evidence_rounds_it_down() {
     assert_close_draws(opus, Some(999), tokens, Unknown, 1_001);
 }
 
+#[test]
+fn a_partial_close_draws_reasoning_tokens_as_output_when_the_total_is_missing() {
+    let count = TokenCount::new;
+    // The input is worth 320,000 micros and the reasoning tokens at least 80,000, which is
+    // the whole allowance.
+    let tokens = TokenUsage::new(count(160_000), None, count(0), count(0), count(8_000));
+    let expected = BurnEvidence::LowerBound(400_000);
+    assert_close_draws(("codex", "gpt-6.2-sol"), None, tokens, expected, 400_000);
+}
+
 // Checks the evidence of one held close, then that it draws exactly `draw` micros.
 fn assert_close_draws(
     (agent, model): (&str, &str),

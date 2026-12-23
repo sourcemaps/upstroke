@@ -341,9 +341,10 @@ pub fn tokens_complete(agent: &str, tokens: &TokenUsage) -> bool {
 /// Prices disjoint grant-local token counts at `rates` in checked `u128`
 /// integer arithmetic, returning the exact total in nano-dollars.
 ///
-/// `reasoning_output` is an informational subset of `output` (design §27) and
-/// is never added. `None` means a rate above [`MAX_RATE_NANO_PER_TOKEN`] or
-/// `u128` overflow.
+/// `reasoning_output` is a subset of `output` (design §27) and is never added to
+/// it. When `output` is missing, `reasoning_output` is priced as output, because
+/// the total cannot be less. `None` means a rate above
+/// [`MAX_RATE_NANO_PER_TOKEN`] or `u128` overflow.
 fn price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     if rates.input_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_write_nano > MAX_RATE_NANO_PER_TOKEN
@@ -355,7 +356,8 @@ fn price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     let n_in = u128::from(tokens.input().map_or(0, TokenCount::get));
     let n_cw = u128::from(tokens.cache_creation_input().map_or(0, TokenCount::get));
     let n_cr = u128::from(tokens.cache_read_input().map_or(0, TokenCount::get));
-    let n_out = u128::from(tokens.output().map_or(0, TokenCount::get));
+    let output = tokens.output().or(tokens.reasoning_output());
+    let n_out = u128::from(output.map_or(0, TokenCount::get));
 
     let in_nano = n_in.checked_mul(u128::from(rates.input_nano))?;
     let cw_nano = n_cw.checked_mul(u128::from(rates.cache_write_nano))?;
