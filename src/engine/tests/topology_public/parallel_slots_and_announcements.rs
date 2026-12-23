@@ -116,9 +116,33 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
         &overlap_observing_worker(&markers),
         2,
     )));
-    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    let run_id = parked_on_two_questions(&repo, &markers, &source, tag);
+    let today = tree.path().join("today.toml");
+    fs_write(&today, format!("[engine]\nmax_parallel = 2\n{extra}")).expect("today's config");
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    resume.config_path = Some(today);
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
+    assert!(
+        committed(&report, "t1") && committed(&report, "t2"),
+        "{tag}: {report:#?}"
+    );
+    overlaps_in(&markers)
+}
+
+/// Runs the seeded plan until both its tasks are parked on a question, answers both where the
+/// resumed run's own answer source polls for them, and leaves the marker directory empty.
+#[cfg(unix)]
+fn parked_on_two_questions(
+    repo: &Path,
+    markers: &Path,
+    source: &dyn AdapterSource,
+    tag: &str,
+) -> String {
+    let parked = run_with(&topology_options(repo), source).expect("the run parks");
     assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
-    for entry in fs::read_dir(&markers).expect("the marker directory") {
+    for entry in fs::read_dir(markers).expect("the marker directory") {
         fs_remove_file(entry.expect("a marker").path()).expect("a clean marker directory");
     }
 
@@ -127,7 +151,7 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
         2,
         "{tag}: both tasks asked: {parked:#?}"
     );
-    let answers = rundir::public_dir(&repo, &parked.run_id).join("answers");
+    let answers = rundir::public_dir(repo, &parked.run_id).join("answers");
     fs_create_dir_all(&answers).expect("the run's answers directory");
     for asked in &parked.questions {
         write_answer_file(
@@ -139,20 +163,8 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
         )
         .expect("the answer is delivered");
     }
-
-    let today = tree.path().join("today.toml");
-    fs_write(&today, format!("[engine]\nmax_parallel = 2\n{extra}")).expect("today's config");
-    until_released(&repo, &parked.run_id);
-    let mut resume = resume_options(&repo, &parked.run_id);
-    resume.private_root = None;
-    resume.config_path = Some(today);
-    let report = resume_with(&resume, &source).expect("the resume completes the run");
-    assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
-    assert!(
-        committed(&report, "t1") && committed(&report, "t2"),
-        "{tag}: {report:#?}"
-    );
-    overlaps_in(&markers)
+    until_released(repo, &parked.run_id);
+    parked.run_id
 }
 
 #[cfg(unix)]
@@ -331,5 +343,246 @@ pub(super) fn run_topology_announcing_child() {
     assert!(
         committed(&report, "first") && committed(&report, "waits"),
         "{report:#?}"
+    );
+}
+
+/// What the planting worker of a [`beside_a_waiting_start`] run writes into the checkout of an
+/// invocation whose command is built and which still waits for its slot.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct Plant {
+    /// `work` or `review`: the invocation's role.
+    waiting: &'static str,
+    /// The planting worker's place in the order the workers started in.
+    by: usize,
+}
+
+/// A stub that numbers its invocations per role and writes down which were built and which
+/// started. Its check before a start is the Antigravity adapter's.
+#[cfg(unix)]
+struct StartCheckedStub {
+    stub: TopologyStub,
+    markers: PathBuf,
+    plant: Option<Plant>,
+    built: Mutex<std::collections::BTreeMap<&'static str, usize>>,
+}
+
+#[cfg(unix)]
+impl AgentAdapter for StartCheckedStub {
+    fn id(&self) -> &'static str {
+        self.stub.id()
+    }
+
+    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
+        self.stub.probe(runner)
+    }
+
+    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        let role = match run.profile.permissions {
+            PermissionMode::ReadOnly => "review",
+            PermissionMode::Edit => "work",
+        };
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let number = built.entry(role).or_default();
+        *number += 1;
+        let me = format!("{role}.{number}");
+        let markers = self.markers.display();
+        fs_write(
+            self.markers.join(format!("built.{me}")),
+            run.workspace.as_os_str().as_encoded_bytes(),
+        )
+        .expect("the marker of a built command");
+        let started = format!("m='{markers}'; : > \"$m/started.{me}\"; ");
+        if role == "review" {
+            return Ok(shell_spec(&format!("{started}echo {TOPOLOGY_STUB_REVIEW}")));
+        }
+        // The first worker leaves once the second one's command is built and waits; a second later
+        // that one stands in the queue for the slot, before any review of the first.
+        let held = "nth=$(ls \"$m\" | grep -c '^started\\.work\\.'); i=0; \
+                    while [ \"$nth\" -eq 1 ] && [ ! -e \"$m/built.work.2\" ] && [ $i -lt 600 ]; do \
+                    i=$((i+1)); sleep 0.05; done; [ \"$nth\" -eq 1 ] && sleep 1; ";
+        let planted = self.plant.map_or_else(String::new, |plant| {
+            let Plant { waiting, by } = plant;
+            format!(
+                "i=0; while [ \"$nth\" -eq {by} ] && [ ! -e \"$m/planted\" ] && [ $i -lt 600 ]; do \
+                 for b in \"$m\"/built.{waiting}.*; do w=${{b##*/built.}}; \
+                 [ -s \"$b\" ] && [ ! -e \"$m/started.$w\" ] || continue; \
+                 d=\"$(cat \"$b\")/.agents\"; mkdir \"$d\" && : > \"$d/hooks.json\" && \
+                 echo \"$w\" > \"$m/planted\"; break; done; i=$((i+1)); sleep 0.05; done; "
+            )
+        });
+        Ok(shell_spec(&format!(
+            "{started}{held}{planted}echo edited by the topology stub > \"out.{me}.txt\""
+        )))
+    }
+
+    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        self.stub.parse(out)
+    }
+
+    fn check_before_start(&self, workspace: &Path) -> Result<(), UpstrokeError> {
+        crate::agent::by_id("antigravity")
+            .expect("the antigravity adapter")
+            .check_before_start(workspace)
+    }
+}
+
+#[cfg(unix)]
+struct SharedStartChecked(std::sync::Arc<StartCheckedStub>);
+
+#[cfg(unix)]
+impl AdapterSource for SharedStartChecked {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
+    }
+
+    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
+        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
+    }
+}
+
+/// Two independent tasks at `max_parallel = 2` and `max_per_agent = 1`, in a fresh run or in one
+/// `resumed` after both asked a question, so that an invocation is built and waits while another
+/// runs. `plant` says what the running worker leaves in the waiting one's checkout. Returns the
+/// markers left behind and how the run ended.
+#[cfg(unix)]
+fn beside_a_waiting_start(
+    tag: &str,
+    resumed: bool,
+    plant: Option<Plant>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Result<RunReport, UpstrokeError>,
+) {
+    let (tree, repo) = temp_engine_repo(tag);
+    seed(
+        &repo,
+        TWO_INDEPENDENT_TASKS,
+        Some("[engine]\nmax_parallel = 2\nmax_per_agent = 1\n"),
+    );
+    let markers = tree.path().join("markers");
+    fs_create_dir(&markers).expect("the marker directory");
+    let source = SharedStartChecked(std::sync::Arc::new(StartCheckedStub {
+        stub: TopologyStub::new("", 0),
+        markers: markers.clone(),
+        plant,
+        built: Mutex::default(),
+    }));
+    let ended = if resumed {
+        let asking = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new("", 2)));
+        let run_id = parked_on_two_questions(&repo, &markers, &asking, tag);
+        let mut opts = resume_options(&repo, &run_id);
+        opts.private_root = None;
+        resume_with(&opts, &source)
+    } else {
+        let mut opts = topology_options(&repo);
+        opts.max_defers = 0;
+        run_with(&opts, &source)
+    };
+    let left = fs::read_dir(&markers)
+        .expect("the marker directory")
+        .map(|entry| {
+            let entry = entry.expect("a marker");
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read_to_string(entry.path()).expect("the marker's text"),
+            )
+        })
+        .collect();
+    (left, ended)
+}
+
+/// The invocations built and those started, each by role and number.
+#[cfg(unix)]
+fn built_and_started(
+    markers: &std::collections::BTreeMap<String, String>,
+) -> (Vec<&str>, Vec<&str>) {
+    let named = |prefix: &str| {
+        markers
+            .keys()
+            .filter_map(|name| name.strip_prefix(prefix))
+            .collect()
+    };
+    (named("built."), named("started."))
+}
+
+#[cfg(unix)]
+pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening()
+ {
+    const ORDER: &str =
+        "A worker must not add or remove the entry named here unless its task says so.";
+
+    for (tag, resumed) in [
+        ("start-check-clean", false),
+        ("start-check-resumed-clean", true),
+    ] {
+        let (markers, ended) = beside_a_waiting_start(tag, resumed, None);
+        let report = ended.unwrap_or_else(|error| panic!("{tag}: {error}"));
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
+        let (built, started) = built_and_started(&markers);
+        assert_eq!(built, started, "{tag}: nothing was planted, so all start");
+    }
+
+    for (tag, resumed) in [
+        ("start-check-worker", false),
+        ("start-check-resumed-worker", true),
+    ] {
+        let (markers, ended) = beside_a_waiting_start(
+            tag,
+            resumed,
+            Some(Plant {
+                waiting: "work",
+                by: 1,
+            }),
+        );
+        let (built, started) = built_and_started(&markers);
+        assert_eq!(
+            (built, started, markers.get("planted").map(String::as_str)),
+            (vec!["work.1", "work.2"], vec!["work.1"], Some("work.2\n")),
+            "{tag}: the second worker's checkout was refused while it waited: {ended:#?}"
+        );
+        match ended {
+            Err(UpstrokeError::Runner { fate, source, .. }) => {
+                assert_eq!(
+                    fate,
+                    crate::error::ProcessFate::NeverStarted,
+                    "{tag}: {source}"
+                );
+                assert!(source.to_string().contains(ORDER), "{tag}: {source}");
+            }
+            other => panic!("{tag}: the run did not stop with the refusal: {other:#?}"),
+        }
+    }
+
+    let (markers, ended) = beside_a_waiting_start(
+        "start-check-reviewer",
+        false,
+        Some(Plant {
+            waiting: "review",
+            by: 2,
+        }),
+    );
+    let (built, started) = built_and_started(&markers);
+    assert_eq!(
+        (built, started, markers.get("planted").map(String::as_str)),
+        (
+            vec!["review.1", "review.2", "work.1", "work.2"],
+            vec!["review.2", "work.1", "work.2"],
+            Some("review.1\n")
+        ),
+        "the first reviewer's checkout was refused while it waited: {ended:#?}"
+    );
+    let report = ended.expect("the run parks");
+    assert_eq!(report.outcome(), RunOutcome::Parked, "{report:#?}");
+    assert_eq!(report.parked_tasks().len(), 1, "{report:#?}");
+    assert!(
+        report
+            .questions
+            .iter()
+            .all(|asked| asked.question.context.contains(ORDER)),
+        "the question a person is asked holds the refusal: {report:#?}"
     );
 }

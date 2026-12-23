@@ -218,6 +218,12 @@ fn a_schema_4_run_runs_two_workers_at_once_and_the_configured_slot_limits_bound_
 
 #[cfg(unix)]
 #[test]
+fn a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening() {
+    parallel_slots_and_announcements::run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_resumed_schema_4_run_acts_on_todays_slot_limits() {
     parallel_slots_and_announcements::run_a_resumed_schema_4_run_acts_on_todays_slot_limits();
 }
