@@ -11,11 +11,11 @@
   widen any attempt through its `.codex/` folder, a reviewer's included. On the host runner that
   folder's settings, hooks and command rules now do nothing in an attempt, and the model is no
   longer given the repository's `AGENTS.md`; put what workers need from them in your own Codex
-  configuration. Codex still adds a skill's text when the prompt names it as `$name`, a
-  repository's skill included. Not covered: the container runner, where the checkout has another
-  path and the container is the boundary, and a run from an older build (schema 1 to 3) resumed
-  with its private directory behind a symbolic link. An attempt whose checkout path is not valid
-  UTF-8 is refused.
+  configuration, except command rules, which do not apply from there either. Codex still adds a
+  skill's text when the prompt names it as `$name`, a repository's skill included. Not covered: the
+  container runner, where the checkout has another path and the container is the boundary, and a run
+  from an older build (schema 1 to 3) resumed with its private directory behind a symbolic link. An
+  attempt whose checkout path is not valid UTF-8 is refused.
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
   support multi-candidate cross-adapter requests. On the wire, `request` replaces single
@@ -239,8 +239,12 @@
 - A Codex attempt, a reviewer's included, no longer gets Codex's built-in web tool, the apps
   connected to your ChatGPT account or any Codex plugin, your own included, whatever your own Codex
   configuration says. An MCP server in that configuration still applies; one that a plugin brings
-  does not. Measured on Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a
-  stand-in for the account.
+  does not. Codex's memories are off in an attempt too, if you had turned them on. Put what workers
+  need in the plan. Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt
+  either: Codex ran a command they allowed outside the sandbox, in a review too. The rules that
+  forbid a command are left out with them, so such a command can run, inside the sandbox. Measured
+  on Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a stand-in for the
+  account.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
