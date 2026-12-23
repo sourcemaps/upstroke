@@ -177,10 +177,13 @@ source, documentation, workflows, release machinery and this file.
    `reviews/findings/`. Neither push repairs a finding recorded `fixed`, except as the next
    paragraph allows. A conflict-free merge of `master` that leaves `git diff master...HEAD`
    byte-identical with CI green on the merged head and no gate edited by the pull request keeps the
-   review as well. Record both SHAs, and for the merge-in both base SHAs and the diff hash before
-   and after. Anything wider, those two documents and the rest of `reviews/` included, is a new
-   change and is reviewed again. A panel-reviewed checkpoint candidate is the exception: any head
-   movement re-runs every seat.
+   review as well. A gate here is any instrument step 7 describes. An edit to a path on step 7's
+   list, or to `.github/`, `.config/`, `Cargo.toml`, `clippy.toml`, `src/effects.rs` or
+   `src/rundir/scratch_tree.rs`, always counts, and the audit checks for it; whoever merges answers
+   step 7's question for every other path. Record both SHAs, and for the merge-in both base SHAs and
+   the diff hash before and after. Anything wider, those two documents and the rest of `reviews/`
+   included, is a new change and is reviewed again. A panel-reviewed checkpoint candidate is the
+   exception: any head movement re-runs every seat.
 
    **A fix confined to the pull request's own text needs no further pass.** After a pass that found
    no serious P1 and no `security-trust` P2 or P3, a P3 whose review names no category — or, on a

@@ -134,7 +134,8 @@
 # unreadable as `body-policy-failed:127`, a body the parser refused or that did not arrive whole
 # as `ledger-parse-failed` and `ledger-parse-incomplete`, a review that records no reviewed commit as
 # `review-records-no-reviewed-sha`, a finding-file listing that errored as
-# `finding-file-lookup-failed`, and a gate-edit check that could not run as
+# `finding-file-lookup-failed`, a base and a head with no commit in common as `no-merge-base`,
+# and a gate-edit check that could not run as
 # `gate-edit-check-failed`; an unreadable ruleset list or open-pull-request list refuses the whole
 # run before the first pull request is judged. Every list request is paginated, because a first
 # page is not a list and 30 rows of nothing hid an active ruleset on page two.
@@ -876,9 +877,11 @@ main() {
 
   # Neither the folder, the locale nor a Git setting of whoever starts this may decide an answer.
   # Git reads paths and `diff.relative` from the current folder, and bash folds case by the locale,
-  # so everything below runs at the checkout's top and in C.
+  # so everything below runs at the checkout's top and in C. A replace ref or a graft shows git a
+  # history nobody pushed, so neither is read; a graft file that cannot exist draws no hint.
   local top
   local -x LC_ALL=C
+  local -x GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null/none
   if ! top="$(git rev-parse --show-toplevel)" || [[ -z "$top" ]] || ! cd -- "$top"; then
     echo "refusing: this folder is in no git checkout, so there are no commits to judge." >&2
     exit 2
@@ -1179,16 +1182,18 @@ audit_one() {
     # refs/pull/N/head is the head whatever repository it lives in; a fork's branch is not on
     # origin, so fetching by branch name would leave the head and the reviewed commit unknown.
     git fetch -q origin "refs/pull/$pr/head" "$base" master 2>/dev/null || true
-    # One base for every question below: the name can move between two of them, the commit cannot.
+    # One base for every question below: the name can move between two of them, the commit cannot. It
+    # is spelt out, or a tag or a local branch called `origin/master` answers for it. A shortened SHA
+    # is a name too, so a review's commits count only as full hashes.
     local base_sha
-    base_sha="$(git rev-parse --verify --quiet "origin/$base^{commit}")" || base_sha=""
+    base_sha="$(git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}")" || base_sha=""
     if [[ "$kind" == json && "$review_base" == "-" ]]; then
       blockers+=("review-records-no-base")          # the workflow form always records base_sha; one without it is not judged
     elif [[ "$review_base" != "-" ]]; then
-      if ! git cat-file -e "$review_base^{commit}" 2>/dev/null \
+      if ((${#review_base} != 40)) || ! git cat-file -e "$review_base^{commit}" 2>/dev/null \
         || ! git merge-base --is-ancestor "$review_base" "$base_sha"; then
         blockers+=("review-base-not-on-$base:${review_base:0:7}")
-      elif [[ "$base" != master ]] && git merge-base --is-ancestor "$review_base" origin/master; then
+      elif [[ "$base" != master ]] && git merge-base --is-ancestor "$review_base" refs/remotes/origin/master; then
         blockers+=("review-base-on-master-not-$base:${review_base:0:7}")
       fi
     elif [[ "$base" != master ]]; then
@@ -1196,7 +1201,7 @@ audit_one() {
     fi
     if [[ -z "$base_sha" ]]; then
       blockers+=("base-unresolved:$base")
-    elif ! git cat-file -e "$reviewed^{commit}" 2>/dev/null; then
+    elif ((${#reviewed} != 40)) || ! git cat-file -e "$reviewed^{commit}" 2>/dev/null; then
       blockers+=("reviewed-sha-unknown:${reviewed:0:7}")
     elif ! git merge-base --is-ancestor "$reviewed" "$head"; then
       blockers+=("reviewed-not-ancestor:${reviewed:0:7}")
@@ -1206,12 +1211,16 @@ audit_one() {
       # resolution or a third parent is a new change that `--no-merges` below would hide), the
       # branch's diff against its base is byte-identical before and after the merge, and the pull
       # request edits no gate. Anything wider is reviewed again.
-      local merge_edits="" merges m expected before after touched t rest held="" bases name
+      local merge_edits="" merges m expected before after touched t rest held="" bases name own other
       local -a whole=(--no-ext-diff --no-textconv --ignore-submodules=none)   # whatever the settings
+      # Step 5's gates: step 7's list, the files that configure cargo, clippy and the test runner, and
+      # the scratch tree the CI-contract tests build in.
+      local -a gates=(.github .config .cargo rust-toolchain rust-toolchain.toml clippy.toml Cargo.toml
+        scripts effects src/effects src/effects.rs src/rundir/scratch_tree.rs)
       merges="$(git rev-list --merges "$reviewed..$head" --not "$base_sha" --)"
       for m in $merges; do
         local parents
-        if ! parents="$(git rev-list --parents -n 1 "$m")"; then merge_edits="$m"; break; fi
+        if ! parents="$(git rev-list --parents -n 1 "$m" --)"; then merge_edits="$m"; break; fi
         # Exactly a commit and two parents, matched by expansion: `wc -w <<< "$parents"` is a
         # here-string bash may not be able to spill, and an empty substitution in an arithmetic
         # test is a syntax error rather than an answer.
@@ -1221,9 +1230,12 @@ audit_one() {
         fi
         [[ "$(git rev-parse "$m^{tree}")" == "$expected" ]] || { merge_edits="$m"; break; }
         # Byte-identical branch diff: the branch side against its base before the merge, and the
-        # merge against the side it merged in, must be the same patch.
-        before="$(git diff "${whole[@]}" "$(git merge-base "$m^1" "$m^2")" "$m^1" | git hash-object --stdin)"
-        after="$(git diff "${whole[@]}" "$m^2" "$m" | git hash-object --stdin)"
+        # merge against the side it merged in, must be the same patch. The side merged in is the one
+        # the base has; a merge made on master has it as its first parent.
+        own="$m^1" other="$m^2"
+        if git merge-base --is-ancestor "$m^1" "$base_sha"; then own="$m^2"; other="$m^1"; fi
+        before="$(git diff "${whole[@]}" "$(git merge-base "$own" "$other")" "$own" -- | git hash-object --stdin)"
+        after="$(git diff "${whole[@]}" "$other" "$m" -- | git hash-object --stdin)"
         [[ "$before" == "$after" ]] || { merge_edits="$m"; break; }
       done
       # Each branch commit's own changes, one record per path with its modes and status; what the
@@ -1234,7 +1246,7 @@ audit_one() {
           --no-commit-id --ignore-submodules=none)"
       # Names the ledger held at the merge base: adding one again edits that finding, and the merge
       # applies the edit even where the base has renamed the file since.
-      bases="$(git merge-base --all "$base_sha" "$head")"
+      bases="$(git merge-base --all "$base_sha" "$head")" || blockers+=("no-merge-base")
       for m in $bases; do held+=$'\n'"$(git ls-tree -r --full-tree --name-only "$m" -- findings/)"; done
       held="${held,,}"$'\n'
       if [[ -n "$merges" && -z "$merge_edits" ]]; then
@@ -1242,7 +1254,7 @@ audit_one() {
         # made the condition false, which is the same as "this pull request edits no gate" -- the
         # exemption granted by a read that did not happen.
         local gate_edits
-        if ! gate_edits="$(git diff "${whole[@]}" --name-only "$base_sha...$head" -- .github/workflows .github/scripts)"; then
+        if ! gate_edits="$(git diff "${whole[@]}" --name-only "$base_sha...$head" -- "${gates[@]}")"; then
           blockers+=("gate-edit-check-failed")
         elif [[ -n "$gate_edits" ]]; then
           blockers+=("review-stale:gate-edit-with-merge-in")   # step 5: no exemption for a gate-editing pull request

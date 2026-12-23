@@ -463,6 +463,11 @@
 #   MUT-KEEP-WHOLE-TREE          from a subfolder, or under some git settings, a gate edit or a changed
 #                                merge went unseen
 #   MUT-KEEP-LOCALE              in a Turkish locale a held name in capitals was read as a new one
+#   MUT-KEEP-CLEAN-MERGE         an honest merge lost its review, or one made on master kept it wrongly
+#   MUT-KEEP-HISTORY             a replace ref or a graft hid a pushed commit
+#   MUT-KEEP-BASE-NAME           a tag or a local branch called `origin/master` was taken for the base
+#   MUT-KEEP-SHORT-SHA           a review's shortened SHA was looked up as the name of a branch
+#   MUT-KEEP-NO-MERGE-BASE       a base with no commit in common ended the run with no row
 set -euo pipefail
 export PATH="/usr/bin:/bin:$PATH"
 # NOTHING HERE WRITES INTO THE TREE IT JUDGES. This gate runs `scripts/pr-review-parse.py`
@@ -8946,8 +8951,8 @@ case "$*" in
                               fi
                               if [[ -n "${STUB_LEDGER_DIR:-}" ]]; then cat "$STUB_LEDGER_DIR/$3"
                               else cat "$STUB_LEDGER_BODY"; fi ;;
-  "pr view"*)                 printf '%s\n%s\nfalse\nCLEAN\nmaster\n%s\n0\n' \
-                                "$STUB_BRANCH" "$head" "$head" ;;
+  "pr view"*)                 printf '%s\n%s\nfalse\nCLEAN\n%s\n%s\n0\n' \
+                                "$STUB_BRANCH" "$head" "${STUB_BASE:-master}" "$head" ;;
   *) echo "GH-UNSTUBBED $*" >&2; exit 97 ;;
 esac
 GH
@@ -10383,18 +10388,86 @@ rm -- "$keep_repo/$keep_added" "$keep_repo/$keep_base"
 keep_at "$keep_base"; keep_put src/lib.rs 'pub fn one() {}'; keep_put vendor 'pub fn one() {}' 160000
 keep_commit "master moves"; keep_y="$keep_head"
 keep_git update-ref refs/remotes/origin/master "$keep_y"
-for keep_name in '.github/workflows/ci.yml 100644 diff.relative=true' 'src/lib.rs 100644 diff.relative=true' \
-  'src/lib.rs 100644 diff.external=true' 'vendor 160000 diff.ignoreSubmodules=all'; do
+keep_rows=('src/lib.rs 100644 diff.relative=true' 'src/lib.rs 100644 diff.external=true'
+  'vendor 160000 diff.ignoreSubmodules=all' '.github/scripts/sub 160000 diff.ignoreSubmodules=all')
+for keep_name in .github/{workflows/ci.yml,scripts/x.sh,actions/x/action.yml} .config/nextest.toml \
+  .cargo/config.toml rust-toolchain rust-toolchain.toml clippy.toml Cargo.toml scripts/lane.sh \
+  effects/wrappers.toml src/effects/tests.rs src/effects.rs src/rundir/scratch_tree.rs; do
+  keep_rows+=("$keep_name 100644 diff.relative=true")
+done
+for keep_name in "${keep_rows[@]}"; do
   read -r keep_name keep_mode keep_set <<< "$keep_name"
   keep_at "$keep_reviewed"; keep_put "$keep_name" 'pub fn one() {}' "$keep_mode"; keep_put src/own.rs own
   keep_commit "$keep_name"; keep_review "$tmp/keep-own.md" "$keep_head" PASS ''
   keep_merge "$keep_head" "$keep_y"; keep_want=(NEEDS-ATTEST "merge-edits:${keep_head:0:7}")
-  [[ "$keep_name" == .github/* ]] \
+  [[ "$keep_name" != src/lib.rs && "$keep_name" != vendor ]] \
     && keep_want=(NOT-READY 'merges-only blockers=review-stale:gate-edit-with-merge-in')
   keep_reads "MUT-KEEP-WHOLE-TREE [$keep_name $keep_set]" "$(keep_dir="$keep_repo/findings" \
     keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" "$keep_head" GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0="${keep_set%%=*}" GIT_CONFIG_VALUE_0="${keep_set#*=}")" "${keep_want[@]}"
 done
+
+# An honest clean merge keeps its review, with an outside diff program set and beside files named by
+# the merge base's and the merge's own hashes.
+keep_at "$keep_reviewed"; keep_put src/own.rs own; keep_commit own
+keep_review "$tmp/keep-own.md" "$keep_head" PASS ''; keep_merge "$keep_head" "$keep_y"
+touch "$keep_repo/$keep_base" "$keep_repo/$keep_head"
+keep_reads "MUT-KEEP-CLEAN-MERGE [honest]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_head" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=true)" READY merges-only
+rm -- "$keep_repo/$keep_base" "$keep_repo/$keep_head"
+
+# A replace ref, and a graft that has master claim the pushed commit, show git a history nobody
+# pushed. Turning grafts off must not make git hint at them on every call.
+keep_git replace "$keep_source" "$keep_added"; keep_head="$keep_source"
+keep_case "MUT-KEEP-HISTORY [replace ref]" repairs
+keep_git replace -d "$keep_source" > /dev/null
+mkdir -p "$keep_repo/.git/info"
+printf '%s %s %s\n' "$keep_y" "$keep_base" "$keep_source" > "$keep_repo/.git/info/grafts"
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_source")"
+rm -- "$keep_repo/.git/info/grafts"
+keep_reads "MUT-KEEP-HISTORY [graft]" "$got" NEEDS-ATTEST repairs
+[[ "$got" != *hint:* ]] || error "MUT-KEEP-HISTORY [graft hint]: [$got]"
+
+# A tag or a local branch called `origin/master` is not the base.
+for keep_name in tags heads; do
+  keep_git update-ref "refs/$keep_name/origin/master" "$keep_source"; keep_head="$keep_source"
+  keep_case "MUT-KEEP-BASE-NAME [refs/$keep_name]" repairs
+  keep_git update-ref -d "refs/$keep_name/origin/master"
+done
+keep_orphan="$(keep_git commit-tree "$keep_base^{tree}" -m orphan)"
+keep_git update-ref refs/remotes/origin/next "$keep_base"
+keep_git update-ref refs/tags/origin/master "$keep_orphan"
+contains "MUT-KEEP-BASE-NAME [base next]" "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" \
+  "$keep_added" STUB_BASE=next)" "review-base-on-master-not-next:${keep_base:0:7}"
+keep_git update-ref -d refs/tags/origin/master
+
+# A review's shortened SHA is a name too: a branch spelt that way answers for it.
+keep_review "$tmp/keep-own.md" "${keep_reviewed:0:7}" PASS ''
+keep_git update-ref "refs/heads/${keep_reviewed:0:7}" "$keep_source"
+contains "MUT-KEEP-SHORT-SHA [reviewed]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_source")" "reviewed-sha-unknown:${keep_reviewed:0:7}"
+keep_git update-ref -d "refs/heads/${keep_reviewed:0:7}"
+keep_base="${keep_base:0:7}" keep_review "$tmp/keep-own.md" "$keep_reviewed" PASS ''
+contains "MUT-KEEP-SHORT-SHA [base]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_added")" "review-base-not-on-master:${keep_base:0:7}"
+
+# Master made the file executable that the branch edits, so the branch's patch changes, whichever
+# parent comes first.
+keep_at "$keep_base"; keep_put src/lib.rs "$keep_lib" 100755; keep_commit "set a mode"; keep_x="$keep_head"
+keep_git update-ref refs/remotes/origin/master "$keep_x"
+keep_at "$keep_reviewed"; keep_put src/lib.rs 'pub fn one() {}'; keep_commit edit; keep_own="$keep_head"
+keep_review "$tmp/keep-own.md" "$keep_own" PASS ''
+for keep_name in "branch $keep_own $keep_x" "master $keep_x $keep_own"; do
+  read -r keep_name keep_a keep_b <<< "$keep_name"; keep_merge "$keep_a" "$keep_b"
+  keep_reads "MUT-KEEP-CLEAN-MERGE [first parent: $keep_name]" "$(keep_run "$tmp/keep-own.md" \
+    "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST "merge-edits:${keep_head:0:7}"
+done
+
+# A base with no commit in common is a blocker, not the end of the run.
+keep_git update-ref refs/remotes/origin/master "$keep_orphan"
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+keep_reads MUT-KEEP-NO-MERGE-BASE "$got" NOT-READY ledger-only
+contains MUT-KEEP-NO-MERGE-BASE "$got" no-merge-base
 keep_git update-ref refs/remotes/origin/master "$keep_base"
 got="$(keep_dir="$keep_repo/.git" keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
 expect "MUT-KEEP-WHOLE-TREE [no checkout] status" "${got%%|*}" 2
@@ -10429,7 +10502,7 @@ keep_reads MUT-KEEP-BASE-MOVES "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings
   LC_ALL=C.UTF-8 KEEP_GIT="$(command -v git)" KEEP_LOG="$tmp/keep-wrap/log" KEEP_NEXT="$keep_y" \
   PATH="$tmp/keep-wrap:$accept_gh:$PATH")" NEEDS-ATTEST repairs
 expect "MUT-KEEP-BASE-MOVES calls naming the base" "$(< "$tmp/keep-wrap/log")" \
-  "C rev-parse --verify --quiet origin/master^{commit}"
+  "C rev-parse --verify --quiet refs/remotes/origin/master^{commit}"
 keep_git update-ref -d refs/remotes/origin/master
 got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
 contains "MUT-KEEP-BASE-MOVES [no base]" "$got" " NOT-READY "
