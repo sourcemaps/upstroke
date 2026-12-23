@@ -38,8 +38,9 @@
   `request` and `tokens` plus `session`/`session_sha256` on `close`, and `Ledger::apply` and
   `Ledger::replay` verify `grant.agent` membership, unbound first-candidate binding, active holds,
   and session placement without consulting live pool lists or window readings.
-  `upstroke capacity serve`, its connection transport, Upstroke's own client, live window readings,
-  and cost or token ranking are not built yet, and no run asks for capacity.
+  On Unix, `upstroke capacity serve` answers over a local socket; `upstroke capacity ask` sends it
+  a request and `upstroke capacity close` a close. Windows refuses all three. The command takes no
+  live window readings, so it does not rank pools by them. No run asks for capacity yet.
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself
@@ -140,15 +141,22 @@
   It tracks up to 4,096 open grants and 4,096 closed grants. A `limited` close holds
   the pool until reset, or for 600 seconds if the reset time is unknown. A session stays with its
   pool. The ledger can `apply` and `replay` decision records. Its own reason codes are `pools-busy`,
-  `session-pool-busy`, `session-pool-gone` and `grants-full`. It reports `as_of: null` because
-  it holds no window readings. `upstroke capacity serve`, its connection transport and Upstroke's
-  own client do not exist yet, and no run asks for capacity.
+  `session-pool-busy`, `session-pool-gone` and `grants-full`. On Unix, `upstroke capacity serve`
+  answers from the ledger, and `upstroke capacity ask` and `upstroke capacity close` are its
+  clients. It holds no window readings, so it reports `as_of: null`. No run asks for capacity yet.
 - When the machine-level settings file and the repository's are read together, a warning the
   machine-level file raises whose own text holds that file's path, in a key or a value, is given
   once, against the machine-level file, where the settings laid together raise it in the same
   words; it could be given twice. A repository warning is no longer left out for holding its own
   file's path, or for a `[[gates]]` entry's unknown keys that, joined into one list, read like the
   machine-level entry's. No warning's wording changes.
+- The engine's own Git commands now sync the objects and refs they write
+  (`core.fsync=committed,reference`), before a schema-4 run's log records a merge. Until now, a
+  power cut or a kernel crash shortly after a merge could lose the merged work although the log
+  named it. Whether both survive still depends on the file system and the drive; `design/19` has
+  examples. Not covered: a file that another Git command, such as a gate's own `git add`, wrote just
+  before the cut. The pull request that adds this line has the steps for a repository that an
+  earlier version left damaged.
 - A question is shown with its control characters made visible wherever `upstroke` prints it to a
   terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
   detached wait display it. The line announcing a wait for a usage-limit reset is printed the same

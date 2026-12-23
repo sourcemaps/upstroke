@@ -391,6 +391,36 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
 }
 
 #[test]
+fn an_antigravity_digest_of_an_unlisted_model_does_not_outrank_codex() {
+    let pools = [
+        listed("codex", "pool-x", None),
+        listed("antigravity", "pool-g", None),
+    ];
+    let digest = Name::from_sha256(&Name::of("claude-opus-5-6").sha256()).expect("a digest");
+    let candidates = Candidates::new(vec![
+        Candidate {
+            agent: tok("codex"),
+            model: Name::of("gpt-6-astra"),
+        },
+        Candidate {
+            agent: tok("antigravity"),
+            model: digest,
+        },
+    ])
+    .expect("two candidates");
+    let asked =
+        Request::new(tok("w-1"), tok("build"), candidates, None, None).expect("a listed request");
+
+    let granted = Ledger::new().decide(asked.render().as_bytes(), ts(T1), &pools);
+    let expected_codex = concat!(
+        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"codex","#,
+        r#""pool":"pool-x","pool_sha256":null,"profile":null,"#,
+        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+    );
+    assert_eq!(granted.line(), expected_codex);
+}
+
+#[test]
 fn any_listed_pool_blocks_unbound_fallback_on_unlisted_candidates() {
     let claude_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
     let codex_x = listed("codex", "pool-x", Some("/home/u/.codex-x"));
