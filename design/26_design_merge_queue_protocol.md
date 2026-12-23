@@ -725,7 +725,8 @@ Added 2026-09-12 under §13's same-change rule; not part of the verbatim record 
 which of the two readings of "the four terminal shapes carry the complete gate/review records,
 usage/cost" the unavailable terminal implements, now that it can implement either. Amended under the
 same rule when the known-spend record `merge_verification_charged` was added for verifications that
-reach no terminal carrying what they charged.
+reach no terminal carrying what they charged, and again when `attempt_charged` was added for
+attempts that reach no settlement carrying what they were charged.
 
 `merge_verification_unavailable` carries the review passes its verification charged, in the
 `Vec<ReviewRecord>` shape the prepared and rejected terminals carry inside their verification
@@ -800,6 +801,41 @@ no record carries stays unknown spend: a pass whose process ran but which no acc
 whatever a coordinator that died, or a log that failed an append, could not record. A ledger row
 whose spend includes a record therefore states a lower bound.
 
+`attempt_charged` is the same record for an attempt. It names the attempt by its task key,
+generation and number, and holds `cost_usd`, the price the attempt's worker reported, and `reviews`,
+the review passes that had returned, in order, in the `Vec<ReviewRecord>` shape an attempt's own
+record carries them in. A price nobody reported is `null`, and so is a reported one that is negative
+or not finite. An `attempt_finished` or a `candidate_prepared` carries the same spend, so a process
+appends this record only for an attempt that ends with neither in the log: its own error or its
+pipeline's panic, a settlement that failed before its append, or its cancellation by a halt, a
+shutdown, an invocation left unresolved or any other error that ends the command. An attempt with
+neither a known price nor a returned pass gets no record. The sequential driver, which runs where
+the adapter source cannot be shared between threads, appends the record before its step returns the
+attempt's error. The concurrent driver, which runs everywhere else and at every `max_parallel`, one
+included, appends its records as the command ends: once every pipeline has ended, after the record
+of an open verification's passes if there is one, in the order the attempts' completions arrived,
+and before a halt's closure settles anything.
+
+The fold admits the record only for the attempt in flight in its task's open generation. It refuses
+one with neither a price nor a pass, one with a price, the worker's or a pass's, that is negative or
+not finite, and a second for the same attempt. The record is not a settlement: it settles, releases
+and authorizes nothing, so the attempt stays in flight and its generation stays open with its
+holdings. After it the fold refuses an `attempt_finished` or a `candidate_prepared` for that
+attempt, which would count its spend twice, and only `attempt_interrupted` settles it, appended by a
+halt's closure or by the next resume's recovery. If the record's own append fails, that error ends
+the command and the cause it replaces is kept as a warning; no later attempt's record is then
+offered to the log, and a warning names each of those attempts.
+
+Replay adds the record's known prices to the run's total and to its task's, as it adds a settled
+attempt's, and the live totals take them once the append has succeeded. So a run or task ceiling
+counts the known part, live and after a resume. Any cost for which the log holds no price stays
+unknown spend. That is so for a worker or a review pass that had not returned; for a price nobody
+reported, or one that is negative or not finite, whether a record holds it as `null` or the attempt
+got no record; and for whatever a process that died, or a log that failed an append, could not
+record. It is so too for all that an attempt cost when a lineage failure closed its generation while
+it ran: the attempt is no longer in flight, and the fold admits no record for it. A total that
+includes unknown spend is therefore a lower bound.
+
 Each field is required, as every schema-4 payload field is: the unavailable terminal's `reviews` and
 the record's alike. Schema 4 has never shipped in a release and a run reaches this vocabulary only
 by choosing it, so no schema-4 log is under a compatibility promise that a defaulted field would be
@@ -808,7 +844,10 @@ account for, which is the safe direction for a ceiling, and a binary that predat
 refuses a log holding one for the same reason. Each is a Class C wire change under the
 `src/topology/**` freeze and the whole subject of the pull request that makes it, which is what the
 classification asks for; the record's also moves files G6 compares with its G5 range, which the
-owner's rulings on G6's diff proof name by path and merge.
+owner's rulings on G6's diff proof name by path and merge. `attempt_charged` is a Class C wire
+change too, and its fields are all required. It is the 27th kind of the vocabulary, appended after
+`plan_amended`, the 26th, so no existing position moved. A binary that predates it refuses a log
+that holds one, and a log written before it replays unchanged.
 
 #### The `plan_amended` record
 
