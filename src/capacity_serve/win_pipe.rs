@@ -1884,6 +1884,9 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(windows)]
+    use windows_sys::Win32::System::Threading::GetThreadIOPendingFlag;
+
+    #[cfg(windows)]
     use crate::capacity_serve::pipe_model;
 
     #[cfg(not(windows))]
@@ -2225,9 +2228,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_file_and_a_directory_link_are_refused() {
-        // `ERROR_PRIVILEGE_NOT_HELD`: the process may not make a symbolic link.
-        const PRIVILEGE_NOT_HELD: i32 = 1314;
-
         let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-refused")
             .expect("a scratch tree is acquired");
 
@@ -2245,16 +2245,11 @@ mod tests {
 
         let target = tree.path().join("target");
         std::fs::create_dir(&target).expect("the link's target is created");
+        // The link is a junction, which any account may make.
         let link = tree.path().join("link");
-        if let Err(error) = std::os::windows::fs::symlink_dir(&target, &link) {
-            assert_eq!(
-                error.raw_os_error(),
-                Some(PRIVILEGE_NOT_HELD),
-                "a link fails only for want of the privilege to make one: {error}"
-            );
-            return;
-        }
+        crate::workspace_manager::fixture::link_directory(&target, &link);
         let refusal = open_serve_dir(&link, false).expect_err("a link to a directory is refused");
+        crate::workspace_manager::fixture::unlink_directory(&link);
         assert!(
             matches!(
                 &refusal,
@@ -2816,9 +2811,59 @@ mod tests {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let (sender, receiver) = mpsc::channel();
-        let _detached = thread::spawn(move || sender.send(work()).is_ok());
+        let (_detached, receiver) = on_kept_thread(work);
         receiver
+    }
+
+    /// Runs `work` as [`on_thread`] does, and returns the thread's handle
+    /// beside the receiver, for a test that asks about the thread or joins it.
+    /// The thread ends by saying whether its answer was sent.
+    #[cfg(windows)]
+    fn on_kept_thread<T, F>(work: F) -> (thread::JoinHandle<bool>, mpsc::Receiver<T>)
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let handle = thread::spawn(move || sender.send(work()).is_ok());
+        (handle, receiver)
+    }
+
+    /// Waits until Windows says that `worker` has an operation pending that it
+    /// issued. The test fails when the thread has finished instead, or when
+    /// [`TEST_DEADLINE`] passes first.
+    #[cfg(windows)]
+    fn wait_until_pending<T>(worker: &thread::JoinHandle<T>) {
+        // How long to wait before Windows is asked again.
+        const PAUSE: Duration = Duration::from_millis(5);
+
+        let deadline = Deadline::from_now(TEST_DEADLINE);
+        loop {
+            assert!(
+                !worker.is_finished(),
+                "the thread finished before it was seen with an operation pending"
+            );
+            let mut pending = 0;
+            // SAFETY: `worker` owns the thread's handle, which stays open for
+            // the whole call even if the thread ends, and `pending` is a
+            // writable local that outlives the call, which writes only to it.
+            let asked = unsafe { GetThreadIOPendingFlag(worker.as_raw_handle(), &mut pending) };
+            assert_ne!(
+                asked,
+                0,
+                "Windows says whether the thread has an operation pending: {}",
+                last_error("GetThreadIOPendingFlag")
+            );
+            if pending != 0 {
+                break;
+            }
+            assert_ne!(
+                deadline.remaining_ms(),
+                0,
+                "the thread has an operation pending before the deadline"
+            );
+            thread::sleep(PAUSE);
+        }
     }
 
     /// The answer `receiver` brings before [`TEST_DEADLINE`].
@@ -3082,19 +3127,14 @@ mod tests {
         let mut server = accepted.expect("the listener accepts the client");
 
         // No other client comes, so the accept waits too.
-        let accepting = on_thread(move || listener.accept());
+        let (acceptor, accepting) = on_kept_thread(move || listener.accept());
         let reader_stop = stop.clone();
-        let reading = on_thread(move || server.receive_line(TEST_DEADLINE, Some(&reader_stop)));
-        let early = accepting.recv_timeout(SHORT_DEADLINE);
-        assert!(
-            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
-            "the accept waits while no client comes: {early:?}"
-        );
-        let early = reading.recv_timeout(SHORT_DEADLINE);
-        assert!(
-            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
-            "the read waits while the client says nothing: {early:?}"
-        );
+        let (reader, reading) =
+            on_kept_thread(move || server.receive_line(TEST_DEADLINE, Some(&reader_stop)));
+        // Each thread makes one call and does no other I/O, so what it has
+        // pending is the accept or the read.
+        wait_until_pending(&acceptor);
+        wait_until_pending(&reader);
 
         stop.stop().expect("the stop signal is stopped");
         let accepted = answer_of(&accepting);
@@ -3107,6 +3147,9 @@ mod tests {
             matches!(read, Err(PipeError::Stopped)),
             "the stop ends the pending read: {read:?}"
         );
+        // Both have answered, so neither join waits for the pipe.
+        acceptor.join().expect("the accepting thread ends");
+        reader.join().expect("the reading thread ends");
         drop(client);
     }
 

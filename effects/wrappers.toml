@@ -3126,6 +3126,7 @@ not_an_effect = [
     "Win32::System::Threading::CreateEventW",
     "Win32::System::Threading::GetCurrentProcess",
     "Win32::System::Threading::GetProcessTimes",
+    "Win32::System::Threading::GetThreadIOPendingFlag",
     "Win32::System::Threading::OpenProcessToken",
     "Win32::System::Threading::OpenThread",
     "Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION",
