@@ -18,6 +18,11 @@ pub(crate) const MAX_MODEL_WINDOWS: usize = 16;
 pub(crate) const TIMES_FROM: u64 = 1_577_836_800;
 pub(crate) const TIMES_BEFORE: u64 = 4_102_444_800;
 
+// In percent. The document's reader takes digits and a point only and rounds half-up to hundredths
+// of a percent, so a smaller share reads as zero there. serde_json prints a very small share with
+// an exponent and negative zero with a sign, which that reader refuses.
+const LEAST_SHARE_ABOVE_ZERO: f64 = 0.005;
+
 pub(crate) const ARGUMENTS: [&str; 12] = [
     "-p",
     "--input-format",
@@ -193,6 +198,7 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
                     state: judge_window(Some(entry), after),
                 })
                 .collect();
+            let listed = one_row_per_known_model(listed);
             if entries.len() > MAX_MODEL_WINDOWS {
                 ModelWindows::Truncated(listed)
             } else {
@@ -208,6 +214,34 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
     })
 }
 
+/// Keeps one row for each known model, where that model's first row stood.
+///
+/// The document's reader refuses a pool with two rows for one model. The higher use is the safe
+/// one to report, and an unreadable row could hold any use, so it outranks every figure. Rows of
+/// unknown models may be of different models, and the reader skips them, so all of them stay.
+fn one_row_per_known_model(listed: Vec<Window>) -> Vec<Window> {
+    let use_of = |state: &WindowState| match state {
+        WindowState::Unreadable => Some(f64::INFINITY),
+        WindowState::Read { used_percent, .. } => used_percent.as_f64(),
+        WindowState::Absent => None,
+    };
+    let mut rows: Vec<Window> = Vec::with_capacity(listed.len());
+    for window in listed {
+        let earlier = match window.model {
+            Model::Opus | Model::Sonnet | Model::Haiku | Model::Fable => {
+                rows.iter_mut().find(|row| row.model == window.model)
+            }
+            Model::ThirdParty | Model::Unknown => None,
+        };
+        match earlier {
+            Some(row) if use_of(&window.state) > use_of(&row.state) => *row = window,
+            Some(_) => {}
+            None => rows.push(window),
+        }
+    }
+    rows
+}
+
 fn is_string(value: Option<&Value>, wanted: &str) -> bool {
     value.and_then(Value::as_str) == Some(wanted)
 }
@@ -221,10 +255,10 @@ fn judge_window(value: Option<&Value>, after: u64) -> WindowState {
     let Some(Value::Number(used_percent)) = window.get("utilization") else {
         return WindowState::Unreadable;
     };
-    match used_percent.as_f64() {
-        Some(share) if (0.0..=100.0).contains(&share) => {}
+    let share = match used_percent.as_f64() {
+        Some(share) if (0.0..=100.0).contains(&share) => share,
         _ => return WindowState::Unreadable,
-    }
+    };
     let resets_at = match window.get("resets_at") {
         None | Some(Value::Null) => None,
         Some(reset) => match time_in_range(reset) {
@@ -233,7 +267,12 @@ fn judge_window(value: Option<&Value>, after: u64) -> WindowState {
         },
     };
     WindowState::Read {
-        used_percent: used_percent.clone(),
+        used_percent: if share < LEAST_SHARE_ABOVE_ZERO {
+            Number::from(0_u64)
+        } else {
+            // The state outlives the parsed answer this number is borrowed from.
+            used_percent.clone()
+        },
         resets_at,
     }
 }
@@ -263,7 +302,9 @@ pub(super) fn time_in_range(value: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Account, Document, PoolReading, PoolState, Reading};
     use super::*;
+    use crate::capacity::calibrate::{SnapshotDefect, WindowsSnapshot, decode_cli_windows_json};
 
     const CAMLCLAUDE_RECEIVED: u64 = 1_796_214_048;
     const CL84CLAUDE_RECEIVED: u64 = 1_796_214_049;
@@ -1010,12 +1051,12 @@ mod tests {
     fn sixteen_model_windows_are_listed_and_a_seventeenth_marks_the_list_truncated() {
         assert_eq!(MAX_MODEL_WINDOWS, 16);
         let entries: Vec<String> = (0..17)
-            .map(|used| model_entry("\"Fable\"", &used.to_string()))
+            .map(|used| model_entry("\"Mystery\"", &used.to_string()))
             .collect();
         let expected: Vec<Window> = (0..16)
             .map(|used| Window {
                 period: WindowPeriod::Week,
-                model: Model::Fable,
+                model: Model::Unknown,
                 state: read_at(&used.to_string(), Some(WEEK_RESET)),
             })
             .collect();
@@ -1025,6 +1066,134 @@ mod tests {
         let seventeen = format!("[{}]", entries.join(","));
         let judged = judged_with("model_scoped", &seventeen);
         assert_eq!(judged.model_windows, ModelWindows::Truncated(expected));
+    }
+
+    fn read_back(judged: Judged) -> Result<WindowsSnapshot, SnapshotDefect> {
+        let document = Document {
+            asked_at: CAMLCLAUDE_RECEIVED,
+            pools: vec![PoolReading {
+                pool: String::from("work"),
+                agent: String::from("claude-code"),
+                account: Some(Account::Default),
+                state: PoolState::Read(Reading {
+                    received_at: CAMLCLAUDE_RECEIVED,
+                    as_of: Some(judged.as_of),
+                    windows: judged.windows,
+                    model_windows: judged.model_windows,
+                }),
+            }],
+        };
+        let text = document.render_json().expect("the document prints");
+        decode_cli_windows_json(text.as_bytes())
+    }
+
+    #[test]
+    fn a_known_model_listed_twice_is_one_row_and_the_document_reads_back() {
+        let no_reset = |name: &str, used: &str| {
+            let entry = model_entry(name, used);
+            swap_once(&entry, "\"2026-12-07T12:00:00.354717+00:00\"", "null")
+        };
+        let row = |model: Model, state: WindowState| Window {
+            period: WindowPeriod::Week,
+            model,
+            state,
+        };
+        let reset = Some(WEEK_RESET);
+        let (fable, opus, mystery) = ("\"Fable\"", "\"Opus\"", "\"Mystery\"");
+        let cases = [
+            (
+                vec![model_entry(fable, "37"), model_entry(fable, "12")],
+                vec![row(Model::Fable, read_at("37", reset))],
+            ),
+            (
+                vec![model_entry(fable, "12"), no_reset("\"claude fable\"", "37")],
+                vec![row(Model::Fable, read_at("37", None))],
+            ),
+            (
+                vec![model_entry(fable, "20"), no_reset(fable, "20")],
+                vec![row(Model::Fable, read_at("20", reset))],
+            ),
+            (
+                vec![model_entry(fable, "99"), model_entry(fable, "100.5")],
+                vec![row(Model::Fable, WindowState::Unreadable)],
+            ),
+            (
+                vec![model_entry(fable, "100.5"), model_entry(fable, "99")],
+                vec![row(Model::Fable, WindowState::Unreadable)],
+            ),
+            (
+                vec![
+                    model_entry(fable, "12"),
+                    model_entry(opus, "5"),
+                    model_entry(fable, "37"),
+                ],
+                vec![
+                    row(Model::Fable, read_at("37", reset)),
+                    row(Model::Opus, read_at("5", reset)),
+                ],
+            ),
+            (
+                vec![model_entry(mystery, "1"), model_entry(mystery, "1")],
+                vec![
+                    row(Model::Unknown, read_at("1", reset)),
+                    row(Model::Unknown, read_at("1", reset)),
+                ],
+            ),
+        ];
+        for (entries, expected) in cases {
+            let list = format!("[{}]", entries.join(","));
+            let judged = judged_with("model_scoped", &list);
+            assert_eq!(judged.model_windows, ModelWindows::Read(expected), "{list}");
+            let back = read_back(judged);
+            assert!(back.is_ok(), "{list}: {back:?}");
+        }
+        let entries: Vec<String> = (0..17)
+            .map(|index| model_entry(if index < 2 { fable } else { mystery }, "1"))
+            .collect();
+        let judged = judged_with("model_scoped", &format!("[{}]", entries.join(",")));
+        let ModelWindows::Truncated(listed) = &judged.model_windows else {
+            panic!("seventeen entries are not truncated: {judged:?}");
+        };
+        assert_eq!(listed.len(), 15);
+        let back = read_back(judged);
+        assert!(back.is_ok(), "{back:?}");
+    }
+
+    #[test]
+    fn a_share_under_half_a_hundredth_prints_as_zero_and_the_document_reads_back() {
+        for (share, prints, used_bp) in [
+            ("1e-8", "0", 0),
+            ("0.000001", "0", 0),
+            ("0.0049", "0", 0),
+            ("-0.0", "0", 0),
+            ("0", "0", 0),
+            ("0.005", "0.005", 1),
+            ("0.01", "0.01", 1),
+            ("25.25", "25.25", 2_525),
+        ] {
+            let own = window(share, "null");
+            let list = format!("[{}]", model_entry("\"Fable\"", share));
+            let places = [
+                ("five_hour", &own),
+                ("seven_day", &own),
+                ("model_scoped", &list),
+            ];
+            for (index, (name, value)) in places.into_iter().enumerate() {
+                let judged = judged_with(name, value);
+                let ModelWindows::Read(listed) = &judged.model_windows else {
+                    panic!("the model windows are not read: {judged:?}");
+                };
+                let states = [
+                    &judged.windows.five_hour,
+                    &judged.windows.week,
+                    &listed[0].state,
+                ];
+                assert_eq!(printed(states[index]), prints, "{name} {share}");
+                let back = read_back(judged).expect("the document reads back");
+                let read = &back.pools[0].windows[index];
+                assert_eq!(read.used_bp, Some(used_bp), "{name} {share}");
+            }
+        }
     }
 
     #[test]
