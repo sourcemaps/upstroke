@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ impl RunReport {
             BTreeMap::new();
         let mut charges: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptCharged> =
             BTreeMap::new();
+        // Every task with a charged attempt, whether or not the log has settled it.
+        let mut charged: BTreeSet<TaskKey> = BTreeSet::new();
         let mut verifying: Option<(SequenceId, TaskKey)> = None;
         // Each cut-off pass of a charge, with the task the log charges it to.
         let mut cut_off: Vec<(Option<TaskKey>, &ReviewRecord)> = Vec::new();
@@ -74,6 +76,7 @@ impl RunReport {
                 }
                 TopologyEventBody::AttemptCharged { data } => {
                     cut_off.extend(cut_off_pass(&data.reviews).map(|pass| (Some(data.key), pass)));
+                    charged.insert(data.key);
                     charges.insert((data.key, data.generation, data.attempt), data);
                 }
                 TopologyEventBody::MergeVerificationStarted { data } => {
@@ -247,7 +250,10 @@ impl RunReport {
                     .map(AttemptRecord::review_cost_usd)
                     .chain(integrated.iter().map(|review| review.cost_usd)),
             );
+            // A charge does not say whether a review it does not hold had started, so where the task
+            // has reviews, the reviews' price is a lower bound.
             let review_cost_incomplete = attempts.iter().any(AttemptRecord::review_cost_incomplete)
+                || (entry.reviews.enabled && charged.contains(&entry.key))
                 || integration.spend_unknown(entry.key)
                 || cut_off.iter().any(|(key, _)| *key == Some(entry.key));
             tasks.push(TaskReport {

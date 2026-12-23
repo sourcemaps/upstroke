@@ -611,21 +611,51 @@ fn a_schema_4_report_keeps_each_interrupted_attempt_with_its_own_start_and_unkno
 }
 
 /// The log of aleph's one attempt up to its charge, the fold that applied it, and the
-/// interruption that settles the attempt.
+/// interruption that settles the attempt. The charge holds the worker's price and the first
+/// review.
 fn charged_attempt() -> (
     crate::topology::fold::TopologyFold,
     Vec<crate::topology::events::TopologyEvent>,
     crate::topology::events::TopologyEvent,
 ) {
-    use crate::engine::topology::settle::tests::{
-        ALEPH, apply, attempt_started, dispatch, ev, started,
-    };
+    charged_attempt_in(
+        crate::engine::topology::settle::tests::started(),
+        Some(0.5),
+        vec![passed_review()],
+    )
+}
+
+fn passed_review() -> events::ReviewRecord {
+    events::ReviewRecord {
+        pass: "review".to_owned(),
+        agent: "reviewer".to_owned(),
+        model: "reviewer-model".to_owned(),
+        adapter: None,
+        preflight_cli_version: None,
+        effort: None,
+        pool: Some("reviewer-pool".to_owned()),
+        cost_usd: Some(0.25),
+        outcome: events::ReviewPassOutcome::Passed,
+    }
+}
+
+/// [`charged_attempt`] in the started run `fold` holds, with a charge of `cost_usd` and
+/// `reviews`.
+fn charged_attempt_in(
+    mut fold: crate::topology::fold::TopologyFold,
+    cost_usd: Option<f64>,
+    reviews: Vec<events::ReviewRecord>,
+) -> (
+    crate::topology::fold::TopologyFold,
+    Vec<crate::topology::events::TopologyEvent>,
+    crate::topology::events::TopologyEvent,
+) {
+    use crate::engine::topology::settle::tests::{ALEPH, apply, attempt_started, dispatch, ev};
     use crate::topology::events::{
         AttemptCharged, AttemptInterrupted4, AttemptNumber, GenerationId, LeaseDisposition,
         TopologyEventBody,
     };
 
-    let mut fold = started();
     let mut start = attempt_started(&fold, ALEPH, 0, 1);
     if let TopologyEventBody::AttemptStarted { data } = &mut start.body {
         data.pool = Some("aleph-pool".to_owned());
@@ -635,18 +665,8 @@ fn charged_attempt() -> (
             key: ALEPH,
             generation: GenerationId(0),
             attempt: AttemptNumber(1),
-            cost_usd: Some(0.5),
-            reviews: vec![events::ReviewRecord {
-                pass: "review".to_owned(),
-                agent: "reviewer".to_owned(),
-                model: "reviewer-model".to_owned(),
-                adapter: None,
-                preflight_cli_version: None,
-                effort: None,
-                pool: Some("reviewer-pool".to_owned()),
-                cost_usd: Some(0.25),
-                outcome: events::ReviewPassOutcome::Passed,
-            }],
+            cost_usd,
+            reviews,
         },
     });
     let log = vec![dispatch(ALEPH, 0), start, charge];
@@ -704,12 +724,13 @@ fn assert_counts_the_charge_once_as_a_lower_bound(report: &RunReport) {
         report.total_cost_usd
     );
     assert!(
-        task.cost_incomplete() && report.total_is_floor(),
-        "what the attempt spent beyond its charge is unknown: {report:#?}"
+        !task.cost_incomplete() && report.total_is_floor(),
+        "the worker's price is complete, and what the attempt spent beyond its charge is unknown: \
+         {report:#?}"
     );
     assert!(
-        !task.review_cost_incomplete,
-        "each pass on record has a price: {report:#?}"
+        task.review_cost_incomplete,
+        "a review that is not in the charge may have cost something: {report:#?}"
     );
     assert!(
         report.warnings.is_empty(),
@@ -750,6 +771,148 @@ fn a_schema_4_report_counts_a_charge_whose_interruption_is_not_written_yet() {
     log.push(interruption);
     let settled = RunReport::from_topology(&fold, &log, Vec::new());
     assert_counts_the_charge_once_as_a_lower_bound(&settled);
+}
+
+/// Aleph's worker, review and total columns in a printed ledger.
+fn ledger_prices(ledger: &str) -> [&str; 3] {
+    use crate::engine::topology::settle::tests::{ALEPH, label};
+
+    let cells: Vec<&str> = ledger
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|cells| cells.first() == Some(&label(ALEPH)))
+        .unwrap_or_else(|| panic!("a row for aleph:\n{ledger}"));
+    let [.., worker, review, total] = *cells.as_slice() else {
+        panic!("aleph's row has its three prices:\n{ledger}");
+    };
+    [worker, review, total]
+}
+
+#[test]
+fn a_schema_4_report_marks_the_reviews_of_a_charged_attempt_and_not_its_priced_worker() {
+    use crate::engine::topology::settle::tests::{
+        ALEPH, apply, attempt_started, dispatch, ev, finished, settle_into, started,
+    };
+    use crate::topology::events::TopologyEventBody;
+
+    let assert_prices = |fold: &crate::topology::fold::TopologyFold,
+                         log: &[crate::topology::events::TopologyEvent],
+                         prices: [&str; 3],
+                         case: &str| {
+        let report = RunReport::from_topology(fold, log, Vec::new());
+        let ledger = report.render_ledger();
+        assert_eq!(ledger_prices(&ledger), prices, "{case}:\n{ledger}");
+        assert!(report.total_is_floor(), "{case}: {report:#?}");
+        assert!(report.warnings.is_empty(), "{case}: {:?}", report.warnings);
+    };
+
+    let (mut fold, mut log, interruption) = charged_attempt();
+    let prices = ["$0.5000", "$0.2500?", "$0.7500?"];
+    assert_prices(&fold, &log, prices, "a priced worker, not interrupted yet");
+    apply(&mut fold, &interruption);
+    log.push(interruption);
+    assert_prices(&fold, &log, prices, "a priced worker, interrupted");
+
+    // A column with no price at all prints a dash, which takes no mark.
+    let (mut fold, mut log, interruption) =
+        charged_attempt_in(started(), None, vec![passed_review()]);
+    let prices = ["—", "$0.2500?", "$0.2500?"];
+    assert_prices(
+        &fold,
+        &log,
+        prices,
+        "an unpriced worker, not interrupted yet",
+    );
+    apply(&mut fold, &interruption);
+    log.push(interruption);
+    assert_prices(&fold, &log, prices, "an unpriced worker, interrupted");
+
+    // The task's next attempt has a worker's price of 0.50 and no review.
+    for event in [dispatch(ALEPH, 1), attempt_started(&fold, ALEPH, 1, 1)] {
+        apply(&mut fold, &event);
+        log.push(event);
+    }
+    let settled = settle_into(
+        &mut fold,
+        &finished(ALEPH, 1, 1, crate::ladder::Next::Escalate),
+    );
+    log.push(ev(TopologyEventBody::AttemptFinished {
+        data: Box::new(settled),
+    }));
+    assert_prices(
+        &fold,
+        &log,
+        ["$0.5000?", "$0.2500?", "$0.7500?"],
+        "an unpriced worker, and a later attempt's price",
+    );
+}
+
+/// The fixture's run, started with its reviews disabled.
+fn started_without_reviews() -> crate::topology::fold::TopologyFold {
+    use crate::engine::topology::settle::tests::{apply, ev, inputs, plan, run_started};
+    use crate::topology::events::TopologyEventBody;
+    use crate::topology::registry::TaskRegistry;
+
+    let mut run = run_started();
+    run.reviews = crate::review::ReviewPlan::default();
+    run.registry_digest =
+        TaskRegistry::originals_with_agents(&plan(), &run.registry_record(), &run.probed_agents)
+            .expect("the run without reviews derives a registry")
+            .digest();
+    let mut fold = crate::topology::fold::TopologyFold::new(inputs());
+    apply(
+        &mut fold,
+        &ev(TopologyEventBody::RunStarted {
+            data: Box::new(run),
+        }),
+    );
+    fold
+}
+
+#[test]
+fn a_schema_4_report_marks_nothing_for_a_charged_attempt_of_a_task_without_reviews() {
+    use crate::engine::topology::settle::tests::{ALEPH, apply};
+
+    let (mut fold, mut log, interruption) =
+        charged_attempt_in(started_without_reviews(), Some(0.5), Vec::new());
+    assert!(
+        fold.registry()
+            .and_then(|registry| registry.get(ALEPH))
+            .is_some_and(|entry| !entry.reviews.enabled),
+        "the premise: aleph's registry entry has its reviews disabled"
+    );
+    let assert_unmarked = |report: &RunReport, case: &str| {
+        let ledger = report.render_ledger();
+        assert_eq!(
+            ledger_prices(&ledger),
+            ["$0.5000", "—", "$0.5000"],
+            "{case}:\n{ledger}"
+        );
+        assert!(
+            ledger.contains("  total $0.5000 (api-equivalent"),
+            "{case}: the run's total has no mark:\n{ledger}"
+        );
+        assert!(!report.total_is_floor(), "{case}: {report:#?}");
+        assert!(
+            report
+                .tasks
+                .iter()
+                .all(|task| !task.cost_incomplete() && !task.review_cost_incomplete),
+            "{case}: {report:#?}"
+        );
+        assert!(report.warnings.is_empty(), "{case}: {:?}", report.warnings);
+    };
+
+    assert_unmarked(
+        &RunReport::from_topology(&fold, &log, Vec::new()),
+        "not interrupted yet",
+    );
+    apply(&mut fold, &interruption);
+    log.push(interruption);
+    assert_unmarked(
+        &RunReport::from_topology(&fold, &log, Vec::new()),
+        "interrupted",
+    );
 }
 
 /// The passes of the charge that ends `log`.
@@ -899,8 +1062,9 @@ fn a_schema_4_report_takes_only_the_priced_last_pass_of_a_charge_for_a_review_th
     *charged_passes(&mut log) = vec![unavailable.clone(), passed];
     assert_eq!(
         review_price_and_reviewer_pool(&RunReport::from_topology(&fold, &log, Vec::new())),
-        ((Some(0.5), false), Some((2, Some(0.5), 0))),
-        "a pass with another after it had ended"
+        ((Some(0.5), true), Some((2, Some(0.5), 0))),
+        "a pass with another after it had ended, so the pool has no unpriced draw; the charge \
+         alone marks the reviews' price"
     );
 
     *charged_passes(&mut log) = vec![unpriced];

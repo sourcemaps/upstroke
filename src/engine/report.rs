@@ -79,14 +79,10 @@ impl TaskReport {
         }
     }
 
+    /// Whether one of the task's attempts has no worker's price. What is unknown of the reviews'
+    /// price is `review_cost_incomplete`.
     pub fn cost_incomplete(&self) -> bool {
-        self.attempts.iter().any(|record| {
-            record.cost_usd.is_none()
-                || record
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.kind == FailureKind::Interrupted)
-        })
+        self.attempts.iter().any(|record| record.cost_usd.is_none())
     }
 
     pub fn trail(&self) -> String {
