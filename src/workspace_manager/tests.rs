@@ -4030,6 +4030,135 @@ fn an_absent_registration_gitdir_is_already_gone_for_forced_cleanup() {
     assert!(!path.exists(), "the exact contained checkout is reclaimed");
 }
 
+/// The directory barriers `ledger` holds of `directory`, each with the entry
+/// it observed as (the entry, whether it was there), in order.
+fn barriers_of(ledger: &DurabilityLedger, directory: &Path) -> Vec<(PathBuf, bool)> {
+    ledger
+        .records()
+        .into_iter()
+        .filter(|record| record.step == DurableStep::SyncedDirectory && record.path == directory)
+        .filter_map(|record| record.entry.map(|entry| (entry.path, entry.present)))
+        .collect()
+}
+
+/// A power loss after the intent's removal could bring a registration back
+/// with no intent naming its slot, and one an interrupted add left torn then
+/// stops Git's enumeration. The removal therefore syncs the store that held
+/// the registration, after the deletion: the entry the barrier observed is
+/// gone. When the store itself is gone, its absence is synced in the common
+/// git directory above it.
+#[test]
+fn a_registrations_deletion_is_made_durable_before_its_removal_returns() {
+    let fixture = Fixture::created("registration-durable");
+    let torn = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let whole = fixture.add_task(&mut NoHooks, "beta", 1);
+    let common = fixture.manager.common_git_dir().to_path_buf();
+    let store = common.join("worktrees");
+    tear_registration(&fixture.manager, &fixture.manager.slot_path(&torn));
+    for (case, slot) in [
+        ("torn", &torn),
+        ("whole, and the last in the store", &whole),
+    ] {
+        let checkout = fixture.manager.slot_path(slot);
+        let admin = store.join(checkout.file_name().expect("a checkout name"));
+        assert!(admin.is_dir(), "{case}: registered under its own name");
+        let mut hooks = harness().0.recording_durability();
+        fixture
+            .manager
+            .remove_worktree(&mut hooks, slot)
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(
+            barriers_of(&hooks.ledger(), &store),
+            vec![(admin.clone(), false)],
+            "{case}: the store is synced once, after the registration went"
+        );
+        assert!(!admin.exists(), "{case}: the registration is removed");
+    }
+    assert!(!store.exists(), "the last removal took the emptied store");
+
+    let mut hooks = harness().0.recording_durability();
+    fixture
+        .manager
+        .remove_worktree(&mut hooks, &whole)
+        .expect("a removal with nothing left to remove");
+    assert_eq!(
+        barriers_of(&hooks.ledger(), &common),
+        vec![(store, false)],
+        "the store's own absence is synced in the common git directory"
+    );
+}
+
+/// A registration already gone is not proof that the attempt which deleted it
+/// made the deletion durable. A refused barrier is the removal's error, so the
+/// intent stays, and every retry takes the barrier again until it holds.
+#[test]
+fn a_refused_registration_barrier_is_retaken_by_every_retry() {
+    let fixture = Fixture::created("registration-barrier-retry");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let store = fixture.manager.common_git_dir().join("worktrees");
+    let admin = store.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered under its own name");
+
+    let fault = crate::util::fail_barriers_at(&store);
+    for attempt in ["the removal", "its retry, with nothing left to delete"] {
+        let error = fixture
+            .manager
+            .remove_worktree(&mut NoHooks, &slot)
+            .expect_err("the store's barrier is refused");
+        assert!(
+            error.to_string().contains("injected barrier fault"),
+            "{attempt}: ends at the barrier's own error: {error}"
+        );
+        assert!(
+            !checkout.exists() && !admin.exists() && store.is_dir(),
+            "{attempt}: the checkout and its registration are gone, the store is not"
+        );
+    }
+    drop(fault);
+
+    let mut hooks = harness().0.recording_durability();
+    fixture
+        .manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect("the barrier holds");
+    assert_eq!(
+        barriers_of(&hooks.ledger(), &store),
+        vec![(admin, false)],
+        "the retry that converges took the barrier the first attempt was refused"
+    );
+}
+
+/// A registration another process removes between this removal's scan and its
+/// own deletion is taken as gone, and its store is synced all the same: that
+/// process need not have made the deletion durable.
+#[test]
+fn a_registration_that_vanishes_after_the_scan_still_has_its_store_synced() {
+    let fixture = Fixture::created("registration-vanishes");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let store = fixture.manager.common_git_dir().join("worktrees");
+    let admin = store.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered under its own name");
+    let _fault = crate::util::fail_barriers_at(&store);
+    let mut hooks = AtPhase::new(slot.remove_site(), HookPhase::Before, || {
+        fs::remove_dir_all(&admin).expect("another process removes the registration");
+    });
+
+    let error = fixture
+        .manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect_err("the store's barrier is refused");
+    assert!(
+        error.to_string().contains("injected barrier fault"),
+        "the removal ends at the barrier's own error: {error}"
+    );
+    assert!(
+        !checkout.exists() && !admin.exists() && store.is_dir(),
+        "the checkout and its registration are gone, the store is not"
+    );
+}
+
 /// T-C3-1, #329's pinned refusal changed by closure 3: the store moved aside,
 /// the target populated with a `.git` naming the absent store's entry. At C the
 /// removal refuses with the checkout kept, and every resume's finalization
