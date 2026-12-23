@@ -259,8 +259,9 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
     /// their kill, `SAMPLING_N` more are sampled before the refusal below
     /// fires, and their kills are not aimed by the ladder that has just
     /// missed `SAMPLING_N` times: while none has landed while the pick was
-    /// writing, each waits for the pick's index lock, which git holds only
-    /// while it writes the index (`KillableGitChild::run_until_exists`).
+    /// writing, each waits for the pick's index lock, which git takes at the
+    /// start of the pick, before it changes anything
+    /// (`KillableGitChild::run_until_exists`).
     const MAX_SPAWNS: u32 = 2 * SAMPLING_N;
     /// A warm-up the budget discards, then the three it takes the median of.
     const PROBE_PICKS: usize = 4;
@@ -307,11 +308,14 @@ pub(in super::super) fn run_sampled_cherry_pick_child_kills_every_residue_classi
         spawns += 1;
         let fixture = Fixture::build(&format!("sample-{run}"), two_tasks());
         let (planted, head) = plant_stale_queued_candidate(&fixture);
+        let manager = fixture.manager();
         let staging = plant_staging_worktree(&fixture, 1, head.as_str());
 
         let aim = budget.aim(run % SAMPLING_N, SAMPLING_N);
-        let index_lock = (run >= SAMPLING_N && killed_while_writing == 0)
-            .then(|| worktree_git_dir(&staging).join("index.lock"));
+        let index_lock = (run >= SAMPLING_N && killed_while_writing == 0).then(|| {
+            crate::workspace_manager::fixture::registration_of(&manager, &staging)
+                .join("index.lock")
+        });
         let mut child = KillableGitChild::spawn(
             &staging,
             &["cherry-pick".to_owned(), planted.commit.0.clone()],

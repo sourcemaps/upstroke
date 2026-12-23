@@ -335,14 +335,15 @@ fn assert_checkout_is(worktree: &Path, expected: &BTreeMap<String, Vec<u8>>, lab
 ///
 /// From the ninth spawn on, while no kill so far has landed while the pick
 /// was writing, the kill is not timed: it waits for the worktree's
-/// `index.lock`, which git holds only while it writes the index
-/// (`KillableGitChild::run_until_exists`). The ladder alone cannot promise
-/// such a kill on hosted macOS, where the pick writes for less time than two
-/// picks differ by, so every fraction can miss the write. Nor on Windows,
-/// where only a pick that finishes before its kill lengthens the ladder, so
-/// once the ladder is short every kill lands before the first write and
-/// nothing lengthens it again. The floor therefore shows that a real
-/// interrupted write was recovered, not that the ladder reached one.
+/// `index.lock`, which git takes at the start of the pick, before it changes
+/// anything (`KillableGitChild::run_until_exists`). The ladder alone cannot
+/// promise such a kill on hosted macOS, where the pick writes for less time
+/// than two picks differ by, so every fraction can miss the write. Nor on
+/// Windows, where only a pick that finishes before its kill lengthens the
+/// ladder, so once the ladder is short every kill lands before the first
+/// write and nothing lengthens it again. The floor therefore shows that a
+/// pick killed under way, with its own state left behind, was recovered. It
+/// does not show that the ladder reached one, nor how far that pick had got.
 #[test]
 fn sampled_repair_materialization_child_kills_every_residue_classified_and_recovered() {
     use crate::workspace_manager::fixture::{KillBudget, KillableGitChild, died_by_kill, time_git};
@@ -411,7 +412,10 @@ fn sampled_repair_materialization_child_kills_every_residue_classified_and_recov
 
         let aim = budget.aim(sample % SAMPLING_N, SAMPLING_N);
         let index_lock = (sample >= SAMPLING_N && !kills.iter().any(KilledSample::while_writing))
-            .then(|| git_dir(&worktree).join("index.lock"));
+            .then(|| {
+                crate::workspace_manager::fixture::registration_of(&run.fixture.manager, &worktree)
+                    .join("index.lock")
+            });
         let mut child = KillableGitChild::spawn(&worktree, &argv);
         let ran = match &index_lock {
             Some(lock) => child.run_until_exists(lock),
