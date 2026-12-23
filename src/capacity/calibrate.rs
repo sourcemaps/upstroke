@@ -410,19 +410,24 @@ pub(crate) fn min_draw_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Op
 }
 
 /// Returns the highest Standard list price that complete `tokens` can have, in
-/// micro-dollars.
+/// nano-dollars.
 ///
 /// Every cache write is at the model's highest listed rate. Once the counts may hold a
 /// request over [`ModelRates::short_request_max`], every token is at its long-request
-/// rate. A fraction of a micro-dollar rounds up, so a sum of these prices is never below
-/// what the tokens cost. `None` means what it does for `price_tokens_nano`.
-pub(crate) fn max_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+/// rate. `None` means what it does for `price_tokens_nano`.
+fn max_price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     let rates = if may_hold_a_long_request(tokens, rates) {
         long_request_rates(rates)
     } else {
         rates
     };
-    Some(price_tokens_nano(tokens, rates)?.div_ceil(NANO_PER_MICRO))
+    price_tokens_nano(tokens, rates)
+}
+
+/// Prices `tokens` as `max_price_tokens_nano` does, in micro-dollars. A fraction rounds
+/// up, so a sum of these prices is never below what the tokens cost.
+pub(crate) fn max_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    Some(max_price_tokens_nano(tokens, rates)?.div_ceil(NANO_PER_MICRO))
 }
 
 /// Reports whether the input, cache writes and cache reads in `tokens` add up to more
@@ -447,12 +452,14 @@ fn may_hold_a_long_request(tokens: &TokenUsage, rates: ModelRates) -> bool {
 ///
 /// With exact-model rates, `p` is the [`price_tokens`] price and `min` the same price
 /// with cache writes at [`ModelRates::cache_write_min_nano`], because a close does not
-/// say how long a write was kept. `max` is the highest price the counts can have: at
-/// long-request rates where they may apply, and rounded up.
+/// say how long a write was kept. `max` is the highest price the counts can have, at
+/// long-request rates where they may apply. `p`, `min` and `max` all round down to a
+/// micro-dollar.
 ///
 /// - [`Outcome::NotStarted`] always returns [`BurnEvidence::NotStarted`].
 /// - `claude-code` with both `cost` and `tokens` and [`RateQuality::ExactModel`]
-///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(max))`;
+///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(max))`, or
+///   `Unknown` if `min` is over [`MAX_GRANT_BURN_MICROS`];
 ///   partial tokens yield `Complete(cost)` only when `cost >= min`, else `Unknown`.
 /// - Any adapter with `Some(cost)` and `tokens == None` (or without exact-model
 ///   cross-check) yields `Complete(cost)`.
@@ -493,10 +500,14 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
             Some(model_rates) if tokens_complete(agent, &t) => {
-                match max_price_tokens_u128(&t, model_rates)
-                    .and_then(|micros| narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS))
-                {
-                    Some(max) => BurnEvidence::Complete(c.min(max)),
+                // Only the lowest price can contradict a cost within the limit.
+                let max_nano = min_price_tokens_u128(&t, model_rates)
+                    .filter(|&min| min <= u128::from(MAX_GRANT_BURN_MICROS))
+                    .and_then(|_| max_price_tokens_nano(&t, model_rates));
+                match max_nano {
+                    Some(nano) => BurnEvidence::Complete(
+                        narrow_u64_bounded(nano / NANO_PER_MICRO, c).unwrap_or(c),
+                    ),
                     None => BurnEvidence::Unknown,
                 }
             }

@@ -1267,10 +1267,11 @@ fn retained_draw(
     let forecast = u128::from(expected_burn(&closed.request));
     // Complete counts without a cost leave unknown only how long the writes were kept
     // and how large each request was, so the highest listed Standard price bounds the
-    // spend from above.
+    // spend from above. A cost over that price counts only up to it.
     let counted = closed.close.tokens().zip(rates).filter(|(tokens, _)| {
-        closed.close.cost().is_none()
-            && calibrate::tokens_complete(closed.grant.agent.as_str(), tokens)
+        closed.close.cost().is_none_or(
+            |cost| matches!(evidence, BurnEvidence::Complete(burn) if burn < cost.get()),
+        ) && calibrate::tokens_complete(closed.grant.agent.as_str(), tokens)
     });
     if let Some((tokens, rates)) = counted {
         return calibrate::max_price_tokens_u128(&tokens, rates);

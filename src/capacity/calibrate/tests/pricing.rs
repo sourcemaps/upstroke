@@ -393,9 +393,9 @@ pub(super) fn run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_
         ("gpt-6.3-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
         ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_000, 4_860_000),
         ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
-        // One cache read is worth a fifth of a micro-dollar, which rounds up.
-        ("claude-opus-5-6", 0, 0, 1, 1, 1),
-        ("claude-opus-5-6", 0, 0, 1, 2, 1),
+        // One cache read is worth a fifth of a micro-dollar, which rounds down.
+        ("claude-opus-5-6", 0, 0, 1, 1, 0),
+        ("claude-opus-5-6", 0, 0, 1, 2, 0),
     ] {
         let tokens = TokenUsage::new(tc(input), tc(output), tc(0), tc(cache_read), None)
             .expect("valid token usage");
@@ -403,6 +403,34 @@ pub(super) fn run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_
         assert_eq!(
             burn_evidence("claude-code", &Name::of(model), &close),
             Complete(expected),
+            "{model}, cost {cost}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit() {
+    use BurnEvidence::{Complete, Unknown};
+
+    // Model and cost.
+    let gemini = ("gemini-3.1-pro", 600_000_000_000);
+    let opus = ("claude-opus-5-6", 800_000_000_000);
+    // Input, cache writes and evidence.
+    for ((model, cost), input, writes, expected) in [
+        // A million input tokens cost $2 in short requests and $4 in long ones.
+        (gemini, 300_000_000_000, 0, Complete(600_000_000_000)),
+        (gemini, 500_000_000_000, 0, Complete(600_000_000_000)),
+        (gemini, 500_000_000_001, 0, Unknown),
+        // A million writes cost $5 if kept for five minutes and $8 for an hour.
+        (opus, 0, 150_000_000_000, Complete(800_000_000_000)),
+        (opus, 0, 200_000_000_000, Complete(800_000_000_000)),
+        (opus, 0, 200_000_000_001, Unknown),
+    ] {
+        let tokens =
+            TokenUsage::new(tc(input), tc(0), tc(writes), tc(0), None).expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(cost), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of(model), &close),
+            expected,
             "{model}, cost {cost}, {tokens:?}"
         );
     }

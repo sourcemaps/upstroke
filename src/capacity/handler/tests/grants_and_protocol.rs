@@ -1050,6 +1050,36 @@ fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
 }
 
 #[test]
+fn a_burn_under_a_micro_dollar_leaves_the_default_need() {
+    let (agent, model) = ("claude-code", "claude-opus-5-6");
+    let prior = request_with("prior", "build", agent, model, None, None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, T1, &[], &[]);
+    ledger.apply(&granted).expect("the unbound grant applies");
+    // One cache read is worth 0.2 micros, so the burn rounds down to zero.
+    let count = TokenCount::new;
+    let tokens = TokenUsage::new(count(0), count(0), count(0), count(1), None);
+    let close = close_full("g-0001", Outcome::Held, UsdMicros::new(2), tokens, None);
+    let closed = closed_record(close, "g-0001", T1);
+    ledger.apply(&closed).expect("the held close applies");
+
+    let (agent, model) = ("codex", "gpt-6-astra");
+    let pools = [listed(agent, "early", None), listed(agent, "large", None)];
+    let [early, large] = &pools;
+    let ask = request_with("fit", "build", agent, model, None, None);
+    let need = DEFAULT_NEED_MICROS;
+    // `early` resets first, so it wins only if it covers the need.
+    for (capacity, winner) in [(need, "early"), (need - 1, "large")] {
+        let windows = [(early, capacity, T3 + 60), (large, need, T3 + 120)];
+        let standings = windows.map(|(pool, size, reset)| {
+            let week = meter(BucketPeriod::Week, BucketScope::All, 0, size, Some(reset));
+            fresh_standing(pool, vec![week], Some(T2), T2)
+        });
+        assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
 fn a_burn_lower_bound_enters_the_class_median_without_its_forecast() {
     let (agent, model) = ("codex", "gpt-6.2-astra");
     let forecast = UsdMicros::new(5_000_000);
@@ -2270,6 +2300,10 @@ fn a_draw_rounds_a_token_price_up_and_evidence_rounds_it_down() {
     let opus = ("claude-code", "claude-opus-5-6");
     let tokens = usage(5_001, None);
     assert_close_draws(opus, Some(999), tokens, Unknown, 1_001);
+
+    // One cache read is worth 0.2 micros, which caps the reported cost.
+    let tokens = usage(1, count(0));
+    assert_close_draws(opus, Some(2), tokens, Complete(0), 1);
 }
 
 #[test]

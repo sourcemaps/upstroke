@@ -320,6 +320,11 @@ fn a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have() {
 }
 
 #[test]
+fn a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit() {
+    pricing::run_a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit();
+}
+
+#[test]
 fn reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
     pricing::run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing();
 }
