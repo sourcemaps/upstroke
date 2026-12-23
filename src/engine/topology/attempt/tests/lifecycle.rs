@@ -1222,7 +1222,7 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     let first = r#""first" -> "second" (the change added "chained", on its way, or altered everything in it)"#;
     let second = r#""second" -> "chained/../../outside" (the change added "chained", on its way, or altered everything in it)"#;
     let emptied = r#""emptied" -> "old/../../outside" (the change added "old", on its way, or altered everything in it)"#;
-    let rows: [Row<'_>; 9] = [
+    let rows: [Row<'_>; 10] = [
         (
             "one file of `folder` edited",
             &|| write(&["folder/one.txt"], "changed\n"),
@@ -1248,6 +1248,11 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
                     "new\n",
                 );
             },
+            &[],
+        ),
+        (
+            "a new file whose whole name is the head's id",
+            &|| write(&[head.as_str()], "new\n"),
             &[],
         ),
         (
@@ -1300,7 +1305,7 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     for (row, change, expected) in rows {
         change();
         let changed = commit(row);
-        git(&base, &["reset", "-q", "--hard", &head]);
+        git(&base, &["reset", "-q", "--hard", &head, "--"]);
         check(row, &changed, expected);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

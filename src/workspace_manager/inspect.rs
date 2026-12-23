@@ -489,6 +489,8 @@ impl WorkspaceManager {
                     OsString::from("--ignore-submodules=none"),
                     OsString::from("-z"),
                     OsString::from(base),
+                    // So that Git reads `base` as the commit when a file has that name too.
+                    OsString::from("--"),
                 ],
             )
             .map_err(|error| self.refused_if_pruned(&path, error))?;
