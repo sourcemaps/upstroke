@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::Workspace;
 use crate::error::UpstrokeError;
@@ -41,9 +41,15 @@ impl Workspace {
     ///    index records a path (a repository put in a tracked file's place,
     ///    which neither listing shows), read from the filesystem alone, one
     ///    leading directory at a time from the root and never through a link,
-    ///    as Git itself walks it; a place on that walk the engine may not look
-    ///    at (`PermissionDenied`) is refused as well, naming the recorded
-    ///    path, because what stands behind it cannot be told;
+    ///    as Git itself walks it. Only two failures of a look on that walk
+    ///    mean that nothing stands at a place: that it does not exist
+    ///    (`NotFound`, `NotADirectory`), and that a name in it is longer than
+    ///    the file system can hold, because nothing can stand under such a
+    ///    name. Every other failure is refused as well, naming the recorded
+    ///    path and the failure, because what stands behind it cannot be told:
+    ///    a place the engine may not look at (`PermissionDenied`), a path too
+    ///    long as a whole for the system, which Git reaches from the
+    ///    worktree's root and so something can stand there, and any other;
     /// 4. whether a path the staging would read is under a filter: the
     ///    recorded paths the third question's walk found still there, and the
     ///    untracked paths of the second question's listing, asked of
@@ -105,11 +111,21 @@ impl Workspace {
                     shown(path)
                 )));
             }
-            Walked::Unreadable(path) => {
+            Walked::Refused(path, error) if error.kind() == ErrorKind::PermissionDenied => {
                 return Ok(Some(format!(
                     "`{}` cannot be read, so Upstroke cannot tell whether a Git repository \
                      stands there. Say in your answer that the worker must leave every file and \
                      directory readable. The next attempt starts in a fresh worktree.",
+                    shown(path)
+                )));
+            }
+            Walked::Refused(path, error) => {
+                return Ok(Some(format!(
+                    "`{}` cannot be looked at ({error}), so Upstroke cannot tell whether a Git \
+                     repository stands there. If the path is too long, shorten it in your \
+                     repository or say in your answer that the worker must not use it; \
+                     otherwise check the disk first. The next attempt starts in a fresh \
+                     worktree.",
                     shown(path)
                 )));
             }
@@ -151,8 +167,15 @@ impl Workspace {
     /// an entry named `.git`, and the first path where one stands is the
     /// answer. Anything else at the path, a link among them, is there, and
     /// the paths still there are the answer when no repository stands at any
-    /// path. The first place the walk may not look at (`PermissionDenied`)
-    /// ends it, naming the recorded path on whose way it lies.
+    /// path. Two failures of a look alone mean that nothing stands at a place,
+    /// as [`looked_at`] reads them: the place does not exist (`NotFound`,
+    /// `NotADirectory`), or a name in it is longer than the file system can
+    /// hold, so nothing can stand under it. The first look that fails in any
+    /// other way, on the way to a path, at the path or into the directory
+    /// that stands at it, ends the walk, naming the recorded path and the
+    /// failure; a path too long as a whole for the system is among them,
+    /// because Git reaches it from the worktree's root and something can
+    /// stand there. No failed look ends the run.
     fn repository_in_a_recorded_place<'a>(
         &self,
         recorded: &[Recorded<'a>],
@@ -179,8 +202,8 @@ impl Workspace {
                 if gone.contains(lead) {
                     continue 'paths;
                 }
-                match looked_at(self.on_disk(lead)?)? {
-                    Looked::Forbidden => return Ok(Walked::Unreadable(path)),
+                match looked_at(&self.on_disk(lead)?) {
+                    Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
                     looked if looked.is_real_directory() => {
                         real.insert(lead);
                     }
@@ -190,15 +213,15 @@ impl Workspace {
                     }
                 }
             }
-            match looked_at(self.on_disk(path)?)? {
+            match looked_at(&self.on_disk(path)?) {
                 Looked::Nothing => {}
-                Looked::Forbidden => return Ok(Walked::Unreadable(path)),
+                Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
                 looked if looked.is_real_directory() => {
                     // A directory, a file or a link named `.git` all count.
-                    match looked_at(self.on_disk(path)?.join(DOT_GIT))? {
+                    match looked_at(&self.on_disk(path)?.join(DOT_GIT)) {
                         Looked::Found(_) => return Ok(Walked::Repository(path)),
                         Looked::Nothing => {}
-                        Looked::Forbidden => return Ok(Walked::Unreadable(path)),
+                        Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
                     }
                 }
                 Looked::Found(_) => there.push(path),
@@ -232,22 +255,31 @@ impl Workspace {
 enum Walked<'a> {
     /// A directory holding an entry named `.git` stands at this recorded path.
     Repository(&'a [u8]),
-    /// The walk may not look at a place on the way to this recorded path, or
-    /// into the directory that stands at it.
-    Unreadable(&'a [u8]),
+    /// A look at a place on the way to this recorded path, at the path, or
+    /// into the directory that stands at it failed with this error, and the
+    /// failure does not say that nothing stands there: the engine may not
+    /// look (`PermissionDenied`), the absolute path is too long for the
+    /// system, or the look failed in another way.
+    Refused(&'a [u8], std::io::Error),
     /// Neither: the recorded paths still there, each once, in the index's
     /// order.
     There(Vec<&'a [u8]>),
 }
 
-/// What stands at a place the walk looked at.
+/// What stands at a place the walk looked at, as [`looked_at`] reads it.
 enum Looked {
     /// Something, a link read as a link.
     Found(Metadata),
-    /// Nothing.
+    /// Nothing, from one of two failures alone: the place does not exist
+    /// (`NotFound`, `NotADirectory`), or a name in it is longer than the file
+    /// system can hold, so nothing can stand under it.
     Nothing,
-    /// The engine may not look there.
-    Forbidden,
+    /// The look failed with this error, and the failure does not say that
+    /// nothing stands there: the engine may not look (`PermissionDenied`),
+    /// the path is too long as a whole for the system, which Git reaches from
+    /// the worktree's root and where something can stand, or the look failed
+    /// in another way.
+    Refused(std::io::Error),
 }
 
 impl Looked {
@@ -304,20 +336,61 @@ fn recorded_entries(listing: &[u8]) -> Result<Vec<Recorded<'_>>, UpstrokeError> 
     Ok(entries)
 }
 
-/// What stands at `path` itself, a link read as a link (`symlink_metadata`):
-/// [`Looked::Nothing`] when nothing does (`NotFound`, `NotADirectory`), and
-/// [`Looked::Forbidden`] when the engine may not look (`PermissionDenied`,
-/// and only that), which the walk refuses as a sentence of its own. Any other
-/// failure to look is an error that names the path, never "nothing".
-fn looked_at(path: PathBuf) -> Result<Looked, UpstrokeError> {
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => Ok(Looked::Found(metadata)),
-        Err(source) => match source.kind() {
-            ErrorKind::NotFound | ErrorKind::NotADirectory => Ok(Looked::Nothing),
-            ErrorKind::PermissionDenied => Ok(Looked::Forbidden),
-            _ => Err(UpstrokeError::Io { path, source }),
+/// What stands at `path` itself, a link read as a link (`symlink_metadata`).
+/// Two failures of the look alone are [`Looked::Nothing`]: that nothing
+/// stands at `path` (`NotFound`, `NotADirectory`), and that a name in it is
+/// longer than the file system can hold, because nothing can stand under
+/// such a name. Every other failure is [`Looked::Refused`] with its error,
+/// which the walk asks about and never reads as "nothing": the engine may not
+/// look (`PermissionDenied`, a sentence of its own), `path` is too long as a
+/// whole for the system, which is not "nothing" because Git reaches the
+/// recorded path from the worktree's root and something can stand there, or
+/// the look failed in another way. No failure is an error of the run.
+fn looked_at(path: &Path) -> Looked {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Looked::Found(metadata),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => Looked::Nothing,
+            ErrorKind::PermissionDenied => Looked::Refused(error),
+            _ if a_name_is_too_long(path, &error) => Looked::Nothing,
+            _ => Looked::Refused(error),
         },
     }
+}
+
+/// Whether `failed`, a failed look at `path`, failed because a name in
+/// `path` is longer than the file system can hold. A name too long and a path
+/// too long as a whole fail with one code, whose number differs between Unix
+/// systems, so the code is read from a look at 128 KiB of slashes: a path of
+/// slashes alone holds no name, and what is refused there is the path as a
+/// whole. A failure with another code, or with none, is no name's. A failure
+/// with that code is told apart by a look at as many slashes as `path` has
+/// bytes, which no name can make fail: refused with the same code, `path` is
+/// too long as a whole and the answer is no; otherwise a name in `path` alone
+/// is at fault and the answer is yes. When the look at 128 KiB of slashes
+/// gives no code, the answer is no, and on a system other than Unix it is
+/// always no.
+#[cfg(unix)]
+fn a_name_is_too_long(path: &Path, failed: &std::io::Error) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let code_of_slashes = |count: usize| {
+        std::fs::symlink_metadata("/".repeat(count))
+            .err()
+            .and_then(|error| error.raw_os_error())
+    };
+    let Some(too_long) = code_of_slashes(128 * 1024) else {
+        return false;
+    };
+    failed.raw_os_error() == Some(too_long)
+        && code_of_slashes(path.as_os_str().as_bytes().len()) != Some(too_long)
+}
+
+/// Whether a failed look failed because a name is too long: never, on a
+/// system other than Unix.
+#[cfg(not(unix))]
+fn a_name_is_too_long(_path: &Path, _failed: &std::io::Error) -> bool {
+    false
 }
 
 /// A path Git listed, as the question shows it: lossily decoded, with every

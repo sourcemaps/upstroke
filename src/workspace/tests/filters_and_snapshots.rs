@@ -1470,21 +1470,172 @@ fn a_capture_names_a_recorded_path_it_may_not_look_at() {
     // Declared after the scratch tree, so its `Drop` gives the directory its
     // mode back before the tree is removed.
     let _restored = wm_fixture::ModeRestored::of(&locked);
-    wm_fixture::set_mode(&locked, 0);
-    assert!(
-        fs::read_dir(&locked).is_err(),
-        "a directory of mode 0 can still be read, so the test runs as root and its mode binds \
-         nothing; run it as an ordinary user"
-    );
+    // A directory of mode 0 can be neither listed nor searched; one of mode
+    // 0o600 can be listed but not searched. In both the file cannot be
+    // looked at.
+    for mode in [0, 0o600] {
+        wm_fixture::set_mode(&locked, mode);
+        let looked = fs::symlink_metadata(locked.join("inside.txt"));
+        assert!(
+            looked
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied),
+            "a file in a directory of mode {mode:o} can still be looked at ({looked:?}), so the \
+             test runs as root and its mode binds nothing; run it as an ordinary user"
+        );
+
+        assert_eq!(
+            ws.capture_problem().expect("the capture's question"),
+            Some(
+                "`locked/inside.txt` cannot be read, so Upstroke cannot tell whether a Git \
+                 repository stands there. Say in your answer that the worker must leave every \
+                 file and directory readable. The next attempt starts in a fresh worktree."
+                    .to_owned()
+            ),
+            "the directory's mode is {mode:o}"
+        );
+    }
+}
+
+/// The object id of `revision`, e.g. `HEAD:<path>` for a committed file.
+#[cfg(unix)]
+fn object_of(repo: &Path, revision: &str) -> String {
+    String::from_utf8(run_git(repo, &["rev-parse", revision]))
+        .expect("an object id is ASCII")
+        .trim()
+        .to_owned()
+}
+
+/// Three recorded paths whose names no folder can hold: nothing can stand
+/// under such a name, so the walk reads each as gone and the capture passes.
+#[cfg(unix)]
+#[test]
+fn a_capture_passes_a_recorded_name_no_folder_can_hold() {
+    let (_tree, repo) = temp_repo("capture-name-too-long");
+    test_fixture::create_dir(repo.join("tracked")).expect("a tracked folder");
+    test_fixture::write_file(repo.join("tracked").join("inside.txt"), "inside\n")
+        .expect("a file in it");
+    commit_all(&repo, "a tracked folder");
+    let ws = Workspace::open(&repo).expect("open");
+    let object = object_of(&repo, "HEAD:tracked/inside.txt");
+
+    // The folder takes another letter than the name at the top: the index
+    // does not hold a file and a folder of one name.
+    let at_the_top = "a".repeat(300);
+    let in_the_folder = format!("tracked/{}", "a".repeat(300));
+    let folder = "b".repeat(300);
+    let below_the_folder = format!("{folder}/inside.txt");
+    for path in [&at_the_top, &in_the_folder, &below_the_folder] {
+        run_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{object},{path}"),
+            ],
+        );
+    }
+    for place in [&at_the_top, &in_the_folder, &folder] {
+        let looked = fs::symlink_metadata(ws.root().join(place));
+        assert!(
+            looked.as_ref().is_err_and(|error| !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::PermissionDenied
+            )),
+            "a look at a name of 300 bytes fails for its length, neither as an absent place nor \
+             as a forbidden one: {looked:?}"
+        );
+    }
 
     assert_eq!(
         ws.capture_problem().expect("the capture's question"),
-        Some(
-            "`locked/inside.txt` cannot be read, so Upstroke cannot tell whether a Git \
-             repository stands there. Say in your answer that the worker must leave every file \
-             and directory readable. The next attempt starts in a fresh worktree."
-                .to_owned()
-        )
+        None,
+        "nothing can stand under a name no folder can hold"
+    );
+}
+
+/// A recorded path that only its absolute form makes too long for the system:
+/// Git reaches it from the worktree's root, writes it and would run its
+/// filter, so the capture asks about it.
+#[cfg(unix)]
+#[test]
+fn a_capture_asks_about_a_path_only_its_absolute_form_makes_too_long() {
+    let (_tree, repo, marker) = a_repository_with_the_capture_filter(
+        "capture-path-too-long",
+        &[("tracked.txt", "tracked\n")],
+    );
+    let ws = Workspace::open(&repo).expect("open");
+    let object = object_of(&repo, "HEAD:tracked.txt");
+
+    // Built under the folder the capture looks from.
+    let answers_not_found = |path: &str| {
+        fs::symlink_metadata(ws.root().join(path))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let folder = "d".repeat(200);
+    let mut folders = String::new();
+    while answers_not_found(&format!("{folders}{folder}/f")) {
+        folders.push_str(&folder);
+        folders.push('/');
+    }
+    assert!(!folders.is_empty(), "the path has a first folder");
+    let mut name = "f".to_owned();
+    while answers_not_found(&format!("{folders}{name}")) {
+        name.push('f');
+    }
+    let path = format!("{folders}{name}");
+
+    test_fixture::create_dir_all(ws.root().join(&folders)).expect("the folders");
+    run_git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{object},{path}"),
+        ],
+    );
+    run_git(&repo, &["checkout-index", "--", &path]);
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        format!("{folder}/** filter=upstroke-capture\n"),
+    )
+    .expect("the attributes");
+
+    let deleted = run_git(&repo, &["ls-files", "--deleted", "-z"]);
+    assert!(
+        deleted.is_empty(),
+        "Git wrote the file and finds it: {}",
+        String::from_utf8_lossy(&deleted)
+    );
+    assert!(
+        ws.worktree_filter_problem("git add")
+            .expect("the filter question over every recorded path")
+            .is_some(),
+        "the attributes put the recorded path under the filter"
+    );
+    let error = fs::symlink_metadata(ws.root().join(&path))
+        .expect_err("the absolute path is too long for the system");
+
+    // The answer comes before the filter question, which a path read as
+    // "nothing there" would not reach: the capture would then pass, and the
+    // staging's Git would run the filter.
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(format!(
+            "`{path}` cannot be looked at ({error}), so Upstroke cannot tell whether a Git \
+             repository stands there. If the path is too long, shorten it in your repository or \
+             say in your answer that the worker must not use it; otherwise check the disk first. \
+             The next attempt starts in a fresh worktree."
+        ))
+    );
+    assert!(
+        !marker.exists(),
+        "asking the question ran no filter: {}",
+        marker.display()
     );
 }
 

@@ -4,7 +4,7 @@
 
 - A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
   left where Git does not ignore it), a file to stage under a clean or smudge filter, or a file you
-  track that Upstroke may not look at. The task parks with a question and the worker's cost is
+  track that Upstroke cannot look at. The task parks with a question and the worker's cost is
   counted. Without this, Git can look inside such a repository under that repository's own
   configuration, outside the worker's container, and one without a commit ends the run. The capture
   asks before it stages anything, and again after a repair's declared resolutions. A `.git` in a

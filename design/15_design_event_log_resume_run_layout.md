@@ -397,10 +397,12 @@ repository (a submodule), whether one stands in the worktree where Git does not 
 tracked file's place included, and whether a clean or smudge filter covers a path whose content it
 would stage. If so, it stages nothing. A repair's declared resolutions change the index and can
 uncover any of these, so after staging them the capture asks again, and on a hit it stages nothing
-more. It also refuses a worktree in which it may not look at a path the index records. A
+more. It also refuses a worktree in which it cannot look at a path the index records, because a
+folder is closed to it, the absolute path is too long for the system, or the look fails in another
+way. A name longer than the file system can hold is no such path: nothing can stand there. A
 repository that Git ignores is neither recorded nor entered. A `.git` in a directory in which the
-index still records a file is no repository to Git, and the capture completes. The review-input
-read looks for a submodule in the captured tree and in the index before it runs `git status`.
+index still records a file is no repository to Git, and the capture completes. The review-input read
+looks for a submodule in the captured tree and in the index before it runs `git status`.
 
 On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
 the workspace manager also switches off by name each filter and merge driver that the configuration

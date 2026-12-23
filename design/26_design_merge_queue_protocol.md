@@ -381,8 +381,8 @@ generation and worktree whose worker resolves and declares afresh, and the
 closed generation's worktree, manifest included, is reclaimed like any closed
 generation's. A capture also refuses a worktree whose index records a
 repository, one that holds a repository Git does not ignore, one with a path to
-stage under a clean or smudge filter, and one in which it may not look at a
-path the index records (§15). A `.git` in a directory in which the index still
+stage under a clean or smudge filter, and one in which it cannot look at a path
+the index records (§15). A `.git` in a directory in which the index still
 records a file is no such repository. The capture asks before it reads the
 conflict, and again after it stages the declared resolutions. On a refusal it
 stages nothing more. A completed worker's attempt settles like one whose change
