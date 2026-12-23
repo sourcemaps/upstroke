@@ -486,6 +486,7 @@ impl WorkspaceManager {
                     OsString::from("--cached"),
                     OsString::from("--name-status"),
                     OsString::from("-M"),
+                    OsString::from("--ignore-submodules=none"),
                     OsString::from("-z"),
                     OsString::from(base),
                 ],

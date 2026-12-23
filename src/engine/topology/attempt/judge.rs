@@ -27,8 +27,16 @@ mod links;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotOf {
-    Tree { tree: ObjectId, parent: ObjectId },
-    Commit(ObjectId),
+    Tree {
+        tree: ObjectId,
+        parent: ObjectId,
+    },
+    Commit {
+        commit: ObjectId,
+        /// The commit the change is judged against. It does not go into the snapshot, and it is
+        /// `commit` itself where the head holds the change already.
+        onto: ObjectId,
+    },
 }
 
 impl SnapshotOf {
@@ -38,7 +46,7 @@ impl SnapshotOf {
                 tree: tree.clone(),
                 parent: parent.clone(),
             },
-            Self::Commit(commit) => SnapshotInput::Commit(commit.clone()),
+            Self::Commit { commit, onto: _ } => SnapshotInput::Commit(commit.clone()),
         }
     }
 }
@@ -480,13 +488,15 @@ impl Judge<'_> {
             return Ok(None);
         };
         let base = match &subject.snapshot {
-            SnapshotOf::Tree { parent, .. } => parent.to_string(),
-            SnapshotOf::Commit(commit) => format!("{commit}^"),
+            SnapshotOf::Tree { parent, .. } => parent,
+            SnapshotOf::Commit { onto, .. } => onto,
         };
-        let changed =
-            self.manager
-                .changed_paths_pausing(self.hooks.effects(), snapshot.slot(), &base)?;
-        let failure = links::failure(&first.name, snapshot.path(), &changed, &subject.inputs.diff)?;
+        let changed = self.manager.changed_paths_pausing(
+            self.hooks.effects(),
+            snapshot.slot(),
+            base.as_str(),
+        )?;
+        let failure = links::failure(&first.name, snapshot.path(), &changed)?;
         Ok(failure.as_ref().map(crate::engine::classify::gate_failure))
     }
 

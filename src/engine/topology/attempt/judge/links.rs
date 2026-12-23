@@ -10,83 +10,136 @@
     clippy::disallowed_macros
 )]
 
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::UpstrokeError;
-use crate::gates::{FEEDBACK_TAIL_BYTES, GateFailure};
+use crate::gates::GateFailure;
 use crate::topology::paths::PathSet;
-use crate::util::terminal::one_line;
+use crate::util::head;
 
 /// How many links one walk follows. More than any system follows, so a walk that stops here is
 /// one no gate can make.
 const LINKS_FOLLOWED: usize = 64;
 
-/// What stands before a path on the lines of a diff that name one.
-const DIFF_NAMES: [&str; 5] = ["--- ", "+++ ", "rename from ", "rename to ", "copy to "];
+/// How many links the worker is shown. With [`NAME_BYTES`] this keeps the whole text below
+/// [`crate::gates::FEEDBACK_TAIL_BYTES`], so nothing has to cut its end off.
+const LINKS_LISTED: usize = 10;
+
+/// How many bytes of a name or a target the worker is shown.
+const NAME_BYTES: usize = 200;
 
 /// The failure of `gate`, the first one, when the change leads a link out of `checkout`.
 ///
-/// `changed` is what the change altered. Where that list could not be read, the names are looked
-/// for in `diff`, the change's text.
+/// `changed` is what the change altered.
 pub(super) fn failure(
     gate: &str,
     checkout: &Path,
     changed: &PathSet,
-    diff: &str,
 ) -> Result<Option<GateFailure>, UpstrokeError> {
-    let changed = Changed::new(changed, diff);
-    let mut first = None;
-    let mut lines = Vec::new();
-    for link in links_in(checkout)? {
-        let Some(altered) = altered_on_the_way_out(checkout, &link, &changed) else {
+    // A name the system cannot look at is one no gate goes through, so every error is a no.
+    let names = Names::new(changed, entries_in(checkout)?, |name: &OsStr| {
+        fs::symlink_metadata(checkout.join(name)).is_ok()
+    });
+    let mut out = Vec::new();
+    for (link, kind) in &names.entries {
+        if *kind != Kind::Link {
             continue;
-        };
-        let name = slashed(&link);
-        let target = fs::read_link(checkout.join(&link)).map_or_else(
-            |error| format!("a target that cannot be read: {error}"),
-            |target| target.display().to_string(),
-        );
-        let why = if altered == link {
-            String::new()
-        } else {
-            format!(" (the change altered {}, on its way)", slashed(&altered))
-        };
-        lines.push(one_line(format!("{name} -> {target}{why}")));
-        first.get_or_insert(name);
+        }
+        if let Some(counted) = counted_on_the_way_out(checkout, Path::new(link), &names) {
+            out.push((link, counted));
+        }
     }
-    let Some(first) = first else {
+    let [(first, _), others @ ..] = out.as_slice() else {
         return Ok(None);
     };
-    let more = match lines.len() - 1 {
+    let more = match others.len() {
         0 => String::new(),
         more => format!(" (and {more} more)"),
     };
+    let mut lines: Vec<String> = out
+        .iter()
+        .take(LINKS_LISTED)
+        .map(|(link, counted)| {
+            let target = fs::read_link(checkout.join(link)).map_or_else(
+                |error| {
+                    head(
+                        &format!("a target that cannot be read: {error}"),
+                        NAME_BYTES,
+                    )
+                },
+                |target| shown(target.as_os_str()),
+            );
+            let why = if counted == *link {
+                String::new()
+            } else {
+                format!(" ({})", names.why(counted))
+            };
+            format!("{} -> {target}{why}", shown(link))
+        })
+        .collect();
+    if out.len() > LINKS_LISTED {
+        lines.push(format!("and {} more", out.len() - LINKS_LISTED));
+    }
+    let untold = match &names.untold {
+        None => String::new(),
+        Some(Untold::NoList) => " The change holds a file whose name has a backslash in it or is \
+                                 not UTF-8, so which links it altered cannot be told, and every \
+                                 link that leads out counts. Give that file another name, or put \
+                                 it back if it was there before."
+            .to_owned(),
+        Some(Untold::Spelling(name)) => format!(
+            " The change names {}, and this file system has that entry under another spelling, so \
+             which links the change altered cannot be told, and every link that leads out counts. \
+             Give it one spelling throughout, or put it back if it was there before.",
+            shown(name)
+        ),
+    };
     Ok(Some(GateFailure {
         gate: gate.to_owned(),
-        summary: one_line(format!(
-            "not run, because with this change a link leads out of its checkout: `{first}`{more}"
-        )),
-        log_tail: crate::util::tail(
-            &format!(
-                "With this change these links lead out of the checkout:\n{}\nNo gate was run: a \
-                 gate that follows such a link reads or changes files that are not part of the \
-                 change. Remove the links, point each at a path inside the checkout, or put back \
-                 what the change altered on its way.",
-                lines.join("\n")
-            ),
-            FEEDBACK_TAIL_BYTES,
+        summary: format!(
+            "not run, because with this change a link leads out of its checkout: {}{more}",
+            shown(first)
+        ),
+        log_tail: format!(
+            "With this change these links lead out of the checkout:\n{}\nNo gate was run: a gate \
+             that follows such a link reads or changes files that are not part of the change. \
+             Remove each link this change made, or point it at a path inside the checkout. Leave a \
+             link that was there before as it is, and put back what the change altered on its \
+             way.{untold}",
+            lines.join("\n")
         ),
     }))
 }
 
-/// Every link in `checkout` by its path from the top, sorted. No link is followed, and Git's own
-/// entry at the top is left out.
-fn links_in(checkout: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
-    let mut links = Vec::new();
+/// `name` as the worker reads it: quoted and escaped, so that it stays on one line and no other
+/// name looks like it, and not longer than a line can hold.
+fn shown(name: &OsStr) -> String {
+    head(&format!("{name:?}"), NAME_BYTES)
+}
+
+/// What stands under a name of the checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A folder with something in it.
+    Folder,
+    /// An empty folder: Git tracks none, so it is where a submodule goes.
+    Submodule,
+    File,
+    Link,
+}
+
+/// The entries of a checkout by their names from its top, as the file system lists them and with
+/// a slash between the parts.
+type Entries = BTreeMap<OsString, Kind>;
+
+/// Every entry of `checkout`. No link is followed. Git's own entry at the top is listed and
+/// nothing in it is, so where it is a folder it stands there like a submodule's.
+fn entries_in(checkout: &Path) -> Result<Entries, UpstrokeError> {
+    let mut entries = Entries::new();
     let mut folders = vec![PathBuf::new()];
     while let Some(folder) = folders.pop() {
         let listed = checkout.join(&folder);
@@ -94,22 +147,192 @@ fn links_in(checkout: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
             path: listed.clone(),
             source,
         };
+        let mut empty = true;
         for entry in fs::read_dir(&listed).map_err(refused)? {
             let entry = entry.map_err(refused)?;
+            empty = false;
             let path = folder.join(entry.file_name());
-            if path == Path::new(".git") {
-                continue;
-            }
             let kind = entry.file_type().map_err(refused)?;
-            if kind.is_symlink() {
-                links.push(path);
+            let kind = if kind.is_symlink() {
+                Kind::Link
             } else if kind.is_dir() {
-                folders.push(path);
+                if path != Path::new(".git") {
+                    folders.push(path.clone());
+                }
+                // Until something is found in it.
+                Kind::Submodule
+            } else {
+                Kind::File
+            };
+            entries.insert(slashed(&path), kind);
+        }
+        // The top is no entry of its own, so nothing is changed for it.
+        if let Some(kind) = entries.get_mut(&slashed(&folder)) {
+            if !empty {
+                *kind = Kind::Folder;
             }
         }
     }
-    links.sort();
-    Ok(links)
+    Ok(entries)
+}
+
+/// Why the change's list does not tell which names it altered.
+enum Untold {
+    /// The change has no list.
+    NoList,
+    /// The list has this name, which is no listed entry, and the file system finds one under it.
+    Spelling(OsString),
+}
+
+/// The names of a checkout by what the change did to them. They are compared byte for byte.
+struct Names<F> {
+    entries: Entries,
+    /// The paths the change altered.
+    changed: BTreeSet<OsString>,
+    /// Every folder one of those paths is in. These names are altered too.
+    folders: BTreeSet<OsString>,
+    /// What stood there before the change: every file, link and submodule that is not an altered
+    /// name, and every folder one of them is in.
+    left_alone: BTreeSet<OsString>,
+    /// Of each changed path the first part that is no listed entry.
+    taken_away: BTreeSet<OsString>,
+    untold: Option<Untold>,
+    /// Whether the file system finds something under a name, by whatever spelling.
+    finds: F,
+}
+
+impl<F: Fn(&OsStr) -> bool> Names<F> {
+    fn new(changed: &PathSet, entries: Entries, finds: F) -> Self {
+        let list = changed.prefixes();
+        let changed: BTreeSet<OsString> = list
+            .unwrap_or_default()
+            .iter()
+            .map(|path| OsString::from(path.as_str()))
+            .collect();
+        let folders: BTreeSet<OsString> = changed
+            .iter()
+            .flat_map(|path| with_its_folders(path).skip(1))
+            .map(OsStr::to_owned)
+            .collect();
+        let mut left_alone = BTreeSet::new();
+        for (name, kind) in &entries {
+            if *kind == Kind::Folder || changed.contains(name) || folders.contains(name) {
+                continue;
+            }
+            for part in with_its_folders(name) {
+                // The folders a name is in went in with it.
+                if !left_alone.insert(part.to_owned()) {
+                    break;
+                }
+            }
+        }
+        let taken_away: BTreeSet<OsString> = changed
+            .iter()
+            .filter_map(|path| first_unlisted(path, &entries))
+            .map(OsStr::to_owned)
+            .collect();
+        let untold = if list.is_none() {
+            Some(Untold::NoList)
+        } else {
+            taken_away
+                .iter()
+                .find(|name| finds(name))
+                .map(|name| Untold::Spelling(name.clone()))
+        };
+        Self {
+            entries,
+            changed,
+            folders,
+            left_alone,
+            taken_away,
+            untold,
+            finds,
+        }
+    }
+
+    fn altered(&self, name: &OsStr) -> bool {
+        self.changed.contains(name) || self.folders.contains(name)
+    }
+
+    /// Whether `name`, on the way of a link that leads out, makes that link the change's.
+    fn counts(&self, name: &OsStr) -> bool {
+        if self.untold.is_some() {
+            return true;
+        }
+        match self.entries.get(name) {
+            Some(Kind::Folder | Kind::Submodule | Kind::Link) => !self.left_alone.contains(name),
+            Some(Kind::File) => self.altered(name),
+            // An entry that is listed by another name.
+            None if (self.finds)(name) => true,
+            None => {
+                self.altered(name)
+                    || self
+                        .taken_away
+                        .iter()
+                        .any(|gone| can_be_one_entry(gone, name))
+            }
+        }
+    }
+
+    /// Why `name` counts, for a link that has it on its way.
+    fn why(&self, name: &OsStr) -> String {
+        let folder = match self.entries.get(name) {
+            Some(kind) => *kind == Kind::Folder,
+            None => !self.changed.contains(name),
+        };
+        let shown = shown(name);
+        if !self.altered(name) {
+            format!("whether the change altered {shown}, on its way, cannot be told")
+        } else if folder {
+            format!("the change added {shown}, on its way, or altered everything in it")
+        } else {
+            format!("the change altered {shown}, on its way")
+        }
+    }
+}
+
+/// `name` and every folder it is in, the outermost last.
+fn with_its_folders(name: &OsStr) -> impl Iterator<Item = &OsStr> {
+    Path::new(name)
+        .ancestors()
+        .map(Path::as_os_str)
+        .filter(|part| !part.is_empty())
+}
+
+/// The first part of `path`, from the top, that is none of `entries`. Nothing when a link or a
+/// file comes before it: what the file system finds below that is not what the path names.
+fn first_unlisted<'p>(path: &'p OsStr, entries: &Entries) -> Option<&'p OsStr> {
+    let mut parts: Vec<&OsStr> = with_its_folders(path).collect();
+    while let Some(part) = parts.pop() {
+        match entries.get(part) {
+            None => return Some(part),
+            Some(Kind::Folder | Kind::Submodule) => {}
+            Some(Kind::File | Kind::Link) => return None,
+        }
+    }
+    None
+}
+
+/// Whether `one` and `other` can have been two names of one entry on some file system.
+fn can_be_one_entry(one: &OsStr, other: &OsStr) -> bool {
+    let (one_in, one) = folder_and_last(one);
+    let (other_in, other) = folder_and_last(other);
+    one_in == other_in && (one.eq_ignore_ascii_case(other) || !plain(one) || !plain(other))
+}
+
+/// The bytes of `name` before its last slash, none at the top, and those after it.
+fn folder_and_last(name: &OsStr) -> (&[u8], &[u8]) {
+    let mut parts = name.as_encoded_bytes().rsplitn(2, |byte| *byte == b'/');
+    let last = parts.next().unwrap_or_default();
+    (parts.next().unwrap_or_default(), last)
+}
+
+/// Whether a file system can have no other name for `part` than one that differs in the case of
+/// its ASCII letters.
+fn plain(part: &[u8]) -> bool {
+    part.is_ascii()
+        && !part.iter().any(|byte| matches!(byte, b'~' | b':'))
+        && !matches!(part.last(), Some(b'.' | b' '))
 }
 
 /// One step of a walk.
@@ -134,28 +357,32 @@ fn steps_back_from(target: &Path) -> impl Iterator<Item = Step> + '_ {
         })
 }
 
-/// Follows `link` as the system does. When the walk leaves `checkout`, the first changed name it
-/// passed until then, the link's own included. Nothing when it stays inside, and nothing when it
-/// leaves with none of those names changed.
-fn altered_on_the_way_out(checkout: &Path, link: &Path, changed: &Changed) -> Option<PathBuf> {
+/// Follows `link` as the system does. When the walk leaves `checkout`, the first name it passed
+/// until then that counts, the link's own included. Nothing when it stays inside, and nothing
+/// when it leaves with none of those names counting.
+fn counted_on_the_way_out(
+    checkout: &Path,
+    link: &Path,
+    names: &Names<impl Fn(&OsStr) -> bool>,
+) -> Option<OsString> {
     // Where the walk stands: a path from the top with no link in it.
     let mut at = link.parent()?.to_path_buf();
     let mut ahead = vec![Step::Into(link.file_name()?.to_owned())];
-    let mut altered = None;
+    let mut counted = None;
     let mut followed = 0;
     while let Some(step) = ahead.pop() {
         match step {
-            Step::Away => return altered,
+            Step::Away => return counted,
             Step::Up => {
                 if !at.pop() {
-                    return altered;
+                    return counted;
                 }
                 continue;
             }
             Step::Into(name) => at.push(name),
         }
-        if altered.is_none() && changed.holds(&at) {
-            altered = Some(at.clone());
+        if counted.is_none() {
+            counted = Some(slashed(&at)).filter(|name| names.counts(name));
         }
         let here = checkout.join(&at);
         match fs::symlink_metadata(&here) {
@@ -165,7 +392,7 @@ fn altered_on_the_way_out(checkout: &Path, link: &Path, changed: &Changed) -> Op
                 }
                 followed += 1;
                 let Ok(target) = fs::read_link(&here) else {
-                    return altered;
+                    return counted;
                 };
                 at.pop();
                 ahead.extend(steps_back_from(&target));
@@ -174,66 +401,22 @@ fn altered_on_the_way_out(checkout: &Path, link: &Path, changed: &Changed) -> Op
             // A gate can make a folder there, so the walk goes on as through one.
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(_) => return altered,
+            Err(_) => return counted,
         }
     }
     None
 }
 
-/// What the change altered, in lower case: a file system may not tell the two apart.
-enum Changed {
-    Paths(BTreeSet<String>),
-    /// The list could not be read. The ends of the diff's lines that name a path.
-    Diff(Vec<String>),
-}
-
-impl Changed {
-    fn new(changed: &PathSet, diff: &str) -> Self {
-        match changed.prefixes() {
-            Some(paths) => Self::Paths(
-                paths
-                    .iter()
-                    .map(|path| path.as_str().to_lowercase())
-                    .collect(),
-            ),
-            None => Self::Diff(
-                diff.lines()
-                    .filter_map(|line| {
-                        DIFF_NAMES
-                            .iter()
-                            .find_map(|before| line.strip_prefix(before))
-                    })
-                    .map(|named| named.trim_end_matches(['\t', '"']).to_lowercase())
-                    .collect(),
-            ),
-        }
-    }
-
-    fn holds(&self, path: &Path) -> bool {
-        let name = slashed(path);
-        let lower = name.to_lowercase();
-        match self {
-            Self::Paths(paths) => paths.contains(&lower),
-            // Only the end is compared: Git's configuration can change what stands before it.
-            Self::Diff(named) => {
-                quoted_by_git(&name) || named.iter().any(|named| named.ends_with(&lower))
-            }
-        }
-    }
-}
-
-/// Whether a diff may hold `name` only quoted and escaped, which is not undone here.
-fn quoted_by_git(name: &str) -> bool {
-    name.chars()
-        .any(|letter| !letter.is_ascii() || letter.is_ascii_control() || "\"\\".contains(letter))
-}
-
 /// `path` with a slash between its names, as Git spells it.
-fn slashed(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+fn slashed(path: &Path) -> OsString {
+    let mut name = OsString::new();
+    for component in path.components() {
+        if !name.is_empty() {
+            name.push("/");
+        }
+        name.push(component);
+    }
+    name
 }
 
 #[cfg(test)]
@@ -261,14 +444,14 @@ mod tests {
         }
     }
 
-    fn found(checkout: &Path, changed: &PathSet, diff: &str) -> Option<GateFailure> {
-        failure("check", checkout, changed, diff).expect("the checkout is read")
+    fn found(checkout: &Path, changed: &PathSet) -> Option<GateFailure> {
+        failure("check", checkout, changed).expect("the checkout is read")
     }
 
-    /// The line of the list for `link`.
+    /// The line of the list for `link`, which counts itself.
     fn line_of(checkout: &Path, link: &str) -> String {
         let target = fs::read_link(checkout.join(link)).expect("a link");
-        format!("{link} -> {}", target.display())
+        format!("\"{link}\" -> {}", head(&format!("{target:?}"), 200))
     }
 
     #[test]
@@ -281,7 +464,6 @@ mod tests {
         let failed = found(
             &checkout,
             &paths(&["deep/inner", "file.txt", "gone.txt", "packages"]),
-            "",
         )
         .expect("two links lead out");
         let attempt = crate::engine::classify::gate_failure(&failed);
@@ -289,24 +471,25 @@ mod tests {
         assert_eq!(
             attempt.reason,
             "gate `check` failed: not run, because with this change a link leads out of its \
-             checkout: `deep/inner` (and 1 more)"
+             checkout: \"deep/inner\" (and 1 more)"
         );
         assert_eq!(
             failed.log_tail,
             format!(
                 "With this change these links lead out of the checkout:\n{}\n{}\nNo gate was run: \
                  a gate that follows such a link reads or changes files that are not part of the \
-                 change. Remove the links, point each at a path inside the checkout, or put back \
-                 what the change altered on its way.",
+                 change. Remove each link this change made, or point it at a path inside the \
+                 checkout. Leave a link that was there before as it is, and put back what the \
+                 change altered on its way.",
                 line_of(&checkout, "deep/inner"),
                 line_of(&checkout, "packages")
             )
         );
 
-        let one = found(&checkout, &paths(&["packages"]), "").expect("one link leads out");
+        let one = found(&checkout, &paths(&["packages"])).expect("one link leads out");
         assert_eq!(
             one.summary,
-            "not run, because with this change a link leads out of its checkout: `packages`"
+            "not run, because with this change a link leads out of its checkout: \"packages\""
         );
     }
 
@@ -314,16 +497,19 @@ mod tests {
     fn a_link_that_was_not_changed_is_not_looked_at() {
         let (_tree, checkout, outside) = checkout_beside_a_folder("links-unchanged");
         link_directory(&outside, &checkout.join("earlier"));
-        assert!(
-            checkout.join("earlier").join("theirs.txt").exists(),
-            "the premise: the removed path below is answered through the link"
-        );
+        for beside in ["not-earlier", "earlier-too", "deep/earlier"] {
+            write_file(&checkout.join(beside), b"in the change\n");
+        }
         for changed in [
             paths(&[]),
             paths(&["file.txt"]),
-            paths(&["file.txt", "earlier/theirs.txt"]),
+            paths(&["file.txt", "not-earlier"]),
+            paths(&["earlier-too"]),
+            paths(&["deep/earlier"]),
+            // Two that the change removed.
+            paths(&["lier", "earl"]),
         ] {
-            let failed = found(&checkout, &changed, "+++ b/earlier\n");
+            let failed = found(&checkout, &changed);
             assert!(failed.is_none(), "{changed:?}: {failed:?}");
         }
     }
@@ -332,76 +518,114 @@ mod tests {
     #[test]
     fn an_older_link_counts_when_the_change_altered_its_way() {
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-older");
-        link_directory(Path::new("vendor/../outside"), &checkout.join("earlier"));
-        link_directory(Path::new("."), &checkout.join("vendor"));
-        let naming = |name: &str| format!("--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+.\n");
+        write_file(&checkout.join("made/new.txt"), b"in the change\n");
+        create_dir(&checkout.join("module"));
+        create_dir(&checkout.join("holder/module"));
+        write_file(&checkout.join(".git/HEAD"), b"Git's own\n");
+        for (link, target) in [
+            ("vendor", "."),
+            ("to-made", "made"),
+            ("by-file", "file.txt/../../outside"),
+            ("by-git", ".git/../../outside"),
+            ("by-gone", "gone/../../outside"),
+            ("by-holder", "holder/../../outside"),
+            ("by-link", "vendor/../outside"),
+            ("by-made", "made/../../outside"),
+            ("by-module", "module/../../outside"),
+            ("by-second-link", "to-made/../../outside"),
+        ] {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+        let listed = |changed: &[&str]| -> Vec<String> {
+            let Some(failed) = found(&checkout, &paths(changed)) else {
+                return Vec::new();
+            };
+            let lines: Vec<&str> = failed.log_tail.lines().collect();
+            let [_, listed @ .., _] = lines.as_slice() else {
+                panic!("{changed:?}: a list between two sentences: {failed:?}");
+            };
+            listed.iter().map(|line| (*line).to_owned()).collect()
+        };
 
-        for (changed, diff) in [
-            (paths(&["file.txt", "vendor"]), String::new()),
-            (paths(&["VENDOR"]), String::new()),
-            (PathSet::RepoWide, naming("vendor")),
-            (PathSet::RepoWide, naming("Vendor")),
+        let by_file =
+            r#""by-file" -> "file.txt/../../outside" (the change altered "file.txt", on its way)"#;
+        let by_link =
+            r#""by-link" -> "vendor/../outside" (the change altered "vendor", on its way)"#;
+        let by_made = r#""by-made" -> "made/../../outside" (the change added "made", on its way, or altered everything in it)"#;
+        let by_second_link = r#""by-second-link" -> "to-made/../../outside" (the change added "made", on its way, or altered everything in it)"#;
+        for (changed, lines) in [
+            (&["vendor"][..], &[by_link][..]),
+            // The link took the place of a folder, and through it the old path is found again.
+            (&["vendor", "vendor/file.txt"], &[by_link]),
+            (&["file.txt"], &[by_file]),
+            // The file took the place of a folder.
+            (&["file.txt", "file.txt/old.txt"], &[by_file]),
+            (&["made/new.txt"], &[by_made, by_second_link]),
+            (
+                &["gone"],
+                &[r#""by-gone" -> "gone/../../outside" (the change altered "gone", on its way)"#],
+            ),
+            (
+                &["gone/old.txt"],
+                &[
+                    r#""by-gone" -> "gone/../../outside" (the change added "gone", on its way, or altered everything in it)"#,
+                ],
+            ),
+            (
+                &["module"],
+                &[
+                    r#""by-module" -> "module/../../outside" (the change altered "module", on its way)"#,
+                ],
+            ),
+            (
+                &["holder/module"],
+                &[
+                    r#""by-holder" -> "holder/../../outside" (the change added "holder", on its way, or altered everything in it)"#,
+                ],
+            ),
+            // Empty folders, one in another, and Git's own were there before.
+            (&[], &[]),
+            (&["other.txt"], &[]),
         ] {
-            let failed = found(&checkout, &changed, &diff)
-                .unwrap_or_else(|| panic!("{changed:?} {diff:?}: the link counts"));
-            assert!(
-                failed.summary.ends_with(": `earlier`"),
-                "{changed:?} {diff:?}: {failed:?}"
-            );
-            assert_eq!(
-                failed.log_tail.lines().nth(1),
-                Some("earlier -> vendor/../outside (the change altered vendor, on its way)"),
-                "{changed:?} {diff:?}"
-            );
+            assert_eq!(listed(changed), lines, "{changed:?}");
         }
-        for (changed, diff) in [
-            (paths(&["file.txt", "vendor/file.txt"]), String::new()),
-            (PathSet::RepoWide, naming("file.txt")),
-        ] {
-            let failed = found(&checkout, &changed, &diff);
-            assert!(failed.is_none(), "{changed:?} {diff:?}: {failed:?}");
-        }
+
+        write_file(&checkout.join("made/old.txt"), b"left alone\n");
+        assert_eq!(
+            listed(&["made/new.txt"]),
+            Vec::<String>::new(),
+            "the file that was left alone shows that the folder was there before"
+        );
+        assert_eq!(
+            listed(&["made/new.txt", "made/old.txt"]),
+            [by_made, by_second_link]
+        );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_change_that_could_not_be_read_has_the_links_its_diff_names_looked_at() {
-        let (_tree, checkout, outside) = checkout_beside_a_folder("links-unreadable");
+    fn every_link_out_counts_when_the_change_has_no_list() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-no-list");
         create_dir(&checkout.join(".git"));
-        for link in [".git/hooks", "linked tools", "packages"] {
-            link_directory(&outside, &checkout.join(link));
-        }
-        let named_by = |diff: &str| found(&checkout, &PathSet::RepoWide, diff);
-
-        for diff in [
-            "",
-            "--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-packages\n+linked tools\n",
-            "--- /dev/null\n+++ \"b/a\\\\b\"\n--- /dev/null\n+++ b/.git/hooks\n",
+        for (link, target) in [
+            (".git/hooks", "../../outside"),
+            ("earlier", "../outside"),
+            ("inside", "file.txt"),
         ] {
-            let failed = named_by(diff);
-            assert!(failed.is_none(), "{diff:?}: {failed:?}");
-        }
-        for (diff, link) in [
-            ("--- /dev/null\n+++ b/packages\n", "packages"),
-            ("--- /dev/null\n+++ packages\n", "packages"),
-            ("--- a/packages\n+++ /dev/null\n", "packages"),
-            ("rename from old\nrename to packages\n", "packages"),
-            ("rename from packages\nrename to new\n", "packages"),
-            ("copy from old\ncopy to packages\n", "packages"),
-            ("--- /dev/null\n+++ b/linked tools\t\n", "linked tools"),
-        ] {
-            let failed = named_by(diff).unwrap_or_else(|| panic!("{diff:?}: the link counts"));
-            assert!(
-                failed.summary.ends_with(&format!(": `{link}`")),
-                "{diff:?}: {failed:?}"
-            );
+            link_directory(Path::new(target), &checkout.join(link));
         }
 
-        link_directory(&outside, &checkout.join("b\u{fc}cher"));
-        let failed = named_by("").expect("a name a diff only holds escaped counts");
-        assert!(
-            failed.summary.ends_with(": `b\u{fc}cher`"),
-            "{:?}",
-            failed.summary
+        let failed = found(&checkout, &PathSet::RepoWide).expect("the older link counts");
+        assert_eq!(
+            failed.log_tail,
+            "With this change these links lead out of the checkout:\n\
+             \"earlier\" -> \"../outside\"\n\
+             No gate was run: a gate that follows such a link reads or changes files that are not \
+             part of the change. Remove each link this change made, or point it at a path inside \
+             the checkout. Leave a link that was there before as it is, and put back what the \
+             change altered on its way. The change holds a file whose name has a backslash in it \
+             or is not UTF-8, so which links it altered cannot be told, and every link that leads \
+             out counts. Give that file another name, or put it back if it was there before."
         );
     }
 
@@ -439,13 +663,13 @@ mod tests {
         for (cases, leads_out) in [(&inside[..], false), (&out[..], true)] {
             for &(link, target) in cases {
                 link_directory(Path::new(target), &checkout.join(link));
-                let failed = found(&checkout, &paths(&[link]), "");
+                let failed = found(&checkout, &paths(&[link]));
                 assert_eq!(
                     failed.as_ref().map(|failed| failed.summary.as_str()),
                     leads_out
                         .then(|| format!(
                             "not run, because with this change a link leads out of its checkout: \
-                             `{link}`"
+                             \"{link}\""
                         ))
                         .as_deref(),
                     "{link} -> {target}"
@@ -457,35 +681,61 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn what_the_worker_is_told_is_bounded_and_one_line_for_each_link() {
-        let (_tree, checkout, outside) = checkout_beside_a_folder("links-bounded");
-        let names: Vec<String> = (0..400).map(|link| format!("link\n{link:03}")).collect();
-        for name in &names {
-            link_directory(&outside, &checkout.join(name));
-        }
-        let changed = paths(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-bounded");
+        let folder = "w".repeat(240);
+        write_file(&checkout.join(&folder).join("new.txt"), b"in the change\n");
+        let changed = paths(&[&format!("{folder}/new.txt")]);
+        let link_up_to = |links: std::ops::Range<usize>| {
+            for link in links {
+                link_directory(
+                    Path::new(&format!("{folder}/../../outside")),
+                    &checkout.join(format!("{link:02}\n{}", "n".repeat(240))),
+                );
+            }
+            found(&checkout, &changed).expect("every link leads out")
+        };
+        // Two hundred bytes of each name, its first quote and its escape included.
+        let name = |link: usize| format!("\"{link:02}\\n{}\u{2026}", "n".repeat(195));
+        let way = format!("\"{}\u{2026}", "w".repeat(199));
+        let mut listed: Vec<String> = (0..10)
+            .map(|link| {
+                format!(
+                    "{} -> {way} (the change added {way}, on its way, or altered everything in it)",
+                    name(link)
+                )
+            })
+            .collect();
 
-        let failed = found(&checkout, &changed, "").expect("every link leads out");
-        assert_eq!(
-            failed.summary,
-            "not run, because with this change a link leads out of its checkout: `link 000` (and \
-             399 more)"
-        );
-        assert!(
-            failed.log_tail.len() <= FEEDBACK_TAIL_BYTES + '\u{2026}'.len_utf8(),
-            "{} bytes",
-            failed.log_tail.len()
-        );
-        let lines: Vec<&str> = failed.log_tail.lines().collect();
-        let (last, listed) = lines.split_last().expect("a text");
-        assert!(last.starts_with("No gate was run: "), "{last}");
-        // The first line kept may be cut; every other one is a whole line of the list.
-        let whole = &listed[1..];
-        assert!(whole.len() > 10, "{listed:#?}");
-        for (line, link) in whole.iter().zip(400 - whole.len()..) {
+        for (links, more, last) in [
+            (0..10, "(and 9 more)", None),
+            (10..12, "(and 11 more)", Some("and 2 more")),
+        ] {
+            let failed = link_up_to(links);
             assert_eq!(
-                *line,
-                format!("link {link:03} -> {}", outside.display()),
-                "{listed:#?}"
+                failed.summary,
+                format!(
+                    "not run, because with this change a link leads out of its checkout: {} {more}",
+                    name(0)
+                )
+            );
+            assert!(
+                failed.log_tail.len() < crate::gates::FEEDBACK_TAIL_BYTES,
+                "{} bytes",
+                failed.log_tail.len()
+            );
+            listed.extend(last.map(str::to_owned));
+            let lines: Vec<&str> = failed.log_tail.lines().collect();
+            let [first, between @ .., end] = lines.as_slice() else {
+                panic!("a list between two sentences: {lines:#?}");
+            };
+            assert_eq!(
+                *first,
+                "With this change these links lead out of the checkout:"
+            );
+            assert_eq!(between, listed);
+            assert!(
+                end.starts_with("No gate was run: ") && end.ends_with(" on its way."),
+                "{end}"
             );
         }
     }

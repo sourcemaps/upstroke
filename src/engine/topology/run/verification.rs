@@ -304,10 +304,21 @@ pub fn verification_body(
                 ),
             })
         })?;
+    let onto = crate::workspace_manager::ObjectId::new(job.head.0.clone()).map_err(|refusal| {
+        JudgeError::Other(UpstrokeError::Refused {
+            message: format!(
+                "the recorded head of sequence {} is not an object id: {refusal}",
+                job.sequence.0
+            ),
+        })
+    })?;
     let identities = SequenceIdentities::new(job.sequence);
     work.judge().judge(
         &Subject {
-            snapshot: SnapshotOf::Commit(proposed),
+            snapshot: SnapshotOf::Commit {
+                commit: proposed,
+                onto,
+            },
             disposal: SnapshotDisposal::AfterTheTerminal,
             names: JudgeNames::Integration {
                 sequence: u64::from(job.sequence.0),

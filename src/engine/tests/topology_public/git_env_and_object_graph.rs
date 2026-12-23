@@ -340,7 +340,7 @@ pub(super) fn run_a_link_to_the_operators_packages_fails_the_attempt_before_a_ga
     assert!(
         first["failure"]["reason"]
             .as_str()
-            .is_some_and(|reason| reason.contains("leads out of its checkout: `node_modules`")),
+            .is_some_and(|reason| reason.contains("leads out of its checkout: \"node_modules\"")),
         "the failure names the link: {first:#}"
     );
     let reviews = |record: &serde_json::Value| record["reviews"].as_array().map(Vec::len);
@@ -428,11 +428,10 @@ pub(super) fn run_linked_registry_topology_helper() {
     opts.legacy_writer = false;
     opts.config_path = Some(repo.join("upstroke.toml"));
     opts.private_root = Some(private);
-    // The backslash makes the list of changed paths unreadable, so the diff is what is read.
     let stub = TopologyStub::new(
         &format!(
             "if [ -e '{mark}' ]; then rm -f latest; else \
-             ln -s '{outside}' latest && : > 'a\\b' && : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
+             ln -s '{outside}' latest && : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
             mark = beside.join("the-worker-linked").display(),
             outside = beside.join("outside").display()
         ),
@@ -445,7 +444,7 @@ pub(super) fn run_linked_registry_topology_helper() {
     assert!(
         records[0]["failure"]["reason"]
             .as_str()
-            .is_some_and(|reason| reason.ends_with(": `latest`")),
+            .is_some_and(|reason| reason.ends_with(": \"latest\"")),
         "the first attempt failed for its own link and not for the earlier one: {records:#?}"
     );
     assert_eq!(
@@ -541,7 +540,7 @@ pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_n
     assert!(
         rejected["data"]["disposition"]
             .to_string()
-            .contains("`packages`"),
+            .contains(r#"\"packages\""#),
         "the rejection names the link: {rejected:#}"
     );
     assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");

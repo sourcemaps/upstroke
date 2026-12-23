@@ -162,7 +162,10 @@ fn a_completed_review_is_charged_before_its_processes_are_checked_against_the_gr
     }
     .judge(
         &Subject {
-            snapshot: SnapshotOf::Commit(proposed),
+            snapshot: SnapshotOf::Commit {
+                commit: proposed.clone(),
+                onto: proposed,
+            },
             disposal: SnapshotDisposal::AfterTheTerminal,
             names: JudgeNames::Integration {
                 sequence: u64::from(SEQUENCE),
@@ -258,7 +261,10 @@ fn a_review_pass_registers_and_holds_its_pair_while_its_process_runs() {
     }
     .judge(
         &Subject {
-            snapshot: SnapshotOf::Commit(proposed),
+            snapshot: SnapshotOf::Commit {
+                commit: proposed.clone(),
+                onto: proposed,
+            },
             disposal: SnapshotDisposal::AfterTheTerminal,
             names: JudgeNames::Attempt {
                 key: dispatched.key.0,
