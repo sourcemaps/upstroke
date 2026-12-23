@@ -4629,6 +4629,292 @@ fn a_registration_that_vanishes_after_the_scan_still_has_its_store_synced() {
     );
 }
 
+/// The wait a store's barriers take on Windows, driven on every platform. An
+/// attempt refused with either error of a handle that is still closing is made
+/// again, and its answer is returned; any other error is returned at once; and
+/// a refusal that stays is returned as the last attempt had it, after the whole
+/// budget. The seam the Windows test acts through is called once per refusal.
+#[test]
+fn barriers_refused_by_a_closing_handle_are_taken_again_within_the_budget() {
+    let refused = |attempt: u32, source: std::io::Error| UpstrokeError::Io {
+        path: PathBuf::from(format!("attempt-{attempt}")),
+        source,
+    };
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _observing = super::fixture::observe_refused_barriers(Box::new({
+        let seen = std::rc::Rc::clone(&seen);
+        move |attempt| seen.borrow_mut().push(attempt)
+    }));
+
+    for code in [5, 32] {
+        let mut made = 0;
+        let answer = repeat_while_a_handle_closes(|| {
+            made += 1;
+            if made < 3 {
+                Err(refused(made, std::io::Error::from_raw_os_error(code)))
+            } else {
+                Ok(made)
+            }
+        });
+        assert_eq!(
+            answer.expect("the third attempt answers"),
+            3,
+            "error {code}"
+        );
+        assert_eq!(seen.take(), [1, 2], "error {code}");
+    }
+
+    for source in [
+        std::io::Error::from(std::io::ErrorKind::NotFound),
+        std::io::Error::other("no error of the operating system"),
+    ] {
+        let (kind, mut source, mut made) = (source.kind(), Some(source), 0);
+        let error = repeat_while_a_handle_closes::<()>(|| {
+            made += 1;
+            Err(refused(made, source.take().expect("one attempt is made")))
+        })
+        .expect_err("it is not waited out");
+        assert!(
+            matches!(&error, UpstrokeError::Io { source, .. } if source.kind() == kind),
+            "it is returned as it is: {error}"
+        );
+        assert_eq!((made, seen.take()), (1, Vec::new()), "{kind:?}");
+    }
+
+    let mut made = 0;
+    let error = repeat_while_a_handle_closes::<()>(|| {
+        made += 1;
+        Err(refused(made, std::io::Error::from_raw_os_error(5)))
+    })
+    .expect_err("a refusal that stays is returned");
+    assert_eq!(made, ATTEMPTS, "after the whole budget");
+    assert_eq!(seen.take(), (1..=ATTEMPTS).collect::<Vec<_>>());
+    assert!(
+        matches!(
+            &error,
+            UpstrokeError::Io { path, source }
+                if source.raw_os_error() == Some(5)
+                    && path == Path::new(&format!("attempt-{ATTEMPTS}"))
+        ),
+        "the last attempt's own error: {error}"
+    );
+}
+
+/// Remove the empty `directory` and keep the handle that removed it: the name
+/// stays, delete-pending, until the handle is dropped. The technique is
+/// `runner::container::tests::windows_posix_delete_pending`'s.
+#[cfg(windows)]
+fn hold_delete_pending(directory: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx,
+        SetFileInformationByHandle,
+    };
+
+    let handle = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(directory)
+        .expect("open the directory for deletion");
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("a small struct");
+    // SAFETY: `handle` is open for the duration of the call, `disposition` is a
+    // fully initialised `FILE_DISPOSITION_INFO_EX` and `size` is its size, which
+    // is the contract `FileDispositionInfoEx` documents.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size,
+        )
+    };
+    assert_ne!(
+        set,
+        0,
+        "mark the directory delete-pending: {}",
+        std::io::Error::last_os_error()
+    );
+    let premise = crate::util::fsync_dir(directory)
+        .expect_err("premise: a delete-pending directory refuses the barrier");
+    assert_eq!(
+        premise.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED as i32),
+        "premise: the kernel answers with error 5: {premise}"
+    );
+    handle
+}
+
+/// Observes a removal at every phase and keeps the barriers it takes.
+#[cfg(windows)]
+struct KeepingBarriers<'a>(&'a mut dyn EffectHooks, DurabilityLedger);
+
+#[cfg(windows)]
+impl EffectHooks for KeepingBarriers<'_> {
+    fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+        self.0.phase(site, phase)
+    }
+
+    fn durability_ledger(&self) -> DurabilityLedger {
+        self.1.clone()
+    }
+
+    fn refusal_cause(&self) -> Option<String> {
+        self.0.refusal_cause()
+    }
+}
+
+/// On Windows a directory another process is removing refuses every open until
+/// that process's handle closes. A removal meets the registration store like
+/// that when it syncs it, since any removal of the repository takes the store
+/// away when it emptied it.
+///
+/// Three removals take the store's barriers: one with its registration bound,
+/// one with none left, and the root's at finalization. Each meets here a store
+/// that is delete-pending. Released after the first refusal, the barriers are
+/// taken again, the store counts as absent, and the removal passes. Held
+/// throughout, the removal ends at the kernel's own error after the whole budget
+/// with whatever names the slot still there, or with the root, and passes once
+/// the handle has closed. Which attempt runs against which state is decided by
+/// the seam between two attempts and by no clock.
+#[cfg(windows)]
+#[test]
+fn a_store_another_removal_is_deleting_is_waited_for_by_every_removal_that_syncs_it() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+    assert_eq!(
+        A_HANDLE_CLOSES,
+        [ERROR_ACCESS_DENIED as i32, ERROR_SHARING_VIOLATION as i32]
+    );
+    for released in [true, false] {
+        let fixture = Fixture::created(&format!("store-being-deleted-{released}"));
+        let manager = &fixture.manager;
+        let common = manager.common_git_dir();
+        let store = common.join("worktrees");
+        let slot = fixture.task("alpha", 1);
+        let tracked = add_tracked(&fixture, manager, &slot);
+
+        let held: Rc<RefCell<Option<fs::File>>> = Rc::default();
+        let refusals = Rc::new(Cell::new(0));
+        let _observing = super::fixture::observe_refused_barriers(Box::new({
+            let (held, refusals) = (Rc::clone(&held), Rc::clone(&refusals));
+            move |attempt| {
+                refusals.set(attempt);
+                if released {
+                    drop(held.take());
+                }
+            }
+        }));
+        // The removal's answer, and the barriers of one that passed: the store
+        // is observed absent by the barrier of the directory above it.
+        let settle =
+            |place: &str, outcome: Result<(), UpstrokeError>, ledger: &DurabilityLedger| {
+                if released {
+                    outcome.unwrap_or_else(|error| {
+                        panic!("{place}: it does not wait for the store to go: {error}")
+                    });
+                    assert_eq!(refusals.replace(0), 1, "{place}: refused once");
+                    let records = ledger.records();
+                    let last = records.last().expect("the barriers are recorded");
+                    assert_eq!(last.path, common, "{place}: the last barrier");
+                    if let Some(entry) = &last.entry {
+                        assert_eq!((&entry.path, entry.present), (&store, false), "{place}");
+                    }
+                } else {
+                    let error = outcome.expect_err("the store refuses throughout");
+                    assert!(
+                        matches!(
+                            &error,
+                            UpstrokeError::Io { source, .. }
+                                if source.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                        ),
+                        "{place}: it ends at the kernel's own error: {error}"
+                    );
+                    assert_eq!(refusals.replace(0), ATTEMPTS, "{place}: the whole budget");
+                    assert!(held.take().is_some(), "{place}: the store was held");
+                }
+                assert!(!store.exists(), "{place}: the store goes with its handle");
+            };
+
+        let removals = super::fixture::observe_removal_attempts(Box::new({
+            let (held, admin, store) = (Rc::clone(&held), tracked.admin.clone(), store.clone());
+            move |_| {
+                if admin.try_exists().is_ok_and(|there| !there) && held.borrow().is_none() {
+                    held.replace(Some(hold_delete_pending(&store)));
+                }
+            }
+        }));
+        let ledger = DurabilityLedger::recording();
+        let outcome =
+            manager.remove_worktree(&mut KeepingBarriers(&mut NoHooks, ledger.clone()), &slot);
+        drop(removals);
+        settle("a bound registration", outcome, &ledger);
+        assert!(
+            !tracked.checkout.exists() && !tracked.admin.exists() && tracked.intent.exists(),
+            "the checkout and its registration are gone, the intent is not"
+        );
+
+        let make_and_hold = || {
+            create_dir(&store);
+            held.replace(Some(hold_delete_pending(&store)));
+        };
+        let ledger = DurabilityLedger::recording();
+        let outcome = manager.remove_worktree(
+            &mut KeepingBarriers(
+                &mut AtPhase::new(slot.remove_site(), HookPhase::Before, make_and_hold),
+                ledger.clone(),
+            ),
+            &slot,
+        );
+        settle("no registration left", outcome, &ledger);
+        assert!(tracked.intent.exists(), "the intent stays");
+        manager
+            .remove_worktree(&mut NoHooks, &slot)
+            .expect("the next attempt converges");
+        manager
+            .remove_intent(&mut NoHooks, &slot)
+            .expect("and its intent goes");
+
+        let ledger = DurabilityLedger::recording();
+        let outcome = remove_root_as_finalization_does(
+            manager,
+            &mut KeepingBarriers(
+                &mut AtPhase::new(
+                    EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot),
+                    HookPhase::Before,
+                    make_and_hold,
+                ),
+                ledger.clone(),
+            ),
+        );
+        settle("the root's removal", outcome.map(|_| ()), &ledger);
+        assert_eq!(
+            manager.execution_root().exists(),
+            !released,
+            "the root goes only when the store's barriers held"
+        );
+        if !released {
+            assert_root_stands(manager, "a store held throughout");
+            assert!(
+                remove_root_as_finalization_does(manager, &mut NoHooks)
+                    .expect("the next attempt converges"),
+                "the root is removed"
+            );
+        }
+    }
+}
+
 /// A `gitdir` that names no checkout refuses the removal whether or not a
 /// writer may be alive, before anything is deleted: unlike an empty one, no
 /// interrupted add is known to leave it, and nothing says which checkout it

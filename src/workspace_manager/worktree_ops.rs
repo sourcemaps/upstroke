@@ -20,9 +20,9 @@ use super::refuse_git_dir_over_budget;
 use super::{
     Again, Destination, EffectHooks, InstanceTag, Leaf, ObjectId, Primitive, Quiescence, Refusal,
     RegistrationStore, RegistryHold, RemovalBinding, Slot, Snapshot, SnapshotHead, SnapshotInput,
-    SnapshotName, SnapshotObject, VerifyFailure, WorkspaceManager, WriterProof, canonical_prefix,
-    funnel, funnel_lending, refuse_reparse_points, remove_tree_once_handles_close,
-    tolerant_registry_access,
+    SnapshotName, SnapshotObject, VerifyFailure, WorkspaceManager, WriterProof,
+    barriers_once_handles_close, canonical_prefix, funnel, funnel_lending, refuse_reparse_points,
+    remove_tree_once_handles_close, tolerant_registry_access,
 };
 
 impl WorkspaceManager {
@@ -427,7 +427,7 @@ impl WorkspaceManager {
     ) -> Result<(), UpstrokeError> {
         let admin = match registration {
             Some(admin) => self.registration_spelled(admin)?,
-            None => self.registration_unbound(path)?,
+            None => barriers_once_handles_close(|| self.registration_unbound(path))?,
         };
         self.revalidate_acted_through_instance(
             Primitive::RemoveWorktree,
@@ -581,6 +581,10 @@ impl WorkspaceManager {
     /// Behind a link that names nothing, the directory above the store may be
     /// gone as well, and then holds nothing to sync. Everywhere else its
     /// absence is the barrier's error.
+    ///
+    /// Another removal may be taking the store away meanwhile, which on Windows
+    /// refuses every open of it until that removal's handle closes: the
+    /// barriers wait for that ([`barriers_once_handles_close`]).
     fn sync_registration_removed(
         &self,
         admin: &Path,
@@ -589,22 +593,24 @@ impl WorkspaceManager {
         let store = admin.parent().ok_or_else(|| UpstrokeError::Git {
             message: format!("{} has no parent directory", admin.display()),
         })?;
-        let settled = match sync_checkout_removed(admin, store, ledger) {
-            // A store at the root of its volume has nothing above it.
-            Ok(true) if store.parent().is_some() => sync_directory_entry(store, ledger),
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        };
-        match settled {
-            Err(UpstrokeError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound
-                    && self.store_gone_behind_link()?.is_some() => {}
-            settled => settled?,
-        }
-        if store.parent() != Some(self.common_git_dir.as_path()) {
-            sync_directory_entry(&self.common_git_dir.join("worktrees"), ledger)?;
-        }
-        Ok(())
+        barriers_once_handles_close(|| {
+            let settled = match sync_checkout_removed(admin, store, ledger) {
+                // A store at the root of its volume has nothing above it.
+                Ok(true) if store.parent().is_some() => sync_directory_entry(store, ledger),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
+            match settled {
+                Err(UpstrokeError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+                        && self.store_gone_behind_link()?.is_some() => {}
+                settled => settled?,
+            }
+            if store.parent() != Some(self.common_git_dir.as_path()) {
+                sync_directory_entry(&self.common_git_dir.join("worktrees"), ledger)?;
+            }
+            Ok(())
+        })
     }
 
     // -----------------------------------------------------------------------

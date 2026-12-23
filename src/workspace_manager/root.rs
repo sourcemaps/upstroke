@@ -14,7 +14,8 @@ use crate::topology::effects::{EffectSiteId, WorktreeSite};
 
 use super::{
     DurabilityLedger, EffectHooks, Leaf, Primitive, RegistrationStore, WorkspaceManager,
-    WriterProof, directory_is_empty, funnel, refuse_reparse_points, strip_verbatim, sync_directory,
+    WriterProof, barriers_once_handles_close, directory_is_empty, funnel, refuse_reparse_points,
+    strip_verbatim, sync_directory,
 };
 
 /// How `Worktree.CreateExecutionRoot` makes the root itself.
@@ -233,7 +234,7 @@ impl WorkspaceManager {
                     }
                 }
                 if removal == RootRemoval::AtFinalization {
-                    self.sync_registration_store(&ledger)?;
+                    barriers_once_handles_close(|| self.sync_registration_store(&ledger))?;
                 }
                 for scaffolding in [
                     self.hooks_dir(),
@@ -296,7 +297,8 @@ impl WorkspaceManager {
     /// be a link, and the link of one pinned at derivation must still lead to
     /// its target. A store that is gone, by its name or behind its link
     /// ([`Self::store_gone_behind_link`]), has nothing to sync, and its absence
-    /// is held by the directory above it.
+    /// is held by the directory above it. The caller waits while another
+    /// removal is taking the store away ([`barriers_once_handles_close`]).
     ///
     /// # Errors
     ///
