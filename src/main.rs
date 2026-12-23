@@ -33,6 +33,7 @@ use upstroke::error::UpstrokeError;
 use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
 use upstroke::planner::prepare;
+use upstroke::skill;
 use upstroke::status;
 use upstroke::tracker;
 use upstroke::util::terminal::{answer_resume_advice, one_line};
@@ -225,6 +226,11 @@ enum Command {
         )]
         #[arg(long)]
         dry_run: bool,
+    },
+    #[command(about = "Show, install or delete the skill that shows an agent how to use upstroke")]
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
     },
 }
 
@@ -546,6 +552,49 @@ impl Scope {
     }
 }
 
+#[derive(Subcommand)]
+enum SkillCommand {
+    #[command(about = "Show where the skill is installed for each agent; changes nothing")]
+    Status,
+    #[command(about = "Write the skill into one agent's skill folder")]
+    Install {
+        #[arg(help = "Agent whose skill folder to use")]
+        #[arg(long, value_enum)]
+        agent: SkillAgent,
+        #[arg(help = "Replace a SKILL.md that differs from the one this upstroke writes")]
+        #[arg(long)]
+        force: bool,
+    },
+    #[command(about = "Delete the skill from one agent's skill folder")]
+    Uninstall {
+        #[arg(help = "Agent whose skill folder to use")]
+        #[arg(long, value_enum)]
+        agent: SkillAgent,
+        #[arg(help = "Delete a SKILL.md that differs from the one this upstroke writes")]
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SkillAgent {
+    ClaudeCode,
+    Codex,
+    Copilot,
+    Antigravity,
+}
+
+impl SkillAgent {
+    const fn chosen(self) -> skill::Agent {
+        match self {
+            Self::ClaudeCode => skill::Agent::ClaudeCode,
+            Self::Codex => skill::Agent::Codex,
+            Self::Copilot => skill::Agent::Copilot,
+            Self::Antigravity => skill::Agent::Antigravity,
+        }
+    }
+}
+
 impl From<Interaction> for InteractionMode {
     fn from(value: Interaction) -> Self {
         match value {
@@ -580,6 +629,7 @@ const fn command_class(command: &Command) -> CommandClass {
         | Command::ExportDecisions { .. }
         | Command::Amend { .. }
         | Command::Plan { .. }
+        | Command::Skill { .. }
         | Command::Answer { .. } => CommandClass::ReadOnly,
     }
 }
@@ -745,6 +795,95 @@ fn finish_close(
         }
         .into()),
     }
+}
+
+/// Looks once at the skill's place in `home`, makes the one change that is needed, and prints what
+/// was done.
+fn run_skill(
+    out: &mut dyn std::io::Write,
+    action: SkillCommand,
+    home: Option<PathBuf>,
+) -> anyhow::Result<ExitCode> {
+    let home = skill::Home::check(home)?;
+    let (agent, change, force) = match action {
+        SkillCommand::Status => {
+            print_skill(out, &skill::status(&home), None)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        SkillCommand::Install { agent, force } => (agent, skill::Change::Install, force),
+        SkillCommand::Uninstall { agent, force } => (agent, skill::Change::Uninstall, force),
+    };
+    let place = home.place(agent.chosen());
+    let step = skill::next_step(&place, change, force)?;
+    let done = match step {
+        skill::Step::Write => {
+            write_skill(&place, |file| file.write_all(skill::text().as_bytes()))?;
+            Some(format!("installed {}", place.shown()))
+        }
+        skill::Step::Delete => {
+            delete_skill(place.file())?;
+            Some(format!("deleted {}", place.shown()))
+        }
+        skill::Step::Nothing => None,
+    };
+    print_skill(out, &skill::report(&place, change, step), done.as_deref())?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Fills a new file beside SKILL.md, syncs and closes it, and renames it over that name, so that
+/// the name never holds half a text. On an error SKILL.md is as it was.
+fn write_skill(
+    place: &skill::Place,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let shown = place.shown();
+    let failed = |what: &str, error: &std::io::Error| {
+        format!("{what} {shown} failed: {error}. SKILL.md was not changed")
+    };
+    std::fs::create_dir_all(place.dir())
+        .map_err(|error| anyhow::Error::msg(failed("making the folder of", &error)))?;
+    let staged = place
+        .dir()
+        .join(format!(".staged-{}.tmp", upstroke::ulid::ulid()));
+    let mut file = std::fs::File::create_new(&staged)
+        .map_err(|error| anyhow::Error::msg(failed("making a new file beside", &error)))?;
+    // A late write error is reported by the sync, not by the close.
+    let filled = fill(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let problem = match filled {
+        Ok(()) => match std::fs::rename(&staged, place.file()) {
+            Ok(()) => return Ok(()),
+            Err(error) => failed("renaming the new file to", &error) + "; run it again",
+        },
+        Err(error) => failed("writing the new file beside", &error),
+    };
+    match std::fs::remove_file(&staged) {
+        Ok(()) => anyhow::bail!("{problem}"),
+        Err(error) => anyhow::bail!(
+            "{problem}. The new file {} could not be deleted either: {error}",
+            one_line(staged.display().to_string())
+        ),
+    }
+}
+
+/// Deletes `file` and leaves its directory. A look had found the file, so that it is gone is an
+/// error too.
+fn delete_skill(file: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::remove_file(file).map_err(|error| {
+        let shown = one_line(file.display().to_string());
+        anyhow::anyhow!("deleting {shown} failed: {error}. Nothing was changed")
+    })
+}
+
+/// Prints `text`. `done` names a change that was made before: it stays when the printing fails, so
+/// the error begins with it.
+fn print_skill(out: &mut dyn std::io::Write, text: &str, done: Option<&str>) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .with_context(|| match done {
+            Some(done) => format!("{done}, but the report could not be printed"),
+            None => "printing the skill report".to_owned(),
+        })
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -1062,6 +1201,11 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             })?;
             print_plan_report(&mut std::io::stdout(), &prepared.report())?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Skill { action } => {
+            let home = upstroke::util::user_upstroke_dir()
+                .and_then(|dir| dir.parent().map(std::path::Path::to_path_buf));
+            run_skill(&mut std::io::stdout(), action, home)
         }
     }
 }
