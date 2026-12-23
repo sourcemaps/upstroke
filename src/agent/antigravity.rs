@@ -68,6 +68,10 @@ const PROGRAM_FOLDERS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 /// The entries such a folder may hold: their texts reach the model, and they start nothing.
 const PASSING_ENTRIES: [&str; 2] = ["skills", "rules"];
 
+/// The CLI versions `PROGRAM_FOLDERS`, `PASSING_ENTRIES` and the effect of `SessionSettings` were
+/// measured with.
+const MEASURED_VERSIONS: [&str; 2] = ["1.6.2", "1.6.3"];
+
 /// Why no Antigravity worker may edit where another spelling can name one of `PROGRAM_FOLDERS`.
 pub(crate) const EDIT_REFUSAL: &str = "\
      an Antigravity worker cannot edit files here: this file system can take another spelling, such \
@@ -152,12 +156,27 @@ impl AgentAdapter for AntigravityAdapter {
         Ok(parse_output(out))
     }
 
-    fn discover(&self, _runner: &dyn Runner, _caps: &Caps) -> Result<Discovery, UpstrokeError> {
-        Ok(Discovery::unknown().with_note(
+    fn discover(&self, _runner: &dyn Runner, caps: &Caps) -> Result<Discovery, UpstrokeError> {
+        let mut discovery = Discovery::unknown().with_note(
             "auth state and the live model listing were not queried, because discovery for this \
              agent uses neither the network nor spend; the roster is the catalog shipped with \
              upstroke, not something confirmed here",
-        ))
+        );
+        discovery.notes.extend(self.version_warning(caps));
+        Ok(discovery)
+    }
+
+    fn version_warning(&self, caps: &Caps) -> Option<String> {
+        (!MEASURED_VERSIONS.contains(&caps.version.as_str())).then(|| {
+            format!(
+                "the installed Antigravity CLI reports version {:?}, and what keeps its attempts \
+                 from starting a checkout's programs and from running other commands was measured \
+                 only with {}: this version may read other folders or take its settings \
+                 differently",
+                caps.version,
+                MEASURED_VERSIONS.join(" and ")
+            )
+        })
     }
 
     fn check_before_start(&self, workspace: &Path) -> Result<(), UpstrokeError> {

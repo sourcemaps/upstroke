@@ -130,6 +130,12 @@ pub trait AgentAdapter: Send + Sync {
         Ok(None)
     }
 
+    /// What a user should know when the CLI's installed version is not one this adapter's limits
+    /// were measured with. `None` for an adapter that names no measured version.
+    fn version_warning(&self, _caps: &Caps) -> Option<String> {
+        None
+    }
+
     /// Looks at `workspace` again right before a worker's or reviewer's process starts in it;
     /// `build` ran before the invocation waited for its slot. An error keeps the process from
     /// starting.

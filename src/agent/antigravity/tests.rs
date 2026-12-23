@@ -994,6 +994,42 @@ mod suite {
     }
 
     #[test]
+    fn a_version_the_limits_were_not_measured_with_gets_a_warning() {
+        let (asked, _requests) = channel();
+        let agy = ScriptedAgy {
+            version: None,
+            help: answered("", ""),
+            asked,
+        };
+        for (version, measured) in [
+            ("1.6.2", true),
+            ("1.6.3", true),
+            ("1.6.4", false),
+            ("1.6.3-rc.1", false),
+            ("a build\u{1b} without a number", false),
+        ] {
+            let caps = Caps {
+                version: version.to_owned(),
+                ..certified()
+            };
+            let warning = AntigravityAdapter.version_warning(&caps);
+            assert_eq!(warning.is_none(), measured, "{version:?}: {warning:?}");
+            let notes = AntigravityAdapter
+                .discover(&agy, &caps)
+                .expect("discovery answers without the CLI")
+                .notes;
+            assert_eq!(notes[1..], warning.clone().into_iter().collect::<Vec<_>>());
+            if let Some(warning) = warning {
+                assert!(
+                    warning.contains(&format!("reports version {version:?}"))
+                        && warning.contains("measured only with 1.6.2 and 1.6.3:"),
+                    "{warning}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn discovery_asks_nothing_and_permissions_need_no_file() {
         let (asked, requests) = channel();
         let agy = ScriptedAgy {

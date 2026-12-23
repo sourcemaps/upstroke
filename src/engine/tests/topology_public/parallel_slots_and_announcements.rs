@@ -358,7 +358,7 @@ struct Plant {
 }
 
 /// A stub that numbers its invocations per role and writes down which were built and which
-/// started. Its check before a start is the Antigravity adapter's.
+/// started. Its check before a start is the Antigravity adapter's, and it warns of its version.
 #[cfg(unix)]
 struct StartCheckedStub {
     stub: TopologyStub,
@@ -427,6 +427,10 @@ impl AgentAdapter for StartCheckedStub {
         crate::agent::by_id("antigravity")
             .expect("the antigravity adapter")
             .check_before_start(workspace)
+    }
+
+    fn version_warning(&self, caps: &Caps) -> Option<String> {
+        Some(format!("nobody measured the stub's {}", caps.version))
     }
 }
 
@@ -524,6 +528,12 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
         assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
         let (built, started) = built_and_started(&markers);
         assert_eq!(built, started, "{tag}: nothing was planted, so all start");
+        let warned = |warning: &&String| warning.starts_with("nobody measured the stub's ");
+        assert_eq!(
+            report.warnings.iter().filter(warned).count(),
+            1,
+            "{tag}: the report has the agent's version warning once: {report:#?}"
+        );
     }
 
     for (tag, resumed) in [
