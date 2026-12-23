@@ -8484,15 +8484,30 @@ const OLDER_RESUME_TREE: &str = "UPSTROKE_TEST_OLDER_RESUME_TREE";
 #[cfg(unix)]
 const OLDER_RESUME_CASE: &str = "UPSTROKE_TEST_OLDER_RESUME_CASE";
 
-/// The two cases: no private root given, and an existing empty folder given.
+/// The three cases: no private root given, an existing empty folder given, and
+/// a home folder that is not the one the run was started under.
 #[cfg(unix)]
 const OLDER_RESUME_NO_ROOT: &str = "no-root";
 #[cfg(unix)]
 const OLDER_RESUME_ROOT_GIVEN: &str = "root-given";
+#[cfg(unix)]
+const OLDER_RESUME_OTHER_HOME: &str = "other-home";
 
-/// The older run, whose log `commit_run` begins at schema 3.
+/// The older run. Its log begins at schema 3 where `commit_run` writes it, and
+/// at schema 1 in the case of the other home.
 #[cfg(unix)]
 const OLDER_RUN: &str = "01M0000000000000000000HOME";
+
+/// What the case of the other home is about, under its scratch tree: the
+/// child's home folder, and the private root the run's log records.
+#[cfg(unix)]
+fn older_resume_home(root: &Path) -> PathBuf {
+    root.join("home")
+}
+#[cfg(unix)]
+fn older_resume_recorded_root(root: &Path) -> PathBuf {
+    root.join("first-home").join(".upstroke")
+}
 
 /// The line [`older_resume_child`] prints last, so that a child which did
 /// nothing cannot pass for one that held its case.
@@ -8522,11 +8537,12 @@ fn every_path_under(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The child of the test below: with no home folder, the resume of an older
-/// run under the case its parent names.
+/// The child of the two tests below: the resume of an older run under the case
+/// its parent names.
 #[cfg(unix)]
 #[test]
-#[ignore = "spawned by a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing"]
+#[ignore = "spawned by a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing \
+            and an_older_run_recorded_under_another_home_is_refused_and_changes_nothing"]
 fn older_resume_child() {
     struct NoAdapters;
 
@@ -8543,12 +8559,38 @@ fn older_resume_child() {
         return;
     };
     let root = PathBuf::from(root);
+    let home = (case == OLDER_RESUME_OTHER_HOME).then(|| older_resume_home(&root));
     assert!(
-        std::env::var_os("HOME").is_none() && std::env::var_os("USERPROFILE").is_none(),
-        "`{case}`: the premise is a process with neither HOME nor USERPROFILE"
+        std::env::var_os("HOME").map(PathBuf::from) == home
+            && std::env::var_os("USERPROFILE").is_none(),
+        "`{case}`: the premise is a process with neither HOME nor USERPROFILE, or with HOME alone \
+         in the case of the other home"
     );
 
     let mut opts = crate::engine::ResumeOptions::new(OLDER_RUN.to_owned(), root.join("checkout"));
+    if let Some(home) = home {
+        let Err(error) = crate::engine::resume(&opts) else {
+            panic!("`{case}`: the resume of a run whose log is one first line succeeded");
+        };
+        let UpstrokeError::Refused { message } = &error else {
+            panic!("`{case}`: the resume was not refused for the recorded folder: {error}");
+        };
+        assert_eq!(
+            *message,
+            format!(
+                "run `{OLDER_RUN}` recorded `{}` as the folder for its worktrees and logs, and \
+                 today's home folder gives `{}`. A resume goes on only in the folder today's home \
+                 folder gives. Nothing was locked, created or changed. If you started this run \
+                 under another home folder, set HOME (on Windows USERPROFILE) to that one and \
+                 resume it again. Otherwise start a new run.",
+                older_resume_recorded_root(&root).display(),
+                home.join(".upstroke").display()
+            ),
+            "`{case}`: the refusal names both folders and says what to do"
+        );
+        println!("{}", older_resume_line(&case));
+        return;
+    }
     if case == OLDER_RESUME_ROOT_GIVEN {
         opts.private_root = Some(root.join("given"));
     }
@@ -8573,71 +8615,142 @@ fn older_resume_child() {
     println!("{}", older_resume_line(&case));
 }
 
+/// A scratch tree for `case`, with a repository of one commit as its `checkout`
+/// and a `tmp` for the child's temporary files, and the tree's resolved path.
+#[cfg(unix)]
+fn older_resume_tree(case: &str) -> (ScratchTree, PathBuf) {
+    let tree = scratch(&format!("older-resume-{case}"));
+    let root = fs::canonicalize(tree.path()).expect("the scratch tree canonicalizes");
+    let checkout = root.join("checkout");
+    fs::create_dir_all(&checkout).expect("the checkout");
+    fs::create_dir_all(root.join("tmp")).expect("the folder for temporary files");
+    git(&checkout, &["init", "-q", "-b", "main"]);
+    git(&checkout, &["config", "user.email", "t@example.invalid"]);
+    git(&checkout, &["config", "user.name", "t"]);
+    // Git's automatic maintenance, detached since Git 2.47, would hold a lock file in the tree
+    // that the tests list.
+    git(&checkout, &["config", "maintenance.auto", "false"]);
+    fs::write(checkout.join("f"), "x").expect("file");
+    git(&checkout, &["add", "f"]);
+    git(&checkout, &["commit", "-q", "-m", "one"]);
+    (tree, root)
+}
+
+/// Run [`older_resume_child`] for `case` over the tree at `root`, with `home`
+/// as HOME or without HOME, and never with USERPROFILE. It must pass and print
+/// that it held its case.
+#[cfg(unix)]
+fn run_older_resume_child(root: &Path, case: &str, home: Option<&Path>) {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command.args([
+        "--exact",
+        "rundir::tests::older_resume_child",
+        "--ignored",
+        "--nocapture",
+        "--test-threads",
+        "1",
+    ]);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env("TMPDIR", root.join("tmp"))
+        .env(OLDER_RESUME_TREE, root)
+        .env(OLDER_RESUME_CASE, case)
+        .stdin(std::process::Stdio::null());
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let output = command.output().expect("spawn the resume child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "`{case}`: the child did not hold its case: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "`{case}`: the child ran no single passing test: {stdout}"
+    );
+    assert!(
+        stdout.contains(&older_resume_line(case)),
+        "`{case}`: the child never printed that it held its case, so it did nothing: {stdout}"
+    );
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[cfg(unix)]
+#[test]
+fn an_older_run_recorded_under_another_home_is_refused_and_changes_nothing() {
+    let (_tree, root) = older_resume_tree(OLDER_RESUME_OTHER_HOME);
+    let home = older_resume_home(&root);
+    fs::create_dir_all(&home).expect("today's home folder");
+    fs::write(home.join("notes"), b"the user's own").expect("a file in today's home folder");
+    let private_dir = older_resume_recorded_root(&root)
+        .join("runs")
+        .join(OLDER_RUN);
+    let transcripts = private_dir.join(TRANSCRIPTS_DIR);
+    fs::create_dir_all(&transcripts).expect("the recorded private half");
+    fs::write(transcripts.join("00-t1-1.json"), b"a transcript").expect("a file the run left");
+
+    let public = public_dir(&root.join("checkout"), OLDER_RUN);
+    fs::create_dir_all(&public).expect("the run's public directory");
+    let started = serde_json::json!({
+        "ts": "2026-08-20T00:00:00Z",
+        "event": "run_started",
+        "data": {
+            "schema": 1,
+            "upstroke_version": "0.1.0",
+            "run_id": OLDER_RUN,
+            "branch": format!("upstroke/run-{OLDER_RUN}"),
+            "base_sha": "0000000000000000000000000000000000000000",
+            "plan_path": "plan.md",
+            "config_path": null,
+            "plan_hash": "sha256:0",
+            "private_dir": private_dir.to_str().expect("the scratch path is UTF-8"),
+            "gates": [],
+            "gates_from_config": false,
+            "interaction_mode": "never",
+            "chains": [],
+        },
+    });
+    fs::write(public.join(EVENT_LOG), format!("{started}\n")).expect("the run's log");
+
+    let before = (every_path_under(&root), snapshot_tree(&root));
+    run_older_resume_child(&root, OLDER_RESUME_OTHER_HOME, Some(&home));
+    let after = (every_path_under(&root), snapshot_tree(&root));
+    assert_eq!(
+        after.0, before.0,
+        "the refused resume made or removed something in the home, the checkout or the recorded \
+         folder"
+    );
+    assert!(
+        after.1 == before.1,
+        "the refused resume changed the bytes of a file in the home, the checkout or the recorded \
+         folder"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing() {
     for case in [OLDER_RESUME_NO_ROOT, OLDER_RESUME_ROOT_GIVEN] {
-        let tree = scratch(&format!("older-resume-{case}"));
-        let root = fs::canonicalize(tree.path()).expect("the scratch tree canonicalizes");
-        let checkout = root.join("checkout");
+        let (_tree, root) = older_resume_tree(case);
         let temporary = root.join("tmp");
         let given = root.join("given");
-        fs::create_dir_all(&checkout).expect("the checkout");
-        fs::create_dir_all(&temporary).expect("the folder for temporary files");
-        git(&checkout, &["init", "-q", "-b", "main"]);
-        git(&checkout, &["config", "user.email", "t@example.invalid"]);
-        git(&checkout, &["config", "user.name", "t"]);
-        // Git's automatic maintenance, detached since Git 2.47, would hold a lock file in the
-        // tree that is listed below.
-        git(&checkout, &["config", "maintenance.auto", "false"]);
-        fs::write(checkout.join("f"), "x").expect("file");
-        git(&checkout, &["add", "f"]);
-        git(&checkout, &["commit", "-q", "-m", "one"]);
-        commit_run(&checkout, OLDER_RUN);
+        commit_run(&root.join("checkout"), OLDER_RUN);
         if case == OLDER_RESUME_ROOT_GIVEN {
             fs::create_dir_all(&given).expect("the folder given as the private root");
         }
 
-        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
-        command.args([
-            "--exact",
-            "rundir::tests::older_resume_child",
-            "--ignored",
-            "--nocapture",
-            "--test-threads",
-            "1",
-        ]);
-        for (name, _) in std::env::vars_os() {
-            if name.as_encoded_bytes().starts_with(b"GIT_") {
-                command.env_remove(name);
-            }
-        }
-        command
-            .env_remove("HOME")
-            .env_remove("USERPROFILE")
-            .env("TMPDIR", &temporary)
-            .env(OLDER_RESUME_TREE, &root)
-            .env(OLDER_RESUME_CASE, case)
-            .stdin(std::process::Stdio::null());
         let before = every_path_under(&root);
-        let output = command.output().expect("spawn the resume child");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "`{case}`: the child did not hold its case: {stdout}\n{stderr}"
-        );
-        assert!(
-            stdout.contains("test result: ok. 1 passed"),
-            "`{case}`: the child ran no single passing test: {stdout}"
-        );
-        assert!(
-            stdout.contains(&older_resume_line(case)),
-            "`{case}`: the child never printed that it held its case, so it did nothing: \
-             {stdout}"
-        );
+        run_older_resume_child(&root, case, None);
         if case == OLDER_RESUME_ROOT_GIVEN {
             assert!(
                 given

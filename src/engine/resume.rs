@@ -31,9 +31,15 @@ use super::report::{RunReport, last_reason};
 use crate::topology::effects::EventSite;
 
 pub fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
-    resume_with(opts, &BuiltinAdapters)
+    if opts.private_root.is_some() {
+        return resume_with(opts, &BuiltinAdapters);
+    }
+    let opts = super::topology::prelock::under_todays_home(opts)?;
+    resume_with(&opts, &BuiltinAdapters)
 }
 
+/// A caller that gives no private root goes on in the folder the log records, and only [`resume`]
+/// compares that folder with today's home first.
 pub fn resume_with(
     opts: &ResumeOptions,
     adapters: &dyn AdapterSource,
@@ -41,17 +47,13 @@ pub fn resume_with(
     resume_harness(opts, &Harness::new(adapters))
 }
 
+/// A caller that gives no private root goes on in the folder the log records, and only [`resume`]
+/// compares that folder with today's home first.
 pub fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
     if let Some(root) = super::topology::entry::route_resume(opts)? {
-        if opts.private_root.is_none() {
-            super::topology::prelock::refuse_unsafe_recorded_root(
-                root.run_id(),
-                root.private_dir(),
-            )?;
-        }
         let _contained = contain_write_command(&mut NoHooks)?;
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
@@ -183,12 +185,6 @@ pub(super) fn resume_harness_inner_on(
     let events = events::read_all(&events_path, &mut warnings)?;
     let started = events::started_of(&events, &events_path)?.clone();
     let effective_schema = events::ensure_supported_schema(&started, &events, &events_path)?;
-    if opts.private_root.is_none() {
-        super::topology::prelock::refuse_unsafe_recorded_root(
-            &run_id,
-            Path::new(&started.private_dir),
-        )?;
-    }
     if started.plan_path != header.plan_path || started.config_path != header.config_path {
         return Err(refuse(
             "this run's opening record changed while the resume was waiting for the worktree \

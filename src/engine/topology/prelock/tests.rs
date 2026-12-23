@@ -757,6 +757,14 @@ const NO_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE is set, so this run 
                                folder for its worktrees and logs. Set HOME and run it again. \
                                Nothing was locked or created.";
 
+/// The refusal of a new run whose HOME or USERPROFILE gives no absolute path,
+/// word for word.
+#[cfg(unix)]
+const RELATIVE_HOME_REFUSAL: &str = "the home folder that HOME or USERPROFILE gives is not an \
+                                     absolute path, so this run has no private folder for its \
+                                     worktrees and logs. Set it to an absolute path and run it \
+                                     again. Nothing was locked or created.";
+
 /// The variables [`home_folder_child`] is told its scratch tree and its case
 /// by. Without both it does nothing.
 #[cfg(unix)]
@@ -764,9 +772,10 @@ const HOME_FOLDER_TREE: &str = "UPSTROKE_TEST_HOME_FOLDER_TREE";
 #[cfg(unix)]
 const HOME_FOLDER_CASE: &str = "UPSTROKE_TEST_HOME_FOLDER_CASE";
 
-/// The four cases: no home folder and no fallback folder yet, no home folder
+/// The six cases: no home folder and no fallback folder yet, no home folder
 /// and a fallback folder another user could have made first, a private root
-/// given, and only USERPROFILE set.
+/// given, only USERPROFILE set, HOME set to the empty text, and HOME set to the
+/// folder the process runs in.
 #[cfg(unix)]
 const FALLBACK_ABSENT: &str = "fallback-absent";
 #[cfg(unix)]
@@ -775,6 +784,20 @@ const FALLBACK_PRESENT: &str = "fallback-present";
 const ROOT_GIVEN: &str = "root-given";
 #[cfg(unix)]
 const PROFILE_ONLY: &str = "profile-only";
+#[cfg(unix)]
+const HOME_EMPTY: &str = "home-empty";
+#[cfg(unix)]
+const HOME_RELATIVE: &str = "home-relative";
+
+/// What HOME is set to in `case`, or `None` where it is not set.
+#[cfg(unix)]
+fn home_in(case: &str) -> Option<&'static str> {
+    match case {
+        HOME_EMPTY => Some(""),
+        HOME_RELATIVE => Some("."),
+        _ => None,
+    }
+}
 
 /// What a case's scratch tree holds: a checkout with a one-task plan, the
 /// folder for the child's temporary files, the fallback folder
@@ -827,7 +850,6 @@ impl crate::agent::AdapterSource for RecordingAdapters {
 }
 
 /// Every path under `root`, sorted, found without following a link.
-#[cfg(unix)]
 fn every_path_under(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -853,8 +875,9 @@ fn every_path_under(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Run [`home_folder_child`] for `case` over a scratch tree of its own, with
-/// this process's variables less HOME, USERPROFILE and every `GIT_` one, and
-/// answer every path under the tree before the child and after it.
+/// this process's variables less HOME, USERPROFILE and every `GIT_` one, plus
+/// those the case sets, and answer every path under the tree before the child
+/// and after it. The child's working folder is the tree.
 #[cfg(unix)]
 fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     use std::ffi::{OsStr, OsString};
@@ -900,6 +923,9 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     base.push((HOME_FOLDER_CASE.into(), case.into()));
     if case == PROFILE_ONLY {
         base.push(("USERPROFILE".into(), tree.profile.clone().into_os_string()));
+    }
+    if let Some(home) = home_in(case) {
+        base.push(("HOME".into(), home.into()));
     }
 
     let exe = std::env::current_exe().expect("the test binary knows where it is");
@@ -958,12 +984,13 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (before, after)
 }
 
-/// The child of the two tests below: with no HOME, a new run's preparation
-/// under the case its parent names.
+/// The child of the three tests below: a new run's preparation under the case
+/// its parent names.
 #[cfg(unix)]
 #[test]
-#[ignore = "spawned by a_new_run_without_a_home_folder_is_refused_and_creates_nothing and \
-            a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable"]
+#[ignore = "spawned by a_new_run_without_a_home_folder_is_refused_and_creates_nothing, \
+            a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_nothing \
+            and a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable"]
 fn home_folder_child() {
     use crate::engine::topology::entry::prepare_fresh;
     use crate::engine::{Harness, RunOptions};
@@ -977,10 +1004,11 @@ fn home_folder_child() {
     let case = case.to_string_lossy().into_owned();
     let tree = HomeFolderTree::at(PathBuf::from(root));
 
+    let home = home_in(&case);
     assert_eq!(
         std::env::var_os("HOME"),
-        None,
-        "`{case}`: the premise is a process without HOME"
+        home.map(std::ffi::OsString::from),
+        "`{case}`: the premise is a process with HOME as the case sets it, or without HOME"
     );
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     assert_eq!(
@@ -988,7 +1016,17 @@ fn home_folder_child() {
         (case == PROFILE_ONLY).then(|| tree.profile.clone()),
         "`{case}`: USERPROFILE is set in its own case alone"
     );
-    if profile.is_none() {
+    if home.is_some() {
+        assert_eq!(
+            std::env::current_dir().expect("the child has a working folder"),
+            tree.root,
+            "`{case}`: the premise is a working folder in which a folder made shows"
+        );
+        assert!(
+            crate::rundir::default_private_root().is_relative(),
+            "`{case}`: the premise is a home folder that is not an absolute path"
+        );
+    } else if profile.is_none() {
         assert_eq!(
             crate::rundir::default_private_root(),
             tree.fallback,
@@ -1004,16 +1042,21 @@ fn home_folder_child() {
     let adapters = RecordingAdapters::default();
     let prepared = prepare_fresh(&opts, &Harness::new(&adapters));
     match case.as_str() {
-        FALLBACK_ABSENT | FALLBACK_PRESENT => {
+        FALLBACK_ABSENT | FALLBACK_PRESENT | HOME_EMPTY | HOME_RELATIVE => {
+            let refusal = if home.is_some() {
+                RELATIVE_HOME_REFUSAL
+            } else {
+                NO_HOME_REFUSAL
+            };
             match prepared {
                 Err(UpstrokeError::Refused { message }) => assert_eq!(
-                    message, NO_HOME_REFUSAL,
+                    message, refusal,
                     "`{case}`: the refusal says why and what to do"
                 ),
                 Err(other) => panic!("`{case}`: refused for another reason: {other}"),
                 Ok(prepared) => panic!(
                     "`{case}`: a new run without a home folder was prepared under {}, a \
-                     folder other local users can make first",
+                     folder the user did not choose",
                     prepared.private_root().display()
                 ),
             }
@@ -1057,358 +1100,267 @@ fn a_new_run_without_a_home_folder_is_refused_and_creates_nothing() {
 
 #[cfg(unix)]
 #[test]
+fn a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_nothing() {
+    for case in [HOME_EMPTY, HOME_RELATIVE] {
+        let (before, after) = home_folder_case(case);
+        assert_eq!(
+            after, before,
+            "`{case}`: the refused run changed what is under its scratch tree"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable() {
     for case in [ROOT_GIVEN, PROFILE_ONLY] {
         home_folder_case(case);
     }
 }
 
-/// The run whose recorded folder the tests below judge.
+/// The run whose recorded folder the tests below compare.
 const RECORDED_RUN: &str = "01KZTPR7B00000000000000002";
 
-/// What each of the three refusals says and the other two do not.
-const SAYS_SHARED: &str = "It is the folder that upstroke used when neither HOME nor USERPROFILE \
-                           was set, and other local users can make that folder first.";
-const SAYS_GONE: &str = "That folder does not exist, and it is not made again, because it is not \
-                         the one today's home gives.";
-#[cfg(unix)]
-const SAYS_FOREIGN: &str = "belongs to another user";
-
-/// Judge a run whose log records its private half under `root`, with
-/// `home_root` as the private root today's home gives and `temporary` as the
-/// system's temporary folder, for the user this process runs as.
-fn resume_recorded_in(
-    root: &Path,
-    home_root: Option<&Path>,
-    temporary: &Path,
-) -> Result<(), UpstrokeError> {
-    refuse_recorded_root(
-        RECORDED_RUN,
-        &root.join("runs").join(RECORDED_RUN),
-        &Today {
-            home_root: home_root.map(Path::to_path_buf),
-            temporary: temporary.to_path_buf(),
-            #[cfg(unix)]
-            user: process_user(),
-        },
+/// The whole refusal of [`RECORDED_RUN`], for the recorded folder and the
+/// private root today's home gives.
+fn other_folder_refusal(recorded: &Path, home_root: &Path) -> String {
+    format!(
+        "run `{RECORDED_RUN}` recorded `{}` as the folder for its worktrees and logs, and \
+         today's home folder gives `{}`. A resume goes on only in the folder today's home folder \
+         gives. Nothing was locked, created or changed. If you started this run under another \
+         home folder, set HOME (on Windows USERPROFILE) to that one and resume it again. \
+         Otherwise start a new run.",
+        recorded.display(),
+        home_root.display()
     )
 }
 
-/// Assert that `judged` refuses the run in `root` for the reason `says`, and
-/// that the refusal names both, says that nothing was written and what to do.
-#[track_caller]
-fn assert_refused_in(judged: Result<(), UpstrokeError>, root: &Path, says: &str) {
-    let message = match judged {
-        Err(UpstrokeError::Refused { message }) => message,
-        Err(other) => panic!("{}: failed for another reason: {other}", root.display()),
-        Ok(()) => panic!("{}: the run would go on there", root.display()),
-    };
-    let records = format!(
-        "the log of run `{RECORDED_RUN}` records {} ",
-        root.display()
-    );
-    for said in [
-        records.as_str(),
-        says,
-        "The run is not continued there and nothing was written there.",
-        "Start a new run with HOME set, or, if this run was started with another HOME set, set \
-         that HOME and resume it again.",
+#[test]
+fn a_resume_goes_on_only_in_the_root_todays_home_gives() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-root");
+    let tree = fixture::canonical(scratch.path());
+    let home = tree.join("home");
+    let home_root = home.join(".upstroke");
+    let absent = tree.join("absent").join(".upstroke");
+    let target = tree.join("elsewhere").join("upstroke");
+    let linked = tree.join("linked").join(".upstroke");
+    let lure = tree.join("lure").join(".upstroke");
+    let sibling = home.join(".upstroke-other");
+    for folder in [
+        &home_root,
+        &target,
+        &tree.join("linked"),
+        &tree.join("lure"),
+        &sibling,
     ] {
-        assert!(
-            message.contains(said),
-            "the refusal does not say `{said}`: {message}"
-        );
+        fixture::create_dir(folder);
     }
-}
-
-#[test]
-fn a_recorded_root_with_the_fallbacks_name_is_refused_whether_it_exists_or_not() {
-    use crate::workspace_manager::fixture;
-
-    let scratch = Scratch::new("recorded-name");
-    let tree = fixture::canonical(scratch.path());
-    let temporary = tree.join("tmp");
-    let capitals = FALLBACK_ROOT_NAME.to_ascii_uppercase();
-    // A parent of its own for each spelling, because some file systems hold both as one folder.
-    for (parent, name) in [("first", FALLBACK_ROOT_NAME), ("second", capitals.as_str())] {
-        let root = tree.join(parent).join(name);
-        assert_refused_in(
-            resume_recorded_in(&root, None, &temporary),
-            &root,
-            SAYS_SHARED,
-        );
-        assert!(
-            !tree.join(parent).exists(),
-            "`{name}`: the refusal made the folder it refused"
-        );
-        fixture::create_dir(&root);
-        assert_refused_in(
-            resume_recorded_in(&root, None, &temporary),
-            &root,
-            SAYS_SHARED,
-        );
-        assert_eq!(
-            names_under(&root),
-            Vec::<String>::new(),
-            "`{name}`: the refusal wrote in the folder it refused"
-        );
-    }
-
-    let root = tree.join("first").join(FALLBACK_ROOT_NAME);
-    let today = Today {
-        home_root: None,
-        temporary: temporary.clone(),
-        #[cfg(unix)]
-        user: process_user(),
-    };
-    assert_refused_in(
-        refuse_recorded_root(RECORDED_RUN, &root, &today),
-        &root,
-        SAYS_SHARED,
+    fixture::link_directory(&target, &linked);
+    fixture::link_directory(&home_root, &lure);
+    let resolved = std::fs::canonicalize(&linked).expect("today's linked root resolves");
+    assert_ne!(
+        resolved, linked,
+        "the premise: today's linked root is a link"
     );
+    assert_eq!(
+        std::fs::canonicalize(&lure).expect("the recorded link resolves"),
+        std::fs::canonicalize(&home_root).expect("today's root resolves"),
+        "the premise: the recorded link leads to today's root"
+    );
+    let half = |root: &Path| root.join("runs").join(RECORDED_RUN);
+    let before = every_path_under(&tree);
 
-    for name in ["other", ".upstroke"] {
-        let root = tree.join(name);
-        fixture::create_dir(&root);
-        resume_recorded_in(&root, None, &temporary)
-            .unwrap_or_else(|error| panic!("`{name}` is the user's own folder: {error}"));
+    for (what, recorded, private_dir, today) in [
+        ("today's root", &home_root, half(&home_root), &home_root),
+        (
+            "today's root, the recorded path ending in a separator",
+            &home_root,
+            half(&home_root).join(""),
+            &home_root,
+        ),
+        (
+            "today's root, which does not exist",
+            &absent,
+            half(&absent),
+            &absent,
+        ),
+        (
+            "today's root, a link, as it is spelled",
+            &linked,
+            half(&linked),
+            &linked,
+        ),
+        (
+            "the folder today's root links to",
+            &resolved,
+            half(&resolved),
+            &linked,
+        ),
+    ] {
+        let accepted = recorded_root_in_home(RECORDED_RUN, &private_dir, today)
+            .unwrap_or_else(|error| panic!("{what}: refused: {error}"));
+        assert_eq!(&accepted, recorded, "{what}: another root was answered");
+    }
+
+    // A relative path that would be today's root if it were made absolute.
+    let relative = PathBuf::from("upstroke-test-relative-home").join(".upstroke");
+    let from_here = std::env::current_dir()
+        .expect("the test has a working folder")
+        .join(&relative);
+    let runs = home_root.join("runs");
+    let bare = Path::new("runs").join(RECORDED_RUN);
+    let without_runs = home_root.join(RECORDED_RUN);
+    let below_the_run = half(&home_root).join("transcripts");
+    let of_another_run = runs.join("01KZTPR7B00000000000000003");
+    for (what, shown, private_dir, today) in [
+        (
+            "a recorded link that leads to today's root",
+            &lure,
+            half(&lure),
+            &home_root,
+        ),
+        ("a relative path", &relative, half(&relative), &from_here),
+        ("nothing before `runs`", &bare, bare.clone(), &home_root),
+        ("the parent of today's root", &home, half(&home), &home_root),
+        (
+            "a sibling of today's root",
+            &sibling,
+            half(&sibling),
+            &home_root,
+        ),
+        (
+            "an existing folder, while today's root does not exist",
+            &sibling,
+            half(&sibling),
+            &absent,
+        ),
+        (
+            "today's root itself",
+            &home_root,
+            home_root.clone(),
+            &home_root,
+        ),
+        ("no run id", &runs, runs.clone(), &home_root),
+        (
+            "no `runs` before the run id",
+            &without_runs,
+            without_runs.clone(),
+            &home_root,
+        ),
+        (
+            "a folder below the run's",
+            &below_the_run,
+            below_the_run.clone(),
+            &home_root,
+        ),
+        (
+            "another run's id",
+            &of_another_run,
+            of_another_run.clone(),
+            &home_root,
+        ),
+    ] {
+        match recorded_root_in_home(RECORDED_RUN, &private_dir, today) {
+            Err(UpstrokeError::Refused { message }) => assert_eq!(
+                message,
+                other_folder_refusal(shown, today),
+                "{what}: the refusal names both folders and says what to do"
+            ),
+            Err(other) => panic!("{what}: failed for another reason: {other}"),
+            Ok(root) => panic!("{what}: the run would go on in {}", root.display()),
+        }
+    }
+    assert_eq!(
+        every_path_under(&tree),
+        before,
+        "comparing a recorded folder made or removed something"
+    );
+}
+
+/// Today's root is here a link to itself, which no system call can resolve.
+#[cfg(unix)]
+#[test]
+fn a_home_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-loop");
+    let tree = fixture::canonical(scratch.path());
+    let looped = tree.join(".upstroke");
+    fixture::link_directory(&looped, &looped);
+    let private_dir = tree.join("other").join("runs").join(RECORDED_RUN);
+    match recorded_root_in_home(RECORDED_RUN, &private_dir, &looped) {
+        Err(UpstrokeError::Io { path, .. }) => {
+            assert_eq!(path, looped, "the error names today's root");
+        }
+        other => panic!("a home that cannot be resolved was compared: {other:?}"),
     }
 }
 
 #[test]
-fn a_recorded_root_that_is_gone_is_refused_unless_it_is_todays_home() {
+fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one() {
     use crate::workspace_manager::fixture;
 
-    let scratch = Scratch::new("recorded-gone");
+    let scratch = Scratch::new("recorded-options");
     let tree = fixture::canonical(scratch.path());
-    let temporary = tree.join("tmp");
-    let gone = tree.join("gone");
+    let checkout = tree.join("checkout");
     let home_root = tree.join("home").join(".upstroke");
-    for today in [None, Some(home_root.as_path())] {
-        assert_refused_in(
-            resume_recorded_in(&gone, today, &temporary),
-            &gone,
-            SAYS_GONE,
-        );
-    }
-    resume_recorded_in(&gone, Some(&gone), &temporary)
-        .expect("the folder today's home gives is the caller's own choice");
+    let private_dir = home_root.join("runs").join(RECORDED_RUN);
+    let started = serde_json::json!({
+        "ts": "2026-08-20T00:00:00Z",
+        "event": "run_started",
+        "data": {
+            "schema": 1,
+            "upstroke_version": "0.1.0",
+            "run_id": RECORDED_RUN,
+            "branch": format!("upstroke/run-{RECORDED_RUN}"),
+            "base_sha": "0000000000000000000000000000000000000000",
+            "plan_path": "plan.md",
+            "config_path": null,
+            "plan_hash": "sha256:0",
+            "private_dir": private_dir.to_str().expect("the scratch path is UTF-8"),
+            "gates": [],
+            "gates_from_config": false,
+            "interaction_mode": "never",
+            "chains": [],
+        },
+    });
+    fixture::write_file(
+        &rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG),
+        format!("{started}\n").as_bytes(),
+    );
+
+    let mut opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout);
+    opts.config_path = Some(tree.join("other.toml"));
+    opts.pools_path = Some(tree.join("pools.toml"));
+    opts.max_defers = 7;
+    opts.wait_on_block = Some(std::time::Duration::from_secs(11));
+    opts.budget_usd = Some(2.5);
+    let before = every_path_under(&tree);
+
+    let accepted = under_home_root(&opts, || Ok(home_root.clone()))
+        .expect("the run recorded the root today's home gives");
+    let mut expected = opts.clone();
+    expected.private_root = Some(home_root.clone());
     assert_eq!(
-        names_under(&tree),
-        Vec::<String>::new(),
-        "judging a folder that is gone made something"
+        format!("{accepted:?}"),
+        format!("{expected:?}"),
+        "the recorded root is the given one, and every other option is as it was"
     );
-}
 
-#[cfg(unix)]
-#[test]
-fn a_recorded_root_is_compared_with_its_links_resolved() {
-    use crate::workspace_manager::fixture;
-
-    let scratch = Scratch::new("recorded-links");
-    let tree = fixture::canonical(scratch.path());
-    let temporary = tree.join("tmp");
-    let fallback = temporary.join(FALLBACK_ROOT_NAME);
-    fixture::create_dir(&temporary);
-
-    // Today's private folder is a link to a folder that has the fallback's name.
-    let kept = tree.join("kept").join(FALLBACK_ROOT_NAME);
-    let linked_home = tree.join("home").join(".upstroke");
-    fixture::create_dir(&kept);
-    fixture::create_dir(&tree.join("home"));
-    fixture::link_directory(&kept, &linked_home);
-    for recorded in [&kept, &linked_home] {
-        resume_recorded_in(recorded, Some(&linked_home), &temporary)
-            .unwrap_or_else(|error| panic!("{} is today's home: {error}", recorded.display()));
+    let other_home = tree.join("other").join(".upstroke");
+    match under_home_root(&opts, || Ok(other_home.clone())) {
+        Err(UpstrokeError::Refused { message }) => assert_eq!(
+            message,
+            other_folder_refusal(&home_root, &other_home),
+            "under another home the same options are refused"
+        ),
+        other => panic!("under another home the run was not refused: {other:?}"),
     }
-    assert_refused_in(
-        resume_recorded_in(&kept, None, &temporary),
-        &kept,
-        SAYS_SHARED,
-    );
-
-    // The fallback is a link to a folder of any other name, which the log then records.
-    let planted = tree.join("planted");
-    fixture::create_dir(&planted);
-    resume_recorded_in(&planted, None, &temporary)
-        .expect("without the link the folder is the user's own");
-    fixture::link_directory(&planted, &fallback);
-    assert_refused_in(
-        resume_recorded_in(&planted, None, &temporary),
-        &planted,
-        SAYS_SHARED,
-    );
-
-    // A fallback that cannot be resolved, here a link to itself, is no folder a run was in.
-    fixture::unlink_directory(&fallback);
-    fixture::link_directory(&fallback, &fallback);
-    resume_recorded_in(&planted, None, &temporary)
-        .expect("a fallback that leads nowhere stopped the resume of another folder");
-
-    // A recorded link that leads to today's own home now can be turned elsewhere later.
-    let own_home = tree.join("own").join(".upstroke");
-    let lure = tree.join("lure").join(FALLBACK_ROOT_NAME);
-    fixture::create_dir(&own_home);
-    fixture::create_dir(&tree.join("lure"));
-    fixture::link_directory(&own_home, &lure);
-    assert_refused_in(
-        resume_recorded_in(&lure, Some(&own_home), &temporary),
-        &lure,
-        SAYS_SHARED,
-    );
-
-    let nowhere = tree.join("nowhere");
-    let dangling = tree.join("dangling");
-    fixture::link_directory(&nowhere, &dangling);
-    assert_refused_in(
-        resume_recorded_in(&dangling, None, &temporary),
-        &dangling,
-        SAYS_GONE,
-    );
-    assert!(
-        !nowhere.exists(),
-        "judging a link that leads nowhere made its target"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_recorded_root_must_belong_to_the_user_who_resumes() {
-    use crate::workspace_manager::fixture;
-
-    const USER: u32 = 1000;
-    const THIRD: u32 = 1001;
-
-    for (owner, user, of_the_root, of_the_way) in [
-        (USER, USER, true, true),
-        (SUPERUSER, USER, false, true),
-        (THIRD, USER, false, false),
-        (SUPERUSER, SUPERUSER, true, true),
-        (THIRD, SUPERUSER, false, false),
-    ] {
-        assert_eq!(
-            (may_own_the_root(owner, user), may_own_the_way(owner, user)),
-            (of_the_root, of_the_way),
-            "owner {owner} and user {user}, for the root and for an entry on the way"
-        );
-    }
-
-    let scratch = Scratch::new("recorded-owners");
-    let tree = fixture::canonical(scratch.path());
-    let resolved = tree.join("target").join("held");
-    let recorded = tree.join("spelled").join("link");
-    fixture::create_dir(&resolved);
-    fixture::create_dir(&tree.join("spelled"));
-    fixture::link_directory(&resolved, &recorded);
     assert_eq!(
-        std::fs::canonicalize(&recorded).expect("the recorded link resolves"),
-        resolved,
-        "the premise: the recorded root is a link to the resolved one"
+        every_path_under(&tree),
+        before,
+        "reading what the run recorded made or removed something"
     );
-
-    // The user owns what is in the tree and the superuser what is above it, but for one entry.
-    let walk = |changed: Option<(&Path, u32)>| {
-        foreign_entry(&recorded, &resolved, USER, |entry| {
-            Ok(match changed {
-                Some((changed, owner)) if entry == changed => owner,
-                _ if entry.starts_with(&tree) => USER,
-                _ => SUPERUSER,
-            })
-        })
-        .expect("every owner is read")
-    };
-    assert_eq!(walk(None), None, "no entry belongs to another user");
-    for on_the_way in [recorded.as_path(), &tree.join("spelled")] {
-        assert_eq!(
-            walk(Some((on_the_way, SUPERUSER))),
-            None,
-            "the superuser may own {}",
-            on_the_way.display()
-        );
-    }
-    for (what, entry, owner) in [
-        ("the resolved root", resolved.clone(), THIRD),
-        (
-            "the resolved root, the superuser's",
-            resolved.clone(),
-            SUPERUSER,
-        ),
-        ("the recorded link itself", recorded.clone(), THIRD),
-        (
-            "a folder above the recorded path",
-            tree.join("spelled"),
-            THIRD,
-        ),
-        (
-            "a folder above the resolved root",
-            tree.join("target"),
-            THIRD,
-        ),
-        ("the folder above both", tree.clone(), THIRD),
-    ] {
-        let found = walk(Some((&entry, owner)));
-        assert_eq!(
-            found,
-            Some(UnsafeRoot::Foreign {
-                entry: entry.clone(),
-                owner,
-                user: USER,
-            }),
-            "{what} belongs to {owner}"
-        );
-        let refusal = found.map_or(Ok(()), |found| Err(found.refusal(RECORDED_RUN, &recorded)));
-        assert_refused_in(
-            refusal,
-            &recorded,
-            &format!(
-                "{} {SAYS_FOREIGN}: its owner is user number {owner}, and this process runs as \
-                 user number {USER}.",
-                entry.display()
-            ),
-        );
-    }
-
-    let failing = |kind: std::io::ErrorKind| {
-        foreign_entry(&recorded, &resolved, USER, |entry| {
-            if entry == recorded {
-                Err(kind.into())
-            } else {
-                Ok(USER)
-            }
-        })
-    };
-    assert_eq!(
-        failing(std::io::ErrorKind::NotFound).expect("a missing file is an answer"),
-        Some(UnsafeRoot::Gone),
-        "an entry that went missing leaves no folder to go on in"
-    );
-    match failing(std::io::ErrorKind::PermissionDenied) {
-        Err(UpstrokeError::Io { path, source }) => assert_eq!(
-            (path.as_path(), source.kind()),
-            (recorded.as_path(), std::io::ErrorKind::PermissionDenied),
-            "the failed read is named"
-        ),
-        other => panic!("an owner that could not be read was judged: {other:?}"),
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn the_superusers_folder_is_refused_as_a_recorded_root() {
-    let scratch = Scratch::new("recorded-superuser");
-    let user = owner_of(scratch.path()).expect("the owner of the scratch folder");
-    let private_dir = Path::new("/").join("runs").join(RECORDED_RUN);
-    let judged = refuse_unsafe_recorded_root(RECORDED_RUN, &private_dir);
-    if user == SUPERUSER {
-        judged.expect("the superuser's own folder");
-    } else {
-        assert_refused_in(
-            judged,
-            Path::new("/"),
-            &format!(
-                "/ {SAYS_FOREIGN}: its owner is user number {SUPERUSER}, and this process runs as \
-                 user number {user}."
-            ),
-        );
-    }
 }

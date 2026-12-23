@@ -127,13 +127,14 @@ pub(super) fn run_a_private_root_named_with_the_replacement_character_is_recorde
     );
 }
 
-/// A schema-4 run whose log records the folder upstroke used without a home is
-/// refused for that folder before anything asks how far the run got. With that
-/// folder given as the private root, the answer is about the run again.
-pub(super) fn run_a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there() {
-    let (tree, repo) = temp_engine_repo("topology-shared-root");
-    let private = tree.path().join(rundir::FALLBACK_ROOT_NAME);
-    fs_create_dir(&private).expect("a private root with the shared folder's name");
+/// `engine::resume`, which the command line calls, refuses a schema-4 run whose
+/// log records another folder than today's home gives, before anything asks how
+/// far the run got. With that folder given as the private root, the answer is
+/// about the run again.
+pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
+    let (tree, repo) = temp_engine_repo("topology-other-home");
+    let private = tree.path().join("private");
+    fs_create_dir(&private).expect("a private root outside today's home");
     let mut opts = topology_options(&repo);
     opts.private_root = Some(private.clone());
     let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
@@ -148,30 +149,112 @@ pub(super) fn run_a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_th
         recorded.join("runs").join(&report.run_id),
         "the premise: the log records the private half under that folder"
     );
+    let home_root = crate::engine::topology::prelock::home_private_root()
+        .expect("the premise: this process has a usable home");
+    assert!(
+        home_root != recorded
+            && !fs::canonicalize(&home_root).is_ok_and(|resolved| resolved == recorded),
+        "the premise: today's home gives another folder than the scratch one: {}",
+        home_root.display()
+    );
 
-    let mut resume = resume_options(&repo, &report.run_id);
-    resume.private_root = None;
-    let refused = resume_with(&resume, &source).expect_err("the shared folder is refused");
+    let mut again = resume_options(&repo, &report.run_id);
+    again.private_root = None;
+    let refused = resume(&again).expect_err("another folder is refused");
     let UpstrokeError::Refused { message } = &refused else {
         panic!("refused for another reason: {refused}");
     };
     assert!(
         message.contains(&recorded.display().to_string())
-            && message.contains("the folder that upstroke used when neither HOME nor")
-            && message.contains("nothing was written there"),
-        "the refusal names the folder and says why: {message}"
+            && message.contains("A resume goes on only in the folder today's home folder gives."),
+        "the refusal names the recorded folder and the rule: {message}"
     );
     assert!(
         !message.contains("already finished"),
         "the folder is refused before the run is read: {message}"
     );
 
-    resume.private_root = Some(private);
-    let refused =
-        resume_with(&resume, &source).expect_err("a finished run has nothing to continue");
+    again.private_root = Some(private);
+    let refused = resume(&again).expect_err("a finished run has nothing to continue");
     assert!(
         refused.to_string().contains("already finished"),
         "a given root is the caller's own choice: {refused}"
+    );
+}
+
+#[cfg(unix)]
+const LINKED_PRIVATE_FOLDER_REPO: &str = "UPSTROKE_LINKED_PRIVATE_FOLDER_REPO";
+
+/// A home folder whose `.upstroke` is a link to a folder elsewhere gives the
+/// folder the log records, because a schema-4 run records its root with the
+/// links resolved. The child asks `engine::resume` under that home.
+#[cfg(unix)]
+pub(super) fn run_a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_link() {
+    let (tree, repo) = temp_engine_repo("topology-linked-home");
+    let elsewhere = tree.path().join("elsewhere");
+    let private = elsewhere.join("upstroke");
+    let home = tree.path().join("home");
+    for folder in [&elsewhere, &private, &home] {
+        fs_create_dir(folder).expect("a folder of the scratch tree");
+    }
+    fs_symlink(&private, home.join(".upstroke")).expect("a private folder that is a link");
+    let mut opts = topology_options(&repo);
+    opts.private_root = Some(private.clone());
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run completes");
+    until_released(&repo, &report.run_id);
+    assert_eq!(
+        private_dir_of(&repo, &report.run_id),
+        fs::canonicalize(&private)
+            .expect("the private root canonicalizes")
+            .join("runs")
+            .join(&report.run_id),
+        "the premise: the log records the folder the link leads to"
+    );
+
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::tests::topology_profiles::linked_private_folder_child",
+        &[
+            ("HOME", home.as_os_str()),
+            ("USERPROFILE", home.as_os_str()),
+            (LINKED_PRIVATE_FOLDER_REPO, repo.as_os_str()),
+        ],
+        Duration::from_secs(300),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the run goes on in the folder today's home links to: {ended}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_linked_private_folder_child() {
+    let Some(repo) = std::env::var_os(LINKED_PRIVATE_FOLDER_REPO).map(PathBuf::from) else {
+        return;
+    };
+    let home_root = crate::engine::topology::prelock::home_private_root()
+        .expect("the premise: the parent set a home");
+    assert!(
+        fs::symlink_metadata(&home_root)
+            .expect("the private folder of that home")
+            .file_type()
+            .is_symlink(),
+        "the premise: {} is a link",
+        home_root.display()
+    );
+    let runs = rundir::run_dir_names(&repo);
+    let [run_id] = runs.as_slice() else {
+        panic!("the premise: the repository holds the parent's run alone: {runs:?}");
+    };
+    let mut again = resume_options(&repo, run_id);
+    again.private_root = None;
+    let refused = resume(&again).expect_err("a finished run has nothing to continue");
+    assert!(
+        refused.to_string().contains("already finished"),
+        "the folder was accepted, so the answer is about the run: {refused}"
     );
 }
 

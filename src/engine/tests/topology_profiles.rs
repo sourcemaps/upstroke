@@ -345,8 +345,21 @@ fn a_private_root_named_with_the_replacement_character_is_recorded_exactly() {
 }
 
 #[test]
-fn a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there() {
-    private_roots::run_a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there();
+fn a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
+    private_roots::run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_link() {
+    private_roots::run_a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_link();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn linked_private_folder_child() {
+    private_roots::run_linked_private_folder_child();
 }
 
 #[cfg(unix)]

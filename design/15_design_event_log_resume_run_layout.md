@@ -89,6 +89,14 @@ Skeleton creation failures retain partial directories for inspection. Resume
 keeps its idempotent skeleton creation; schema-4 creation keeps its separate
 marker and reciprocal-owner protocol.
 
+**A run's private folder is the one in the user's home folder.**
+`upstroke resume` goes on only when the folder the run recorded is the one
+today's home folder gives, as it is spelled or with today's links resolved. The
+recorded path is compared and never followed. Otherwise, or when no home folder
+is set as an absolute path, it refuses before it locks or writes anything. A
+caller of the library can name a private root instead. This paragraph was added
+on 2026-12-23.
+
 **A marker-less run directory is reclaimed only on a complete listing.** At
 startup the census may reclaim a public run directory that has no marker only
 when listing it completed and showed it bare or holding only the staged
