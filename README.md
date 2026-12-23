@@ -133,7 +133,9 @@ cmd = "cargo test"
   declares none, the first design task. An Antigravity attempt, a reviewer's
   included, is refused if the repository's `.agents` folder, or one named `.agent`, `_agents` or
   `_agent`, holds anything but `skills` and `rules`: that CLI starts the programs such a folder
-  names, and no setting found stops them all. On the host runner
+  names, and no setting found stops them all. The same holds if the repository has a `.gitmodules`,
+  a `.gemini/config.json`, which can name one more such folder, or an `AGENTS.md` or `GEMINI.md`
+  that is a link out of it. On the host runner
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
   commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
   checkout as untrusted, and offers the model no skills, your own included. So on the host runner

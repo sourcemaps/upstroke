@@ -144,20 +144,27 @@
   `profile` is carried for Claude Code only, the one agent a run supports it for: for any other
   agent's pool a warning says it was not carried, and the pool's other settings are carried. The
   header `connect` writes in the pools file now says when it carries a `profile` and the usage keys.
-- An Antigravity attempt, a reviewer's included, is refused if the repository's `.agents` folder,
-  or one named `.agent`, `_agents` or `_agent`, holds anything but `skills` and `rules`: that CLI
-  starts the programs such a folder names, and no setting found stops them all. Remove the entry,
-  or select another agent. Texts in `skills` and `rules` still reach the model. A schema-4 run looks
-  again right before the CLI starts, and an Antigravity worker's file tools may not write to those
-  folders.
+- An Antigravity attempt, a reviewer's included, is refused if the repository's `.agents` folder, or
+  one named `.agent`, `_agents` or `_agent`, holds anything but `skills` and `rules`: that CLI
+  starts the programs such a folder names, and no setting found stops them all. The same holds if
+  the repository has a `.gitmodules`, a `.gemini/config.json`, which can name one more such folder,
+  or an `AGENTS.md` or `GEMINI.md` that is a link out of it. Remove the entry, or select another
+  agent. Texts in `skills` and `rules` still reach the model. A schema-4 run looks again right
+  before the CLI starts. A run with Antigravity among its agents is refused if its base commit
+  records a submodule. In an Antigravity session Git runs no hooks and no file system monitor, and
+  leaves submodules out of `git diff`, also for a gate command the worker runs itself.
 - An Antigravity worker runs no command but your gate commands, with or without further arguments,
-  also where the CLI would start in its `auto` mode, and its file tools cannot write outside the
-  checkout and the system's temporary directory. A run is refused if an Antigravity worker could get
-  a task that writes an output artifact: one with `out=` or, in a plan that declares none, the first
-  design task. Antigravity can review but not implement on Windows, or on a file system that ignores
-  letter case, as macOS usually has. A run that could give it a task there is refused before its
-  first attempt. This entry and the one above were measured on Linux with `agy` 1.6.2 and 1.6.3 and
-  nowhere else; a run's report and `upstroke connect` warn when another version is installed.
+  also where the CLI would start in its `auto` mode. Its file tools may not write to those folders,
+  `.gemini`, `.git` or `.gitmodules`, nor in the system's temporary directory. Outside the checkout
+  they can write only in the CLI's own folder for the conversation. A sub-agent that gets a worktree
+  of its own cannot change files. A run that could give an Antigravity worker a task is refused if
+  its checkouts would lie in the temporary directory. A run is refused if an Antigravity worker
+  could get a task that writes an output artifact: one with `out=` or, in a plan that declares none,
+  the first design task. Antigravity can review but not implement on Windows, or on a file system
+  that ignores letter case, as macOS usually has. A run that could give it a task there is refused
+  before any agent starts. This entry and the one above were measured on Linux with `agy` 1.6.2 and
+  1.6.3 and nowhere else; a run's report and `upstroke connect` warn when another version is
+  installed.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic
