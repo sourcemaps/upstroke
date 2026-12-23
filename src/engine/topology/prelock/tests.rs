@@ -1075,3 +1075,353 @@ fn a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable()
         home_folder_case(case);
     }
 }
+
+/// The run whose recorded folder the tests below judge.
+const RECORDED_RUN: &str = "01KZTPR7B00000000000000002";
+
+/// What each of the three refusals says and the other two do not.
+const SAYS_SHARED: &str = "It is the folder that upstroke used when neither HOME nor USERPROFILE \
+                           was set, and other local users can make that folder first.";
+const SAYS_GONE: &str = "That folder does not exist, and it is not made again, because it is not \
+                         the one today's home gives.";
+#[cfg(unix)]
+const SAYS_FOREIGN: &str = "belongs to another user";
+
+/// Judge a run whose log records its private half under `root`, with
+/// `home_root` as the private root today's home gives and `temporary` as the
+/// system's temporary folder, for the user this process runs as.
+fn resume_recorded_in(
+    root: &Path,
+    home_root: Option<&Path>,
+    temporary: &Path,
+) -> Result<(), UpstrokeError> {
+    refuse_recorded_root(
+        RECORDED_RUN,
+        &root.join("runs").join(RECORDED_RUN),
+        &Today {
+            home_root: home_root.map(Path::to_path_buf),
+            temporary: temporary.to_path_buf(),
+            #[cfg(unix)]
+            user: process_user(),
+        },
+    )
+}
+
+/// Assert that `judged` refuses the run in `root` for the reason `says`, and
+/// that the refusal names both, says that nothing was written and what to do.
+#[track_caller]
+fn assert_refused_in(judged: Result<(), UpstrokeError>, root: &Path, says: &str) {
+    let message = match judged {
+        Err(UpstrokeError::Refused { message }) => message,
+        Err(other) => panic!("{}: failed for another reason: {other}", root.display()),
+        Ok(()) => panic!("{}: the run would go on there", root.display()),
+    };
+    let records = format!(
+        "the log of run `{RECORDED_RUN}` records {} ",
+        root.display()
+    );
+    for said in [
+        records.as_str(),
+        says,
+        "The run is not continued there and nothing was written there.",
+        "Start a new run with HOME set, or, if this run was started with another HOME set, set \
+         that HOME and resume it again.",
+    ] {
+        assert!(
+            message.contains(said),
+            "the refusal does not say `{said}`: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_root_with_the_fallbacks_name_is_refused_whether_it_exists_or_not() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-name");
+    let tree = fixture::canonical(scratch.path());
+    let temporary = tree.join("tmp");
+    let capitals = FALLBACK_ROOT_NAME.to_ascii_uppercase();
+    // A parent of its own for each spelling, because some file systems hold both as one folder.
+    for (parent, name) in [("first", FALLBACK_ROOT_NAME), ("second", capitals.as_str())] {
+        let root = tree.join(parent).join(name);
+        assert_refused_in(
+            resume_recorded_in(&root, None, &temporary),
+            &root,
+            SAYS_SHARED,
+        );
+        assert!(
+            !tree.join(parent).exists(),
+            "`{name}`: the refusal made the folder it refused"
+        );
+        fixture::create_dir(&root);
+        assert_refused_in(
+            resume_recorded_in(&root, None, &temporary),
+            &root,
+            SAYS_SHARED,
+        );
+        assert_eq!(
+            names_under(&root),
+            Vec::<String>::new(),
+            "`{name}`: the refusal wrote in the folder it refused"
+        );
+    }
+
+    let root = tree.join("first").join(FALLBACK_ROOT_NAME);
+    let today = Today {
+        home_root: None,
+        temporary: temporary.clone(),
+        #[cfg(unix)]
+        user: process_user(),
+    };
+    assert_refused_in(
+        refuse_recorded_root(RECORDED_RUN, &root, &today),
+        &root,
+        SAYS_SHARED,
+    );
+
+    for name in ["other", ".upstroke"] {
+        let root = tree.join(name);
+        fixture::create_dir(&root);
+        resume_recorded_in(&root, None, &temporary)
+            .unwrap_or_else(|error| panic!("`{name}` is the user's own folder: {error}"));
+    }
+}
+
+#[test]
+fn a_recorded_root_that_is_gone_is_refused_unless_it_is_todays_home() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-gone");
+    let tree = fixture::canonical(scratch.path());
+    let temporary = tree.join("tmp");
+    let gone = tree.join("gone");
+    let home_root = tree.join("home").join(".upstroke");
+    for today in [None, Some(home_root.as_path())] {
+        assert_refused_in(
+            resume_recorded_in(&gone, today, &temporary),
+            &gone,
+            SAYS_GONE,
+        );
+    }
+    resume_recorded_in(&gone, Some(&gone), &temporary)
+        .expect("the folder today's home gives is the caller's own choice");
+    assert_eq!(
+        names_under(&tree),
+        Vec::<String>::new(),
+        "judging a folder that is gone made something"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_root_is_compared_with_its_links_resolved() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-links");
+    let tree = fixture::canonical(scratch.path());
+    let temporary = tree.join("tmp");
+    let fallback = temporary.join(FALLBACK_ROOT_NAME);
+    fixture::create_dir(&temporary);
+
+    // Today's private folder is a link to a folder that has the fallback's name.
+    let kept = tree.join("kept").join(FALLBACK_ROOT_NAME);
+    let linked_home = tree.join("home").join(".upstroke");
+    fixture::create_dir(&kept);
+    fixture::create_dir(&tree.join("home"));
+    fixture::link_directory(&kept, &linked_home);
+    for recorded in [&kept, &linked_home] {
+        resume_recorded_in(recorded, Some(&linked_home), &temporary)
+            .unwrap_or_else(|error| panic!("{} is today's home: {error}", recorded.display()));
+    }
+    assert_refused_in(
+        resume_recorded_in(&kept, None, &temporary),
+        &kept,
+        SAYS_SHARED,
+    );
+
+    // The fallback is a link to a folder of any other name, which the log then records.
+    let planted = tree.join("planted");
+    fixture::create_dir(&planted);
+    resume_recorded_in(&planted, None, &temporary)
+        .expect("without the link the folder is the user's own");
+    fixture::link_directory(&planted, &fallback);
+    assert_refused_in(
+        resume_recorded_in(&planted, None, &temporary),
+        &planted,
+        SAYS_SHARED,
+    );
+
+    // A fallback that cannot be resolved, here a link to itself, is no folder a run was in.
+    fixture::unlink_directory(&fallback);
+    fixture::link_directory(&fallback, &fallback);
+    resume_recorded_in(&planted, None, &temporary)
+        .expect("a fallback that leads nowhere stopped the resume of another folder");
+
+    // A recorded link that leads to today's own home now can be turned elsewhere later.
+    let own_home = tree.join("own").join(".upstroke");
+    let lure = tree.join("lure").join(FALLBACK_ROOT_NAME);
+    fixture::create_dir(&own_home);
+    fixture::create_dir(&tree.join("lure"));
+    fixture::link_directory(&own_home, &lure);
+    assert_refused_in(
+        resume_recorded_in(&lure, Some(&own_home), &temporary),
+        &lure,
+        SAYS_SHARED,
+    );
+
+    let nowhere = tree.join("nowhere");
+    let dangling = tree.join("dangling");
+    fixture::link_directory(&nowhere, &dangling);
+    assert_refused_in(
+        resume_recorded_in(&dangling, None, &temporary),
+        &dangling,
+        SAYS_GONE,
+    );
+    assert!(
+        !nowhere.exists(),
+        "judging a link that leads nowhere made its target"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recorded_root_must_belong_to_the_user_who_resumes() {
+    use crate::workspace_manager::fixture;
+
+    const USER: u32 = 1000;
+    const THIRD: u32 = 1001;
+
+    for (owner, user, of_the_root, of_the_way) in [
+        (USER, USER, true, true),
+        (SUPERUSER, USER, false, true),
+        (THIRD, USER, false, false),
+        (SUPERUSER, SUPERUSER, true, true),
+        (THIRD, SUPERUSER, false, false),
+    ] {
+        assert_eq!(
+            (may_own_the_root(owner, user), may_own_the_way(owner, user)),
+            (of_the_root, of_the_way),
+            "owner {owner} and user {user}, for the root and for an entry on the way"
+        );
+    }
+
+    let scratch = Scratch::new("recorded-owners");
+    let tree = fixture::canonical(scratch.path());
+    let resolved = tree.join("target").join("held");
+    let recorded = tree.join("spelled").join("link");
+    fixture::create_dir(&resolved);
+    fixture::create_dir(&tree.join("spelled"));
+    fixture::link_directory(&resolved, &recorded);
+    assert_eq!(
+        std::fs::canonicalize(&recorded).expect("the recorded link resolves"),
+        resolved,
+        "the premise: the recorded root is a link to the resolved one"
+    );
+
+    // The user owns what is in the tree and the superuser what is above it, but for one entry.
+    let walk = |changed: Option<(&Path, u32)>| {
+        foreign_entry(&recorded, &resolved, USER, |entry| {
+            Ok(match changed {
+                Some((changed, owner)) if entry == changed => owner,
+                _ if entry.starts_with(&tree) => USER,
+                _ => SUPERUSER,
+            })
+        })
+        .expect("every owner is read")
+    };
+    assert_eq!(walk(None), None, "no entry belongs to another user");
+    for on_the_way in [recorded.as_path(), &tree.join("spelled")] {
+        assert_eq!(
+            walk(Some((on_the_way, SUPERUSER))),
+            None,
+            "the superuser may own {}",
+            on_the_way.display()
+        );
+    }
+    for (what, entry, owner) in [
+        ("the resolved root", resolved.clone(), THIRD),
+        (
+            "the resolved root, the superuser's",
+            resolved.clone(),
+            SUPERUSER,
+        ),
+        ("the recorded link itself", recorded.clone(), THIRD),
+        (
+            "a folder above the recorded path",
+            tree.join("spelled"),
+            THIRD,
+        ),
+        (
+            "a folder above the resolved root",
+            tree.join("target"),
+            THIRD,
+        ),
+        ("the folder above both", tree.clone(), THIRD),
+    ] {
+        let found = walk(Some((&entry, owner)));
+        assert_eq!(
+            found,
+            Some(UnsafeRoot::Foreign {
+                entry: entry.clone(),
+                owner,
+                user: USER,
+            }),
+            "{what} belongs to {owner}"
+        );
+        let refusal = found.map_or(Ok(()), |found| Err(found.refusal(RECORDED_RUN, &recorded)));
+        assert_refused_in(
+            refusal,
+            &recorded,
+            &format!(
+                "{} {SAYS_FOREIGN}: its owner is user number {owner}, and this process runs as \
+                 user number {USER}.",
+                entry.display()
+            ),
+        );
+    }
+
+    let failing = |kind: std::io::ErrorKind| {
+        foreign_entry(&recorded, &resolved, USER, |entry| {
+            if entry == recorded {
+                Err(kind.into())
+            } else {
+                Ok(USER)
+            }
+        })
+    };
+    assert_eq!(
+        failing(std::io::ErrorKind::NotFound).expect("a missing file is an answer"),
+        Some(UnsafeRoot::Gone),
+        "an entry that went missing leaves no folder to go on in"
+    );
+    match failing(std::io::ErrorKind::PermissionDenied) {
+        Err(UpstrokeError::Io { path, source }) => assert_eq!(
+            (path.as_path(), source.kind()),
+            (recorded.as_path(), std::io::ErrorKind::PermissionDenied),
+            "the failed read is named"
+        ),
+        other => panic!("an owner that could not be read was judged: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_superusers_folder_is_refused_as_a_recorded_root() {
+    let scratch = Scratch::new("recorded-superuser");
+    let user = owner_of(scratch.path()).expect("the owner of the scratch folder");
+    let private_dir = Path::new("/").join("runs").join(RECORDED_RUN);
+    let judged = refuse_unsafe_recorded_root(RECORDED_RUN, &private_dir);
+    if user == SUPERUSER {
+        judged.expect("the superuser's own folder");
+    } else {
+        assert_refused_in(
+            judged,
+            Path::new("/"),
+            &format!(
+                "/ {SAYS_FOREIGN}: its owner is user number {SUPERUSER}, and this process runs as \
+                 user number {user}."
+            ),
+        );
+    }
+}

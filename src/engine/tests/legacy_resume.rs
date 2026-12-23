@@ -212,6 +212,11 @@ fn resume_writes_where_the_run_recorded_not_where_defaults_point() {
 }
 
 #[test]
+fn an_older_run_recorded_in_the_shared_folder_is_not_resumed_there() {
+    run_directories::run_an_older_run_recorded_in_the_shared_folder_is_not_resumed_there();
+}
+
+#[test]
 fn resume_makes_a_stale_question_payload_agree_with_the_log() {
     questions_and_answers::run_resume_makes_a_stale_question_payload_agree_with_the_log();
 }

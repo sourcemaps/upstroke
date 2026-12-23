@@ -84,6 +84,83 @@ pub(super) fn run_resume_writes_where_the_run_recorded_not_where_defaults_point(
     );
 }
 
+/// A run whose log records the folder upstroke used without a home is refused
+/// where it was written, whether that folder is there or not. Only a caller who
+/// gives that folder as the private root goes on in it.
+pub(super) fn run_an_older_run_recorded_in_the_shared_folder_is_not_resumed_there() {
+    let (tree, repo) = temp_engine_repo("sharedroot");
+    seed(
+        &repo,
+        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n"),
+    );
+    let root = tree.path().join(rundir::FALLBACK_ROOT_NAME);
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.private_root = Some(root.clone());
+    let report = run_with(&opts, &fake(Effect::EditFile)).expect("run");
+    let run_id = report.run_id.clone();
+    let recorded = RunPaths::with_private_root(&repo, &run_id, &root);
+    assert!(
+        recorded.transcripts().is_dir(),
+        "the premise: the run kept its files under {}",
+        root.display()
+    );
+
+    truncate_log_before(&recorded, "attempt_finished");
+    git_in(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+
+    let log = fs::read(recorded.events()).expect("the cut log");
+    let source = fake(Effect::EditFile);
+    let resume_given = |private_root: Option<PathBuf>| {
+        let mut resume = resume_options(&repo, &run_id);
+        resume.private_root = private_root;
+        resume_harness(&resume, &Harness::new(&source))
+    };
+    let assert_refused = |state: &str| {
+        let refused = resume_given(None).expect_err("the shared folder is refused");
+        let UpstrokeError::Refused { message } = &refused else {
+            panic!("{state}: refused for another reason: {refused}");
+        };
+        assert!(
+            message.contains(&root.display().to_string())
+                && message.contains("the folder that upstroke used when neither HOME nor")
+                && message.contains("nothing was written there"),
+            "{state}: the refusal names the folder and says why: {message}"
+        );
+        assert!(
+            source.adapter.runs().is_empty(),
+            "{state}: a worker ran before the refusal"
+        );
+        assert_eq!(
+            fs::read(recorded.events()).expect("the log after the refusal"),
+            log,
+            "{state}: the refused resume wrote in the event log"
+        );
+    };
+
+    let before = snapshot_under(&root, false, "before the refused resume");
+    assert_refused("the recorded folder is there");
+    let after = snapshot_under(&root, false, "after the refused resume");
+    assert_eq!(
+        moved_entries(&before, &after),
+        Vec::<String>::new(),
+        "the refused resume changed the recorded folder"
+    );
+
+    let away = tree.path().join("away");
+    fs_rename(&root, &away).expect("the recorded folder moved away");
+    assert_refused("the recorded folder is gone");
+    assert!(
+        rundir::scratch_tree::proves_absent(&root),
+        "the refused resume made the recorded folder again"
+    );
+
+    fs_rename(&away, &root).expect("the recorded folder moved back");
+    let resumed = resume_given(Some(root.clone())).expect("the caller's own choice of root");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+}
+
 pub(super) fn run_a_private_run_collision_refuses_before_early_error_cleanup() {
     let root =
         rundir::scratch_tree::acquire(&std::env::temp_dir(), "coordinator-private-collision")

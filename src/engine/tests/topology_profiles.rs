@@ -344,6 +344,11 @@ fn a_private_root_named_with_the_replacement_character_is_recorded_exactly() {
     private_roots::run_a_private_root_named_with_the_replacement_character_is_recorded_exactly();
 }
 
+#[test]
+fn a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there() {
+    private_roots::run_a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there();
+}
+
 #[cfg(unix)]
 #[test]
 fn the_tree_snapshot_lists_by_the_platforms_own_names_and_types_and_notes_what_it_cannot_read() {

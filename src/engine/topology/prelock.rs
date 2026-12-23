@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::RunnerSelection;
 use crate::error::UpstrokeError;
+use crate::rundir::FALLBACK_ROOT_NAME;
 use crate::runner::container::resolve::{MountContext, resolve_container};
 use crate::runner::container::runtime::ContainerRuntime;
 use crate::runner::policy::{resolve_host, runner_policy_sha256};
@@ -171,10 +172,12 @@ fn resolve_policy(
 }
 
 /// The private root a run takes when it is given none: the `.upstroke` folder
-/// in the home folder that HOME or USERPROFILE names. A new run and the resume
-/// of an older run must never take the fallback of
-/// [`crate::rundir::default_private_root`] instead, because other local users
-/// can write in the temporary folder it names and so make that folder first.
+/// in the home folder that HOME or USERPROFILE names. A new run never uses the
+/// fallback of [`crate::rundir::default_private_root`] instead, because other
+/// local users can write in the temporary folder it names and so make that
+/// folder first. A resume given no private root does not go on in it either,
+/// unless today's home itself leads there: [`refuse_unsafe_recorded_root`]
+/// refuses a run whose log records it.
 ///
 /// # Errors
 ///
@@ -186,6 +189,245 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
                   created."
             .to_owned(),
     })
+}
+
+/// Refuse to go on with a run in the folder its log records, when that is not
+/// a folder the user can trust. `private_dir` is the private half the log
+/// records, `<root>/runs/<run_id>`, and the root is what is judged. Refused are
+/// the fallback of [`crate::rundir::default_private_root`], because other local
+/// users can make that folder first; a folder that is gone, because it would be
+/// made again where the user did not choose it today; and on Unix a folder that
+/// another user owns, or can replace as the owner of the link to it or of a
+/// folder above it. The superuser may own that link and those folders, but not
+/// the root itself.
+///
+/// Today's home comes first and is never refused, because it is the caller's
+/// own choice, wherever its links lead. The recorded root is compared with it
+/// as the log spells it, without resolving it: another user's link can lead to
+/// the user's own home folder now and be turned elsewhere later.
+///
+/// On Windows no owner is read, because the temporary folder there is the
+/// user's own. This function only reads.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] when the recorded root is one of the three, and
+/// [`UpstrokeError::Io`] when a read fails for another reason than a missing
+/// file.
+pub fn refuse_unsafe_recorded_root(run_id: &str, private_dir: &Path) -> Result<(), UpstrokeError> {
+    refuse_recorded_root(
+        run_id,
+        private_dir,
+        &Today {
+            home_root: crate::util::user_upstroke_dir(),
+            temporary: std::env::temp_dir(),
+            #[cfg(unix)]
+            user: process_user(),
+        },
+    )
+}
+
+/// What a recorded root is judged against: the private root today's home gives,
+/// the system's temporary folder and the user this process runs as.
+struct Today {
+    home_root: Option<PathBuf>,
+    temporary: PathBuf,
+    #[cfg(unix)]
+    user: u32,
+}
+
+/// Why a run is not continued in the root its log records.
+#[derive(Debug, PartialEq, Eq)]
+enum UnsafeRoot {
+    Shared,
+    Gone,
+    #[cfg(unix)]
+    Foreign {
+        entry: PathBuf,
+        owner: u32,
+        user: u32,
+    },
+}
+
+impl UnsafeRoot {
+    fn refusal(&self, run_id: &str, recorded: &Path) -> UpstrokeError {
+        let why = match self {
+            Self::Shared => "It is the folder that upstroke used when neither HOME nor \
+                             USERPROFILE was set, and other local users can make that folder first"
+                .to_owned(),
+            Self::Gone => "That folder does not exist, and it is not made again, because it is \
+                           not the one today's home gives"
+                .to_owned(),
+            #[cfg(unix)]
+            Self::Foreign { entry, owner, user } => format!(
+                "{} belongs to another user: its owner is user number {owner}, and this process \
+                 runs as user number {user}",
+                entry.display()
+            ),
+        };
+        UpstrokeError::Refused {
+            message: format!(
+                "the log of run `{run_id}` records {} as the folder for its worktrees and logs. \
+                 {why}. The run is not continued there and nothing was written there. Start a new \
+                 run with HOME set, or, if this run was started with another HOME set, set that \
+                 HOME and resume it again.",
+                recorded.display()
+            ),
+        }
+    }
+}
+
+fn refuse_recorded_root(
+    run_id: &str,
+    private_dir: &Path,
+    today: &Today,
+) -> Result<(), UpstrokeError> {
+    let recorded = recorded_root(run_id, private_dir)?;
+    match judge_recorded_root(&recorded, today)? {
+        None => Ok(()),
+        Some(found) => Err(found.refusal(run_id, &recorded)),
+    }
+}
+
+/// The root a recorded private half hangs from: what is before `runs/<run_id>`,
+/// or the recorded path itself when it does not end in those two.
+fn recorded_root(run_id: &str, private_dir: &Path) -> Result<PathBuf, UpstrokeError> {
+    let absolute = absolute(private_dir)?;
+    let mut components = absolute.components();
+    let mut ends_in = |name: &str| {
+        components
+            .next_back()
+            .is_some_and(|component| component.as_os_str() == name)
+    };
+    if ends_in(run_id) && ends_in("runs") {
+        return Ok(components.as_path().to_path_buf());
+    }
+    Ok(absolute)
+}
+
+fn judge_recorded_root(
+    recorded: &Path,
+    today: &Today,
+) -> Result<Option<UnsafeRoot>, UpstrokeError> {
+    if let Some(home_root) = &today.home_root {
+        if is_todays_home(recorded, &absolute(home_root)?)? {
+            return Ok(None);
+        }
+    }
+    if recorded
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(FALLBACK_ROOT_NAME))
+    {
+        return Ok(Some(UnsafeRoot::Shared));
+    }
+    let Some(resolved) = unless_missing(recorded, std::fs::canonicalize(recorded))? else {
+        return Ok(Some(UnsafeRoot::Gone));
+    };
+    // Any error means another folder here. Another user can make the fallback a link that cannot
+    // be resolved, and that must not stop the resume of a run that was never in it.
+    let fallback = std::fs::canonicalize(today.temporary.join(FALLBACK_ROOT_NAME));
+    if fallback.is_ok_and(|fallback| fallback == resolved) {
+        return Ok(Some(UnsafeRoot::Shared));
+    }
+    #[cfg(unix)]
+    let found = foreign_entry(recorded, &resolved, today.user, owner_of)?;
+    #[cfg(not(unix))]
+    let found = None;
+    Ok(found)
+}
+
+/// Whether the recorded root is the one today's home gives, as it is spelled or
+/// with its links resolved. The recorded root is not resolved, for the reason
+/// [`refuse_unsafe_recorded_root`] gives.
+fn is_todays_home(recorded: &Path, home_root: &Path) -> Result<bool, UpstrokeError> {
+    if recorded == home_root {
+        return Ok(true);
+    }
+    let resolved = unless_missing(home_root, std::fs::canonicalize(home_root))?;
+    Ok(resolved.is_some_and(|resolved| resolved == recorded))
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, UpstrokeError> {
+    std::path::absolute(path).map_err(|source| UpstrokeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// What a read of `path` found, or `None` when nothing is there.
+fn unless_missing<T>(path: &Path, read: std::io::Result<T>) -> Result<Option<T>, UpstrokeError> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(UpstrokeError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The first entry another user could use to choose what the run writes to: the
+/// resolved root itself, the recorded root as it is spelled, or a folder above
+/// either. An entry that goes missing while it is read makes the root gone.
+#[cfg(unix)]
+fn foreign_entry(
+    recorded: &Path,
+    resolved: &Path,
+    user: u32,
+    owner_of: impl Fn(&Path) -> std::io::Result<u32>,
+) -> Result<Option<UnsafeRoot>, UpstrokeError> {
+    let judge = |entry: &Path,
+                 may_own: fn(u32, u32) -> bool|
+     -> Result<Option<UnsafeRoot>, UpstrokeError> {
+        let Some(owner) = unless_missing(entry, owner_of(entry))? else {
+            return Ok(Some(UnsafeRoot::Gone));
+        };
+        Ok((!may_own(owner, user)).then(|| UnsafeRoot::Foreign {
+            entry: entry.to_path_buf(),
+            owner,
+            user,
+        }))
+    };
+    if let Some(found) = judge(resolved, may_own_the_root)? {
+        return Ok(Some(found));
+    }
+    for entry in recorded.ancestors().chain(resolved.ancestors().skip(1)) {
+        if let Some(found) = judge(entry, may_own_the_way)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// The superuser's number on every Unix.
+#[cfg(unix)]
+const SUPERUSER: u32 = 0;
+
+/// The root holds what the run writes, so it must be the user's own.
+#[cfg(unix)]
+fn may_own_the_root(owner: u32, user: u32) -> bool {
+    owner == user
+}
+
+/// An entry on the way to the root may also be the superuser's, as `/` and
+/// `/home` are.
+#[cfg(unix)]
+fn may_own_the_way(owner: u32, user: u32) -> bool {
+    owner == user || owner == SUPERUSER
+}
+
+/// The owner of `entry` itself, read without following a link.
+#[cfg(unix)]
+fn owner_of(entry: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(entry).map(|metadata| metadata.uid())
+}
+
+#[cfg(unix)]
+fn process_user() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, reads no memory of this process's, and always succeeds
+    // (POSIX.1-2008); it only reports the calling process's effective user id.
+    unsafe { libc::geteuid() }
 }
 
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {

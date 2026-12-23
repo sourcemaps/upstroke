@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::agent::proc::NoHooks;
 use crate::agent::{AdapterSource, BuiltinAdapters};
@@ -46,6 +46,12 @@ pub fn resume_harness(
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
     if let Some(root) = super::topology::entry::route_resume(opts)? {
+        if opts.private_root.is_none() {
+            super::topology::prelock::refuse_unsafe_recorded_root(
+                root.run_id(),
+                root.private_dir(),
+            )?;
+        }
         let _contained = contain_write_command(&mut NoHooks)?;
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
@@ -173,6 +179,12 @@ pub(super) fn resume_harness_inner_on(
     let events = events::read_all(&events_path, &mut warnings)?;
     let started = events::started_of(&events, &events_path)?.clone();
     let effective_schema = events::ensure_supported_schema(&started, &events, &events_path)?;
+    if opts.private_root.is_none() {
+        super::topology::prelock::refuse_unsafe_recorded_root(
+            &run_id,
+            Path::new(&started.private_dir),
+        )?;
+    }
     if started.plan_path != header.plan_path || started.config_path != header.config_path {
         return Err(refuse(
             "this run's opening record changed while the resume was waiting for the worktree \

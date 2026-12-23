@@ -127,6 +127,54 @@ pub(super) fn run_a_private_root_named_with_the_replacement_character_is_recorde
     );
 }
 
+/// A schema-4 run whose log records the folder upstroke used without a home is
+/// refused for that folder before anything asks how far the run got. With that
+/// folder given as the private root, the answer is about the run again.
+pub(super) fn run_a_schema_4_run_recorded_in_the_shared_folder_is_not_resumed_there() {
+    let (tree, repo) = temp_engine_repo("topology-shared-root");
+    let private = tree.path().join(rundir::FALLBACK_ROOT_NAME);
+    fs_create_dir(&private).expect("a private root with the shared folder's name");
+    let mut opts = topology_options(&repo);
+    opts.private_root = Some(private.clone());
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run completes");
+    until_released(&repo, &report.run_id);
+    let recorded = fs::canonicalize(&private).expect("the private root canonicalizes");
+    assert_eq!(
+        private_dir_of(&repo, &report.run_id),
+        recorded.join("runs").join(&report.run_id),
+        "the premise: the log records the private half under that folder"
+    );
+
+    let mut resume = resume_options(&repo, &report.run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source).expect_err("the shared folder is refused");
+    let UpstrokeError::Refused { message } = &refused else {
+        panic!("refused for another reason: {refused}");
+    };
+    assert!(
+        message.contains(&recorded.display().to_string())
+            && message.contains("the folder that upstroke used when neither HOME nor")
+            && message.contains("nothing was written there"),
+        "the refusal names the folder and says why: {message}"
+    );
+    assert!(
+        !message.contains("already finished"),
+        "the folder is refused before the run is read: {message}"
+    );
+
+    resume.private_root = Some(private);
+    let refused =
+        resume_with(&resume, &source).expect_err("a finished run has nothing to continue");
+    assert!(
+        refused.to_string().contains("already finished"),
+        "a given root is the caller's own choice: {refused}"
+    );
+}
+
 #[cfg(unix)]
 const UNSPELLABLE_HOME_REPO: &str = "UPSTROKE_UNSPELLABLE_HOME_REPO";
 

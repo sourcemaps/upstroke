@@ -53,6 +53,9 @@ const PRIVATE_DIRS: [&str; 5] = [
     GATES_DIR,
     GATE_WORKTREES_DIR,
 ];
+/// The own name of the folder [`default_private_root`] falls back to, under
+/// the system's temporary folder.
+pub(crate) const FALLBACK_ROOT_NAME: &str = "upstroke";
 
 /// Where one run's files live, split by who is allowed to read them.
 #[derive(Debug, Clone)]
@@ -152,10 +155,11 @@ impl RunPaths {
 /// the repo would keep runs working on a machine with no `HOME` while silently
 /// dropping the isolation this module exists for — a security property that
 /// degrades quietly is worse than one that was never claimed.
-/// A new run and the resume of an older run never use the fallback, because
-/// both are refused first.
+/// A new run never uses the fallback, and a resume given no private root does
+/// not go on in it unless today's home itself leads there: both are refused
+/// first.
 pub fn default_private_root() -> PathBuf {
-    util::user_upstroke_dir().unwrap_or_else(|| std::env::temp_dir().join("upstroke"))
+    util::user_upstroke_dir().unwrap_or_else(|| std::env::temp_dir().join(FALLBACK_ROOT_NAME))
 }
 
 /// `<repo>/.upstroke/runs/<run-id>` — §15's documented location.
