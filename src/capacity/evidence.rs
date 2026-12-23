@@ -3,10 +3,10 @@
 //!
 //! An event log speaks about capacity in four ways: a `pool_exhausted`
 //! signal, a settled attempt whose record says which pools served and which
-//! refused, an interrupted attempt that drew on the pool it started on, and a
-//! review pass that drew on a pool. Tracking capacity for the machine means
-//! reading those off every run of every repository, in the order they
-//! happened, and a log's events cannot be interleaved with another log's
+//! refused, an attempt that ended without a record and drew on the pool it
+//! started on, and a review pass that drew on a pool. Tracking capacity for
+//! the machine means reading those off every run of every repository, in the
+//! order they happened, and a log's events cannot be interleaved with another log's
 //! while they are still two different event types. So each log is first
 //! reduced to [`Evidence`], which names pools and nothing else, and [`fold`]
 //! is the one place the rules are applied, whether the evidence came from one
@@ -21,11 +21,11 @@
     clippy::disallowed_macros
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, ReviewRecord};
 use crate::topology::events::{
-    AttemptNumber, RejectionDisposition, TopologyEvent, TopologyEventBody,
+    AttemptCharged, AttemptNumber, RejectionDisposition, TopologyEvent, TopologyEventBody,
 };
 
 use super::{Observations, draws_of, limited_pool, review_draws, served_pools};
@@ -156,16 +156,39 @@ fn unpriced(pool: &str) -> What {
     }
 }
 
+fn passes(reviews: &[ReviewRecord]) -> Vec<Draw> {
+    review_draws(reviews)
+        .map(|(pool, usd)| Draw {
+            pool: pool.clone(),
+            usd,
+        })
+        .collect()
+}
+
 fn reviews(reviews: &[ReviewRecord]) -> What {
     What::Work {
         served: Vec::new(),
         limited: None,
-        draws: review_draws(reviews)
-            .map(|(pool, usd)| Draw {
-                pool: pool.clone(),
-                usd,
-            })
-            .collect(),
+        draws: passes(reviews),
+    }
+}
+
+/// What a charge says its attempt drew: its worker, priced or not, on `pool`,
+/// the one the attempt started on, and each review pass on its own. The
+/// attempt ended without a record, so the charge marks no pool served or
+/// refused.
+fn charged(pool: Option<&String>, charge: &AttemptCharged) -> What {
+    let mut draws = passes(&charge.reviews);
+    if let Some(pool) = pool {
+        draws.push(Draw {
+            pool: pool.clone(),
+            usd: charge.cost_usd,
+        });
+    }
+    What::Work {
+        served: Vec::new(),
+        limited: None,
+        draws,
     }
 }
 
@@ -233,12 +256,18 @@ pub fn of_legacy(events: &[Event]) -> Vec<Evidence> {
 ///
 /// Review passes of a merge verification draw on pools without settling an
 /// attempt. They are evidence of spend and of nothing else, on the same four
-/// events `engine::topology::select::Spend::replay` charges.
+/// merge events `engine::topology::select::Spend::replay` charges.
 ///
-/// An interrupted attempt settles with no record, so nothing says what it
-/// cost. It still drew: it is one unpriced draw on the pool its
-/// `attempt_started` named, and none where that start is missing or named no
-/// pool.
+/// An interrupted attempt settles with no record. What it had reported when
+/// it ended is in its `attempt_charged`, if the log has one: one draw at its
+/// worker's price, unpriced where the worker reported none, on the pool its
+/// `attempt_started` named, and one for each review pass. Its interruption
+/// then adds nothing. Without a charge nothing says what the attempt cost,
+/// and it still drew: its interruption is one unpriced draw on that same
+/// pool. Where the start is missing or named no pool, neither event adds a
+/// draw for the worker. A charge is evidence of spend and of nothing else: it says
+/// nothing of whether its attempt succeeded, so it marks no pool served and
+/// retires no refusal.
 ///
 /// A settled or promoted attempt's record is dated by the event that carries
 /// it, `at`, which the run writes after the attempt's gates and its
@@ -249,6 +278,7 @@ pub fn of_topology(events: &[TopologyEvent]) -> Vec<Evidence> {
     let mut out = Vec::new();
     let mut held: Vec<Evidence> = Vec::new();
     let mut started_on = BTreeMap::new();
+    let mut charges = BTreeSet::new();
     for event in events {
         let when = at(&event.ts);
         let dated = |what| Evidence {
@@ -278,10 +308,18 @@ pub fn of_topology(events: &[TopologyEvent]) -> Vec<Evidence> {
                             (data.pool.as_ref(), when),
                         );
                     }
+                    TopologyEventBody::AttemptCharged { data } => {
+                        let attempt = (data.key, data.generation, data.attempt);
+                        let pool = started_on.get(&attempt).and_then(|&(pool, _)| pool);
+                        charges.insert(attempt);
+                        out.push(dated(charged(pool, data)));
+                    }
                     TopologyEventBody::AttemptInterrupted { data } => {
+                        let attempt = (data.key, data.generation, data.attempt);
                         let pool = started_on
-                            .get(&(data.key, data.generation, data.attempt))
-                            .and_then(|&(pool, _)| pool);
+                            .get(&attempt)
+                            .and_then(|&(pool, _)| pool)
+                            .filter(|_| !charges.contains(&attempt));
                         if let Some(pool) = pool {
                             out.push(dated(unpriced(pool)));
                         }
