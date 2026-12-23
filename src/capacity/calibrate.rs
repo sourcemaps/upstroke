@@ -339,13 +339,12 @@ pub fn tokens_complete(agent: &str, tokens: &TokenUsage) -> bool {
 }
 
 /// Prices disjoint grant-local token counts at `rates` in checked `u128`
-/// integer arithmetic, returning the uncapped `floor(total_nano / 1_000)` in
-/// micro-dollars.
+/// integer arithmetic, returning the exact total in nano-dollars.
 ///
 /// `reasoning_output` is an informational subset of `output` (design §27) and
 /// is never added. `None` means a rate above [`MAX_RATE_NANO_PER_TOKEN`] or
 /// `u128` overflow.
-pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+fn price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     if rates.input_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_write_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_read_nano > MAX_RATE_NANO_PER_TOKEN
@@ -363,11 +362,15 @@ pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Optio
     let cr_nano = n_cr.checked_mul(u128::from(rates.cache_read_nano))?;
     let out_nano = n_out.checked_mul(u128::from(rates.output_nano))?;
 
-    let total_nano = in_nano
+    in_nano
         .checked_add(cw_nano)?
         .checked_add(cr_nano)?
-        .checked_add(out_nano)?;
-    total_nano.checked_div(NANO_PER_MICRO)
+        .checked_add(out_nano)
+}
+
+/// Prices `tokens` as `price_tokens_nano` does, in uncapped micro-dollars rounded down.
+pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    price_tokens_nano(tokens, rates)?.checked_div(NANO_PER_MICRO)
 }
 
 /// Prices disjoint grant-local token counts at `rates` in micro-dollars, as
@@ -381,17 +384,27 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
     narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS)
 }
 
+/// Returns `rates` with every cache write at the model's lowest listed rate.
+const fn lowest_rates(rates: ModelRates) -> ModelRates {
+    ModelRates {
+        cache_write_nano: rates.cache_write_min_nano,
+        ..rates
+    }
+}
+
 /// Prices `tokens` as `price_tokens_u128` does, but with every cache write at the
 /// model's lowest listed rate.
 ///
 /// Protocol version 1 does not report how long a write was kept, so the counts alone
 /// prove no more than this price.
-pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
-    let lowest = ModelRates {
-        cache_write_nano: rates.cache_write_min_nano,
-        ..rates
-    };
-    price_tokens_u128(tokens, lowest)
+fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    price_tokens_u128(tokens, lowest_rates(rates))
+}
+
+/// Prices `tokens` as `min_price_tokens_u128` does, but rounds a fraction of a
+/// micro-dollar up, so a sum of these prices is never below the sum of the exact ones.
+pub(crate) fn min_draw_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    Some(price_tokens_nano(tokens, lowest_rates(rates))?.div_ceil(NANO_PER_MICRO))
 }
 
 /// Returns the highest Standard list price that complete `tokens` can have, in
@@ -399,13 +412,15 @@ pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> O
 ///
 /// Every cache write is at the model's highest listed rate. Once the counts may hold a
 /// request over [`ModelRates::short_request_max`], every token is at its long-request
-/// rate. `None` means what it does for `price_tokens_u128`.
+/// rate. A fraction of a micro-dollar rounds up, so a sum of these prices is never below
+/// what the tokens cost. `None` means what it does for `price_tokens_nano`.
 pub(crate) fn max_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
-    if may_hold_a_long_request(tokens, rates) {
-        price_tokens_u128(tokens, long_request_rates(rates))
+    let rates = if may_hold_a_long_request(tokens, rates) {
+        long_request_rates(rates)
     } else {
-        price_tokens_u128(tokens, rates)
-    }
+        rates
+    };
+    Some(price_tokens_nano(tokens, rates)?.div_ceil(NANO_PER_MICRO))
 }
 
 /// Reports whether the input, cache writes and cache reads in `tokens` add up to more

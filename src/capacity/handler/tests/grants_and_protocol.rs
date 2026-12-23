@@ -2210,14 +2210,15 @@ fn a_close_over_the_request_limit_draws_its_long_request_price() {
     let (codex, gemini) = (("codex", "gpt-6.3-astra"), ("copilot", "gemini-3.1-pro"));
     let count = TokenCount::new;
     // Cache writes, cache reads, evidence and the highest spend that still grants. Each
-    // pair of closes is at its model's limit, then one cache read over it.
+    // pair of closes is at its model's limit, then one cache read over it. The prices over
+    // the limits have a fraction of a micro-dollar.
     for ((agent, model), writes, reads, expected, spend) in [
         (codex, 0, 271_000, Complete(116_800), 283_199),
-        (codex, 0, 271_001, LowerBound(116_800), 166_599),
+        (codex, 0, 271_001, LowerBound(116_800), 166_598),
         (codex, 1_000, 270_000, LowerBound(126_400), 263_599),
-        (codex, 1_000, 270_001, LowerBound(126_400), 127_399),
+        (codex, 1_000, 270_001, LowerBound(126_400), 127_398),
         (gemini, 0, 199_000, Complete(41_920), 358_079),
-        (gemini, 0, 199_001, LowerBound(41_920), 316_219),
+        (gemini, 0, 199_001, LowerBound(41_920), 316_218),
     ] {
         let case = format!("{model}, {writes} cache writes, {reads} cache reads");
         let pools = [listed(agent, "budget", None)];
@@ -2241,6 +2242,67 @@ fn a_close_over_the_request_limit_draws_its_long_request_price() {
             let reading = (1_010, 999, spend);
             assert_budget_placements_case(&case, &ledger, agent, model, reading, admitted);
         }
+    }
+}
+
+#[test]
+fn a_draw_rounds_a_token_price_up_and_evidence_rounds_it_down() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    let (codex, gemini) = (("codex", "gpt-6.3-astra"), ("copilot", "gemini-3.1-pro"));
+    let count = TokenCount::new;
+    // `rest` is the input, output and cache-write count.
+    let usage = |reads, rest| TokenUsage::new(rest, rest, rest, count(reads), None);
+
+    // Complete counts within the request limit are worth 200.8 micros.
+    let tokens = usage(1_004, count(0));
+    assert_close_draws(gemini, None, tokens, Complete(200), 201);
+
+    // Complete counts over the limit are worth 217,600.8 micros at the long-request rates.
+    let tokens = usage(272_001, count(0));
+    assert_close_draws(codex, None, tokens, LowerBound(108_800), 217_601);
+
+    // Partial counts are worth at least 400.4 micros.
+    let tokens = usage(1_001, None);
+    assert_close_draws(codex, None, tokens, LowerBound(400), 401);
+
+    // Partial counts are worth at least 1,000.2 micros, more than the reported cost.
+    let opus = ("claude-code", "claude-opus-5-6");
+    let tokens = usage(5_001, None);
+    assert_close_draws(opus, Some(999), tokens, Unknown, 1_001);
+}
+
+// Checks the evidence of one held close, then that it draws exactly `draw` micros.
+fn assert_close_draws(
+    (agent, model): (&str, &str),
+    cost: Option<u64>,
+    tokens: Option<TokenUsage>,
+    expected: BurnEvidence,
+    draw: u64,
+) {
+    let case = format!("{agent}, {model}, cost {cost:?}, counts {tokens:?}");
+    let cost = cost.map(|micros| UsdMicros::new(micros).expect("a listed cost"));
+    let session = Some(Name::of("retained"));
+    let close = close_full("g-0001", Outcome::Held, cost, tokens, session);
+    let evidence = calibrate::burn_evidence(agent, &Name::of(model), &close);
+    assert_eq!(evidence, expected, "{case}");
+
+    // The forecast is one micro, so only the close can draw more.
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let readings = [budget_reading(pool, 999, 0)];
+    let prior = request_with("prior", "build", agent, model, UsdMicros::new(1), None);
+    let mut ledger = Ledger::new();
+    let granted = route(&ledger, &prior, 1_000, &pools, &readings);
+    ledger.apply(&granted).expect(&case);
+    let closed = ledger.decide(close.render().as_bytes(), ts(1_001), &pools);
+    ledger.apply(&closed).expect(&case);
+
+    let left = SUB_DOLLAR_ALLOWANCE_MICROS - draw;
+    assert_budget_placements_case(&case, &ledger, agent, model, (1_010, 999, left), false);
+    if left != 0 {
+        let reading = (1_010, 999, left - 1);
+        assert_budget_placements_case(&case, &ledger, agent, model, reading, true);
     }
 }
 

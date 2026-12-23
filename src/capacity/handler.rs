@@ -1278,12 +1278,11 @@ fn retained_draw(
     match evidence {
         BurnEvidence::NotStarted => Some(0),
         BurnEvidence::Complete(burn) => Some(u128::from(burn)),
-        BurnEvidence::LowerBound(burn) => Some(forecast.max(u128::from(burn))),
-        BurnEvidence::Unknown => {
+        BurnEvidence::LowerBound(_) | BurnEvidence::Unknown => {
             // Each amount bounds the same grant from below, so take the largest.
             let cost = closed.close.cost().map_or(0, |cost| u128::from(cost.get()));
             let subtotal = match closed.close.tokens().zip(rates) {
-                Some((tokens, rates)) => calibrate::min_price_tokens_u128(&tokens, rates)?,
+                Some((tokens, rates)) => calibrate::min_draw_tokens_u128(&tokens, rates)?,
                 None => 0,
             };
             Some(forecast.max(cost).max(subtotal))
