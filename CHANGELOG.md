@@ -285,7 +285,9 @@
   auth status --json` reports it; a CLI that cannot say whether it is signed in still passes
   (`PR386-PROFILE-AUTH-NOT-PREFLIGHTED`).
 - When a usage limit stops a schema-4 worker and its agent has another pool the run has not seen
-  exhausted, the task now runs again at once on that pool instead of waiting for the reset.
+  exhausted, the task now runs again at once on that pool instead of waiting for the reset. A
+  `credits` or `api-key` pool counts for this only while the agent lists no other kind of pool,
+  so a usage limit never moves a run from an included pool to a paid one.
 - A schema-4 run whose remaining tasks are deferred on a usage limit now waits until two minutes
   past the reset Claude Code reported, if that is at most 5 h 15 min away.
 - A schema-4 run now records `pool_exhausted` when a usage limit stops an attempt, with the reset
