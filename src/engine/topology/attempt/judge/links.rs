@@ -9,6 +9,14 @@
 //! itself, as Node's `realpathSync` and `require` do, can first shorten a target by its text, where
 //! a name and the `..` after it fall away even when the name is a link's. The two can end in
 //! different places, and any gate can be such a program.
+//!
+//! The system stops at a file, at a missing name and at a name it refuses. Python's `realpath`,
+//! `realpath -m` and Perl's `abs_path` take a target name by name too, but go on there, and a `..`
+//! takes them up again. So a walk goes on past each of these: only a link changes where it stands.
+//!
+//! Programs leave a loop of links at different places, so a `..` after a loop leads each of them
+//! somewhere else. No walk can say where, so a link that goes round in a loop and then up counts,
+//! whoever made it.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -96,13 +104,20 @@ pub(super) fn failure(
     } else {
         ""
     };
-    let by_limit = if out.iter().any(|(_, way_out)| way_out.too_many_links) {
+    let one_counts_for = |reason: Reason| out.iter().any(|(_, way_out)| way_out.reason == reason);
+    let by_limit = if one_counts_for(Reason::TooManyLinks) {
         format!(
             " A link also counts when it takes more than {LINKS_FOLLOWED} links to come to its \
              end, itself included: no system follows as many, but some programs do."
         )
     } else {
         String::new()
+    };
+    let by_loop = if one_counts_for(Reason::LoopThenUp) {
+        " A link also counts, whoever made it, when it goes round in a loop and then up: programs \
+         leave a loop at different places."
+    } else {
+        ""
     };
     let untold = match &names.untold {
         None => String::new(),
@@ -129,7 +144,7 @@ pub(super) fn failure(
              that follows such a link reads or changes files that are not part of the change. \
              Remove each link this change made, or point it at a path inside the checkout. Leave a \
              link that was there before as it is, and put back what the change altered on its \
-             way.{by_text}{by_limit}{untold}",
+             way.{by_text}{by_limit}{by_loop}{untold}",
             lines.join("\n")
         ),
     }))
@@ -447,19 +462,34 @@ enum Way {
     Text,
 }
 
-/// How a link leads out of the checkout, or that it takes too many links to say where it leads.
+/// How a link leads out of the checkout, or why it cannot be said where it leads.
 ///
 /// No system follows more than [`LINKS_FOLLOWED`] links, but some programs that follow links
 /// themselves do, `realpath` and Python's `resolve` among them. So such a link counts, wherever it
 /// leads. The walk does not just go on, because links that each go through the next one twice take
 /// more steps than there is time for.
+///
+/// Programs that go on past a loop leave it at different places, so a `..` after it leads each of
+/// them somewhere else. Such a link counts too, whoever made it and wherever it leads. Without a
+/// `..` after the loop all of them stay below it, and the link stays inside.
 struct WayOut {
-    /// The first name on the way that counts. When there is none and the walk took too many links,
-    /// the link's own.
+    /// The first name on the way that counts. When there is none and the way does not leave the
+    /// checkout, the link's own.
     counted: OsString,
     way: Way,
-    /// Whether the walk ended because it would have followed more than [`LINKS_FOLLOWED`] links.
-    too_many_links: bool,
+    reason: Reason,
+}
+
+/// Why a link counts, and where its walk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    /// The way leaves the checkout.
+    Leaves,
+    /// The walk would have followed more than [`LINKS_FOLLOWED`] links.
+    TooManyLinks,
+    /// The walk met a link again while it was still in that link's own target, and a `..` was still
+    /// ahead.
+    LoopThenUp,
 }
 
 /// The steps of a link's target, the last one first.
@@ -485,11 +515,14 @@ fn steps_back_from(target: &Path, way: Way) -> Vec<Step> {
 
 /// Follows `link`, reading each target on the way as `way` says. When the walk leaves `checkout`,
 /// the first name it passed until then that counts, the link's own included. When it would follow
-/// more than [`LINKS_FOLLOWED`] links, that name too, or the link's own where none counts. Nothing
-/// when it stays inside, and nothing when it leaves with none of those names counting.
+/// more than [`LINKS_FOLLOWED`] links, or comes to a loop with a `..` still ahead, that name too, or
+/// the link's own where none counts. Nothing when it stays inside, and nothing when it leaves with
+/// none of those names counting.
 ///
-/// It stays inside when it comes to an entry that is neither a folder nor a link, or to a name the
-/// system does not take: nothing goes on from there.
+/// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
+/// a link, past a missing name, past a name the system refuses and past a loop with no `..` ahead,
+/// as some programs do. The name of such a place can count. Below it nothing is looked up and no
+/// name counts, until a `..` goes up again.
 fn way_out(
     checkout: &Path,
     link: &Path,
@@ -507,36 +540,41 @@ fn way_out(
     // The links whose targets the walk is still in, each with the number of steps that were ahead
     // when it was met.
     let mut within: Vec<(PathBuf, usize)> = Vec::new();
-    // The last loop the walk went past.
-    let mut looped: Option<PathBuf> = None;
+    // The last file, missing name, refused name or loop the walk went past. One is enough: another
+    // name at the same depth is not below it, so it is asked for anew.
+    let mut dead_end: Option<PathBuf> = None;
+    let leaves = |counted: Option<OsString>| {
+        counted.map(|counted| WayOut {
+            counted,
+            way,
+            reason: Reason::Leaves,
+        })
+    };
     while let Some(step) = ahead.pop() {
         match step {
-            Step::Away => return Ok(counted),
+            Step::Away => return Ok(leaves(counted)),
             Step::Up => {
                 if !at.pop() {
-                    return Ok(counted);
+                    return Ok(leaves(counted));
                 }
                 continue;
             }
             Step::Into(name) => at.push(name),
         }
-        // Nothing is under a loop, and where the change altered a name there, the loop's own counts
-        // already. The system is not asked: its answer is an error, or what it finds there when
-        // only the text of a target makes the loop.
-        if looped
+        // Nothing is under a dead end, and where the change altered a name there, the dead end's own
+        // counts already. The system is not asked: its answer can be an error, for a loop or for a
+        // path that is too long, or what it finds there when only the text of a target makes the
+        // loop.
+        if dead_end
             .as_ref()
-            .is_some_and(|looped| at != *looped && at.starts_with(looped))
+            .is_some_and(|dead_end| at != *dead_end && at.starts_with(dead_end))
         {
             continue;
         }
         if counted.is_none() {
             let name = slashed(&at);
             if names.counts(&name)? {
-                counted = Some(WayOut {
-                    counted: name,
-                    way,
-                    too_many_links: false,
-                });
+                counted = Some(name);
             }
         }
         let here = checkout.join(&at);
@@ -544,21 +582,22 @@ fn way_out(
             LookedAt::Entry(kind) if kind.is_symlink() => {
                 // Only a link puts steps ahead, so here is soon enough to drop those that are done.
                 within.retain(|(_, steps)| ahead.len() >= *steps);
-                if within.iter().any(|(met, _)| *met == at) {
+                let looped = within.iter().any(|(met, _)| *met == at);
+                if looped && !ahead.iter().any(|step| matches!(step, Step::Up)) {
                     // A program can go on here as past a missing name, so the walk does.
-                    looped = Some(at.clone());
+                    dead_end = Some(at.clone());
                     continue;
                 }
-                if followed == LINKS_FOLLOWED {
-                    let own = WayOut {
-                        counted: slashed(link),
+                if looped || followed == LINKS_FOLLOWED {
+                    return Ok(Some(WayOut {
+                        counted: counted.unwrap_or_else(|| slashed(link)),
                         way,
-                        too_many_links: true,
-                    };
-                    return Ok(Some(counted.map_or(own, |first| WayOut {
-                        too_many_links: true,
-                        ..first
-                    })));
+                        reason: if looped {
+                            Reason::LoopThenUp
+                        } else {
+                            Reason::TooManyLinks
+                        },
+                    }));
                 }
                 followed += 1;
                 let target = target_of(&here)?;
@@ -567,9 +606,11 @@ fn way_out(
                 ahead.extend(steps_back_from(&target, way));
             }
             LookedAt::Entry(kind) if kind.is_dir() => {}
-            // A gate can make a folder there, so the walk goes on as through one.
-            LookedAt::Nothing => {}
-            LookedAt::Entry(_) | LookedAt::NoSuchName => return Ok(None),
+            // The system stops here, but some programs do not. And where nothing is, a gate can
+            // make a folder.
+            LookedAt::Entry(_) | LookedAt::Nothing | LookedAt::NoSuchName => {
+                dead_end = Some(at.clone());
+            }
         }
     }
     Ok(None)
@@ -780,6 +821,8 @@ mod tests {
             listed.iter().map(|line| (*line).to_owned()).collect()
         };
 
+        let by_file =
+            r#""by-file" -> "file.txt/../../outside" (the change altered "file.txt", on its way)"#;
         let by_gone =
             r#""by-gone" -> "gone/../../outside" (the change altered "gone", on its way)"#;
         let by_link =
@@ -790,11 +833,10 @@ mod tests {
             (&["vendor"][..], &[by_link][..]),
             // The link took the place of a folder, and through it the old path is found again.
             (&["vendor", "vendor/file.txt"], &[by_link]),
-            // Nothing goes on from a file, so `by-file` leads out only by its text, where this name
-            // fell away.
-            (&["file.txt"], &[]),
+            // The system does not go on from a file, but some programs do.
+            (&["file.txt"], &[by_file]),
             // The file took the place of a folder.
-            (&["file.txt", "file.txt/old.txt"], &[]),
+            (&["file.txt", "file.txt/old.txt"], &[by_file]),
             (&["made/new.txt"], &[by_made, by_second_link]),
             (&["gone"], &[by_gone]),
             (
@@ -826,6 +868,7 @@ mod tests {
         for (edited, lines) in [
             // The file was there before, and so was its folder.
             ("made/new.txt", &[][..]),
+            ("file.txt", &[]),
             // A submodule at another commit.
             ("module", &[]),
             // A link that goes somewhere else now.
@@ -883,64 +926,109 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_is_followed_as_the_system_does_and_by_its_text() {
+        use crate::workspace_manager::fixture::unlink_directory;
+
+        /// A link, its target, and the changed path where that is not the link itself. An @ stands
+        /// for a name that is too long.
+        type Row = (&'static str, &'static str, Option<&'static str>);
+
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-followed");
         create_dir(&checkout.join("a/b"));
         write_file(&checkout.join("c/file.txt"), b"further down\n");
-        // Links the cases go through. None of them is in the change.
-        link_directory(Path::new("../c"), &checkout.join("a/to-c"));
-        link_directory(Path::new(".."), &checkout.join("a/to-top"));
-        link_directory(Path::new("../outside"), &checkout.join("away"));
-        link_directory(Path::new("a/b"), &checkout.join("to-b"));
-
-        let too_long = format!("{}/file.txt", "n".repeat(300));
-        let up_past_too_long = format!("{}/../../outside", "n".repeat(300));
-        let inside = [
-            ("folder", "a/b"),
-            ("a/b/file", "../../c/./file.txt"),
-            ("a/top", ".."),
-            ("missing", "nowhere/at/all"),
-            ("below-a-file", "file.txt/further/../down"),
+        // Links the rows go through. None of them is changed unless a row says so.
+        for (link, target) in [
+            ("a/to-c", "../c"),
+            ("a/to-top", ".."),
+            ("away", "../outside"),
+            ("to-b", "a/b"),
+            ("to-file", "file.txt"),
             ("loop", "loop"),
-            // The system gives an error for a name there.
-            ("below-a-loop", "loop/further"),
-            ("round-1", "round-2"),
-            ("round-2", "round-1"),
-            ("through", "a/to-c/../file.txt"),
-            ("too-long", too_long.as_str()),
-        ];
-        let out = [
-            ("up", "../outside"),
-            ("up-past-a-missing-name", "nowhere/../../outside"),
-            ("a/b/up", "../../../outside"),
-            ("out-and-back", "../checkout/file.txt"),
-            // Only as the system follows it: by its text it is `a/outside`.
-            ("text-stays-inside", "a/to-top/../outside"),
-            (
-                "loop-by-way-of-outside",
-                "../checkout/loop-by-way-of-outside",
-            ),
-            // `loop` is the link to itself from the rows above.
-            ("past-a-loop", "a/to-top/loop/../../outside"),
-            ("second-link", "away/theirs.txt"),
-            ("root", "/"),
-        ];
-        let out_by_text = [
             // The system goes from `a/b` up to the top of the checkout, and finds no `outside`
             // there.
             ("up-past-a-link", "to-b/../../outside"),
-            ("second-link-by-text", "up-past-a-link/theirs.txt"),
-            // The system does not go on from either name.
-            ("up-past-a-file", "file.txt/../../outside"),
-            ("up-past-a-name-that-is-too-long", up_past_too_long.as_str()),
-        ];
-        for (cases, leads_out, by_text) in [
-            (&inside[..], false, false),
-            (&out[..], true, false),
-            (&out_by_text[..], true, true),
         ] {
-            for &(link, target) in cases {
-                link_directory(Path::new(target), &checkout.join(link));
-                let failed = found(&checkout, &paths(&[link]));
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+
+        let inside: [Row; 11] = [
+            ("folder", "a/b", None),
+            ("a/b/file", "../../c/./file.txt", None),
+            ("a/top", "..", None),
+            ("missing", "nowhere/at/all", None),
+            ("below-a-file", "file.txt/further/../down", Some("file.txt")),
+            (
+                "past-a-file-and-back",
+                "a/to-top/file.txt/../file.txt",
+                Some("a/to-top"),
+            ),
+            (
+                "past-a-too-long-name-and-back",
+                "a/to-top/@/../file.txt",
+                Some("a/to-top"),
+            ),
+            ("itself", "itself", None),
+            // The system gives an error for a name there.
+            ("below-a-loop", "loop/further", None),
+            ("through", "a/to-c/../file.txt", Some("a/to-c")),
+            ("too-long", "@/file.txt", None),
+        ];
+        let round: [Row; 2] = [("round-1", "round-2", None), ("round-2", "round-1", None)];
+        let out: [Row; 14] = [
+            ("up", "../outside", None),
+            (
+                "up-past-a-missing-name",
+                "nowhere/../../outside",
+                Some("nowhere"),
+            ),
+            ("a/b/up", "../../../outside", None),
+            ("out-and-back", "../checkout/file.txt", None),
+            // Only as the system follows it: by its text it is `a/outside`.
+            ("text-stays-inside", "a/to-top/../outside", Some("a/to-top")),
+            (
+                "loop-by-way-of-outside",
+                "../checkout/loop-by-way-of-outside",
+                None,
+            ),
+            ("second-link", "away/theirs.txt", None),
+            ("root", "/", None),
+            // The system does not go on from a file or from a name it refuses, but some programs do.
+            ("past-a-file", "file.txt/../../outside", Some("file.txt")),
+            ("past-a-name-that-is-too-long", "@/../../outside", Some("@")),
+            // By their text the rest stay inside.
+            (
+                "past-a-file-after-a-link",
+                "a/to-top/file.txt/../../outside",
+                Some("a/to-top"),
+            ),
+            (
+                "below-a-file-after-a-link",
+                "a/to-top/file.txt/further/../../../outside",
+                Some("a/to-top"),
+            ),
+            (
+                "past-a-linked-file-after-a-link",
+                "a/to-top/to-file/../../outside",
+                Some("a/to-top"),
+            ),
+            (
+                "past-a-too-long-name-after-a-link",
+                "a/to-top/@/../../outside",
+                Some("a/to-top"),
+            ),
+        ];
+        let out_by_text: [Row; 1] = [("second-link-by-text", "up-past-a-link/theirs.txt", None)];
+
+        let too_long = "n".repeat(300);
+        // The links of `rows` are there together, and for no other row.
+        let check = |rows: &[Row], leads_out: bool, by_text: bool| {
+            for &(link, target, _) in rows {
+                let target = target.replace('@', &too_long);
+                link_directory(Path::new(&target), &checkout.join(link));
+            }
+            for &(link, target, changed) in rows {
+                let changed = changed.unwrap_or(link);
+                let failed = found(&checkout, &paths(&[&changed.replace('@', &too_long)]));
+                let row = format!("{link} -> {target}, changed: {changed}");
                 assert_eq!(
                     failed.as_ref().map(|failed| failed.summary.as_str()),
                     leads_out
@@ -949,14 +1037,121 @@ mod tests {
                              \"{link}\""
                         ))
                         .as_deref(),
-                    "{link} -> {target}"
+                    "{row}"
                 );
                 assert_eq!(
                     failed.is_some_and(|failed| failed.log_tail.contains(BY_TEXT)),
                     by_text,
-                    "{link} -> {target}"
+                    "{row}"
                 );
             }
+            for (link, ..) in rows {
+                unlink_directory(&checkout.join(link));
+            }
+        };
+        for (rows, leads_out, by_text) in [
+            (&inside[..], false, false),
+            (&out[..], true, false),
+            (&out_by_text[..], true, true),
+        ] {
+            for row in rows {
+                check(std::slice::from_ref(row), leads_out, by_text);
+            }
+        }
+        // Each of these two goes through the other.
+        check(&round, false, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_way_that_goes_round_in_a_loop_and_then_up_counts() {
+        const BY_LOOP: &str = "A link also counts, whoever made it, when it goes round in a loop \
+                               and then up: programs leave a loop at different places.";
+
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-loop-then-up");
+        create_dir(&checkout.join("a/b"));
+        create_dir(&checkout.join("c/d"));
+        for (link, target) in [
+            ("loop", "loop"),
+            ("below", "loop/further"),
+            ("a/to-top", ".."),
+            ("a/b/back", "../../round"),
+            ("round", "a/b/back"),
+            ("a/b/one", "../../c/d/two"),
+            ("c/d/two", "../../a/b/one"),
+            ("c/d/up", "../.."),
+            ("alone", "alone"),
+            ("m", "a/b"),
+            ("a/b/past-two-depths", "back/../../outside"),
+            ("p", "alone/.."),
+            ("past-a-loop", "a/to-top/loop/../../outside"),
+            ("past-one-depth", "a/b/one/../up/../outside"),
+            ("python", "p/m/../../outside"),
+            ("stays-inside", "loop/../file.txt"),
+        ] {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+
+        let past_one_depth = r#""past-one-depth" -> "a/b/one/../up/../outside""#;
+        let by_two = format!(r#"{past_one_depth} (the change altered "c/d/two", on its way)"#);
+        for (changed, edited, past_one_depth) in [
+            // The change added this link.
+            ("c/d/up", &[][..], past_one_depth),
+            // It altered the link.
+            ("c/d/up", &["c/d/up"], past_one_depth),
+            ("c/d/two", &["c/d/two"], &by_two),
+            ("file.txt", &["file.txt"], past_one_depth),
+        ] {
+            let row = format!("{changed}, edited: {edited:?}");
+            let failed = found_edited(&checkout, &paths(&[changed]), edited)
+                .unwrap_or_else(|| panic!("{row}: six links count"));
+            assert_eq!(
+                list_in(&failed),
+                [
+                    r#""a/b/past-two-depths" -> "back/../../outside""#,
+                    r#""p" -> "alone/..""#,
+                    r#""past-a-loop" -> "a/to-top/loop/../../outside""#,
+                    past_one_depth,
+                    r#""python" -> "p/m/../../outside""#,
+                    r#""stays-inside" -> "loop/../file.txt""#,
+                ],
+                "{row}"
+            );
+            assert!(
+                failed
+                    .log_tail
+                    .ends_with(&format!(" on its way. {BY_LOOP}")),
+                "{row}: {failed:?}"
+            );
+            assert_eq!(
+                failed.log_tail.matches(BY_LOOP).count(),
+                1,
+                "{row}: {failed:?}"
+            );
+        }
+
+        // The sentence stands between the one about 64 links and the one about the list.
+        for number in 0..=64 {
+            link_directory(
+                Path::new(&format!("link-{:02}", number + 1)),
+                &checkout.join(format!("link-{number:02}")),
+            );
+        }
+        let failed = found(&checkout, &PathSet::RepoWide).expect("seven links count");
+        let between =
+            format!(" but some programs do. {BY_LOOP} The change holds a file whose name has ");
+        assert!(failed.log_tail.contains(&between), "{failed:?}");
+    }
+
+    // Not every other system takes a target as long as this one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_long_target_below_a_missing_name_is_no_error() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-long-target");
+        link_directory(Path::new(&"a/".repeat(2_040)), &checkout.join("long"));
+        for changed in ["long", "file.txt"] {
+            let failed = found(&checkout, &paths(&[changed]));
+            assert!(failed.is_none(), "{changed}: {failed:?}");
         }
     }
 
