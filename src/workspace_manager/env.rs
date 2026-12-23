@@ -477,11 +477,15 @@ pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 /// - `worktree.useRelativePaths=false`: an engine add never upgrades the
 ///   repository's format in the common config, which Git 2.48 and later do for
 ///   a first add under the user's `worktree.useRelativePaths=true`, and which
-///   Gits older than 2.48 then refuse; older Gits ignore the key.
+///   Gits older than 2.48 then refuse; older Gits ignore the key;
+/// - `core.fsync=committed,reference`: tells Git to sync the objects and refs
+///   an engine command writes before it returns, and so before any event the
+///   engine appends after it. Git's own default syncs neither a ref nor,
+///   outside Windows, a loose object (`ENGINE-GIT-WRITES-NOT-DURABLE`).
 ///
 /// Command scope outranks every configuration file, and Git hands each value
 /// to every Git child through `GIT_CONFIG_PARAMETERS`.
-pub(super) const ENGINE_GIT_SWITCHES: [&str; 12] = [
+pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
     "-c",
     "maintenance.auto=false",
     "-c",
@@ -494,6 +498,8 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 12] = [
     "rerere.enabled=false",
     "-c",
     "worktree.useRelativePaths=false",
+    "-c",
+    "core.fsync=committed,reference",
 ];
 
 /// The environment bindings every Git child the manager starts is given, in
@@ -507,12 +513,16 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 12] = [
 ///   helper, `ssh` or `upload-pack` starts, on Gits that predate the variable
 ///   above too;
 /// - `GIT_TERMINAL_PROMPT=0`: Git's credential prompts fail rather than read
-///   the terminal.
+///   the terminal;
+/// - `GIT_TEST_FSYNC=1`: an inherited `GIT_TEST_FSYNC=0`, which Git's own tests
+///   export, turns off every flush to the disk, those `core.fsync` asks for
+///   included (under `core.fsyncMethod=batch` a writeout is left).
 ///
 /// A command that needs an object a partial clone lacks therefore fails,
 /// naming it, and is resumable once the operator has fetched it.
-pub(super) const ENGINE_GIT_ENVIRONMENT: [(&str, &str); 3] = [
+pub(super) const ENGINE_GIT_ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", ""),
     ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_TEST_FSYNC", "1"),
 ];

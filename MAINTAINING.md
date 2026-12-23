@@ -835,6 +835,10 @@ LF `LICENSE` and `NOTICE` are staged from `git show HEAD:*`, and
 `github-release` both before creating the immutable GitHub release and after
 `gh release verify-asset`.
 
+`.github/workflows/nightly.yml` packages the newest `master` commit whose push run of `ci.yml` passed
+as workflow artifacts, kept five days, and publishes nothing. It repeats the build, attribution and
+packaging steps of `binaries`, so change the two together.
+
 The `npm` job runs in parallel after `github-release` (alongside `crates-io`, `homebrew`, and
 `winget-manifests`) only on stable (non-prerelease) `v*` tag pushes when
 `UPSTROKE_NPM_PUBLISH == 'true'`. It runs on Node 24 (`npm >= 11.5.1`) using npm OIDC Trusted

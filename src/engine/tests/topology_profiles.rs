@@ -410,3 +410,8 @@ fn a_schema_4_frontier_escalation_under_the_threshold_runs_unasked() {
 fn a_schema_4_answer_in_words_reaches_the_next_worker_and_its_reviewer() {
     resume_and_approvals::run_a_schema_4_answer_in_words_reaches_the_next_worker_and_its_reviewer();
 }
+
+#[test]
+fn no_attempt_of_a_schema_4_run_or_its_resume_starts_on_a_paid_pool_listed_first() {
+    credential_profiles::run_no_attempt_of_a_schema_4_run_or_its_resume_starts_on_a_paid_pool_listed_first();
+}

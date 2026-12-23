@@ -185,6 +185,127 @@ pub(super) fn run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_
     );
 }
 
+/// A frozen plan that still parses and still reports its source's hash, but
+/// whose first task has another title, is refused by its digest before the
+/// resume takes any lock, writes anything or probes; restored, it resumes.
+pub(super) fn run_a_schema_4_resume_refuses_a_retitled_frozen_plan_by_its_digest_before_any_lock_or_write()
+ {
+    let (_tree, repo) = temp_engine_repo("topology-resume-retitled-plan");
+    let witness = OwnerWitness {
+        stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 1),
+        private_root: private_root_for(&repo),
+        owner_at_probe: Mutex::new(Vec::new()),
+    };
+    let source = BorrowedOwnerWitness(&witness);
+    let probes = || {
+        witness
+            .owner_at_probe
+            .lock()
+            .expect("the probe witness")
+            .len()
+    };
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let paths = paths_of(&repo, &parked.run_id);
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let plan_path = paths.plan_json();
+    let frozen = fs::read(&plan_path).expect("the frozen plan");
+    let recorded = first_line_of_the_log(&repo, &parked.run_id)["data"]["normalized_plan_digest"]
+        .as_str()
+        .expect("run_started records the frozen plan's digest")
+        .to_owned();
+    assert_eq!(
+        crate::events::normalized_plan_digest(&frozen),
+        recorded,
+        "the control: the frozen plan digests to what the log records"
+    );
+
+    let original: crate::ir::Plan = serde_json::from_slice(&frozen).expect("the frozen plan");
+    let mut edited: serde_json::Value = serde_json::from_slice(&frozen).expect("a JSON plan");
+    let new_title = "A retitled task the run was never created with";
+    *edited
+        .pointer_mut("/tasks/0/title")
+        .expect("the first task's title") = serde_json::Value::from(new_title);
+    let retitled = serde_json::to_vec(&edited).expect("the retitled plan");
+    fs_write(&plan_path, &retitled).expect("a retitled frozen plan");
+    let reparsed: crate::ir::Plan =
+        serde_json::from_slice(&retitled).expect("the retitled plan still parses");
+    assert_eq!(
+        reparsed.source.hash, original.source.hash,
+        "the retitled plan reports the same source hash"
+    );
+    let first = reparsed.tasks.first().expect("a first task");
+    assert_eq!(
+        first.title, new_title,
+        "the first task carries the new title"
+    );
+    let changed = crate::events::normalized_plan_digest(&retitled);
+    assert_ne!(changed, recorded, "the retitled plan digests apart");
+
+    let log = paths.events();
+    let log_before = fs::read(&log).expect("the parked run's log");
+    let private = private_dir_of(&repo, &parked.run_id);
+    let private_before = private_snapshot(&private);
+    let public_before = private_snapshot(&public);
+    let refs = every_ref(&repo);
+    let probed = probes();
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source).expect_err("a retitled frozen plan is refused");
+    drop(held);
+    assert!(
+        matches!(refused, UpstrokeError::Refused { .. }),
+        "a refusal: {refused:?}"
+    );
+    let message = refused.to_string();
+    for (what, expected) in [
+        ("the frozen plan's path", plan_path.display().to_string()),
+        ("the run id", parked.run_id.clone()),
+        ("the plan's digest", format!("digests to `{changed}`")),
+        ("the recorded digest", format!("recorded `{recorded}`")),
+    ] {
+        assert!(message.contains(&expected), "{what}: {message}");
+    }
+    assert!(
+        !message.contains("already driving worktree"),
+        "with the worktree lock held, the refusal came before any lock: {message}"
+    );
+
+    assert!(
+        fs::read(&log).expect("the log") == log_before,
+        "the refused resume wrote the log"
+    );
+    let moved = moved_entries(&private_before, &private_snapshot(&private));
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote under the private half: {moved:?}"
+    );
+    let moved = moved_entries(&public_before, &private_snapshot(&public));
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote under the public run directory: {moved:?}"
+    );
+    assert_eq!(every_ref(&repo), refs, "the refs moved");
+    assert_eq!(probes(), probed, "a probe ran");
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+    assert!(!rundir::is_running(&public), "nothing holds the run");
+
+    fs_write(&plan_path, &frozen).expect("the frozen plan restored");
+    let resumed = resume_with(&resume, &source).expect("the restored plan resumes");
+    until_released(&repo, &parked.run_id);
+    assert_eq!(resumed.outcome(), RunOutcome::Parked, "{resumed:#?}");
+    assert!(
+        fs::read(&log)
+            .expect("the log")
+            .starts_with(log_before.as_slice()),
+        "the resume appended after the log it found"
+    );
+}
+
 /// PR12-CI-01 (P1) and, the same defect, PR12-RESUME-INCLUDE-BEFORE-RECORD-VERIFICATION
 /// (INV-15, O18): through `engine::resume_with`, a parked schema-4 run whose private half is
 /// present refuses before any private write when its owner or commit record is missing,

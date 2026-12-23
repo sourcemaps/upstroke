@@ -1186,6 +1186,26 @@ fn every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented() 
 }
 
 #[test]
+fn a_legacy_run_start_at_a_schema_no_run_can_be_read_at_is_refused_and_writes_nothing() {
+    sites_and_legacy::a_legacy_run_start_at_a_schema_no_run_can_be_read_at_is_refused_and_writes_nothing();
+}
+
+#[test]
+fn a_legacy_upgrade_that_leaves_no_readable_run_is_refused_and_writes_nothing() {
+    sites_and_legacy::a_legacy_upgrade_that_leaves_no_readable_run_is_refused_and_writes_nothing();
+}
+
+#[test]
+fn the_older_append_accepts_a_schema_number_exactly_when_a_run_can_be_read_with_it() {
+    sites_and_legacy::the_older_append_accepts_a_schema_number_exactly_when_a_run_can_be_read_with_it();
+}
+
+#[test]
+fn a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses() {
+    sites_and_legacy::a_topology_line_cannot_carry_a_schema_the_topology_reader_refuses();
+}
+
+#[test]
 fn an_append_writes_the_whole_line_once_then_flushes_then_syncs() {
     append_and_poison::an_append_writes_the_whole_line_once_then_flushes_then_syncs();
 }

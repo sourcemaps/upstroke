@@ -378,12 +378,16 @@ or resume reclaims what it then finds.
 **Engine Git children.** Every Git child the workspace manager starts runs with automatic
 maintenance off and attached (`maintenance.auto=false`, `gc.auto=0`, `gc.autoDetach=false`,
 `maintenance.autoDetach=false`), with rerere off (`rerere.enabled=false`), with
-`worktree.useRelativePaths=false`, and with `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty and
-`GIT_TERMINAL_PROMPT=0`. So an engine command never starts maintenance that could prune a
-registration from a detached process; an engine cherry-pick neither applies a resolution recorded at
-some other time nor records one, and rerere state is no longer an input to it; an engine add never
-changes the repository's format; and a command that needs an object a partial clone lacks fails,
-naming it, until the operator fetches it.
+`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, and with
+`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty, `GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`.
+So an engine command never starts maintenance that could prune a registration from a detached
+process; an engine cherry-pick neither applies a resolution recorded at some other time nor records
+one, and rerere state is no longer an input to it; an engine add never changes the repository's
+format; and a command that needs an object a partial clone lacks fails, naming it, until the
+operator fetches it. Git is told to sync the objects and refs an engine command writes before it
+returns, and so before any event the engine appends after it; on Git for Windows, a user's
+`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
+syncs (`core.fsyncMethod`) stays the user's setting (§19).
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
@@ -418,20 +422,19 @@ ref there.
   of 2026-10-11, and filed as
   `PR330-A-DEAD-COORDINATORS-WINDOWS-REF-WRITE-CAN-LAND-AFTER-ITS-RESUME-RECLAIMED-THE-LOCK` (the
   record's §6.16).
-- A coordinator started with Git's repository variables in its environment (`GIT_INDEX_FILE`,
-  `GIT_DIR` and their family) hands them to every engine Git child, which then reads and writes
-  the repository or index they name whatever its instance: the finding `FUB-D9-ENV`, with its
-  instance-isolation consequence `FUC-D5-GITINDEXFILE`, which their own change before G6 remedies:
-  the route selected under the owner's delegation of 2026-10-11, the adoptions its candidate draft
-  names staying the owner's (the record's §6.16).
-- An instance a still-running earlier writer creates after terminal finalization's last sweep has
-  no class in the run's resource accounting until A-12 lands. O4(a), adopted under the owner's
-  delegation of 2026-10-11, accounts such an instance rather than preventing it, and its class is
-  A-12's: the ledger's own change, after follow-up C merges and before G6, PR12 and any topology
-  activation (the record's §5.4 and §6.16).
+- A coordinator started with Git's repository variables in its environment does not hand the ones
+  that select a work tree (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_IMPLICIT_WORK_TREE` and
+  `GIT_INDEX_FILE`) to a Git child or a role in a work tree the engine made, so instance isolation
+  holds whatever the coordinator inherited. On the host the repository-wide variables still reach
+  them, because those work trees were made under them; a role in a container starts from its image's
+  environment instead. §26 states the full rule.
+- An instance a still-running earlier writer creates after terminal finalization's last sweep is
+  not prevented, and no run reports it. The resource ledger's model, which only tests evaluate,
+  classes it as resumably open in its slot's row. It stays until a later finalization or resume
+  reclaims it, or the operator removes it.
 - A prune the engine did not start (a host agent's, the user's, an IDE's, or Git's own maintenance
-  in another checkout), and the frozen legacy engine's maintenance, are outside it: the
-  external-prune paragraph above, and follow-up D's.
+  in another checkout) is outside it: the external-prune paragraph above. The legacy engine's own
+  Git commands start none, because they run with automatic maintenance off.
 
 **When a Unix helper does not start.** The cleanup reaper and the job-control guard are forked before any agent exists, and each acknowledges its own startup within a fixed budget. A launch that does not see that acknowledgement fails, ends the helper with one `SIGKILL` and a **bounded** wait — by number, or through the identity the next paragraph describes — and reports what those two calls answered, alongside how long it waited, that budget, the descriptor ceiling the helper was closing against, and how the wait ended: on the helper's own report of the setup step that refused and the error it left, on the acknowledgement pipe closing with no report, or on the budget elapsing with nothing on the pipe. A helper that cannot finish its setup writes that report on the acknowledgement pipe it already owns before it ends, and the wait ends the moment the helper ends on every supported platform. On macOS the wait is a `select`, because `poll` on the FIFO the channel is built from never reports the writer's close. The point of reporting these is one distinction: a helper that had **already ended itself** before the signal, whose report or exit status names which of its own setup steps refused, against one that was **still running** and had to be killed, which says it was still working when the budget ran out. Nothing else is claimed. **The wait after the signal is bounded, and a helper still there when it runs out is left behind.** The wait asks the kernel for what it can answer without blocking and asks again until the helper is collected or a second budget of its own elapses; a helper that has not become collectable by then is one the kernel is not ready to hand back — in uninterruptible I/O with the signal pending, say — so the launch reports that it was left for this process's exit to collect and returns, rather than waiting on it. It must return: these launches hold the barrier under which the signal monitor refuses to kill or stop any registered group, so a launch that never returns is every running agent outliving a `SIGTERM` for as long as the kernel takes. Of the waits that end a helper, one is **not** bounded, and deliberately: the end of a run's cleanup reaper that has **acknowledged** CLEANUP or CANCEL, whose exit is what releases the run's cleanup lease the caller is about to act on, so releasing that caller early would let it proceed against a lease still held. A reaper that did not acknowledge CLEANUP — its pipe ended with no answer, it refused, or the request could not be written — is ended with the bounded wait instead, because its caller acts on nothing: the supervisor answers that failure by arming fail-closed termination of this process and returning an error, and a reaper the wait leaves behind holds the lease until it exits, as a reaper does after any coordinator death. The parent asks the kernel nothing about the helper beyond those two calls and the pipe it was already reading, and in particular a pid is never treated as evidence of which process it names — a wait that answers *not collectable yet* is reported as that and never as the helper: while an embedding host may reap this process's children with a wildcard wait, no observation the parent can make establishes that, and the message says only what the pipe carried and what `kill` and `waitpid` returned.
 
@@ -470,15 +473,17 @@ a role that creates or is handed a repository of its own lost that repository's 
 (`PR326-SCHEMA4-ROLE-ENVIRONMENT-REFUSES-REPLACEMENTS-EVERYWHERE`). A host role reads the managed
 repository's recorded graph through the run's conditional include, the mechanism the next paragraph
 describes for the v0.1 conductor, with its conditions spelled from the workspace manager's own common
-directory and with the residual spellings that paragraph names (root's Q1, open). A container role
-reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
-view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
-accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
-Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
-that depended on one would not be reproducible from the record; an operator who wants the replaced
-history judged rewrites it, and the run judges what the repository then holds. The variable is one
-constant, `NO_REPLACEMENT_OBJECTS` in `src/workspace_manager.rs`, named at each boundary that sets it.
+directory and with the residual spellings that paragraph names (root's Q1, an accepted risk). A
+container role reads it through its projected Git view, whose own `config` sets
+`core.useReplaceRefs = false`; the view is writable and higher-precedence configuration outranks a
+repository's, so that is the policy of the view and not a tamper-proof boundary
+(`src/runner/container/view.rs`; root's Q2, accepted only in its host-witnessed scope). A
+repository a role creates, clones or is handed keeps Git's own semantics, with the two exceptions
+the next paragraph names. A replacement graph is a ref outside the recorded inputs of a run, so
+a verdict that depended on one would not be reproducible from the record; an operator who wants
+the replaced history judged rewrites it, and the run judges what the repository then holds. The
+variable is one constant, `NO_REPLACEMENT_OBJECTS` in `src/workspace_manager.rs`, named at each
+boundary that sets it.
 
 **Exact snapshots are §5's; the recorded graph is every run's.** The released v0.1 path has no exact
 snapshot: its workspace and its ephemeral gate snapshots come from `src/workspace.rs`, frozen at
@@ -490,21 +495,36 @@ conductor installs keeps its gates, reviewers and implementers on the recorded g
 repository the run manages. For every role it appends two conditional includes to
 `GIT_CONFIG_PARAMETERS`, after every entry the role inherits or its overlay sets —
 `includeIf.gitdir:<common dir>.path` and `includeIf.gitdir:<common dir>/worktrees/*.path` — both
-naming a file that holds `[core] useReplaceRefs = false`. Each component of those paths, `worktrees`
-included, is matched with case unless the directory holding it finds it under the other case, and
-then with either case of each ASCII letter; a letter outside ASCII is matched as the canonical path
-spells it. Git reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted
-`GIT_CONFIG_*` pairs, so in the managed repository's main worktree and in every linked one, the
-run's snapshots included, that setting comes last wherever Git names the Git directory in a
-spelling those conditions match. A spelling the filesystem equates with the stored one that they do
-not match, such as a letter outside ASCII in its other case or Unicode normalization, or a character
-the filesystem folds onto an ASCII letter, reads the replaced graph, and a gate over an untouched
+naming a file that holds `[core] useReplaceRefs = false`. Where `worktrees` is itself a link, Git
+resolves it before it matches, so the second condition names a path Git never sees, and a role in
+a linked work tree of such a repository reads the replaced graph
+(`PR781-A-LINKED-REGISTRY-ESCAPES-THE-INCLUDES-OF-A-HOST-ROLE`, deferred). Each component of
+those paths, `worktrees` included, is matched with case unless the directory holding it finds it
+under the other case, and then with either case of each ASCII letter. In a component that holds a
+byte outside ASCII, each run of such bytes, with the ASCII character before it unless that is a dot,
+is written as `*[! -~]*`, any text that holds a byte outside printable ASCII,
+and every other character as in an all-ASCII component: a filesystem may find such a name in a
+spelling its bytes do not give, a letter in its other case or another Unicode normalization. A run
+that is all ASCII once put in lower case and then in upper case, such as `ß`, `ẞ` or the Kelvin
+sign, is written as `?*`, or as `[!.]*` where it starts the name or follows the dot that does,
+because a filesystem may find it under ASCII letters alone. A repository whose path differs from
+the managed one's only in names that fit the same pattern, `cafè` beside `café`, or any name that
+does not start with a dot beside `ß`, is then read as recorded too
+(`PR781-A-NEIGHBOUR-THAT-DIFFERS-IN-AN-ACCENTED-COMPONENT-LOSES-ITS-REPLACEMENTS`, deferred). Git
+reads `GIT_CONFIG_PARAMETERS` after every configuration file and after the counted `GIT_CONFIG_*`
+pairs, so in the managed repository's main worktree and in every linked one, the run's snapshots
+included, that setting comes last wherever Git names the Git directory in a spelling those
+conditions match. What they still miss, where the filesystem equates it, is another spelling of a
+character they match as itself, such as the Kelvin sign for `k`, the long s for `s` or `ß` for
+`ss`, a run whose only character outside ASCII stands for an ASCII one or for nothing, and a
+character the filesystem ignores, such as a zero-width joiner, added where no wildcard takes it
+up: a role that names the Git directory so reads the replaced graph, and a gate over an untouched
 snapshot then fails
-(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, deferred:
-which spellings name one directory is the filesystem's decision, not Git's and not this code's). A
-repository a role creates for itself matches neither condition
-and keeps its replacements. So does a repository whose path differs from the managed one's only in
-the ASCII case of components held by directories that keep case, unless such a directory also holds
+(`PR326-A-SPELLING-THE-FILESYSTEM-EQUATES-READS-REPLACEMENTS-IN-THE-MANAGED-REPOSITORY`, an accepted
+risk: its record lists the four kinds and gives the reasons). A repository
+a role creates for itself anywhere else matches neither condition and keeps its replacements. So
+does a repository whose path differs from the managed one's only in the case of all-ASCII components
+held by directories that keep case, unless such a directory also holds
 an alias of the managed path's component named with each ASCII letter's case swapped: a junction or
 a bind mount then makes that directory look as though it folds, and the conditions reach the other
 repository too (`PR326-A-JUNCTION-MAKES-A-CASE-SENSITIVE-DIRECTORY-READ-AS-FOLDING`, deferred). Nothing
