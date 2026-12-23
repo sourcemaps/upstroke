@@ -19,7 +19,8 @@ impl RunReport {
     ) -> Self {
         use crate::events::RunOutcome as Finished;
         use crate::topology::events::{
-            AttemptNumber, AttemptStarted4, GenerationId, PlanAmended, TopologyEventBody,
+            AttemptCharged, AttemptNumber, AttemptStarted4, GenerationId, PlanAmended,
+            TopologyEventBody,
         };
         use crate::topology::fold::TaskState as Topology;
         use crate::topology::registry::TaskKey;
@@ -27,6 +28,8 @@ impl RunReport {
         let mut merged: BTreeMap<TaskKey, String> = BTreeMap::new();
         let mut records: BTreeMap<TaskKey, Vec<AttemptRecord>> = BTreeMap::new();
         let mut starts: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptStarted4> =
+            BTreeMap::new();
+        let mut charges: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptCharged> =
             BTreeMap::new();
         let mut exceeded = None;
         let mut amended: Vec<&PlanAmended> = Vec::new();
@@ -47,21 +50,25 @@ impl RunReport {
                         .push(data.record.as_ref().clone());
                 }
                 TopologyEventBody::AttemptInterrupted { data } => {
-                    let started = starts
-                        .get(&(data.key, data.generation, data.attempt))
-                        .copied();
+                    let identity = (data.key, data.generation, data.attempt);
+                    let started = starts.get(&identity).copied();
                     if started.is_none() {
                         warnings.push(format!(
                             "the log settles attempt {} of task key {} (generation {}) \
                              interrupted without recording its start, so its row names no tier \
-                             or model; its spend is unknown and this report's total is a floor",
+                             or model; what it spent beyond any price in that row is unknown and \
+                             this report's total is a floor",
                             data.attempt.0, data.key.0, data.generation.0
                         ));
                     }
+                    let record = interrupted_record(data, started);
                     records
                         .entry(data.key)
                         .or_default()
-                        .push(interrupted_record(data, started));
+                        .push(with_charge(record, charges.remove(&identity)));
+                }
+                TopologyEventBody::AttemptCharged { data } => {
+                    charges.insert((data.key, data.generation, data.attempt), data);
                 }
                 TopologyEventBody::CandidatePrepared { data } => {
                     records
@@ -73,6 +80,30 @@ impl RunReport {
                 TopologyEventBody::PlanAmended { data } => amended.push(data),
                 _ => {}
             }
+        }
+        // Nothing but its interruption can settle a charged attempt, so a charge the log has not
+        // settled yet already makes the row its interruption will.
+        for (identity, charge) in charges {
+            let started = starts.get(&identity).copied();
+            if started.is_none() {
+                warnings.push(format!(
+                    "the log charges attempt {} of task key {} (generation {}) without recording \
+                     its start, so its row names no tier or model; what it spent beyond any price \
+                     in that row is unknown and this report's total is a floor",
+                    charge.attempt.0, charge.key.0, charge.generation.0
+                ));
+            }
+            let record = unsettled_record(
+                charge.attempt,
+                "the attempt ended without a record, and the log does not hold its interruption \
+                 yet"
+                .to_owned(),
+                started,
+            );
+            records
+                .entry(charge.key)
+                .or_default()
+                .push(with_charge(record, Some(charge)));
         }
 
         let integration = crate::engine::topology::select::IntegrationReviews::replay(events);
@@ -403,6 +434,27 @@ pub(super) fn interrupted_record(
     interrupted: &crate::topology::events::AttemptInterrupted4,
     started: Option<&crate::topology::events::AttemptStarted4>,
 ) -> AttemptRecord {
+    unsettled_record(interrupted.attempt, interrupted.detail.clone(), started)
+}
+
+/// `record` with the price and the review passes its attempt's charge holds. Without a charge it
+/// stays as it is.
+fn with_charge(
+    mut record: AttemptRecord,
+    charge: Option<&crate::topology::events::AttemptCharged>,
+) -> AttemptRecord {
+    if let Some(charge) = charge {
+        record.cost_usd = charge.cost_usd;
+        record.reviews.clone_from(&charge.reviews);
+    }
+    record
+}
+
+fn unsettled_record(
+    attempt: crate::topology::events::AttemptNumber,
+    detail: String,
+    started: Option<&crate::topology::events::AttemptStarted4>,
+) -> AttemptRecord {
     let unobserved = crate::ir::Outcome {
         status: crate::ir::OutcomeStatus::AgentError,
         diff: String::new(),
@@ -413,9 +465,9 @@ pub(super) fn interrupted_record(
         transcript_path: std::path::PathBuf::new(),
         duration: Duration::ZERO,
     };
-    let failure = super::super::classify::interrupted_failure(interrupted.detail.clone());
+    let failure = super::super::classify::interrupted_failure(detail);
     let mut record = super::super::classify::attempt_record(
-        interrupted.attempt.0,
+        attempt.0,
         super::super::classify::AttemptFacts {
             tier: started.map_or(crate::ir::Tier::Small, |started| started.binding.tier),
             model: started.map_or("", |started| started.binding.model.as_str()),

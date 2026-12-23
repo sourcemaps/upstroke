@@ -610,6 +610,148 @@ fn a_schema_4_report_keeps_each_interrupted_attempt_with_its_own_start_and_unkno
     );
 }
 
+/// The log of aleph's one attempt up to its charge, the fold that applied it, and the
+/// interruption that settles the attempt.
+fn charged_attempt() -> (
+    crate::topology::fold::TopologyFold,
+    Vec<crate::topology::events::TopologyEvent>,
+    crate::topology::events::TopologyEvent,
+) {
+    use crate::engine::topology::settle::tests::{
+        ALEPH, apply, attempt_started, dispatch, ev, started,
+    };
+    use crate::topology::events::{
+        AttemptCharged, AttemptInterrupted4, AttemptNumber, GenerationId, LeaseDisposition,
+        TopologyEventBody,
+    };
+
+    let mut fold = started();
+    let mut start = attempt_started(&fold, ALEPH, 0, 1);
+    if let TopologyEventBody::AttemptStarted { data } = &mut start.body {
+        data.pool = Some("aleph-pool".to_owned());
+    }
+    let charge = ev(TopologyEventBody::AttemptCharged {
+        data: AttemptCharged {
+            key: ALEPH,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(1),
+            cost_usd: Some(0.5),
+            reviews: vec![events::ReviewRecord {
+                pass: "review".to_owned(),
+                agent: "reviewer".to_owned(),
+                model: "reviewer-model".to_owned(),
+                adapter: None,
+                preflight_cli_version: None,
+                effort: None,
+                pool: Some("reviewer-pool".to_owned()),
+                cost_usd: Some(0.25),
+                outcome: events::ReviewPassOutcome::Passed,
+            }],
+        },
+    });
+    let log = vec![dispatch(ALEPH, 0), start, charge];
+    for event in &log {
+        apply(&mut fold, event);
+    }
+    let interruption = ev(TopologyEventBody::AttemptInterrupted {
+        data: AttemptInterrupted4 {
+            key: ALEPH,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(1),
+            lease: LeaseDisposition::PredictedReleased,
+            detail: "its judgement failed".to_owned(),
+        },
+    });
+    (fold, log, interruption)
+}
+
+fn assert_counts_the_charge_once_as_a_lower_bound(report: &RunReport) {
+    use crate::engine::topology::settle::tests::{ALEPH, label};
+
+    let task = report
+        .tasks
+        .iter()
+        .find(|task| task.id == label(ALEPH))
+        .unwrap_or_else(|| panic!("a row for aleph: {report:#?}"));
+    let [record] = task.attempts.as_slice() else {
+        panic!("the attempt is held once: {report:#?}");
+    };
+    assert_eq!(
+        (
+            record.cost_usd,
+            record.review_cost_usd(),
+            record.review_cost_incomplete(),
+            record.duration,
+            record.failure.as_ref().map(|failure| failure.kind),
+        ),
+        (
+            Some(0.5),
+            Some(0.25),
+            false,
+            Duration::ZERO,
+            Some(FailureKind::Interrupted)
+        ),
+        "every part of the record has a price, and it is still an interrupted attempt"
+    );
+    assert_eq!(
+        (task.cost_usd, task.review_cost_usd),
+        (Some(0.5), Some(0.25)),
+        "{report:#?}"
+    );
+    assert!(
+        (report.total_cost_usd - 0.75).abs() < f64::EPSILON,
+        "the total is the known price: {}",
+        report.total_cost_usd
+    );
+    assert!(
+        task.cost_incomplete() && report.total_is_floor(),
+        "what the attempt spent beyond its charge is unknown: {report:#?}"
+    );
+    assert!(
+        !task.review_cost_incomplete,
+        "each pass on record has a price: {report:#?}"
+    );
+    assert!(
+        report.warnings.is_empty(),
+        "the total is the log's, and the attempt has its start: {:?}",
+        report.warnings
+    );
+    assert_eq!(
+        report
+            .pool_drain
+            .iter()
+            .map(|row| (row.pool.as_str(), row.attempts, row.cost_usd, row.unpriced))
+            .collect::<Vec<_>>(),
+        [
+            ("aleph-pool", 1, Some(0.5), 0),
+            ("reviewer-pool", 1, Some(0.25), 0)
+        ],
+        "each pool is drained once, with its price"
+    );
+}
+
+#[test]
+fn a_schema_4_report_shows_an_interrupted_attempts_charge_and_keeps_a_lower_bound() {
+    let (mut fold, mut log, interruption) = charged_attempt();
+    crate::engine::topology::settle::tests::apply(&mut fold, &interruption);
+    log.push(interruption);
+
+    let report = RunReport::from_topology(&fold, &log, Vec::new());
+    assert_counts_the_charge_once_as_a_lower_bound(&report);
+}
+
+#[test]
+fn a_schema_4_report_counts_a_charge_whose_interruption_is_not_written_yet() {
+    let (mut fold, mut log, interruption) = charged_attempt();
+    let report = RunReport::from_topology(&fold, &log, Vec::new());
+    assert_counts_the_charge_once_as_a_lower_bound(&report);
+
+    crate::engine::topology::settle::tests::apply(&mut fold, &interruption);
+    log.push(interruption);
+    let settled = RunReport::from_topology(&fold, &log, Vec::new());
+    assert_counts_the_charge_once_as_a_lower_bound(&settled);
+}
+
 #[test]
 fn an_interrupted_attempts_record_comes_from_the_one_record_builder_and_names_nothing_it_lacks() {
     use crate::engine::topology::settle::tests::{ALEPH, binding, started};

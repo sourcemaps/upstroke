@@ -80,7 +80,13 @@ impl TaskReport {
     }
 
     pub fn cost_incomplete(&self) -> bool {
-        self.attempts.iter().any(|record| record.cost_usd.is_none())
+        self.attempts.iter().any(|record| {
+            record.cost_usd.is_none()
+                || record
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.kind == FailureKind::Interrupted)
+        })
     }
 
     pub fn trail(&self) -> String {

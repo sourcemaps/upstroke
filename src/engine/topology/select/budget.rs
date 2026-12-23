@@ -21,7 +21,19 @@ impl Spend {
     }
 
     pub fn record(&mut self, key: TaskKey, record: &AttemptRecord) {
-        let attempt = record.cost_usd.unwrap_or(0.0) + record.review_cost_usd().unwrap_or(0.0);
+        self.record_charge(key, record.cost_usd, &record.reviews);
+    }
+
+    /// Adds what one attempt reported, its worker's price and the prices of its review passes, to
+    /// the run and to its task. A price nobody reported adds nothing.
+    pub fn record_charge(
+        &mut self,
+        key: TaskKey,
+        cost_usd: Option<f64>,
+        reviews: &[crate::events::ReviewRecord],
+    ) {
+        let passes: f64 = reviews.iter().filter_map(|review| review.cost_usd).sum();
+        let attempt = cost_usd.unwrap_or(0.0) + passes;
         self.run += attempt;
         *self.per_task.entry(key).or_insert(0.0) += attempt;
     }
@@ -51,6 +63,9 @@ impl Spend {
         for event in events {
             match &event.body {
                 TopologyEventBody::AttemptFinished { data } => spend.record(data.key, &data.record),
+                TopologyEventBody::AttemptCharged { data } => {
+                    spend.record_charge(data.key, data.cost_usd, &data.reviews);
+                }
                 TopologyEventBody::CandidatePrepared { data } => {
                     spend.record(data.key, &data.attempt);
                 }

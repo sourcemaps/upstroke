@@ -491,6 +491,71 @@ fn an_integration_is_charged_to_the_run_and_never_to_the_candidates_task() {
 }
 
 #[test]
+fn an_interrupted_attempts_charge_reaches_the_run_and_task_totals_once() {
+    use crate::topology::events::{
+        AttemptCharged, AttemptInterrupted4, AttemptNumber, LeaseDisposition,
+    };
+
+    let mut fold = started();
+    let mut events = Vec::new();
+    for (key, cost_usd, reviews) in [
+        (
+            ALEPH,
+            Some(0.5),
+            vec![review_costing(Some(0.25)), review_costing(None)],
+        ),
+        (BET, None, vec![review_costing(Some(1.25))]),
+    ] {
+        in_flight(&mut fold, key, 0);
+        for event in [
+            ev(TopologyEventBody::AttemptCharged {
+                data: AttemptCharged {
+                    key,
+                    generation: GenerationId(0),
+                    attempt: AttemptNumber(1),
+                    cost_usd,
+                    reviews,
+                },
+            }),
+            ev(TopologyEventBody::AttemptInterrupted {
+                data: AttemptInterrupted4 {
+                    key,
+                    generation: GenerationId(0),
+                    attempt: AttemptNumber(1),
+                    lease: LeaseDisposition::PredictedReleased,
+                    detail: "its judgement failed".to_owned(),
+                },
+            }),
+        ] {
+            apply(&mut fold, &event);
+            events.push(event);
+        }
+    }
+
+    let spend = Spend::replay(&events);
+    for (total, expected, whose) in [
+        (spend.run_usd(), 2.0, "the run"),
+        (spend.task_usd(ALEPH), 0.75, "aleph"),
+        (spend.task_usd(BET), 1.25, "bet"),
+        (spend.task_usd(GIMEL), 0.0, "gimel"),
+    ] {
+        assert!(
+            (total - expected).abs() < f64::EPSILON,
+            "{whose} is charged each known price once, and nothing for a missing one: {total}"
+        );
+    }
+    let ceiling = Ceiling {
+        run_usd: Some(2.0),
+        task_usd: None,
+    };
+    assert_eq!(
+        ceiling.breach(&spend, GIMEL).map(|breach| breach.budget),
+        Some(BudgetKind::Run),
+        "a resumed run does not start under its ceiling again"
+    );
+}
+
+#[test]
 fn the_backoff_branch_is_entered_only_while_the_run_is_not_ending() {
     let mut fold = started();
     in_flight(&mut fold, ALEPH, 0);
