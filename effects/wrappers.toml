@@ -2958,15 +2958,32 @@ not_an_effect = [
 # `clippy::disallowed_methods` still cannot call an effect that another file's
 # row holds. A file names a function when its code holds the last part of the
 # path as a whole word: in an import, a full path, a path through `super::`, or
-# a declaration by hand under that name. Because the comparison goes by the
-# name, no file, listed or not, may import an effect of either class with a
+# a declaration by hand under that name. A raw name counts as the plain one, so
+# `r#ConnectNamedPipe` names `ConnectNamedPipe`. Because the comparison goes by
+# the name, no file, listed or not, may import an effect of either class with a
 # public `use` or rename it with `as`.
 # `effects::tests::a_win32_effect_is_named_only_in_the_files_its_row_lists`
 # shows the comparison each of these cases.
 #
-# One limit stays: a function that a file declares by hand in an `extern` block
-# under another name, with `link_name`, is seen neither by this comparison nor
-# by the Clippy denials.
+# An `extern` block can declare a function by hand under another name, with
+# `link_name` or by its number. The same test holds that off: the scanned
+# sources with such a block have to be exactly the ones in its list
+# `EXTERN_BLOCK_FILES`, whose one file declares a function of macOS.
+#
+# These limits stay, because the comparison goes by the name in the text:
+#   * A listed file can hand a function on as a value, behind a function of its
+#     own or in a macro.
+#   * A macro can build a name, an import or a declaration from its arguments.
+#   * Another crate can reach the function, and so can assembly, by its symbol.
+#   * The file in `EXTERN_BLOCK_FILES` can declare any function in its block.
+#   * A file outside the scanned sources is not read, and neither is a comment,
+#     so an example in a doc comment is not.
+#   * Strings are blanked before the reading, which takes `r"` for the start of
+#     a raw string also where Rust reads an ordinary one: after a lifetime `'r`
+#     or a literal with a suffix that ends in `r`. A `\"` in such a string can
+#     hide the code behind it.
+# `include!` is no limit: another test of the policy refuses it in every scanned
+# source, and this one refuses a `use` of it, which could rename it.
 #
 # Some functions in `not_an_effect` could look like effects:
 #   * `SetNamedPipeHandleState` sets the mode of a handle the caller has.

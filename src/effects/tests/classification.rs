@@ -16,8 +16,9 @@ pub(super) mod checks {
     };
     use crate::effects::{
         CLASSIFIED_MODULES, CLIPPY_TOML, OwnerHeader, OwnerScope, RUSTC_WHITESPACE, WRAPPERS_TOML,
-        blank_comments_and_strings, externally_reachable_fns, is_rustc_whitespace, production_code,
-        reachable_fn_multiplicity, reachable_fn_owners,
+        blank_comments_and_strings, externally_reachable_fns, is_rustc_whitespace,
+        past_comments_and_whitespace, production_code, reachable_fn_multiplicity,
+        reachable_fn_owners,
     };
 
     pub(in crate::effects::tests) fn reachable_fns_are_classified() {
@@ -1060,9 +1061,12 @@ pub(super) mod checks {
         let record = wrappers();
         let mut used: BTreeSet<String> = BTreeSet::new();
         let mut unread: Vec<String> = Vec::new();
-        let sources = scanned_sources();
-        for (file, source) in &sources {
-            match windows_sys_paths(&blank_comments_and_strings(source)) {
+        let texts: Vec<(String, String)> = scanned_sources()
+            .into_iter()
+            .map(|(file, source)| (file, win32_text(&source)))
+            .collect();
+        for (file, text) in &texts {
+            match windows_sys_paths(text) {
                 Ok(paths) => used.extend(paths),
                 Err(error) => unread.push(format!("{file}:\n{error}")),
             }
@@ -1086,13 +1090,62 @@ pub(super) mod checks {
             faults.join("\n")
         );
 
-        let faults = win32_effect_faults(&record.windows, &sources);
+        let faults = win32_effect_faults(&record.windows, &texts);
         assert!(
             faults.is_empty(),
             "the `files` of the `[[windows_sys.effect]]` and `[[windows_sys.undenied_effect]]` \
              rows and the tree disagree:\n{}",
             faults.join("\n")
         );
+
+        let faults = extern_block_faults(&EXTERN_BLOCK_FILES, &texts);
+        assert!(
+            faults.is_empty(),
+            "`EXTERN_BLOCK_FILES` and the tree disagree:\n{}",
+            faults.join("\n")
+        );
+    }
+
+    /// The scanned sources that hold an `extern` block. Such a block can declare
+    /// a Win32 function under another name, with `link_name` or by its number,
+    /// which neither [`win32_effect_faults`] nor a Clippy denial sees. The one
+    /// here declares a function of macOS.
+    const EXTERN_BLOCK_FILES: [&str; 1] = ["src/agent/proc/termination/helper_ack.rs"];
+
+    /// Where the `listed` files and those of `texts`, each a file and its
+    /// [`win32_text`], that hold an `extern` block are not the same, one entry
+    /// for each file.
+    fn extern_block_faults(listed: &[&str], texts: &[(String, String)]) -> Vec<String> {
+        const WHY: &str = "The list is there because an `extern` block can declare a Win32 \
+                           function under another name, with `link_name` or by its number, which \
+                           no other check of the policy sees";
+        let listed: BTreeSet<&str> = listed.iter().copied().collect();
+        let holders: BTreeSet<&str> = texts
+            .iter()
+            .filter(|(_, text)| holds_an_extern_block(text))
+            .map(|(file, _)| file.as_str())
+            .collect();
+        let unlisted = holders.difference(&listed).map(|file| {
+            format!("{file} holds an `extern` block, and `EXTERN_BLOCK_FILES` lacks it. {WHY}")
+        });
+        let without_one = listed.difference(&holders).map(|file| {
+            format!("{file} holds no `extern` block, and `EXTERN_BLOCK_FILES` has it. {WHY}")
+        });
+        unlisted.chain(without_one).collect()
+    }
+
+    /// Whether the whole word `extern` stands in `text` before anything but the
+    /// whole word `fn` or `crate`. The ABI is a string, which is blanked, or a
+    /// macro's variable, which is neither word.
+    fn holds_an_extern_block(text: &str) -> bool {
+        const EXTERN: &str = "extern";
+        word_starts(text, EXTERN).any(|at| {
+            let mut cursor = Cursor {
+                text,
+                at: at + EXTERN.len(),
+            };
+            !cursor.eat_word("fn") && !cursor.eat_word("crate")
+        })
     }
 
     /// Where the classes of `windows` do not hold, one entry for each fault.
@@ -1308,16 +1361,19 @@ pub(super) mod checks {
     }
 
     /// What the rows of both effect classes of `windows`, each a function and the
-    /// files that may name it, and `sources`, each a file and its text, disagree
-    /// about, one entry for each fault.
+    /// files that may name it, and `sources`, each a file and its [`win32_text`],
+    /// disagree about, one entry for each fault.
     ///
-    /// A file names a function when its code, comments and strings blanked, holds
-    /// the last part of the function's path as a whole word: in an import, a full
-    /// path, a path through `super::`, or a declaration by hand under that name.
+    /// A file names a function when its text holds the last part of the
+    /// function's path as a whole word: in an import, a full path, a path through
+    /// `super::`, or a declaration by hand under that name. A raw name counts as
+    /// the plain one, which is how the text has it.
     /// The files that name a function have to be exactly those in its row.
     /// Because the comparison goes by the name, a `use` that makes a function
     /// public or renames it is a fault in any file. So is a source whose
-    /// `windows_sys` paths cannot be read, since it could hold such a `use`.
+    /// `windows_sys` paths cannot be read, since it could hold such a `use`, and a
+    /// `use` of the macro `include`: the test that refuses `include!` in every
+    /// source knows it by that name alone.
     fn win32_effect_faults(
         windows: &WindowsSysClassification,
         sources: &[(String, String)],
@@ -1330,11 +1386,10 @@ pub(super) mod checks {
         let rows: Vec<(&String, &Vec<String>)> = denied.chain(undenied).collect();
         let effects: Vec<&str> = rows.iter().map(|(path, _)| path.as_str()).collect();
         let mut faults = Vec::new();
-        for (file, source) in sources {
-            let text = blank_comments_and_strings(source);
+        for (file, text) in sources {
             for (path, files) in &rows {
                 let name = last_part(path);
-                let names_it = word_starts(&text, name).next().is_some();
+                let names_it = word_starts(text, name).next().is_some();
                 let listed = files.contains(file);
                 if names_it && !listed {
                     faults.push(format!(
@@ -1349,7 +1404,14 @@ pub(super) mod checks {
                     ));
                 }
             }
-            let named = windows_sys_names(&text, &effects).unwrap_or_else(|error| {
+            let imports_include = word_starts(text, "include")
+                .any(|at| use_around(text.get(..at).unwrap_or_default()).is_some());
+            if imports_include {
+                faults.push(format!(
+                    "{file} imports `include`, which can bring in a file that no check reads"
+                ));
+            }
+            let named = windows_sys_names(text, &effects).unwrap_or_else(|error| {
                 faults.push(format!(
                     "{file} names `windows_sys` paths that cannot be read: {error}"
                 ));
@@ -1400,6 +1462,13 @@ pub(super) mod checks {
         const OTHER: &str = "src/other.rs";
         const IMPORTS_AND_CALLS: &str = "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
              fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n";
+        const BLOCK: &str = "extern \"system\" {\n\
+             \x20   #[link_name = \"ConnectNamedPipe\"]\n\
+             \x20   fn connect(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> i32;\n\
+             }\n";
+        const WHY_LISTED: &str = "The list is there because an `extern` block can declare a Win32 \
+                                  function under another name, with `link_name` or by its number, \
+                                  which no other check of the policy sees";
         let rows = || {
             [
                 (CONNECT.to_owned(), vec![LISTED.to_owned()]),
@@ -1595,12 +1664,245 @@ pub(super) mod checks {
                      in cannot be seen"
                 )],
             ),
+            (
+                "the listed file imports the function by its raw name and calls it",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n\
+                     fn connect() -> i32 { r#ConnectNamedPipe(pipe, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a second file names it by an import, with a raw name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it by its full path, with a raw name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 {\n\
+                         \x20   windows_sys::Win32::System::Pipes::r#ConnectNamedPipe(pipe, overlapped)\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "the listed file imports it by its raw name, with `as` and another name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it by its raw name, with a public `use`",
+                vec![(
+                    LISTED,
+                    "pub(crate) use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file renames it, with raw names in the path and a raw crate name",
+                vec![(
+                    LISTED,
+                    "use r#windows_sys::Win32::r#System::r#Pipes::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it with a macro's `$vis use`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($vis:vis) => {\n\
+                     \x20       $vis use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `$(pub)? use` in a macro",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   () => {\n\
+                     \x20       $(pub)? use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file renames it through a path whose head is a macro's `$path`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($path:ident) => {\n\
+                     \x20       use $path::ConnectNamedPipe as connect;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file renames it through a path whose head a macro repeats",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($path:ident)::+) => {\n\
+                     \x20       use $($path)::+::ConnectNamedPipe as connect;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it with an `as` that a macro can leave out",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($name:ident)?) => {\n\
+                     \x20       use windows_sys::Win32::System::Pipes::ConnectNamedPipe $(as $name)?;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                vec![format!(
+                    "{LISTED} names `windows_sys` paths that cannot be read: \
+                     `windows_sys::{CONNECT}` is followed by a macro's `$` in a `use`, so the name \
+                     it binds cannot be seen"
+                )],
+            ),
+            (
+                "the listed file renames it to a name that goes on after `_` outside ASCII",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as _\u{301};\n",
+                )],
+                renamed("_\u{301}"),
+            ),
+            (
+                "the listed file renames it to a name whose first character is no letter",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as \u{212E};\n",
+                )],
+                renamed("\u{212E}"),
+            ),
+            (
+                "another file has a name that goes on after the function's outside ASCII",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn wait() { ConnectNamedPipe\u{301}(pipe) }\n"),
+                ],
+                Vec::new(),
+            ),
+            (
+                "a raw `r#use` is a name, and the call after it stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect(r#use: HANDLE) -> isize { ConnectNamedPipe(r#use, overlapped) as isize }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a `use<…>` is a type's capture list, and the call after it stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect<'a, T>(pipe: &'a Pipe<T>) -> impl Sized + use<'a, T> {\n\
+                     \x20   ConnectNamedPipe(pipe.handle, overlapped) as isize\n\
+                     }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the listed file imports it after an item, in a block and under an attribute",
+                vec![(
+                    LISTED,
+                    "mod first { use super::ConnectNamedPipe; }\n\
+                     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     #[cfg(test)]\n\
+                     use self::ConnectNamedPipe;\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the last `use` before the function is the keyword, and a macro's matcher holds one",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   (use) => { use windows_sys::Win32::System::Pipes::ConnectNamedPipe; };\n\
+                     }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "another file imports `include` under another name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use std::include as bring;\nbring!(\"other.inc\");\n",
+                    ),
+                ],
+                vec![format!(
+                    "{OTHER} imports `include`, which can bring in a file that no check reads"
+                )],
+            ),
+            (
+                "the listed file renames it in a `use` right after a byte order mark",
+                vec![(
+                    LISTED,
+                    "\u{FEFF}use windows_sys::Win32::System::Pipes::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "a second file names it after a first line that Rust drops, with a quote in it",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "#!tool \"\n\
+                         use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it on a first line that opens an attribute",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "#! /* on */ [cfg(windows)] use super::ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
         ];
-        for (what, sources, expected) in cases {
-            let sources: Vec<(String, String)> = sources
+        let read = |sources: Vec<(&str, &str)>| -> Vec<(String, String)> {
+            sources
                 .into_iter()
-                .map(|(file, text)| (file.to_owned(), text.to_owned()))
-                .collect();
+                .map(|(file, source)| (file.to_owned(), win32_text(source)))
+                .collect()
+        };
+        for (what, sources, expected) in cases {
+            let sources = read(sources);
             for (class, windows) in [
                 ("effect", &in_effect),
                 ("undenied_effect", &in_undenied_effect),
@@ -1612,12 +1914,132 @@ pub(super) mod checks {
                 );
             }
         }
+
+        // Declarations by hand under another name, which the comparison above
+        // cannot see: `LISTED` is the one file that may hold an `extern` block.
+        let block_in = |file: &str| {
+            vec![format!(
+                "{file} holds an `extern` block, and `EXTERN_BLOCK_FILES` lacks it. {WHY_LISTED}"
+            )]
+        };
+        let no_block_in = |file: &str| {
+            vec![format!(
+                "{file} holds no `extern` block, and `EXTERN_BLOCK_FILES` has it. {WHY_LISTED}"
+            )]
+        };
+        let cases = [
+            (
+                "the listed file holds a block",
+                vec![(LISTED, BLOCK), (OTHER, "fn other() {}\n")],
+                Vec::new(),
+            ),
+            (
+                "a file that is not listed holds a block",
+                vec![(LISTED, BLOCK), (OTHER, BLOCK)],
+                block_in(OTHER),
+            ),
+            (
+                "the listed file holds no block",
+                vec![(LISTED, "fn listed() {}\n")],
+                no_block_in(LISTED),
+            ),
+            (
+                "`extern \"system\" fn` is an item and a type, and no block",
+                vec![
+                    (LISTED, BLOCK),
+                    (
+                        OTHER,
+                        "extern \"system\" fn handler(event: u32) -> i32 { 1 }\n\
+                         type Handler = unsafe extern \"system\" fn(u32) -> i32;\n",
+                    ),
+                ],
+                Vec::new(),
+            ),
+            (
+                "`extern crate` is no block",
+                vec![(LISTED, BLOCK), (OTHER, "extern crate alloc;\n")],
+                Vec::new(),
+            ),
+            (
+                "`unsafe extern` opens a block",
+                vec![
+                    (LISTED, BLOCK),
+                    (OTHER, "unsafe extern \"C\" {\n    safe fn connect();\n}\n"),
+                ],
+                block_in(OTHER),
+            ),
+            (
+                "a block whose ABI is a macro's `$abi`",
+                vec![
+                    (LISTED, BLOCK),
+                    (
+                        OTHER,
+                        "macro_rules! declare {\n\
+                         \x20   ($abi:literal) => {\n\
+                         \x20       extern $abi { fn connect(); }\n\
+                         \x20   };\n\
+                         }\n",
+                    ),
+                ],
+                block_in(OTHER),
+            ),
+        ];
+        for (what, sources, expected) in cases {
+            let sources = read(sources);
+            assert_eq!(
+                extern_block_faults(&[LISTED], &sources),
+                expected,
+                "{what}: {sources:#?}"
+            );
+        }
     }
 
     const WINDOWS_SYS: &str = "windows_sys";
 
-    /// Every path below `windows_sys::` that `text`, its comments and strings
-    /// blanked, names, without that prefix: plain paths in code, single imports,
+    /// The text the checks of Win32 names read: `source` with its comments and
+    /// strings blanked and each name written the plain way, as Rust reads it.
+    ///
+    /// A raw name loses its `r#`, and `r#use`, `r#as` and `r#pub` get two
+    /// underscores in its place, since they would read as the keywords without
+    /// it. The Kelvin sign, U+212A, becomes a capital K: it is the one character
+    /// outside ASCII that Rust reads as an ASCII letter.
+    ///
+    /// What Rust drops at the head of a file goes before the blanking: a byte
+    /// order mark, which would count as a part of the first name, and a first
+    /// line that begins with `#!` and opens no attribute, whose quotes would hide
+    /// the code after them.
+    fn win32_text(source: &str) -> String {
+        const RAW: &str = "r#";
+        const KEYWORDS: [&str; 3] = ["use", "as", "pub"];
+        const SHEBANG: &str = "#!";
+        let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+        let next = past_comments_and_whitespace(source, SHEBANG.len(), false);
+        let code = if source.starts_with(SHEBANG) && source.as_bytes().get(next) != Some(&b'[') {
+            source.split_once('\n').map_or("", |(_, code)| code)
+        } else {
+            source
+        };
+        let code = blank_comments_and_strings(code);
+        let mut text = String::with_capacity(code.len());
+        let mut copied = 0;
+        for (at, _) in code.match_indices(RAW) {
+            let head = code.get(..at).unwrap_or_default();
+            let name = leading_name(code.get(at + RAW.len()..).unwrap_or_default());
+            if name.is_empty() || head.ends_with(is_ident_char) {
+                continue;
+            }
+            text.push_str(head.get(copied..).unwrap_or_default());
+            if KEYWORDS.contains(&name) {
+                text.push_str("__");
+            }
+            copied = at + RAW.len();
+        }
+        text.push_str(code.get(copied..).unwrap_or_default());
+        text.replace('\u{212A}', "K")
+    }
+
+    /// Every path below `windows_sys::` that `text`, a source's [`win32_text`],
+    /// names, without that prefix: plain paths in code, single imports,
     /// and groups nested to any depth over any white space. `self` in a group
     /// names the module before it, and `X as Y` names `X`.
     ///
@@ -1692,8 +2114,11 @@ pub(super) mod checks {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visibility {
+        /// Nothing stands between the `use` and the item, the brace or the
+        /// attribute before it.
         Private,
-        /// `pub`, or `pub(…)` whatever the parentheses hold.
+        /// Something does: `pub`, `pub(…)` whatever the parentheses hold, or what
+        /// a macro can put a `pub` in, such as `$vis`.
         Public,
     }
 
@@ -1864,14 +2289,11 @@ pub(super) mod checks {
 
         fn ident(&mut self) -> Option<&'t str> {
             self.skip_space();
-            let rest = self.rest();
-            let length = rest
-                .find(|character: char| !is_ident_char(character))
-                .unwrap_or(rest.len());
-            let word = rest.get(..length).filter(|word| {
-                word.starts_with(|character: char| character.is_alphabetic() || character == '_')
-            })?;
-            self.at += length;
+            let word = leading_name(self.rest());
+            if word.is_empty() || word.starts_with(|character: char| character.is_ascii_digit()) {
+                return None;
+            }
+            self.at += word.len();
             Some(word)
         }
 
@@ -1885,8 +2307,18 @@ pub(super) mod checks {
         }
     }
 
+    /// Whether `character` can stand in a name. In a [`win32_text`] every
+    /// character outside ASCII does: the comments, the strings and the white
+    /// space that could hold another are blanked.
     fn is_ident_char(character: char) -> bool {
-        character.is_alphanumeric() || character == '_'
+        character.is_ascii_alphanumeric() || character == '_' || !character.is_ascii()
+    }
+
+    /// The name characters `text` begins with.
+    fn leading_name(text: &str) -> &str {
+        text.split(|character| !is_ident_char(character))
+            .next()
+            .unwrap_or_default()
     }
 
     /// Where `word` stands in `text` as a whole name, and not as a part of a longer one.
@@ -1903,43 +2335,45 @@ pub(super) mod checks {
     }
 
     /// The visibility of the `use` declaration that the text `before` an
-    /// occurrence ends in, if one holds it: walking back over what a use tree can
-    /// hold reaches the keyword. Outside one, `as` is a cast and binds nothing.
+    /// occurrence ends in, if one holds it: no use tree holds a `;`, so the last
+    /// whole word `use` after the last `;` is the keyword, whatever stands
+    /// between it and the occurrence. A `use` before a `<` is the capture list of
+    /// a type. Outside a declaration, `as` is a cast and binds nothing.
     fn use_around(before: &str) -> Option<Visibility> {
-        let in_a_tree = |character: char| {
-            is_ident_char(character)
-                || is_rustc_whitespace(character)
-                || matches!(character, ':' | '{' | '}' | ',' | '*')
-        };
-        let outside = before.trim_end_matches(in_a_tree).len();
-        let keyword = word_starts(before.get(outside..).unwrap_or_default(), "use").last()?;
-        let declared = before.get(..outside + keyword).unwrap_or_default();
+        const USE: &str = "use";
+        let statement = before.rfind(';').map_or(0, |at| at + 1);
+        let keyword = word_starts(before.get(statement..).unwrap_or_default(), USE)
+            .map(|at| statement + at)
+            .filter(|at| {
+                let after = Cursor {
+                    text: before,
+                    at: at + USE.len(),
+                };
+                !after.next_is("<")
+            })
+            .last()?;
+        let declared = before.get(..keyword).unwrap_or_default();
         Some(visibility_at_the_end_of(declared))
     }
 
-    /// Whether `declared`, the text up to an item's keyword, ends in `pub` or in
-    /// `pub` and its parentheses.
+    /// The visibility of an import whose `use` follows `declared`. It is private
+    /// when, white space aside, nothing stands there or the text ends in the `;`
+    /// or the `}` of an item, the `{` of a block or the `]` of an attribute. After
+    /// anything else it counts as public: after `pub` and `pub(…)`, and after a
+    /// macro's `$vis` or `$(pub)?`, which can hold one.
     fn visibility_at_the_end_of(declared: &str) -> Visibility {
         let declared = declared.trim_end_matches(is_rustc_whitespace);
-        let unrestricted = declared
-            .strip_suffix(')')
-            .and_then(|restricted| restricted.rsplit_once('('))
-            .map_or(declared, |(head, _)| {
-                head.trim_end_matches(is_rustc_whitespace)
-            });
-        let is_public = unrestricted
-            .strip_suffix("pub")
-            .is_some_and(|head| !head.ends_with(is_ident_char));
-        if is_public {
-            Visibility::Public
-        } else {
+        if declared.is_empty() || declared.ends_with([';', '{', '}', ']']) {
             Visibility::Private
+        } else {
+            Visibility::Public
         }
     }
 
     /// What the `use` of visibility `held_by` makes of the item `path` names: it
-    /// binds `name`, or what `as` renames it to. Nothing outside a `use`, where
-    /// `as` is a cast the caller does not read.
+    /// binds `name`, or what `as` renames it to. A macro's `$` after the item is
+    /// refused, since it can hold an `as`. Nothing outside a `use`, where `as` is
+    /// a cast the caller does not read.
     fn imported(
         cursor: &mut Cursor<'_>,
         path: &[String],
@@ -1960,6 +2394,11 @@ pub(super) mod checks {
                     ));
                 }
             }
+        } else if cursor.next_is("$") {
+            return Err(format!(
+                "`{}` is followed by a macro's `$` in a `use`, so the name it binds cannot be seen",
+                spelled(path)
+            ));
         } else {
             Some(name.to_owned())
         };
@@ -2377,13 +2816,48 @@ pub(super) mod checks {
                  use windows_sys::Win32::Foundation::HANDLE; /* windows_sys::Win32 */\n",
                 paths(&["Win32::Foundation::HANDLE"]),
             ),
+            (
+                "raw names inside a path",
+                "use windows_sys::Win32::r#System::r#Pipes::ConnectNamedPipe;\n",
+                paths(&["Win32::System::Pipes::ConnectNamedPipe"]),
+            ),
+            (
+                "a raw crate name, and a raw name at the end of a path",
+                "let closed = unsafe { r#windows_sys::Win32::Foundation::r#CloseHandle(handle) };\n",
+                paths(&["Win32::Foundation::CloseHandle"]),
+            ),
+            (
+                "a namespace an `as` binds to a raw name, heading a path",
+                "use windows_sys::Win32::System::Pipes as r#pipes;\n\
+                 let created = unsafe { r#pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a raw namespace an `as` binds to a plain name, heading a path",
+                "use windows_sys::Win32::System::r#Pipes as pipes;\n\
+                 let created = unsafe { pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "the Kelvin sign, which Rust reads as a capital K",
+                "let limit = windows_sys::Win32::System::JobObjects::\
+                 JOB_OBJECT_LIMIT_\u{212A}ILL_ON_JOB_CLOSE;\n",
+                paths(&["Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"]),
+            ),
         ];
         for (rule, source, expected) in rows {
             assert_eq!(
-                windows_sys_paths(&blank_comments_and_strings(source)),
+                windows_sys_paths(&win32_text(source)),
                 expected,
                 "{rule}:\n{source}"
             );
         }
+
+        // Where the plain name would read as a keyword, and where an `r#` stands
+        // before no name or behind a name character.
+        assert_eq!(
+            win32_text("r#use r#as r#pub r#user r#\u{212A}ill r# use 1r#use"),
+            "__use __as __pub user Kill r# use 1r#use"
+        );
     }
 }
