@@ -885,7 +885,7 @@ impl TopologyLine {
             message: format!("serializing {kind}: {e}"),
         })?;
         let written: TopologyEvent =
-            serde_json::from_str(&line).map_err(|e| UpstrokeError::EventLog {
+            crate::topology::events::strict::line(&line).map_err(|e| UpstrokeError::EventLog {
                 path: PathBuf::new(),
                 message: format!(
                     "{kind} does not survive its own wire format ({e}); the log could not be \
