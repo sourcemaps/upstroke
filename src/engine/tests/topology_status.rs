@@ -478,3 +478,35 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
 fn a_config_given_to_an_earlier_resume_is_kept_by_giving_it_again() {
     resume_ceilings::a_config_given_to_an_earlier_resume_is_kept_by_giving_it_again();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_run_closes_its_two_private_folders_to_other_users_whatever_the_umask() {
+    resume_ceilings::a_run_closes_its_two_private_folders_to_other_users_whatever_the_umask();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn closed_folders_of_a_run_child() {
+    resume_ceilings::closed_folders_of_a_run_child();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resume_that_makes_its_execution_root_again_closes_it_whatever_the_umask() {
+    resume_ceilings::a_resume_that_makes_its_execution_root_again_closes_it_whatever_the_umask();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn closed_root_of_a_resume_child() {
+    resume_ceilings::closed_root_of_a_resume_child();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_folder_that_is_already_there_keeps_its_mode() {
+    resume_ceilings::a_private_folder_that_is_already_there_keeps_its_mode();
+}
