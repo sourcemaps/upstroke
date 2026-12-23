@@ -4159,6 +4159,106 @@ fn a_registration_that_vanishes_after_the_scan_still_has_its_store_synced() {
     );
 }
 
+/// A `gitdir` that names no checkout refuses the removal whether or not a
+/// writer may be alive, before anything is deleted: unlike an empty one, no
+/// interrupted add is known to leave it, and nothing says which checkout it
+/// was to name. One the scan cannot read refuses too, rather than being
+/// skipped as a registration of nothing.
+#[test]
+fn a_gitdir_that_cannot_be_read_as_a_checkout_refuses_under_either_proof() {
+    for proof in [WriterProof::Unknown, WriterProof::NoWriterAlive] {
+        for (case, expected) in [("partial", "gitdir"), ("directory", "failed to read")] {
+            let fixture = Fixture::created(&format!("gitdir-{case}"));
+            let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+            let other = fixture.add_task(&mut NoHooks, "beta", 1);
+            let path = fixture.manager.slot_path(&slot);
+            let store = fixture.manager.common_git_dir().join("worktrees");
+            let gitdir = store
+                .join(path.file_name().expect("a checkout name"))
+                .join("gitdir");
+            let whole = fs::read(&gitdir).expect("the gitdir the add wrote");
+            fs::remove_file(&gitdir).expect("its removal");
+            if case == "partial" {
+                fs::write(&gitdir, &whole[..whole.len() - 3]).expect("its text cut short");
+            } else {
+                fs::create_dir(&gitdir).expect("a gitdir no read answers");
+            }
+            let snapshot = || {
+                (
+                    tree_bytes(&store),
+                    tree_bytes(&path),
+                    tree_bytes(&fixture.manager.slot_path(&other)),
+                )
+            };
+            let before = snapshot();
+            let manager = &fixture.manager;
+            for removed in [&slot, &other] {
+                let slots = manager.remove_worktree_proving(&mut NoHooks, removed, proof);
+                // This one lists no instance first, so what refuses it is the
+                // scan that binds a registration, and not the listing.
+                let own = Some(&manager.tag);
+                let instances = manager.remove_instance_proving(&mut NoHooks, removed, own, proof);
+                for message in [
+                    registry_refusal(slots, case),
+                    registry_refusal(instances, case),
+                ] {
+                    assert!(message.contains(expected), "{case}: {message}");
+                }
+            }
+            assert_eq!(snapshot(), before, "{case}: nothing was deleted");
+        }
+    }
+}
+
+/// A `gitdir` holding path bytes that are not UTF-8 binds its slot like any
+/// other, so a torn registration under such a path is removed with its
+/// checkout. Skipped where the filesystem refuses the name with `EILSEQ`, as
+/// `an_absent_add_target_in_a_byte_named_repository_still_classifies` is.
+#[cfg(unix)]
+#[test]
+fn a_torn_registration_whose_gitdir_is_not_utf8_is_bound_and_removed() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let fixture = Fixture::created("gitdir-not-utf8");
+    let private = fixture
+        .root
+        .join(std::ffi::OsString::from_vec(b"private-\xff".to_vec()));
+    match fs::create_dir(&private) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("skipped: this filesystem refuses a name that is not UTF-8: {error}");
+            return;
+        }
+        Err(error) => panic!("a private directory UTF-8 cannot spell: {error}"),
+    }
+    let manager =
+        WorkspaceManager::derive(&fixture.base, &private, super::fixture::RUN_ID, "inc-1")
+            .expect("a manager over the byte-named private root");
+    manager
+        .create_execution_root(&mut NoHooks)
+        .expect("its execution root");
+    let slot = fixture.task("alpha", 1);
+    manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("the intent");
+    let checkout = manager
+        .add_worktree(&mut NoHooks, &slot, &fixture.head)
+        .expect("Git adds at the byte-named path");
+    let admin = tear_registration(&manager, &checkout);
+    let gitdir = fs::read(admin.join("gitdir")).expect("the registration's gitdir");
+    assert!(
+        std::str::from_utf8(&gitdir).is_err(),
+        "Git wrote the path's own bytes"
+    );
+
+    manager
+        .remove_worktree(&mut NoHooks, &slot)
+        .expect("the registration is bound from its bytes");
+    assert!(
+        !checkout.exists() && !admin.exists(),
+        "the checkout and its torn registration are removed"
+    );
+}
+
 /// T-C3-1, #329's pinned refusal changed by closure 3: the store moved aside,
 /// the target populated with a `.git` naming the absent store's entry. At C the
 /// removal refuses with the checkout kept, and every resume's finalization
