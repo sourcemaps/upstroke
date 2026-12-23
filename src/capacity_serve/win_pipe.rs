@@ -1675,12 +1675,19 @@ impl PipeConnection {
     }
 }
 
+/// The flags [`open_pipe`] gives to `CreateFileW`. They ask for overlapped I/O
+/// and for a server that may identify this user and never act as them:
+/// `SECURITY_IDENTIFICATION` is that level, and `SECURITY_SQOS_PRESENT` makes
+/// Windows heed it.
+#[cfg(windows)]
+const CLIENT_OPEN_FLAGS: u32 =
+    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
 /// Opens the pipe `endpoint` names as a client, for overlapped reads and
 /// writes, and shares it with no one, through [`open_before_deadline`].
 ///
-/// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` lets the server identify
-/// this user and never act as them, so a hostile server cannot borrow this
-/// user's rights.
+/// [`CLIENT_OPEN_FLAGS`] lets the server identify this user and never act as
+/// them, so a hostile server cannot borrow this user's rights.
 ///
 /// While every instance is busy, it waits with `WaitNamedPipeW` for at most
 /// [`BUSY_WAIT_CAP_MS`](super::pipe_model::BUSY_WAIT_CAP_MS), or the time left
@@ -1705,7 +1712,7 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
                 FILE_SHARE_NONE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                CLIENT_OPEN_FLAGS,
                 std::ptr::null_mut(),
             )
         };
@@ -1833,6 +1840,13 @@ pub fn connect(
     }
 }
 
+/// The pipe mode [`create_instance`] gives to `CreateNamedPipeW`. It asks for a
+/// pipe that is written and read as bytes, for handles that block, and for the
+/// refusal of clients on other machines.
+#[cfg(windows)]
+const INSTANCE_MODE: u32 =
+    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+
 /// Creates one server instance of the pipe `name` names, in UTF-16 with one
 /// trailing NUL, with the descriptor that `sddl` describes, so that the
 /// instance has it from the moment it exists.
@@ -1865,7 +1879,7 @@ fn create_instance(name: &[u16], sddl: &str, first: bool) -> Result<OwnedHandle,
         CreateNamedPipeW(
             name.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first_instance,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            INSTANCE_MODE,
             MAX_PIPE_INSTANCES,
             PIPE_BUFFER_BYTES,
             PIPE_BUFFER_BYTES,
@@ -2025,6 +2039,10 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_DELEGATION;
     #[cfg(windows)]
     use windows_sys::Win32::System::Threading::GetThreadIOPendingFlag;
 
@@ -2922,6 +2940,74 @@ mod tests {
         ];
         for (name, model, sdk) in codes {
             assert_eq!(model, sdk, "{name} is the code the Windows SDK gives it");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_instance_refuses_clients_on_other_machines() {
+        assert_eq!(
+            INSTANCE_MODE & PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            "the mode of every instance refuses clients on other machines"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_client_lets_the_server_identify_it_and_no_more() {
+        assert_eq!(
+            CLIENT_OPEN_FLAGS & SECURITY_SQOS_PRESENT,
+            SECURITY_SQOS_PRESENT,
+            "the client's flags say that they hold a level, which Windows ignores otherwise"
+        );
+        // `SECURITY_DELEGATION`, the highest level, has every bit a level can
+        // have, so it is the mask of them all.
+        assert_eq!(
+            CLIENT_OPEN_FLAGS & SECURITY_DELEGATION,
+            SECURITY_IDENTIFICATION,
+            "the level lets the server identify the client and never act as it"
+        );
+    }
+
+    /// Checks that no child process inherits `handle`, which `what` names.
+    #[cfg(windows)]
+    #[track_caller]
+    fn assert_not_inherited(what: &str, handle: &OwnedHandle) {
+        let mut flags = 0;
+        // SAFETY: `handle` owns a valid handle for the call, and `flags` is a
+        // writable local that outlives the call, which writes only to it.
+        let read = unsafe { GetHandleInformation(handle.as_raw_handle(), &mut flags) };
+        assert_ne!(
+            read,
+            0,
+            "Windows gives the flags of {what}: {}",
+            last_error("GetHandleInformation")
+        );
+        assert_eq!(
+            flags & HANDLE_FLAG_INHERIT,
+            0,
+            "no child process inherits {what}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_child_process_inherits_a_handle_of_the_transport() {
+        let (_tree, served) = fresh_serve_dir("pipe-not-inherited");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let (listener, client, server) = connected_pair(&served, &stop);
+        let event = manual_reset_event().expect("an event is created");
+
+        for (what, handle) in [
+            ("the serve directory's handle", &served._directory),
+            ("the stop signal's event", &*stop.event),
+            ("the listener's anchor", &listener.anchor),
+            ("the client's handle", &client.handle),
+            ("the server's handle", &server.handle),
+            ("a manual-reset event", &event),
+        ] {
+            assert_not_inherited(what, handle);
         }
     }
 
