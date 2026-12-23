@@ -380,6 +380,34 @@ pub(super) fn run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() 
     assert_eq!(unlimited, Complete(475_984));
 }
 
+pub(super) fn run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have() {
+    use BurnEvidence::Complete;
+
+    // Model, input, output, cache reads, cost and evidence.
+    for (model, input, output, cache_read, cost, expected) in [
+        // Within the request limit the cap is at the listed rates.
+        ("gpt-6.3-astra", 200_000, 1_000, 0, 1_640_000, 1_640_000),
+        ("gpt-6.3-astra", 200_000, 1_000, 0, 1_640_001, 1_640_000),
+        // One request may have held all 300,000 tokens, at long-request rates.
+        ("gpt-6.3-astra", 300_000, 1_000, 0, 4_860_000, 4_860_000),
+        ("gpt-6.3-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
+        ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_000, 4_860_000),
+        ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
+        // One cache read is worth a fifth of a micro-dollar, which rounds up.
+        ("claude-opus-5-6", 0, 0, 1, 1, 1),
+        ("claude-opus-5-6", 0, 0, 1, 2, 1),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(output), tc(0), tc(cache_read), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(cost), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of(model), &close),
+            Complete(expected),
+            "{model}, cost {cost}, {tokens:?}"
+        );
+    }
+}
+
 pub(super) fn run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
     use BurnEvidence::{Complete, LowerBound, Unknown};
 

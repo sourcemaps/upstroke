@@ -447,11 +447,12 @@ fn may_hold_a_long_request(tokens: &TokenUsage, rates: ModelRates) -> bool {
 ///
 /// With exact-model rates, `p` is the [`price_tokens`] price and `min` the same price
 /// with cache writes at [`ModelRates::cache_write_min_nano`], because a close does not
-/// say how long a write was kept.
+/// say how long a write was kept. `max` is the highest price the counts can have: at
+/// long-request rates where they may apply, and rounded up.
 ///
 /// - [`Outcome::NotStarted`] always returns [`BurnEvidence::NotStarted`].
 /// - `claude-code` with both `cost` and `tokens` and [`RateQuality::ExactModel`]
-///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(p))`;
+///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(max))`;
 ///   partial tokens yield `Complete(cost)` only when `cost >= min`, else `Unknown`.
 /// - Any adapter with `Some(cost)` and `tokens == None` (or without exact-model
 ///   cross-check) yields `Complete(cost)`.
@@ -492,8 +493,10 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
             Some(model_rates) if tokens_complete(agent, &t) => {
-                match price_tokens(&t, model_rates) {
-                    Some(p) => BurnEvidence::Complete(c.min(p)),
+                match max_price_tokens_u128(&t, model_rates)
+                    .and_then(|micros| narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS))
+                {
+                    Some(max) => BurnEvidence::Complete(c.min(max)),
                     None => BurnEvidence::Unknown,
                 }
             }

@@ -315,6 +315,11 @@ fn a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
 }
 
 #[test]
+fn a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have() {
+    pricing::run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have();
+}
+
+#[test]
 fn reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
     pricing::run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing();
 }
