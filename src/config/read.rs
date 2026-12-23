@@ -154,6 +154,7 @@ fn parse_pool(
     })?;
     let agent = raw
         .agent
+        .filter(|agent| !agent.trim().is_empty())
         .ok_or_else(|| config_error(format!("[pools.{shown}] has no `agent`")))?;
 
     let window = match raw.window {

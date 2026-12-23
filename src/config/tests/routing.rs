@@ -507,6 +507,58 @@ fn assert_a_claude_code_frontier_pin_binds_the_frontier_tier_alone(model: &str) 
 }
 
 #[test]
+fn astra_6_3_implementation_and_sol_review_bind_independently_at_xhigh() {
+    let path = scratch(
+        "astra63solreview.toml",
+        r#"
+[routing]
+test = { chain = ["frontier"], attempts_per = 2 }
+review = { tier = "mid", cross_family = false }
+[routing.effort]
+implementation = "xhigh"
+review = "xhigh"
+[[pins]]
+tier = "frontier"
+agent = "codex"
+model = "gpt-6.3-astra"
+[[pins]]
+tier = "mid"
+agent = "codex"
+model = "gpt-6.2-sol"
+"#,
+    );
+    let mut warnings = Vec::new();
+    let cfg = load(Some(&path), &hermetic(), Some(&missing()), &mut warnings).expect("load");
+    let raw = "## Add the regression\n<!-- upstroke: id=t1 kind=test depends= -->\n";
+    let plan = crate::plan::detect(raw)
+        .and_then(|adapter| adapter.parse(raw))
+        .expect("one-task plan");
+    let [task] = plan.tasks.as_slice() else {
+        panic!("exactly one task: {:?}", plan.tasks);
+    };
+    assert_eq!(task.kind, TaskKind::Test);
+
+    let chain = crate::route::resolve(task, &cfg);
+    let [rung] = chain.rungs.as_slice() else {
+        panic!("exactly one rung: {:?}", chain.rungs);
+    };
+    assert_eq!((rung.tier, rung.binding.pinned), (Tier::Frontier, true));
+    assert_eq!(
+        (rung.binding.agent.as_str(), rung.binding.model.as_str()),
+        ("codex", "gpt-6.3-astra")
+    );
+    assert_eq!(cfg.implementation_effort(rung.tier), Effort::XHigh);
+
+    let chains = std::slice::from_ref(&chain);
+    let review =
+        crate::review::plan_for(&plan, chains, &cfg, |_| true, &mut warnings).expect("review plan");
+    let sol = crate::review::PassBinding::new("codex", "gpt-6.2-sol");
+    assert_eq!((review.primary, review.alternative), (Some(sol), None));
+    assert_eq!(cfg.review_effort(), Effort::XHigh);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
 fn every_catalogued_model_still_loads_as_an_explicit_pin() {
     for (index, entry) in catalog::CATALOG.iter().enumerate() {
         let path = scratch(
@@ -536,6 +588,7 @@ fn a_near_miss_of_the_requested_pair_is_still_an_unknown_pin() {
         ("claude-code", "gpt-6-astra", "claude-opus-5-5"),
         ("codex", "gpt-6", "gpt-6-astra"),
         ("codex", "claude-opus-5-5", "gpt-6-astra"),
+        ("codex", "gpt-6-3-astra", "gpt-6.3-astra"),
     ] {
         let path = scratch(
             &format!("nearmiss-{agent}-{model}.toml"),

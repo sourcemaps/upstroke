@@ -34,7 +34,8 @@ pub(super) fn run_pooled_loader_checks_identity_generations_and_bounded_snapshot
         .sampler
         .readings
         .push_back(test_history_reading(POOLED_NOW - 1, BP_SCALE));
-    bucket.sampler.samples.push_back(make_sample(
+    // A pre-Astra-6.3 history still supplies the shared Codex weight.
+    let mut sample = make_sample(
         POOLED_NOW - 201,
         POOLED_NOW - 1,
         1_000,
@@ -42,10 +43,13 @@ pub(super) fn run_pooled_loader_checks_identity_generations_and_bounded_snapshot
         90_000_000,
         90_000_000,
         false,
-    ));
+    );
+    sample.calc_version = 1;
+    bucket.sampler.samples.push_back(sample);
     bucket.published_weight_micros = Some(MIN_CAPACITY_MICROS);
     let pools = [default, profile];
     let mut history = CalibrationDocument::new(&pools);
+    history.calc_version = 1;
     history.buckets.push(bucket);
     history.snapshot_gen = Some(8);
     windows.snapshot_gen = Some(9);
@@ -79,6 +83,10 @@ pub(super) fn run_pooled_loader_checks_identity_generations_and_bounded_snapshot
     assert!(
         left_bp(&report) > 5_000,
         "current windows must use the calibrated whole capacity"
+    );
+    assert_eq!(
+        model_row(&report, "gpt-6.3-astra").standing,
+        model_row(&report, "gpt-6.2-sol").standing
     );
     assert!(!render_pooled_summary(&report, false).contains("generations differ"));
     assert!(render_pooled_summary(&report, true).contains("generations differ"));
