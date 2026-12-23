@@ -816,25 +816,12 @@ fn home_folder_line(case: &str) -> String {
 /// An adapter source that records each id it is asked for and answers `None`.
 #[cfg(unix)]
 #[derive(Default)]
-struct RecordingAdapters(Mutex<Vec<String>>);
-
-#[cfg(unix)]
-impl RecordingAdapters {
-    fn asked(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
+struct RecordingAdapters(std::cell::RefCell<Vec<String>>);
 
 #[cfg(unix)]
 impl crate::agent::AdapterSource for RecordingAdapters {
     fn get(&self, id: &str) -> Option<&dyn crate::agent::AgentAdapter> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(id.to_owned());
+        self.0.borrow_mut().push(id.to_owned());
         None
     }
 }
@@ -1031,7 +1018,7 @@ fn home_folder_child() {
                 ),
             }
             assert_eq!(
-                adapters.asked(),
+                *adapters.0.borrow(),
                 Vec::<String>::new(),
                 "`{case}`: an adapter was asked for before the refusal"
             );
