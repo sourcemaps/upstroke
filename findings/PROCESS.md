@@ -595,7 +595,7 @@ selects is the open question in §9. On top of whatever that lane requires:
   unfixed `security-trust` ledger row even when the newest review omits it (`MAINTAINING.md` step 5).
 - **Any other P3** → not recorded: no row, no file, no fix, no new review. Two exceptions: a
   deviation from a mandatory standard is fixed (below), and a P3 whose review names no category waits
-  for a person, and passes with a `deferred` or `accepted-risk` row and one file.
+  for a person, whatever row or file it has, and is fixed when it carries a witness.
 - **A P2 the lane is not required to fix** → filed as a new finding with a `deferred` ledger
   row, one file per finding, and the batch proceeds (auto-deferral requires review JSON and ledger
   row agreement on one of the seven non-`security-trust` categories; an uncategorised P2 recorded
@@ -958,7 +958,7 @@ evidence `MAINTAINING.md` step 5 asks for a corrected fact, the command and its 
 a restatement: the body records it, beside the correction it proves.
 
 **Review of a `findings/` pull request that records reds is one round of passes. There is no
-second round.** The exceptions are a serious P1 or a `security-trust` P2: once repaired, the
+second round.** The exceptions are a serious P1 or a `security-trust` P2 or P3: once repaired, the
 repaired head gets the fresh pass `MAINTAINING.md` step 5 and §7 require. Besides checking each
 fact against the logs and the source, each pass names any
 open finding that records the same test, the same assertion, or the same error on the same

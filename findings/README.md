@@ -4,9 +4,9 @@
 never one per review pass.** A pass that returns six deferred findings produces six files. A
 `security-trust` P3 is fixed before the merge, whether or not the pull request caused it, and any
 other P3 is not recorded (owner, 2026-12-22; `MAINTAINING.md` step 5), with two exceptions: a `MUST`
-deviation is fixed, and a P3 whose review names no category waits for a person, and passes with a
-ledger row and one file here. The six `security-trust` P3s filed before that rule stay until they are
-resolved.
+deviation is fixed, and a P3 whose review names no category waits for a person, whatever row or file
+it has, and is fixed when it carries a witness. The six `security-trust` P3s filed before that rule
+stay until they are resolved.
 
 **When a finding is resolved, delete the file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and

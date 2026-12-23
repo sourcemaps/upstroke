@@ -21,18 +21,18 @@
 #
 #   prefix                     lane           lenses                 review effort                    must fix before ready
 #   -------------------------  -------------  ---------------------  -------------------------------  ---------------------
-#   feature/<slug>             feature        frontier + regression  max                              P0-P1 (+ security-trust P2)
-#   refactor/<slug>            refactor       frontier               max                              P0-P1 (+ security-trust P2)
-#   ci/<slug>                  ci             frontier               max                              P0-P1 (+ security-trust P2)
-#   gate/<slug>                gate           frontier               max                              P0-P1 (+ security-trust P2)
-#   standards/<slug>           standards      frontier               high                             P0-P2
-#   docs/<slug>                docs           frontier               low                              P0-P1 (+ security-trust P2)
-#   findings/<slug>            findings       frontier               low                              P0-P1 (+ security-trust P2)
-#   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
-#   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
-#   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2
-#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2
-#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2
+#   feature/<slug>             feature        frontier + regression  max                              P0-P1 (+ security-trust P2, P3)
+#   refactor/<slug>            refactor       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   ci/<slug>                  ci             frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   gate/<slug>                gate           frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   standards/<slug>           standards      frontier               high                             P0-P2 (+ security-trust P3)
+#   docs/<slug>                docs           frontier               low                              P0-P1 (+ security-trust P2, P3)
+#   findings/<slug>            findings       frontier               low                              P0-P1 (+ security-trust P2, P3)
+#   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2 (+ security-trust P3)
+#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2 (+ security-trust P3)
+#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2 (+ security-trust P3)
 #   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max
 #
 # A `findings/` pull request touches findings/ and nothing else, which is what makes its
@@ -98,9 +98,9 @@ lane_list() {
 # space-separated list, tested by the caller as `[[ " $must_fix " == *" $sev "* ]]`.
 #
 # This function returns the unconditional severity set alone (`P0 P1` vs `P0 P1 P2`). Category-
-# conditional blocking -- specifically that every `security-trust` P2 is must-fix in every lane
-# (owner, 2026-12-15) -- is enforced in `scripts/pr-ready-audit.sh`, so callers such as fix-brief
-# generators must not read `P0 P1` here as permission to defer a `security-trust` P2.
+# conditional blocking -- specifically that every `security-trust` P2 or P3 is must-fix in every lane
+# (owner, 2026-12-15 and 2026-12-22) -- is enforced in `scripts/pr-ready-audit.sh`, so callers such as
+# fix-brief generators must not read this set as permission to defer a `security-trust` P2 or P3.
 #
 # A LANE THIS DOES NOT KNOW IS NOT A LANE WITH NOTHING TO FIX IN IT. An empty must-fix set makes
 # EVERY severity deferrable -- `[[ "  " == *" P1 "* ]]` is false -- which is the permissive answer,
@@ -121,10 +121,8 @@ must_fix_for() {
 # `[[ " $may_accept " == *" $sev "* ]]`.
 #
 # THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14, 2026-12-15 and 2026-12-22):
-# - A P3 whose review names no category, in every lane, recorded with `disposition: accepted-risk` in
-#   the pull request body's ledger table, is accepted without the owner's read when its row records
-#   the review's severity and one file is filed. A P3 the review categorises never gets here: the
-#   audit drops it or blocks it first.
+# - No P3, in any lane: the audit drops or blocks one the review categorises, and one it does not
+#   waits for a person.
 # - A non-`security-trust` P2, in lanes whose `must_fix_for` is `P0 P1` (`feature`, `refactor`,
 #   `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), recorded with `disposition: accepted-risk`, is
 #   accepted without the owner's read when BOTH the review JSON and the ledger row classify it in
@@ -136,20 +134,20 @@ must_fix_for() {
 #   by `must_fix_for` (and excluded from `may_accept_for` here as defence in depth).
 # - A `rejected` row is never answered here at all.
 #
-# THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a finding
-# carrying a failing test, reproduction or mutation witness, and a `MUST` deviation, are fixed
-# whatever their severity (MAINTAINING.md step 5). scripts/pr-ready-audit.sh blocks both, and moves
-# on to the next finding, before it ever asks this -- so a witnessed or `MUST` P2/P3 is never
-# accepted here, and a caller that consulted this first would be accepting what step 5 says is
-# fixed.
+# THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a `MUST`
+# deviation at any severity, and a finding the audit does not drop that carries a failing test,
+# reproduction or mutation witness, are fixed (MAINTAINING.md step 5). scripts/pr-ready-audit.sh
+# blocks both, and moves on to the next finding, before it ever asks this -- so a witnessed or `MUST`
+# P2 is never accepted here, and a caller that consulted this first would be accepting what step 5
+# says is fixed.
 #
 # A LANE THIS DOES NOT KNOW IS REFUSED, for `must_fix_for`'s reason turned round: an answer invented
 # for a caller that cannot be answered is an acceptance nobody ruled on. Every lane `lane_for`
 # returns is answered below; anything else is non-zero, and the audit blocks on it.
 may_accept_for() {
   case "${1:-}" in
-    feature|refactor|ci|gate|docs|findings|fix-p0p1) echo "P2 P3" ;;
-    standards|fix-p2|bulk-fix-p2|fix-p3)             echo "P3" ;;
+    feature|refactor|ci|gate|docs|findings|fix-p0p1) echo "P2" ;;
+    standards|fix-p2|bulk-fix-p2|fix-p3)             echo "" ;;
     *) return 1 ;;
   esac
 }

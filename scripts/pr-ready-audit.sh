@@ -108,9 +108,10 @@
 #     `no-file:<id>`) and any category the review JSON declared; for a P2, auto-acceptance opens
 #     ONLY when both the review JSON and the ledger row classify it in one of the seven
 #     non-`security-trust` categories, and an uncategorised one still goes to MANUAL. A P3 whose
-#     review gives no category cannot be shown to be harmless: it takes the same row and file, and
-#     without a row it is MANUAL, `manual:P3-without-category:<id>`. Every other accepted-risk row
-#     and every non-security rejected row is the owner's call and sends the pull request to MANUAL.
+#     review gives no category cannot be shown to be harmless: it is MANUAL,
+#     `manual:P3-without-category:<id>`, and no `deferred` or `accepted-risk` row settles it. Every
+#     other accepted-risk row and every non-security rejected row is the owner's call and sends the
+#     pull request to MANUAL.
 #     A MUST deviation, and a witnessed finding that is not dropped, never reaches its row: both are
 #     blocked first, whatever the row says (the two hard rules, below)
 #   - the audit's OWN run of .github/scripts/validate-pr-body.sh, on the pull request's title and
@@ -1031,7 +1032,7 @@ audit_one() {
   # THE SEVERITIES THIS LANE MAY ACCEPT WITHOUT A MANUAL READ (owner, 2026-11-13; amended
   # 2026-12-14, 2026-12-15 and 2026-12-22) -- on a ledger row recording the review's severity and
   # matching any category the review JSON declared, with one finding file; a `security-trust` one
-  # always blocks, and an uncategorised P2 stays MANUAL -- and a lane it cannot answer for is
+  # always blocks, and an uncategorised P2 or P3 stays MANUAL -- and a lane it cannot answer for is
   # not a lane that accepts nothing quietly: it is a blocker, so the pull request is NOT-READY and
   # says why. The set is emptied as well, so no `accepted-risk` row below is read as accepted on an
   # answer that never came.
@@ -1429,6 +1430,14 @@ audit_one() {
       fi
       continue
     fi
+    # A P3 with a category was dropped or blocked above, so a P3 here has none. It cannot be shown to
+    # be harmless, and an author's row cannot show it: with no row, or a P3 row that defers or accepts
+    # it, it waits for a person. Any other row is judged below in its own words.
+    if [[ "$sev" == P3 && ( -z "$row_severity" || "$row_severity" == P3 ) \
+          && ( -z "$disposition" || "$disposition" == deferred || "$disposition" == accepted-risk ) ]]; then
+      blockers+=("manual:P3-without-category:$id")
+      continue
+    fi
     case "$disposition" in
       deferred)   # the lane rule: an allowed finding is filed and deferred, one file per finding
         # Every deferred row must record the review's own severity (preventing a review P3 whose
@@ -1463,13 +1472,13 @@ audit_one() {
         # ACCEPTED WITHOUT A MANUAL READ (owner, 2026-11-13; amended 2026-12-15 and 2026-12-22).
         # Only a finding that is not dropped, not a MUST deviation, not witnessed, not
         # `security-trust` and outside `must_fix_for` gets here at all: those checks ran above and
-        # `continue`, and that order is what keeps them. A P3 accepted here has no review category.
+        # `continue`, and that order is what keeps them. No P3 is accepted here.
         #
         #   - THE ROW RECORDS THE REVIEW'S SEVERITY, AND ITS CATEGORY WHEN THE REVIEW NAMED ONE. A
         #     row that disagrees blocks as `severity-mismatch:<id>` or `category-mismatch:<id>`
         #     (NOT-READY), never MANUAL and never READY.
-        #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE (`P2 P3` in P0-P1 lanes,
-        #     `P3` in P0-P2 lanes). Any other severity (or an unanswered lane) stays MANUAL.
+        #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE (`P2` in P0-P1 lanes,
+        #     none in P0-P2 lanes). Any other severity (or an unanswered lane) stays MANUAL.
         #   - AN UNCATEGORISED P2 STAYS MANUAL. For a P2, auto-acceptance opens ONLY when BOTH the
         #     review JSON and the ledger row classify it in one of the seven non-`security-trust`
         #     categories (`is_non_security_category` from scripts/lane.sh); legacy JSON without
@@ -1497,9 +1506,7 @@ audit_one() {
       rejected) blockers+=("manual:disposition-$disposition:$id") ;;   # the owner's call, not the audit's
       fixed)
         [[ "$moved" == repairs || "$moved" == merge-edits:* ]] || blockers+=("fixed-but-head-unmoved:$id") ;;
-      "") # a P3 with a category was dropped or blocked above, so a P3 here has none
-        if [[ "$sev" == P3 ]]; then blockers+=("manual:P3-without-category:$id")
-        else blockers+=("no-row:$id"); fi ;;
+      "") blockers+=("no-row:$id") ;;
       *) blockers+=("bad-disposition:$id=$disposition") ;;
     esac
   done

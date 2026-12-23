@@ -120,9 +120,9 @@ source, documentation, workflows, release machinery and this file.
      and no new review, even when it carries a failing test, reproduction or mutation witness. The
      audit drops it when the review JSON gives it one of the seven non-`security-trust` categories
      and no ledger row raises it. Two kinds are not dropped. A `MUST` deviation is fixed (below). A
-     P3 whose review names no category cannot be shown to be harmless, so it waits for a person: with
-     no row it is `MANUAL` (`manual:P3-without-category:<id>`), it passes with a `deferred` or
-     `accepted-risk` row and one file, and one carrying a witness is fixed.
+     P3 whose review names no category cannot be shown to be harmless, so it waits for a person
+     (`MANUAL`, `manual:P3-without-category:<id>`), whatever row or file it has, and one carrying a
+     witness is fixed.
    - A relevant P1 or P2 that is not serious (and not `security-trust`) is fixed at the author's
      discretion or logged as tech debt: a ledger row with a stable id, an honest failure sequence,
      and disposition `deferred` or `accepted-risk`:
@@ -174,10 +174,10 @@ source, documentation, workflows, release machinery and this file.
    panel-reviewed checkpoint candidate is the exception: any head movement re-runs every seat.
 
    **A fix confined to the pull request's own text needs no further pass.** After a pass that found
-   no serious P1 and no `security-trust` P2 or P3, a P3 — or, on a `findings/` branch, a
-   non-`security-trust` P2 — whose failure ends in a false or stale statement in the pull request's
-   own text (a sentence of its body, a ledger row, or a file it adds or changes under `findings/`)
-   may be fixed in that text and recorded `fixed`, on these terms. The
+   no serious P1 and no `security-trust` P2 or P3, a P3 whose review names no category — or, on a
+   `findings/` branch, a non-`security-trust` P2 — whose failure ends in a false or stale statement
+   in the pull request's own text (a sentence of its body, a ledger row, or a file it adds or
+   changes under `findings/`) may be fixed in that text and recorded `fixed`, on these terms. The
    fix corrects, narrows or deletes what the finding names, and every other sentence of the body or
    of this pull request's finding files that states the same thing; it adds no claim of its own.
    Every corrected fact a command can produce — a count, a SHA, a run, job or test name, a path, a
@@ -602,17 +602,17 @@ and the loosest fix set with nothing said. Thirteen prefixes, eleven lanes, elev
 
 | prefix | lane | review lenses | review effort | must fix before ready |
 |---|---|---|---|---|
-| `feature/` | `feature` | `frontier` + `regression` | max | P0–P1 (+ `security-trust` P2) |
-| `refactor/` | `refactor` | `frontier` | max | P0–P1 (+ `security-trust` P2) |
-| `ci/` | `ci` | `frontier` | max | P0–P1 (+ `security-trust` P2) |
-| `gate/` | `gate` | `frontier` | max | P0–P1 (+ `security-trust` P2) |
-| `standards/` | `standards` | `frontier` | high | P0–P2 |
-| `docs/` | `docs` | `frontier` | low | P0–P1 (+ `security-trust` P2) |
-| `findings/` | `findings` | `frontier` | low | P0–P1 (+ `security-trust` P2) |
-| `fix-P0/`, `fix-P1/` | `fix-p0p1` | `frontier` | max | P0–P1 (+ `security-trust` P2) |
-| `fix-P2/` | `fix-p2` | `frontier` | high | P0–P2 |
-| `bulk-fix-P2/` | `bulk-fix-p2` | `frontier` | max | P0–P2 |
-| `fix-P3/`, `bulk-fix-P3/` | `fix-p3` | `frontier` | `docs-contract` low, every other category max | P0–P2 |
+| `feature/` | `feature` | `frontier` + `regression` | max | P0–P1 (+ `security-trust` P2, P3) |
+| `refactor/` | `refactor` | `frontier` | max | P0–P1 (+ `security-trust` P2, P3) |
+| `ci/` | `ci` | `frontier` | max | P0–P1 (+ `security-trust` P2, P3) |
+| `gate/` | `gate` | `frontier` | max | P0–P1 (+ `security-trust` P2, P3) |
+| `standards/` | `standards` | `frontier` | high | P0–P2 (+ `security-trust` P3) |
+| `docs/` | `docs` | `frontier` | low | P0–P1 (+ `security-trust` P2, P3) |
+| `findings/` | `findings` | `frontier` | low | P0–P1 (+ `security-trust` P2, P3) |
+| `fix-P0/`, `fix-P1/` | `fix-p0p1` | `frontier` | max | P0–P1 (+ `security-trust` P2, P3) |
+| `fix-P2/` | `fix-p2` | `frontier` | high | P0–P2 (+ `security-trust` P3) |
+| `bulk-fix-P2/` | `bulk-fix-p2` | `frontier` | max | P0–P2 (+ `security-trust` P3) |
+| `fix-P3/`, `bulk-fix-P3/` | `fix-p3` | `frontier` | `docs-contract` low, every other category max | P0–P2 (+ `security-trust` P3) |
 
 `fix-P0/` and `fix-P1/` share a row and so share a lane, as `fix-P3/` and `bulk-fix-P3/` do. The
 `fix-p3` row is the one whose effort is a function of the **name** rather than of the lane: the
@@ -628,8 +628,8 @@ and prints the table, and the pull request carrying it is reported `branch-prefi
 than given a default.
 
 **The P3 rule** (owner, 2026-12-22): in every lane an open `security-trust` P3 blocks as
-`open-security-P3:<id>`, and any other P3 is dropped as step 5 says and never counted. It replaces
-the 2026-09-08 tolerance of three unwitnessed P3s.
+`open-security-P3:<id>`, and any other P3 is dropped, with the two exceptions step 5 names. It
+replaces the 2026-09-08 tolerance of three unwitnessed P3s.
 
 Readiness to enqueue is that table, audited by `scripts/pr-ready-audit.sh`, which decides a pull
 request's lane from its branch prefix alone, counts only the owner's review comments, keeps the
