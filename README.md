@@ -58,6 +58,7 @@ name and `SHA256SUMS` identify the commit.
 | `upstroke connect` | Discovers agent CLIs and writes `~/.upstroke/pools.toml`. |
 | `upstroke validate plan.md` | Prints the task graph, model chains, gates and reviewers, at zero spend. |
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
+| `upstroke plan --out plan.md --brief brief.md --dry-run` | Checks what drafting a plan from a brief would use: the output path, the brief, the settings and the model it would ask. Asks no model, writes nothing, spends nothing. Drafting is not built yet. A run may still refuse the pool named: its profile and sign-in are not checked. |
 | `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
 | `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
 | `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code, Codex and Antigravity subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |

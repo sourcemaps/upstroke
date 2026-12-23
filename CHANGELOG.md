@@ -216,6 +216,12 @@
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
+- `upstroke plan --out <file> --dry-run` is new. Give it a brief, as text or with `--brief <file>`.
+  It checks what drafting a plan would use: the output path, the brief and the settings. It prints
+  the agent, model and effort that would be asked, and the pool if there is one. It asks no model,
+  writes nothing and spends nothing. Drafting a plan is not built yet; without `--dry-run` the
+  command refuses. A real run may still refuse the pool named, because the dry run does not check
+  the pool's `profile` or the agent's sign-in.
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing.
 - A Codex attempt, a reviewer's included, no longer gets Codex's built-in web tool, the apps
