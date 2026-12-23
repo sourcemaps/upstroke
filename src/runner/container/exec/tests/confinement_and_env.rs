@@ -111,6 +111,15 @@ pub(super) fn a_configured_mount_that_lies_inside_a_withheld_directory_is_refuse
             && confinement.violations(&beside).is_empty(),
         "a directory beside every withheld path is no violation"
     );
+    let found = confinement.configured_violations(&[mount(identity.run_dir.clone())]);
+    let [only] = found.as_slice() else {
+        panic!("one configured violation, of the run's own public folder: {found:?}");
+    };
+    assert!(
+        only.contains(&format!("is `{}`", identity.run_dir.display()))
+            && only.contains(Withheld::PublicLog.passage()),
+        "{only}"
+    );
 }
 
 pub(super) fn the_view_path_the_census_prunes_is_the_one_the_invocation_mounts() {

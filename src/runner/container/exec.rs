@@ -110,7 +110,7 @@ impl Confinement {
         );
         let namespaces = worktree_namespaces(&execution_root);
         let mut entries = vec![
-            (Withheld::PublicLog, paths.public),
+            (Withheld::PublicLog, identity.run_dir.clone()),
             (Withheld::PrivateArtifacts, paths.private),
             (
                 Withheld::PrivateArtifacts,
