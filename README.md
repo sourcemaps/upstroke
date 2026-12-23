@@ -116,10 +116,12 @@ cmd = "cargo test"
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**
-- **No gate runs on a change that leads a link out of its checkout.** The change fails instead:
-  `npm ci` through a link to your `node_modules` would empty that folder. This also covers two changes
-  that lead a link out only together. A link you committed yourself does not count while no change
-  alters it or a name on its way.
+- **No gate starts on a change that leads a link out of its checkout.** Once, before the first gate,
+  upstroke follows every link there. When the change added or altered one that leads out, or altered
+  a name on its way, it fails instead: `npm ci` through a link to your `node_modules` would empty
+  that folder. This also covers two changes that lead a link out only together. A link that a gate's
+  own script makes is not looked at. A link you committed yourself does not count while no change
+  alters it or a name on its way; when that cannot be told, it does.
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
