@@ -44,9 +44,10 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
     AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
-    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
-    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
+    GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, LABEL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID,
+    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -455,6 +456,11 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 #[cfg(windows)]
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
+/// The access-list entry type of a mandatory integrity label, which stands in
+/// the system access list, `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
+#[cfg(windows)]
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+
 /// The UTF-16 code units of the first buffer for a final path: `MAX_PATH`,
 /// which holds most paths at the first call.
 #[cfg(windows)]
@@ -776,7 +782,9 @@ impl OwnerOnly {
     }
 }
 
-/// The kind and the identifier of the access-list entry at `ace`.
+/// The kind and the identifier of the access-list entry at `ace`: an entry that
+/// allows or denies, an integrity label, or any other, whose identifier is not
+/// read.
 ///
 /// # Safety
 ///
@@ -791,6 +799,10 @@ unsafe fn ace_view(ace: *const c_void) -> Result<AceView, PipeError> {
     let (kind, sid_start) = match header.AceType {
         ACCESS_ALLOWED_ACE_TYPE => (AceKind::Allow, offset_of!(ACCESS_ALLOWED_ACE, SidStart)),
         ACCESS_DENIED_ACE_TYPE => (AceKind::Deny, offset_of!(ACCESS_DENIED_ACE, SidStart)),
+        SYSTEM_MANDATORY_LABEL_ACE_TYPE => (
+            AceKind::Label,
+            offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart),
+        ),
         _ => {
             return Ok(AceView {
                 kind: AceKind::Other,
@@ -824,11 +836,64 @@ unsafe fn ace_view(ace: *const c_void) -> Result<AceView, PipeError> {
     Ok(AceView { kind, sid })
 }
 
-/// The owner and the access list of the object `handle` refers to, read by
-/// `GetSecurityInfo` through that handle.
+/// The entries of the access list at `acl`, in order; none when `acl` is null.
+///
+/// An entry that cannot be read is an error and is never left out, so the
+/// object the list belongs to is refused.
+///
+/// # Safety
+///
+/// `acl` is null or points to a valid access list that is readable, with every
+/// entry it holds, while the call runs.
+#[cfg(windows)]
+unsafe fn acl_entries(acl: *mut ACL) -> Result<Vec<AceView>, PipeError> {
+    let mut entries = Vec::new();
+    if acl.is_null() {
+        return Ok(entries);
+    }
+    let mut size = ACL_SIZE_INFORMATION::default();
+    let size_bytes = narrow("GetAclInformation", size_of::<ACL_SIZE_INFORMATION>())?;
+    // SAFETY: `acl` is not null, so the caller vouches that it points to a
+    // valid access list, readable while the call runs, and `size` is a writable
+    // local of exactly `size_bytes` bytes, the record `AclSizeInformation`
+    // fills.
+    let read = unsafe {
+        GetAclInformation(
+            acl,
+            std::ptr::from_mut(&mut size).cast(),
+            size_bytes,
+            AclSizeInformation,
+        )
+    };
+    if read == 0 {
+        return Err(last_error("GetAclInformation"));
+    }
+    for index in 0..size.AceCount {
+        let mut ace = std::ptr::null_mut();
+        // SAFETY: `acl` is not null, so the caller vouches that it points to a
+        // valid access list, readable while the call runs. `index` is below the
+        // count of entries Windows gave for it, and `ace` is a local that
+        // outlives the call.
+        let found = unsafe { GetAce(acl, index, &mut ace) };
+        if found == 0 {
+            return Err(last_error("GetAce"));
+        }
+        // SAFETY: `GetAce` succeeded, so `ace` points to an entry of the access
+        // list at `acl`, which the caller vouches is readable with every entry
+        // it holds while the call runs.
+        entries.push(unsafe { ace_view(ace) }?);
+    }
+    Ok(entries)
+}
+
+/// The owner, the access list and the integrity labels of the object `handle`
+/// refers to, read by `GetSecurityInfo` through that handle.
 ///
 /// A null access list grants everyone everything, and is reported as not
-/// present, as a descriptor without one is.
+/// present, as a descriptor without one is. The labels are the entries of the
+/// system access list that comes back, which holds nothing else, because the
+/// integrity label is the only part of that list asked for. An object without a
+/// label gives none.
 #[cfg(windows)]
 fn read_security(
     handle: &OwnedHandle,
@@ -836,20 +901,21 @@ fn read_security(
 ) -> Result<SecurityView, PipeError> {
     let mut owner = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: `handle` owns a valid handle for the call, and every out pointer
-    // is a local that outlives it. The group and the system access list are not
-    // asked for, so their out pointers are null. Windows allocates the
-    // descriptor that `owner` and `dacl` point into, which `_descriptor` frees.
+    // that is not null is a local that outlives it. The group is not asked for,
+    // so its out pointer is null. Windows allocates the descriptor that `owner`,
+    // `dacl` and `sacl` point into, which `_descriptor` frees.
     let code = unsafe {
         GetSecurityInfo(
             handle.as_raw_handle(),
             object_type,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
-            std::ptr::null_mut(),
+            &mut sacl,
             &mut descriptor,
         )
     };
@@ -883,44 +949,19 @@ fn read_security(
         Some(unsafe { copy_sid(owner) }?)
     };
 
-    let mut aces = Vec::new();
-    if !dacl.is_null() {
-        let mut size = ACL_SIZE_INFORMATION::default();
-        let size_bytes = narrow("GetAclInformation", size_of::<ACL_SIZE_INFORMATION>())?;
-        // SAFETY: `dacl` points to the access list inside the descriptor
-        // `_descriptor` keeps, and `size` is a writable local of exactly
-        // `size_bytes` bytes, the record `AclSizeInformation` fills.
-        let read = unsafe {
-            GetAclInformation(
-                dacl,
-                std::ptr::from_mut(&mut size).cast(),
-                size_bytes,
-                AclSizeInformation,
-            )
-        };
-        if read == 0 {
-            return Err(last_error("GetAclInformation"));
-        }
-        for index in 0..size.AceCount {
-            let mut ace = std::ptr::null_mut();
-            // SAFETY: `dacl` points to the access list inside the descriptor
-            // `_descriptor` keeps, `index` is below the count of entries
-            // Windows gave for it, and `ace` is a local that outlives the call.
-            let found = unsafe { GetAce(dacl, index, &mut ace) };
-            if found == 0 {
-                return Err(last_error("GetAce"));
-            }
-            // SAFETY: `GetAce` succeeded, so `ace` points to an entry of the
-            // access list, inside the descriptor `_descriptor` keeps.
-            aces.push(unsafe { ace_view(ace) }?);
-        }
-    }
+    // SAFETY: `dacl` is null or points to the access list inside the descriptor
+    // `_descriptor` keeps, which Windows wrote whole.
+    let aces = unsafe { acl_entries(dacl) }?;
+    // SAFETY: `sacl` is null or points to the system access list inside the
+    // descriptor `_descriptor` keeps, which Windows wrote whole.
+    let labels = unsafe { acl_entries(sacl) }?;
 
     Ok(SecurityView {
         owner,
         dacl_present: !dacl.is_null(),
         dacl_protected: control & SE_DACL_PROTECTED != 0,
         aces,
+        labels,
     })
 }
 
@@ -1208,8 +1249,9 @@ impl ServeDir {
 /// Created or not, the directory is then opened once, without following a link
 /// at its end, and every check reads that handle and not the path again: it
 /// must be a directory and not a reparse point, the current user must own it
-/// (or, from an elevated token, the token's default owner), and its access list
-/// must admit only the user, the system and the administrators. A directory
+/// (or, from an elevated token, the token's default owner), its access list
+/// must admit only the user, the system and the administrators, and its
+/// integrity label, when it has one, must be at medium or above. A directory
 /// that was there already is trusted no more than one made here. The pipe is
 /// named from the final path Windows gives for the same handle, which stays
 /// open as long as the value lives.
@@ -1222,8 +1264,8 @@ impl ServeDir {
 /// before anything is made; with `make_missing`, for a volume that keeps no
 /// access lists, which is refused before the directory is made but after its
 /// missing ancestors are; for a link, a junction, a mount point or anything
-/// that is not a directory; and for a directory whose owner or access list the
-/// check refuses;
+/// that is not a directory; and for a directory whose owner, access list or
+/// integrity label the check refuses;
 /// [`PipeError::NotFound`] when the directory or its parent is missing and
 /// `make_missing` is false; or the error a Win32 call, or the creation of an
 /// ancestor, failed with.
@@ -1712,8 +1754,9 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
     })
 }
 
-/// Refuses what `handle` opened unless it is a pipe that `user` owns and whose
-/// protected access list admits `user` alone, read through that handle.
+/// Refuses what `handle` opened unless it is a pipe that `user` owns, whose
+/// protected access list admits `user` alone and whose integrity label, when it
+/// has one, is at medium or above, all read through that handle.
 ///
 /// A refusal is [`PipeError::PeerAuthFailed`] with the reason.
 #[cfg(windows)]
@@ -1751,7 +1794,9 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 /// Before anything is written, the open handle must refer to a pipe, and the
 /// owner and the access list read through it must be the user's alone: the
 /// user owns it and its protected access list holds only entries that allow
-/// the user. A refusal closes the handle.
+/// the user. The integrity label read with them, when the pipe has one, must be
+/// at medium or above, so that a less trusted program of the same user cannot
+/// pass for the server. A refusal closes the handle.
 ///
 /// # Errors
 ///
@@ -1760,8 +1805,9 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 /// [`PipeError::Insecure`] when the pipe denies this user access,
 /// [`PipeError::Busy`] when the deadline passes and no open found an instance
 /// free,
-/// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner or
-/// access list is refused, or the error a Win32 call failed with.
+/// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner,
+/// access list or integrity label is refused, or the error a Win32 call failed
+/// with.
 pub fn connect(
     endpoint: &PipeEndpoint,
     deadline: std::time::Duration,
@@ -2491,13 +2537,25 @@ mod tests {
         );
     }
 
-    /// The owner and the access list of the directory at `path`, read through a
-    /// handle of its own.
+    /// The owner, the access list and the integrity labels of the directory at
+    /// `path`, read through a handle of its own.
     #[cfg(windows)]
     fn security_of(path: &Path) -> SecurityView {
         let wide = WidePath::checked(path).expect("the path is absolute and holds no NUL");
         let directory = open_directory(&wide).expect("the directory is opened");
         read_security(&directory, SE_FILE_OBJECT).expect("its security is read")
+    }
+
+    /// Makes the directory at `path` with the descriptor that `sddl` describes.
+    #[cfg(windows)]
+    fn make_directory_with(path: &Path, sddl: &str) {
+        let open = OwnerOnly::from_sddl(sddl).expect("the descriptor is made");
+        let wide = WidePath::checked(path).expect("the path is absolute and holds no NUL");
+        // SAFETY: `wide` is a path in UTF-16 that its NUL ends, and `open` lends
+        // attributes that point at its descriptor; both outlive the call, which
+        // only reads them.
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), open.attributes()) };
+        assert_ne!(created, 0, "the directory is created");
     }
 
     #[cfg(windows)]
@@ -2556,17 +2614,10 @@ mod tests {
         let dir = tree.path().join("serve");
         let user = current_user().expect("the current user is read");
         let sid = sid_text(&user).expect("the user's identifier has text");
-        let open = OwnerOnly::from_sddl(&format!(
-            "{}(A;OICI;FR;;;WD)",
-            pipe_model::owner_only_dir_sddl(&sid)
-        ))
-        .expect("the descriptor is made");
-        let wide = WidePath::checked(&dir).expect("the path is absolute and holds no NUL");
-        // SAFETY: `wide` is a path in UTF-16 that its NUL ends, and `open` lends
-        // attributes that point at its descriptor; both outlive the call, which
-        // only reads them.
-        let created = unsafe { CreateDirectoryW(wide.as_ptr(), open.attributes()) };
-        assert_ne!(created, 0, "the directory is created");
+        make_directory_with(
+            &dir,
+            &format!("{}(A;OICI;FR;;;WD)", pipe_model::owner_only_dir_sddl(&sid)),
+        );
 
         let expected = vec![
             AceView {
@@ -2597,6 +2648,34 @@ mod tests {
             expected,
             "the refusals leave both entries of its access list in place"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_below_medium_integrity_is_refused() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-low")
+            .expect("a scratch tree is acquired");
+        let dir = tree.path().join("serve");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        make_directory_with(
+            &dir,
+            &format!("{}S:(ML;;NW;;;LW)", pipe_model::owner_only_dir_sddl(&sid)),
+        );
+
+        for make_missing in [true, false] {
+            let refusal = open_serve_dir(&dir, make_missing)
+                .expect_err("a directory of low integrity is refused");
+            assert!(
+                matches!(
+                    &refusal,
+                    PipeError::Insecure { reason }
+                        if reason == "the directory's integrity label is below medium"
+                ),
+                "a directory of low integrity is refused for its label, with make_missing \
+                 {make_missing}: {refusal:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -2846,13 +2925,15 @@ mod tests {
         }
     }
 
-    /// Three descriptors that a pipe the user must not trust may have, each
-    /// with a label that says what is wrong with it and names a directory:
-    /// the owner-only text with one more entry, which lets everyone read; the
-    /// owner-only text without its protected flag `P`; and the owner with no
-    /// access list at all, which admits everyone to everything.
+    /// Four descriptors that a pipe the user must not trust may have, each with
+    /// a name that says what is wrong with it and names a directory: the
+    /// owner-only text with one more entry, which lets everyone read; the
+    /// owner-only text without its protected flag `P`; the owner with no access
+    /// list at all, which admits everyone to everything; and the owner-only
+    /// text with the integrity label of low, as a pipe has that a less trusted
+    /// program of the same user made.
     #[cfg(windows)]
-    fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 3] {
+    fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 4] {
         let owner_only = owner_only_pipe_sddl(sid);
         let unprotected = owner_only.replacen("D:P(", "D:(", 1);
         assert_ne!(
@@ -2866,6 +2947,7 @@ mod tests {
                 "no-access-control",
                 format!("O:{}D:NO_ACCESS_CONTROL", sid.as_str()),
             ),
+            ("low-integrity", format!("{owner_only}S:(ML;;NW;;;LW)")),
         ]
     }
 
@@ -2918,6 +3000,54 @@ mod tests {
             Ok(()),
             "the verdict accepts the pipe the listener serves"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_is_judged_by_its_integrity_label() {
+        // The binary forms of `S-1-16-4096` and `S-1-16-8192`, low and medium
+        // integrity, which `LW` and `ME` name.
+        const LOW_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
+        const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
+
+        let tree =
+            crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "pipe-integrity-label")
+                .expect("a scratch tree is acquired");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+
+        let judged = [
+            (
+                "LW",
+                LOW_SID,
+                Err("the pipe's integrity label is below medium".to_owned()),
+            ),
+            ("ME", MEDIUM_SID, Ok(())),
+        ];
+        for (level, level_sid, verdict) in judged {
+            let served = open_serve_dir(&tree.path().join(level), true)
+                .expect("the directory is created and opened");
+            let sddl = format!("{}S:(ML;;NW;;;{level})", owner_only_pipe_sddl(&sid));
+            let _server = create_instance(&served.endpoint().to_wide_nul(), &sddl, true)
+                .expect("the pipe's first instance is created");
+            let client = open_pipe(served.endpoint(), &Deadline::from_now(TEST_DEADLINE))
+                .expect("the client end opens");
+            let view = read_security(&client, SE_KERNEL_OBJECT)
+                .expect("the pipe's security is read through the client end");
+            assert_eq!(
+                view.labels,
+                vec![AceView {
+                    kind: AceKind::Label,
+                    sid: level_sid.to_vec(),
+                }],
+                "the pipe made with the label {level} has that one label"
+            );
+            assert_eq!(
+                verify_pipe_security(&view, &user.sid),
+                verdict,
+                "the verdict on the pipe made with the label {level}"
+            );
+        }
     }
 
     #[cfg(windows)]

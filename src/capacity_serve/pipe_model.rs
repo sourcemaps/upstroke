@@ -240,24 +240,34 @@ pub const LOCAL_SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 pub const BUILTIN_ADMINISTRATORS_SID: [u8; 16] =
     [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
 
-/// The kind of one entry of an access list.
+/// The level of medium integrity: the one sub-authority of `S-1-16-8192`.
+///
+/// It is written out here because the `windows-sys` constant is in a feature
+/// that this crate does not turn on, as that of [`FILE_PERSISTENT_ACLS`] is.
+pub const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+
+/// The kind of one entry of an access list, or of one integrity label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AceKind {
     /// A plain access-allowed entry.
     Allow,
     /// A plain access-denied entry.
     Deny,
+    /// A mandatory integrity label.
+    Label,
     /// Every other entry type: object, callback, audit, alarm, and any type
     /// this model does not know.
     Other,
 }
 
-/// One entry of an access list, as read back from a descriptor.
+/// One entry of an access list, or one integrity label, as read back from a
+/// descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AceView {
     /// What the entry does.
     pub kind: AceKind,
-    /// The binary identifier the entry names; empty for [`AceKind::Other`].
+    /// The binary identifier the entry names, which for [`AceKind::Label`] is
+    /// the integrity level; empty for [`AceKind::Other`].
     pub sid: Vec<u8>,
 }
 
@@ -273,11 +283,20 @@ pub struct SecurityView {
     pub dacl_protected: bool,
     /// The access list's entries, in order.
     pub aces: Vec<AceView>,
+    /// The object's integrity labels, in order; empty when it has none, which
+    /// Windows treats as medium.
+    pub labels: Vec<AceView>,
 }
 
-/// Accepts a pipe's descriptor only when `user` owns it and its protected
-/// access list holds at least one entry, every one of them an allow entry for
-/// `user`.
+/// Accepts a pipe's descriptor only when `user` owns it, its protected access
+/// list holds at least one entry, every one of them an allow entry for `user`,
+/// and no integrity label puts it below medium.
+///
+/// A pipe with no label is accepted, because Windows treats it as medium. A
+/// label whose level cannot be read is refused. The level alone is judged and
+/// not the label's policy bits, because a program below medium cannot give an
+/// object a label at medium or above; and a label that is only for inheriting
+/// is judged like any other, which can only refuse more.
 ///
 /// A refusal is one short reason in plain words and holds no identifier.
 pub fn verify_pipe_security(view: &SecurityView, user: &[u8]) -> Result<(), String> {
@@ -299,21 +318,29 @@ pub fn verify_pipe_security(view: &SecurityView, user: &[u8]) -> Result<(), Stri
         AceKind::Allow if ace.sid == user => Ok(()),
         AceKind::Allow => refuse("the pipe admits someone other than its owner"),
         AceKind::Deny => refuse("the pipe's access list holds a deny entry"),
-        AceKind::Other => {
+        AceKind::Label | AceKind::Other => {
             refuse("the pipe's access list holds an entry that is neither allow nor deny")
         }
-    })
+    })?;
+    verify_integrity_labels(&view.labels, "the pipe")
 }
 
 /// Accepts a directory's descriptor only when `user` owns it, or
-/// `elevated_owner` does when that is given, and it has an access list whose
-/// every allow entry names `user`, [`LOCAL_SYSTEM_SID`] or
-/// [`BUILTIN_ADMINISTRATORS_SID`].
+/// `elevated_owner` does when that is given, it has an access list whose every
+/// allow entry names `user`, [`LOCAL_SYSTEM_SID`] or
+/// [`BUILTIN_ADMINISTRATORS_SID`], and no integrity label puts it below medium.
 ///
 /// A deny entry is tolerated, because it only takes access away. Any other
 /// entry type is refused, because this check cannot tell what it grants. An
-/// empty list is accepted: it grants nothing. A refusal is one short reason in
-/// plain words and holds no identifier.
+/// empty list is accepted: it grants nothing.
+///
+/// A directory with no integrity label is accepted, because Windows treats it
+/// as medium. A label whose level cannot be read is refused. The level alone is
+/// judged and not the label's policy bits, because a program below medium
+/// cannot give an object a label at medium or above; and a label that is only
+/// for inheriting is judged like any other, which can only refuse more.
+///
+/// A refusal is one short reason in plain words and holds no identifier.
 pub fn verify_dir_security(
     view: &SecurityView,
     user: &[u8],
@@ -341,10 +368,34 @@ pub fn verify_dir_security(
         AceKind::Allow => refuse(
             "the directory admits someone other than the user, the system and the administrators",
         ),
-        AceKind::Other => {
+        AceKind::Label | AceKind::Other => {
             refuse("the directory's access list holds an entry whose grant cannot be judged")
         }
-    })
+    })?;
+    verify_integrity_labels(&view.labels, "the directory")
+}
+
+/// Accepts the integrity labels of `object`, "the pipe" or "the directory",
+/// only when each of them is at medium or above. An object with no label is
+/// accepted.
+///
+/// A label's level is read only from an entry of the kind [`AceKind::Label`]
+/// whose identifier is `S-1-16-` and one sub-authority: revision 1, one
+/// sub-authority, the authority 16 as 6 big-endian bytes, then the level as 4
+/// little-endian bytes. Anything else cannot be judged and is refused.
+fn verify_integrity_labels(labels: &[AceView], object: &str) -> Result<(), String> {
+    labels
+        .iter()
+        .try_for_each(|label| match (label.kind, label.sid.as_slice()) {
+            (AceKind::Label, &[1, 1, 0, 0, 0, 0, 0, 16, b0, b1, b2, b3]) => {
+                if u32::from_le_bytes([b0, b1, b2, b3]) < MEDIUM_INTEGRITY_RID {
+                    refuse(&format!("{object}'s integrity label is below medium"))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => refuse(&format!("{object}'s integrity label cannot be judged")),
+        })
 }
 
 /// The flag a volume reports when it keeps and enforces access lists.
@@ -1138,6 +1189,18 @@ mod tests {
         }
     }
 
+    fn label(sid: &[u8]) -> AceView {
+        AceView {
+            kind: AceKind::Label,
+            sid: sid.to_vec(),
+        }
+    }
+
+    /// `S-1-16-` and `level`, the identifier of an integrity level.
+    fn integrity_sid(level: u32) -> Vec<u8> {
+        sid(16, &[level])
+    }
+
     fn refusal(reason: &str) -> Result<(), String> {
         Err(reason.to_owned())
     }
@@ -1151,6 +1214,7 @@ mod tests {
             dacl_present: true,
             dacl_protected: true,
             aces: vec![allow(&user)],
+            labels: Vec::new(),
         };
         assert_eq!(verify_pipe_security(&trusted, &user), Ok(()));
 
@@ -1211,6 +1275,13 @@ mod tests {
                 },
                 "the pipe's access list holds an entry that is neither allow nor deny",
             ),
+            (
+                SecurityView {
+                    aces: vec![allow(&user), label(&integrity_sid(0x2000))],
+                    ..trusted.clone()
+                },
+                "the pipe's access list holds an entry that is neither allow nor deny",
+            ),
         ];
         for (view, reason) in refused {
             assert_eq!(
@@ -1232,6 +1303,7 @@ mod tests {
             dacl_present: true,
             dacl_protected: true,
             aces,
+            labels: Vec::new(),
         };
 
         let accepted_lists = [
@@ -1302,6 +1374,10 @@ mod tests {
                 owned(vec![allow(&user), other_entry()]),
                 "the directory's access list holds an entry whose grant cannot be judged",
             ),
+            (
+                owned(vec![allow(&user), label(&integrity_sid(0x2000))]),
+                "the directory's access list holds an entry whose grant cannot be judged",
+            ),
             (foreign_owner, "the directory is owned by someone else"),
             (no_owner, "the directory has no owner"),
             (
@@ -1317,6 +1393,136 @@ mod tests {
                     "{view:?} is refused because {reason}"
                 );
             }
+        }
+    }
+
+    /// How the checks judge a list of integrity labels.
+    #[derive(Debug, Clone, Copy)]
+    enum LabelVerdict {
+        Accepted,
+        BelowMedium,
+        CannotBeJudged,
+    }
+
+    /// Lists of integrity labels: what each one is, its entries, and how the
+    /// checks of a pipe and of a directory judge it.
+    fn label_lists() -> Vec<(&'static str, Vec<AceView>, LabelVerdict)> {
+        use LabelVerdict::{Accepted, BelowMedium, CannotBeJudged};
+
+        let at = |level| label(&integrity_sid(level));
+        let medium = integrity_sid(0x2000);
+        let other_with_medium = AceView {
+            kind: AceKind::Other,
+            sid: medium.clone(),
+        };
+        vec![
+            ("no label", Vec::new(), Accepted),
+            ("medium", vec![at(0x2000)], Accepted),
+            ("medium plus", vec![at(0x2100)], Accepted),
+            ("high", vec![at(0x3000)], Accepted),
+            ("system", vec![at(0x4000)], Accepted),
+            ("untrusted", vec![at(0)], BelowMedium),
+            ("low", vec![at(0x1000)], BelowMedium),
+            ("one below medium", vec![at(0x1FFF)], BelowMedium),
+            (
+                "medium and then low",
+                vec![at(0x2000), at(0x1000)],
+                BelowMedium,
+            ),
+            (
+                "another authority",
+                vec![label(&sid(5, &[0x2000]))],
+                CannotBeJudged,
+            ),
+            (
+                "no sub-authority",
+                vec![label(&sid(16, &[]))],
+                CannotBeJudged,
+            ),
+            (
+                "two sub-authorities",
+                vec![label(&sid(16, &[0x2000, 0]))],
+                CannotBeJudged,
+            ),
+            (
+                "an identifier cut to 11 bytes",
+                vec![label(&[1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0])],
+                CannotBeJudged,
+            ),
+            (
+                "revision 2",
+                vec![label(&[2, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0])],
+                CannotBeJudged,
+            ),
+            ("an empty identifier", vec![label(&[])], CannotBeJudged),
+            ("an allow entry", vec![allow(&medium)], CannotBeJudged),
+            (
+                "an entry of another kind",
+                vec![other_with_medium],
+                CannotBeJudged,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_pipe_with_an_integrity_label_below_medium_is_refused() {
+        let user = user_sid();
+        let trusted = SecurityView {
+            owner: Some(user.clone()),
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![allow(&user)],
+            labels: Vec::new(),
+        };
+        for (what, labels, verdict) in label_lists() {
+            let view = SecurityView {
+                labels,
+                ..trusted.clone()
+            };
+            let expected = match verdict {
+                LabelVerdict::Accepted => Ok(()),
+                LabelVerdict::BelowMedium => refusal("the pipe's integrity label is below medium"),
+                LabelVerdict::CannotBeJudged => {
+                    refusal("the pipe's integrity label cannot be judged")
+                }
+            };
+            assert_eq!(
+                verify_pipe_security(&view, &user),
+                expected,
+                "a pipe with these integrity labels: {what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_with_an_integrity_label_below_medium_is_refused() {
+        let user = user_sid();
+        let trusted = SecurityView {
+            owner: Some(user.clone()),
+            dacl_present: true,
+            dacl_protected: true,
+            aces: vec![allow(&user)],
+            labels: Vec::new(),
+        };
+        for (what, labels, verdict) in label_lists() {
+            let view = SecurityView {
+                labels,
+                ..trusted.clone()
+            };
+            let expected = match verdict {
+                LabelVerdict::Accepted => Ok(()),
+                LabelVerdict::BelowMedium => {
+                    refusal("the directory's integrity label is below medium")
+                }
+                LabelVerdict::CannotBeJudged => {
+                    refusal("the directory's integrity label cannot be judged")
+                }
+            };
+            assert_eq!(
+                verify_dir_security(&view, &user, None),
+                expected,
+                "a directory with these integrity labels: {what}"
+            );
         }
     }
 
