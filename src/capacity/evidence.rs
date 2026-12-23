@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::engine::cut_off_pass;
+use crate::engine::report::cut_off_pass;
 use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, ReviewRecord};
 use crate::topology::events::{
     AttemptCharged, AttemptNumber, RejectionDisposition, TopologyEvent, TopologyEventBody,
