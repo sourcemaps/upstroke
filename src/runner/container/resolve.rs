@@ -138,6 +138,7 @@ pub enum MountExclusion {
     RepositoryRoot,
     AuthoritativeGit,
     PrivateRoot,
+    PrivateRuns,
     CredentialLocation,
 }
 
@@ -152,6 +153,9 @@ impl MountExclusion {
             Self::PrivateRoot => {
                 "the private root, which holds every run's private artifacts, worktrees and \
                  container intents (DESIGN.md:400)"
+            }
+            Self::PrivateRuns => {
+                "the directory the private root's `runs` names, which holds every run's private half"
             }
             Self::CredentialLocation => {
                 "a host credential location; a per-agent credential volume is the only \
@@ -222,6 +226,12 @@ impl MountContext {
             (
                 MountExclusion::PrivateRoot,
                 canonical_spelling(private_root),
+            ),
+            // `runs` may be a link to storage elsewhere, which run creation follows; the private
+            // halves then lie outside the private root's own entry.
+            (
+                MountExclusion::PrivateRuns,
+                canonical_spelling(&private_root.join("runs")),
             ),
         ];
         for location in credential_locations {
