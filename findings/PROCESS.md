@@ -972,6 +972,6 @@ platform. The repair:
 - adds a pointer, under the rule above, for each finding a pass names;
 - adds nothing else.
 
-The repair gets a word-diff read, recorded in the body. It keeps the review under `MAINTAINING.md`
-step 5's rule for a push confined to the ledger. A P2 or worse that such a repair cannot settle
-goes to a ruling.
+The repair gets a word-diff read, recorded in the body. That is the read `MAINTAINING.md` step 5
+asks for after a change to the ledger, and on that step's terms it needs no new pass. A P2 or worse
+that such a repair cannot settle goes to a ruling.
