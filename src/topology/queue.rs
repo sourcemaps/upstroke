@@ -33,12 +33,24 @@ pub enum Ineligible {
     BehindOlderLineage { root: TaskKey },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct CandidateQueue {
     entries: Vec<QueueEntry>,
-    /// Where each queued generation stands in `entries`; its first place, should it stand there twice.
-    places: BTreeMap<(TaskKey, GenerationId), usize>,
+    /// How many of the `entries` each task has, the `lent` one left out.
+    counted: BTreeMap<TaskKey, usize>,
+    /// The place of the entry `get_mut` handed out last. Its borrower can put another task's entry
+    /// there, so `holds_task` looks at it until the next `remove` or `get_mut` counts it again.
+    lent: Option<usize>,
 }
+
+/// Two queues are equal when they hold the same entries in the same order.
+impl PartialEq for CandidateQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for CandidateQueue {}
 
 impl CandidateQueue {
     pub fn new() -> Self {
@@ -46,24 +58,30 @@ impl CandidateQueue {
     }
 
     pub fn push(&mut self, entry: QueueEntry) {
-        self.places
-            .entry((entry.key(), entry.generation()))
-            .or_insert(self.entries.len());
+        *self.counted.entry(entry.key()).or_default() += 1;
         self.entries.push(entry);
     }
 
     pub fn remove(&mut self, key: TaskKey, generation: GenerationId) {
-        if self.places.remove(&(key, generation)).is_none() {
-            return;
+        self.count_lent();
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| entry.key() != key || entry.generation() != generation);
+        self.uncount(key, before - self.entries.len());
+    }
+
+    fn count_lent(&mut self) {
+        if let Some(entry) = self.lent.take().and_then(|place| self.entries.get(place)) {
+            *self.counted.entry(entry.key()).or_default() += 1;
         }
-        let leaves = |entry: &QueueEntry| entry.key() == key && entry.generation() == generation;
-        let removed: Vec<usize> = (0..)
-            .zip(&self.entries)
-            .filter_map(|(place, entry)| leaves(entry).then_some(place))
-            .collect();
-        self.entries.retain(|entry| !leaves(entry));
-        for place in self.places.values_mut() {
-            *place -= removed.partition_point(|gone| *gone < *place);
+    }
+
+    fn uncount(&mut self, key: TaskKey, entries: usize) {
+        if let Some(count) = self.counted.get_mut(&key) {
+            *count -= entries;
+            if *count == 0 {
+                self.counted.remove(&key);
+            }
         }
     }
 
@@ -80,19 +98,25 @@ impl CandidateQueue {
     }
 
     pub fn get(&self, key: TaskKey, generation: GenerationId) -> Option<&QueueEntry> {
-        let place = *self.places.get(&(key, generation))?;
-        self.entries.get(place)
+        self.entries
+            .iter()
+            .find(|entry| entry.key() == key && entry.generation() == generation)
     }
 
-    /// The caller leaves the entry's candidate as it is: `places` is keyed by it.
     pub fn get_mut(&mut self, key: TaskKey, generation: GenerationId) -> Option<&mut QueueEntry> {
-        let place = *self.places.get(&(key, generation))?;
+        self.count_lent();
+        let place = self
+            .entries
+            .iter()
+            .position(|entry| entry.key() == key && entry.generation() == generation)?;
+        self.uncount(key, 1);
+        self.lent = Some(place);
         self.entries.get_mut(place)
     }
 
     pub fn holds_task(&self, key: TaskKey) -> bool {
-        let generations = (key, GenerationId(u32::MIN))..=(key, GenerationId(u32::MAX));
-        self.places.range(generations).next().is_some()
+        let lent = self.lent.and_then(|place| self.entries.get(place));
+        self.counted.contains_key(&key) || lent.is_some_and(|entry| entry.key() == key)
     }
 
     pub fn wake_deferred(&mut self) {
@@ -158,6 +182,7 @@ mod tests {
         Push(TaskKey, GenerationId),
         Remove(TaskKey, GenerationId),
         Mark(TaskKey, GenerationId),
+        Replace(TaskKey, GenerationId),
     }
 
     fn entry(key: TaskKey, generation: GenerationId, pushed_at: u32) -> QueueEntry {
@@ -196,6 +221,15 @@ mod tests {
                 }
                 if let Some(entry) = scanned.iter_mut().find(|entry| is(entry, key, generation)) {
                     entry.sequence = sequence;
+                }
+            }
+            Step::Replace(key, generation) => {
+                let other = TaskKey(if key == TaskKey(1) { 2 } else { 1 });
+                if let Some(lent) = queue.get_mut(key, generation) {
+                    *lent = entry(other, generation, at);
+                }
+                if let Some(found) = scanned.iter_mut().find(|entry| is(entry, key, generation)) {
+                    *found = entry(other, generation, at);
                 }
             }
         }
@@ -237,6 +271,7 @@ mod tests {
                 choices.push(Step::Push(key, generation));
                 choices.push(Step::Remove(key, generation));
                 choices.push(Step::Mark(key, generation));
+                choices.push(Step::Replace(key, generation));
             }
         }
         let mut reached = vec![(CandidateQueue::new(), Vec::new(), Vec::new())];
@@ -254,6 +289,6 @@ mod tests {
             }
             reached = next;
         }
-        assert_eq!(reached.len(), 12_usize.pow(4));
+        assert_eq!(reached.len(), 16_usize.pow(4));
     }
 }
