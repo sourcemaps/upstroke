@@ -788,33 +788,36 @@ and leaves it without a terminal carrying them — the verification's own error 
 step after it, an invocation whose end the Runner did not establish, a cancellation, a halt, a
 shutdown, another pipeline's error, or a lineage failure that cancels its transaction — appends one,
 with every pass it charged for the sequence in the same `Vec<ReviewRecord>` shape, before the
-command or the integration ends, and replay charges its passes by the same addition. It is not a
-terminal and not a finish event: it records no outcome and settles, releases and authorizes nothing,
-so the transaction stays open, cleanup and readmission keep their conditions — a process the Runner
-did not establish as ended still blocks them — and which terminal settles the verification is not
-changed by it. The fold admits the record only for the open verification of its sequence; never with
-no pass; and at most once for a sequence. Once a sequence has its record, no terminal that carries a
-verification's passes is admitted for it — `merge_verification_interrupted`, which carries none,
-still is — so its spend is counted once, whatever is appended after it. If the record's own append
-fails, that error ends the command, and what had ended the verification is kept as a warning. What
-no record carries stays unknown spend: a pass whose process ran but which no account charged, and
+command or the integration ends, and replay charges its passes by the same addition. A pass that was
+still running is among them, last, if one of its processes had returned. It is recorded as
+unavailable, with the price known so far. The record is not a terminal and not a finish event: it
+records no outcome and settles, releases and authorizes nothing, so the transaction stays open,
+cleanup and readmission keep their conditions — a process the Runner did not establish as ended
+still blocks them — and which terminal settles the verification is not changed by it. The fold
+admits the record only for the open verification of its sequence; never with no pass; and at most
+once for a sequence. Once a sequence has its record, no terminal that carries a verification's
+passes is admitted for it — `merge_verification_interrupted`, which carries none, still is — so its
+spend is counted once, whatever is appended after it. If the record's own append fails, that error ends the command, and what had ended the verification is kept as a warning. What
+no record carries stays unknown spend: what a reviewer process that had not returned cost, and
 whatever a coordinator that died, or a log that failed an append, could not record. A ledger row
 whose spend includes a record therefore states a lower bound.
 
 `attempt_charged` is the same record for an attempt. It names the attempt by its task key,
 generation and number, and holds `cost_usd`, the price the attempt's worker reported, and `reviews`,
-the review passes that had returned, in order, in the `Vec<ReviewRecord>` shape an attempt's own
-record carries them in. A price nobody reported is `null`, and so is a reported one that is negative
+the review passes the attempt was charged, in order, in the `Vec<ReviewRecord>` shape an attempt's
+own record carries them in. They are the passes that had returned and, last, a pass that was still
+running, if one of its processes had returned. That last pass is recorded as unavailable, with the
+price known so far. A price nobody reported is `null`, and so is a reported one that is negative
 or not finite. An `attempt_finished` or a `candidate_prepared` carries the same spend, so a process
 appends this record only for an attempt that ends with neither in the log: its own error or its
 pipeline's panic, a settlement that failed before its append, or its cancellation by a halt, a
 shutdown, an invocation left unresolved or any other error that ends the command. An attempt with
-neither a known price nor a returned pass gets no record. The sequential driver, which runs where
-the adapter source cannot be shared between threads, appends the record before its step returns the
-attempt's error. The concurrent driver, which runs everywhere else and at every `max_parallel`, one
-included, appends its records as the command ends: once every pipeline has ended, after the record
-of an open verification's passes if there is one, in the order the attempts' completions arrived,
-and before a halt's closure settles anything.
+neither a known worker's price nor a charged pass gets no record. The sequential driver, which runs
+where the adapter source cannot be shared between threads, appends the record before its step
+returns the attempt's error. The concurrent driver, which runs everywhere else and at every
+`max_parallel`, one included, appends its records as the command ends: once every pipeline has
+ended, after the record of an open verification's passes if there is one, in the order the attempts'
+completions arrived, and before a halt's closure settles anything.
 
 The fold admits the record only for the attempt in flight in its task's open generation. It refuses
 one with neither a price nor a pass, one with a price, the worker's or a pass's, that is negative or
@@ -827,14 +830,16 @@ the command and the cause it replaces is kept as a warning; no later attempt's r
 offered to the log, and a warning names each of those attempts.
 
 Replay adds the record's known prices to the run's total and to its task's, as it adds a settled
-attempt's, and the live totals take them once the append has succeeded. So a run or task ceiling
-counts the known part, live and after a resume. Any cost for which the log holds no price stays
-unknown spend. That is so for a worker or a review pass that had not returned; for a price nobody
-reported, or one that is negative or not finite, whether a record holds it as `null` or the attempt
-got no record; and for whatever a process that died, or a log that failed an append, could not
-record. It is so too for all that an attempt cost when a lineage failure closed its generation while
-it ran: the attempt is no longer in flight, and the fold admits no record for it. A total that
-includes unknown spend is therefore a lower bound.
+attempt's, and the live totals take them once the append has succeeded. The live totals add each
+price as the log gives it back, so the same log always gives the same total. A run or task ceiling
+therefore counts the known part, live and after a resume. Any cost for which the log holds no price
+stays unknown spend. That is so for what a worker or reviewer process that had not returned cost,
+but not for what earlier processes of the same review pass reported; for a price nobody reported, or
+one that is negative or not finite, whether a record holds it as `null` or the attempt got no
+record; and for whatever a process that died, or a log that failed an append, could not record. It
+is so too for all that an attempt cost when a lineage failure closed its generation while it ran:
+the attempt is no longer in flight, and the fold admits no record for it. The report has a row for
+that attempt, with unknown spend. A total that includes unknown spend is therefore a lower bound.
 
 Each field is required, as every schema-4 payload field is: the unavailable terminal's `reviews` and
 the record's alike. Schema 4 has never shipped in a release and a run reaches this vocabulary only
