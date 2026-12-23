@@ -1414,7 +1414,7 @@ fn a_regular_file_on_the_chain_is_reported_where_it_stands_and_never_as_nothing_
         .expect_err("the create revalidates and refuses");
     fixture
         .manager
-        .remove_execution_root(&mut NoHooks)
+        .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
         .expect_err(
             "the removal revalidates and refuses rather than answering \"nothing to remove\"",
         );
@@ -2548,7 +2548,7 @@ fn a_scaffolding_directory_that_cannot_be_removed_is_reported_not_swallowed() {
 
     let error = fixture
         .manager
-        .remove_execution_root(&mut NoHooks)
+        .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
         .expect_err("a scaffolding directory that cannot be removed is reported");
     assert!(
         matches!(
@@ -2589,7 +2589,7 @@ fn a_deletion_revalidates_the_chain_and_refuses_before_it_deletes() {
     let message = refusal_of(
         &fixture
             .manager
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect_err("a deletion on a chain that changed refuses"),
     );
     assert!(
@@ -4268,6 +4268,13 @@ fn a_retry_with_no_registration_left_refuses_a_store_linked_after_derive() {
 /// longer that link refuses the retry, and the barrier is taken on the target
 /// itself, whose link is not this removal's to take away.
 ///
+/// A resume derives its manager over the link as it is then. One pointed
+/// elsewhere since the refused barrier names a store that never held the
+/// registration, so the removal ends only with the barrier of the common git
+/// directory, which holds the link. Finalization takes the same three barriers
+/// before the execution root goes, and one refused, or a store that was lost,
+/// keeps the root.
+///
 /// **Admission.** As for T-PIN-2: the registration is made in this process,
 /// which inherits nothing, and the manager is derived and every removal made
 /// in a [`pinned_store_retry_child`] that inherits the run's canonical common
@@ -4283,8 +4290,9 @@ fn a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost() {
 
 /// The child of [`a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost`],
 /// over the store its parent linked: each loss of the store, made at the
-/// retry's `Before` hook and before its scan, and then the retry with the link
-/// back.
+/// retry's `Before` hook and before its scan, then a manager derived over a
+/// link that names another directory, then the retry with the link back, and
+/// last the execution root's removal.
 #[test]
 #[ignore = "linked child of the pinned-store tests"]
 fn pinned_store_retry_child() {
@@ -4299,6 +4307,7 @@ fn pinned_store_retry_child() {
     let common = manager.common_git_dir();
     let store = common.join("worktrees");
     let target = pinned_target(&handed.root.join("pinned"));
+    let above = target.parent().expect("the directory above the target");
     let admin = target.join(checkout.file_name().expect("a checkout name"));
     assert!(admin.is_dir(), "registered below the target");
     refuse_the_store_barrier(&manager, &slot, &target);
@@ -4349,17 +4358,245 @@ fn pinned_store_retry_child() {
         }
     }
 
+    super::fixture::unlink_directory(&store);
+    plant_directory_link(&substitute, &store);
+    let resumed = handed.derive("derive a manager over the link pointed elsewhere");
+    let elsewhere = pinned_target(&substitute);
+    let beside = elsewhere.parent().expect("the directory above it");
+    let entry = elsewhere.join(checkout.file_name().expect("a checkout name"));
+    let fault = crate::util::fail_barriers_at(common);
+    let error = resumed
+        .remove_worktree(&mut NoHooks, &slot)
+        .expect_err("the barrier of the directory that holds the link is refused");
+    assert!(
+        error.to_string().contains("injected barrier fault"),
+        "the resume's removal ends at the barrier's own error: {error}"
+    );
+    drop(fault);
+    let mut hooks = harness().0.recording_durability();
+    resumed
+        .remove_worktree(&mut hooks, &slot)
+        .expect("all three barriers hold");
+    assert_barriers(
+        &hooks.ledger(),
+        &[&elsewhere, beside, &store, common],
+        &[
+            (&elsewhere, &entry, false),
+            (beside, &elsewhere, true),
+            (common, &store, true),
+        ],
+        "a resume over a link pointed elsewhere",
+    );
+    super::fixture::unlink_directory(&store);
+    plant_directory_link(&target, &store);
+
     let mut hooks = harness().0.recording_durability();
     manager
         .remove_worktree(&mut hooks, &slot)
         .expect("the pinned store takes the barrier");
     assert_barriers(
         &hooks.ledger(),
-        &[&target, &store, common],
-        &[(&target, &admin, false)],
+        &[&target, above, &store, common],
+        &[
+            (&target, &admin, false),
+            (above, &target, true),
+            (common, &store, true),
+        ],
         "the retry that converges",
     );
     assert_pinned_link(&store, &target, "the retry that converges");
+
+    manager
+        .remove_intent(&mut NoHooks, &slot)
+        .expect("the slot's intent");
+    for refused in [target.as_path(), above, common] {
+        let _fault = crate::util::fail_barriers_at(refused);
+        let error = remove_root_as_finalization_does(&manager, &mut NoHooks)
+            .expect_err("a refused barrier refuses the root's removal");
+        assert!(
+            error.to_string().contains("injected barrier fault"),
+            "refused at {}: {error}",
+            refused.display()
+        );
+        assert_root_stands(&manager, "a refused barrier");
+    }
+    for (loss, leads_to) in [
+        (StoreLoss::Repointed, Some(elsewhere.as_path())),
+        (StoreLoss::PlainDirectory, Some(store.as_path())),
+        (StoreLoss::Removed, None),
+    ] {
+        super::fixture::unlink_directory(&store);
+        match loss {
+            StoreLoss::Removed => {}
+            StoreLoss::PlainDirectory => {
+                fs::create_dir(&store).expect("a plain directory at the store");
+            }
+            StoreLoss::Repointed => plant_directory_link(&substitute, &store),
+        }
+        let error = remove_root_as_finalization_does(&manager, &mut NoHooks)
+            .expect_err("a lost store refuses the root's removal");
+        match leads_to {
+            Some(leads_to) => {
+                let message = refusal_of(&error);
+                assert!(
+                    message.contains("when this run's manager was derived")
+                        && message.contains(&format!("now leads to {}", leads_to.display())),
+                    "{loss:?}: the refusal names the loss: {message}"
+                );
+            }
+            None => assert!(
+                matches!(
+                    &error,
+                    UpstrokeError::Io { path, source }
+                        if *path == store && source.kind() == std::io::ErrorKind::NotFound
+                ),
+                "{loss:?}: the store's name is what is missing: {error}"
+            ),
+        }
+        assert_root_stands(&manager, &format!("{loss:?}"));
+        match loss {
+            StoreLoss::Removed => {}
+            StoreLoss::PlainDirectory => fs::remove_dir(&store).expect("the directory gone"),
+            StoreLoss::Repointed => super::fixture::unlink_directory(&store),
+        }
+        plant_directory_link(&target, &store);
+    }
+
+    let mut hooks = harness().0.recording_durability();
+    assert!(
+        remove_root_as_finalization_does(&manager, &mut hooks).expect("all three barriers hold"),
+        "the root is removed"
+    );
+    assert_eq!(
+        synced_directories(&hooks.ledger()),
+        [target.as_path(), above, common],
+        "the root's removal over a pinned store"
+    );
+    assert_pinned_link(&store, &target, "the root's removal");
+}
+
+/// A pinned store can be another repository's own, and that repository's Git
+/// removes it once it is empty. The link then names nothing, and no
+/// registration is left behind it, whichever it was. The slot whose
+/// registration went with it converges and the execution root goes, both with
+/// the manager derived before the store went and with one a resume derives over
+/// the link as it is now. What is left to sync is the directory above the place
+/// the link names, if that is there, and the common git directory.
+///
+/// **Admission.** As for
+/// [`a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost`],
+/// in a [`store_gone_behind_its_link_child`].
+#[test]
+fn a_store_that_is_gone_behind_its_link_refuses_neither_a_slot_nor_the_root() {
+    let fixture = Fixture::created("pin-gone");
+    fixture.add_task(&mut NoHooks, "alpha", 1);
+    let other = fixture.root.join("other");
+    fs::create_dir(&other).expect("the other repository's git directory");
+    link_store_to(&fixture, &other.join("worktrees"));
+    let outcome = run_pin_child(
+        "store_gone_behind_its_link_child",
+        &fixture,
+        "pin-gone",
+        &[],
+    );
+    report_cases(&[("pin-gone".to_owned(), outcome)]);
+}
+
+/// The child of [`a_store_that_is_gone_behind_its_link_refuses_neither_a_slot_nor_the_root`],
+/// over the store its parent linked: the registration is deleted with its
+/// barrier refused, the emptied store goes, and later the directory above it.
+#[test]
+#[ignore = "linked child of the pinned-store tests"]
+fn store_gone_behind_its_link_child() {
+    let handed = PinChild::handed();
+    handed.case_of([("pin-gone", ())]);
+    let pinned = handed.derive("derive the manager over the linked store");
+    let slot = Slot::Task {
+        key: "alpha".to_owned(),
+        generation: 1,
+    };
+    let checkout = pinned.slot_path(&slot);
+    let common = pinned.common_git_dir();
+    let store = common.join("worktrees");
+    let target = pinned_target(&handed.root.join("other").join("worktrees"));
+    let above = target.parent().expect("the directory above the target");
+    let admin = target.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered below the target");
+    refuse_the_store_barrier(&pinned, &slot, &target);
+    fs::remove_dir(&target).expect("the other repository removes the store it emptied");
+    let resumed = handed.derive("derive a manager over the link that names nothing");
+
+    for above_is_there in [true, false] {
+        if !above_is_there {
+            fs::remove_dir(above).expect("the directory above the store goes too");
+        }
+        for (derived, manager) in [("before", &pinned), ("after", &resumed)] {
+            let case = format!("derived {derived} the store went, above it {above_is_there}");
+            manager
+                .create_execution_root(&mut NoHooks)
+                .unwrap_or_else(|error| panic!("{case}: a root to remove: {error}"));
+
+            let mut hooks = harness().0.recording_durability();
+            manager
+                .remove_worktree(&mut hooks, &slot)
+                .unwrap_or_else(|error| panic!("{case}: the slot's retry: {error}"));
+            assert_barriers(
+                &hooks.ledger(),
+                &[&target, above, &store, common],
+                &[
+                    (&target, &admin, false),
+                    (above, &target, false),
+                    (common, &store, true),
+                ],
+                &case,
+            );
+            manager
+                .remove_intent(&mut NoHooks, &slot)
+                .unwrap_or_else(|error| panic!("{case}: the slot's intent: {error}"));
+
+            let mut hooks = harness().0.recording_durability();
+            let removed = remove_root_as_finalization_does(manager, &mut hooks)
+                .unwrap_or_else(|error| panic!("{case}: the root's removal: {error}"));
+            assert!(
+                removed && !manager.execution_root().exists(),
+                "{case}: the root is removed"
+            );
+            let expected = if above_is_there {
+                vec![above, common]
+            } else {
+                vec![common]
+            };
+            assert_eq!(synced_directories(&hooks.ledger()), expected, "{case}");
+            assert!(
+                fs::symlink_metadata(&store).is_ok_and(|link| is_reparse_point(&link)),
+                "{case}: the operator's link is left alone"
+            );
+        }
+    }
+
+    // The manager derived before the store went goes by the place it pinned. A
+    // link pointed elsewhere since then is another store to it, also where
+    // nothing is behind that link either.
+    let elsewhere = handed.root.join("elsewhere");
+    fs::create_dir(&elsewhere).expect("another directory");
+    super::fixture::unlink_directory(&store);
+    plant_directory_link(&elsewhere, &store);
+    fs::remove_dir(&elsewhere).expect("nothing is behind the link pointed elsewhere");
+    let error = pinned
+        .remove_worktree(&mut NoHooks, &slot)
+        .expect_err("a link pointed elsewhere refuses the slot's retry");
+    let message = refusal_of(&error);
+    assert!(
+        message.contains("when this run's manager was derived")
+            && message.contains("no longer resolves"),
+        "the refusal names the loss: {message}"
+    );
+    pinned
+        .create_execution_root(&mut NoHooks)
+        .expect("a root to remove");
+    remove_root_as_finalization_does(&pinned, &mut NoHooks)
+        .expect_err("a link pointed elsewhere refuses the root's removal");
+    assert!(pinned.execution_root().is_dir(), "the root stands");
 }
 
 /// A registration another process removes between this removal's scan and its
@@ -8466,7 +8703,7 @@ fn every_site_this_lane_owns_executes_both_hook_phases() {
         )
         .expect("Ref.DeleteCandidatesRef");
     manager
-        .remove_execution_root(&mut hooks)
+        .remove_execution_root(&mut hooks, RootRemoval::AtFinalization)
         .expect("Worktree.RemoveExecutionRoot");
 
     // The bijection, over the enums rather than over a list.
@@ -10504,7 +10741,7 @@ fn p1_after_every_walk_only_the_current_incarnations_instances_remain() {
         .expect("the finalizer's staging leftovers");
     assert!(
         third
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect("finalization's last step"),
         "the execution root is removed"
     );
@@ -12436,11 +12673,12 @@ use hooks_and_worktree_helpers::{
 use incarnations_and_scrub_helpers::{
     AtPhase, CrossKindInstances, INSTANCE_KILL_INCARNATION, INSTANCE_KILL_PHASE,
     INSTANCE_KILL_ROOT, INSTANCE_KILL_SLOT, a_conflicted_repair_slot, add_tracked,
-    assert_only_own_instances, git_version, healthy_instance, instance_census,
+    assert_only_own_instances, assert_root_stands, git_version, healthy_instance, instance_census,
     instance_directories_of, intent_names, is_instance_of, late_add, of_incarnation,
     plant_an_unreadable_registration, reclaim_slot, record_a_resolution, refused_naming,
-    registered_instances_of, report_cases, scrub_kind, slot_git_dir, snapshots_only,
-    stop_a_cross_kind_scrub_at_every_phase, task_slot_at, tasks_only,
+    registered_instances_of, remove_root_as_finalization_does, report_cases, scrub_kind,
+    slot_git_dir, snapshots_only, stop_a_cross_kind_scrub_at_every_phase, synced_directories,
+    task_slot_at, tasks_only,
 };
 #[cfg(unix)]
 use incarnations_and_scrub_helpers::{

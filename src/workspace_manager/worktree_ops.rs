@@ -290,9 +290,9 @@ impl WorkspaceManager {
     /// never absorbed.
     ///
     /// The registration's deletion is made durable the same way, by a barrier
-    /// on the store that held it and, for the repository's own store, one on
-    /// the common git directory above it ([`Self::sync_registration_removed`]),
-    /// taken after the checkout's and before the emptied store is removed.
+    /// on the store that held it, one on the directory above that store and one
+    /// on the common git directory ([`Self::sync_registration_removed`]), taken
+    /// after the checkout's and before the emptied store is removed.
     ///
     /// **The scan is a tolerant registry access, and nothing holds R-X.** The
     /// registration scan runs before any hook, through
@@ -529,10 +529,18 @@ impl WorkspaceManager {
     /// target, below which the entry is spelled
     /// ([`Self::registration_spelled`]); the repository's own must not be a
     /// link.
+    ///
+    /// A store that is gone behind its link holds no registration, whichever it
+    /// was, and refusing it would refuse every resume until an operator
+    /// repaired the link. The entry is then spelled below the place the link
+    /// names ([`Self::store_gone_behind_link`]).
     fn registration_unbound(&self, path: &Path) -> Result<PathBuf, UpstrokeError> {
         let name = path.file_name().ok_or_else(|| UpstrokeError::Git {
             message: format!("{} has no final component", path.display()),
         })?;
+        if let Some(place) = self.store_gone_behind_link()? {
+            return Ok(place.join(name));
+        }
         let store = self.common_git_dir.join("worktrees");
         if self.store == RegistrationStore::Own {
             refuse_reparse_points(&self.common_git_dir, &store, Leaf::Directory)?;
@@ -551,15 +559,28 @@ impl WorkspaceManager {
     /// the checkout's is: a registration already gone is not proof that the
     /// attempt which deleted it finished its barrier.
     ///
-    /// The repository's own store can go too: every removal takes away the
-    /// store it emptied, and the next add makes another at the same path. The
-    /// store synced here is then not the one the registration was deleted
-    /// from, and what made that deletion durable is the old store's own
-    /// removal, held by the common git directory. That directory is therefore
+    /// The store itself can go too: every removal takes away its repository's
+    /// own store when it emptied it, and the next add makes another at the same
+    /// path. The store synced here is then not the one the registration was
+    /// deleted from, and what made that deletion durable is the old store's own
+    /// removal, held by the directory above it. That directory is therefore
     /// synced as well, and after the store: a store taken away before the
     /// first barrier is covered by the second. A store that is gone and was
-    /// not made again is synced there by [`sync_checkout_removed`]. No removal
-    /// takes away a store pinned at derivation, so its own barrier is enough.
+    /// not made again is synced there by [`sync_checkout_removed`]. For the
+    /// repository's own store that directory is the common git directory. This
+    /// manager takes no store pinned at derivation away, but one that is
+    /// another repository's own goes with that repository's removals, so the
+    /// directory above the pinned target is synced the same way.
+    ///
+    /// The common git directory comes last, unless it was that directory. It
+    /// holds the link to a pinned store, and the store synced here is the one
+    /// that link names now: an operator may have pointed it elsewhere since an
+    /// attempt whose barrier was refused, and a power loss that brought the old
+    /// link back would bring back the registration deleted below it.
+    ///
+    /// Behind a link that names nothing, the directory above the store may be
+    /// gone as well, and then holds nothing to sync. Everywhere else its
+    /// absence is the barrier's error.
     fn sync_registration_removed(
         &self,
         admin: &Path,
@@ -568,9 +589,20 @@ impl WorkspaceManager {
         let store = admin.parent().ok_or_else(|| UpstrokeError::Git {
             message: format!("{} has no parent directory", admin.display()),
         })?;
-        let there = sync_checkout_removed(admin, store, ledger)?;
-        if there && self.store == RegistrationStore::Own {
-            sync_directory_entry(store, ledger)?;
+        let settled = match sync_checkout_removed(admin, store, ledger) {
+            // A store at the root of its volume has nothing above it.
+            Ok(true) if store.parent().is_some() => sync_directory_entry(store, ledger),
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        match settled {
+            Err(UpstrokeError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && self.store_gone_behind_link()?.is_some() => {}
+            settled => settled?,
+        }
+        if store.parent() != Some(self.common_git_dir.as_path()) {
+            sync_directory_entry(&self.common_git_dir.join("worktrees"), ledger)?;
         }
         Ok(())
     }
@@ -744,9 +776,10 @@ fn sync_checkout_removed(
 /// kind's directory is absent along with the checkout, so the directory's
 /// absence — and the checkout's with it — is durable before the intent that
 /// names the checkout is removed.
-/// [`WorkspaceManager::sync_registration_removed`] takes it on the common git
-/// directory whether or not the store is there: a store another removal took
-/// away may have been made again since.
+/// [`WorkspaceManager::sync_registration_removed`] takes it on the directory
+/// above the registration store whether or not the store is there: a store
+/// another removal took away may have been made again since. It also takes it
+/// on the common git directory, for the link that names a store elsewhere.
 fn sync_directory_entry(directory: &Path, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
     let root = directory.parent().ok_or_else(|| UpstrokeError::Git {
         message: format!("{} has no parent directory", directory.display()),

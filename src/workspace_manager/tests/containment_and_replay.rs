@@ -147,7 +147,7 @@ fn the_execution_root_is_pruned_only_when_it_is_empty() {
     assert!(
         !fixture
             .manager
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect("attempt the removal"),
         "R18 is pruned by finalization *when empty*; a live worktree is not empty"
     );
@@ -164,7 +164,7 @@ fn the_execution_root_is_pruned_only_when_it_is_empty() {
     assert!(
         fixture
             .manager
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect("remove the root"),
         "an empty root is pruned"
     );

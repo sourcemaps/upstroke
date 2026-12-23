@@ -313,7 +313,9 @@ impl SubstitutionCase {
         let slot_of = || slot.expect("a slot primitive has a slot");
         match self.primitive {
             P::CreateExecutionRoot => manager.create_execution_root(hooks),
-            P::RemoveExecutionRoot => manager.remove_execution_root(hooks).map(drop),
+            P::RemoveExecutionRoot => manager
+                .remove_execution_root(hooks, RootRemoval::AtFinalization)
+                .map(drop),
             P::WriteIntent => manager.write_intent(hooks, slot_of()),
             P::RemoveIntent => manager.remove_intent(hooks, slot_of()),
             P::AddWorktree => manager.add_worktree(hooks, slot_of(), head).map(drop),
@@ -641,13 +643,13 @@ fn every_git_discovery_path_the_table_names_is_outside_the_walk() {
     }
     // The pinned count: the managed base resolves to one path, the common
     // git dir, since that is what `<base>/.git` is; a slot checkout resolves
-    // to two, its own `.git` and the common git dir. Four primitives name no
-    // working directory, seven name the base alone (7), four a slot checkout
+    // to two, its own `.git` and the common git dir. Three primitives name no
+    // working directory, eight name the base alone (8), four a slot checkout
     // alone (8), and `VerifyWorktree` names both (2). The five `<slot>/.git`
     // paths are the file links, so they are the Windows skips.
     assert_eq!(
         (driven, skipped),
-        if cfg!(windows) { (12, 5) } else { (17, 0) },
+        if cfg!(windows) { (13, 5) } else { (18, 0) },
         "the table generated {driven} driven and {skipped} skipped cases; a working directory \
          added to or dropped from `Primitive::git_working_dirs` changes this number"
     );

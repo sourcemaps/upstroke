@@ -267,7 +267,7 @@ pub use self::inspect::{object_directory, temporary_object_files, unreachable_ob
 mod conflicts;
 
 mod root;
-pub use self::root::{FreshExecutionRoot, FreshRootFailure};
+pub use self::root::{FreshExecutionRoot, FreshRootFailure, RootRemoval};
 
 mod intents;
 mod objects;
@@ -387,6 +387,66 @@ fn remove_tree_once_handles_close(path: &Path) -> std::io::Result<()> {
         // than by delete-pending, but the answer is the same: the path is gone.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
+    }
+}
+
+/// The links followed from a registration store's name before the walk stops;
+/// an operating system refuses a longer chain itself.
+const STORE_LINKS: u32 = 40;
+
+impl WorkspaceManager {
+    /// The place that the link at `<common git dir>/worktrees` names, when
+    /// nothing is there. A store that is another repository's own goes that
+    /// way: that repository's Git removes it once it is empty, and the link is
+    /// left behind.
+    ///
+    /// `None` is every other store, which the caller proves or refuses itself:
+    /// no store at all, a directory, and a link that leads somewhere. It is
+    /// also the answer for a link that names another place than the target
+    /// pinned at derivation.
+    ///
+    /// The place is read from the link, and from the links behind it, because a
+    /// manager derived after the store went has pinned no target. The callers
+    /// sync the directory above the place and delete nothing through the link.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of a link that can neither be followed nor be said to lead
+    /// nowhere. On Windows that is also the state of a store on its way out.
+    fn store_gone_behind_link(&self) -> Result<Option<PathBuf>, UpstrokeError> {
+        let mut place = self.common_git_dir.join("worktrees");
+        let is_link = |path: &Path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| containment::is_reparse_point(&metadata))
+        };
+        if !is_link(&place) {
+            return Ok(None);
+        }
+        match fs::metadata(&place) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpstrokeError::Io {
+                    path: place,
+                    source,
+                });
+            }
+        }
+        for _ in 0..STORE_LINKS {
+            if !is_link(&place) {
+                break;
+            }
+            let named = fs::read_link(&place).map_err(|source| UpstrokeError::Io {
+                path: place.clone(),
+                source,
+            })?;
+            place = place.parent().unwrap_or(&place).join(named);
+        }
+        let place = canonical_prefix(&place).unwrap_or(place);
+        Ok(match &self.store {
+            RegistrationStore::Pinned(target) if *target != place => None,
+            _ => Some(place),
+        })
     }
 }
 

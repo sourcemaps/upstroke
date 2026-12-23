@@ -670,7 +670,7 @@ fn this_incarnations_own_instance_with_no_intent_is_not_discovered_and_keeps_the
     assert!(fixture.manager.intents().expect("intents").is_empty());
     let removed = fixture
         .manager
-        .remove_execution_root(&mut NoHooks)
+        .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
         .expect("finalization's last step");
     assert!(
         !removed,
@@ -800,7 +800,7 @@ fn the_final_sweeps_registry_read_waits_through_the_hooks_it_is_handed() {
 
     fixture
         .manager
-        .remove_execution_root(&mut hooks)
+        .remove_execution_root(&mut hooks, RootRemoval::AtFinalization)
         .expect("the finalization's last step is passed once the store is healed");
 
     assert_eq!(
@@ -852,7 +852,7 @@ fn the_final_sweeps_removal_waits_through_the_hooks_it_is_handed() {
 
     fixture
         .manager
-        .remove_execution_root(&mut hooks)
+        .remove_execution_root(&mut hooks, RootRemoval::AtFinalization)
         .expect("the removal is passed once the store is healed");
 
     assert_eq!(

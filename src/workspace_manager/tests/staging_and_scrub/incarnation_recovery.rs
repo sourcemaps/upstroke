@@ -236,7 +236,7 @@ pub(super) fn run_p2_instances_of_killed_incarnations_in_other_processes_are_rec
     assert!(
         fixture
             .manager
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect("finalization's last step"),
         "the root is removed"
     );
@@ -322,7 +322,7 @@ pub(super) fn run_p3_a_late_add_released_after_the_successors_walk_is_found_and_
     assert!(
         !fixture
             .manager
-            .remove_execution_root(&mut NoHooks)
+            .remove_execution_root(&mut NoHooks, RootRemoval::AtFinalization)
             .expect("finalization's last step"),
         "the successor's own checkout keeps the root"
     );
