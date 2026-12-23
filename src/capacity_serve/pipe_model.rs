@@ -637,15 +637,21 @@ pub enum Frame {
 /// A reader pushes each chunk it receives and, after every [`Frame::Line`],
 /// pushes an empty slice until the answer is something else, so the model
 /// holds at most the bound and the one chunk last pushed. Each byte is searched
-/// for a line feed once, however few bytes each chunk holds.
+/// for a line feed once, however few bytes each chunk holds. Giving out a line
+/// copies that line alone, and for such a reader the bytes after the last line
+/// of a chunk are moved once, however many lines the chunk holds.
 #[derive(Debug)]
 pub struct LineAccumulator {
     /// The most bytes one frame may hold, its line feed included.
     max_frame: usize,
-    /// The bytes received and not yet given out in a line.
+    /// The buffer of the bytes received: those before `given_out` have been
+    /// given out in a line, and the others have not. It is empty whenever no
+    /// byte is left to give out.
     held: Vec<u8>,
-    /// How many of the bytes held, from the first, are searched and hold no
-    /// line feed.
+    /// The position in `held` of the first byte not yet given out.
+    given_out: usize,
+    /// How many of the bytes not yet given out, from the first of them, are
+    /// searched and hold no line feed.
     searched: usize,
     /// Whether the bound was reached without a line feed, which no later byte
     /// can undo.
@@ -659,6 +665,7 @@ impl LineAccumulator {
         Self {
             max_frame,
             held: Vec::new(),
+            given_out: 0,
             searched: 0,
             overflowed: false,
         }
@@ -666,38 +673,62 @@ impl LineAccumulator {
 
     /// Adds `bytes` to what is held and reports the next frame.
     ///
-    /// When a line feed lies within the first `max_frame` bytes held, the line
-    /// before it is given out and every byte after it is kept for the next
-    /// call. When `max_frame` bytes are held and none of them is a line feed,
-    /// the frame is too long: what is held is freed, and every later call
-    /// answers [`Frame::TooLong`] without holding more. Otherwise more bytes
-    /// are needed. An empty `bytes` asks for a line that is already held.
+    /// The bound counts from the first byte not yet given out. When a line feed
+    /// lies within `max_frame` bytes from there, a copy of the line before it is
+    /// given out, and the bytes after it stay where they are for the next call.
+    /// When `max_frame` bytes are held and none of them is a line feed, the
+    /// frame is too long: what is held is freed, and every later call answers
+    /// [`Frame::TooLong`] without holding more. Otherwise more bytes are needed.
+    /// An empty `bytes` asks for a line that is already held.
+    ///
+    /// The bytes given out are dropped from the buffer before `bytes` that are
+    /// not empty are added, when nothing is left after them, and when more
+    /// bytes are needed.
     pub fn push(&mut self, bytes: &[u8]) -> Frame {
         if self.overflowed {
             return Frame::TooLong;
         }
-        self.held.extend_from_slice(bytes);
-        let bound = self.held.len().min(self.max_frame);
-        let unsearched = self.held.get(self.searched..bound).unwrap_or_default();
+        if !bytes.is_empty() {
+            self.drop_given_out();
+            self.held.extend_from_slice(bytes);
+        }
+        let left = self.held.get(self.given_out..).unwrap_or_default();
+        let bound = left.len().min(self.max_frame);
+        let unsearched = left.get(self.searched..bound).unwrap_or_default();
         if let Some(offset) = unsearched.iter().position(|&byte| byte == b'\n') {
             let line_feed = self.searched + offset;
-            let rest = self
-                .held
-                .get(line_feed + 1..)
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
-            self.held.truncate(line_feed);
+            let line = left.get(..line_feed).unwrap_or_default().to_vec();
+            self.given_out += line_feed + 1;
             self.searched = 0;
-            return Frame::Line(std::mem::replace(&mut self.held, rest));
+            if self.given_out == self.held.len() {
+                self.drop_given_out();
+            }
+            return Frame::Line(line);
         }
         if bound == self.max_frame {
             self.overflowed = true;
             self.held = Vec::new();
+            self.given_out = 0;
             self.searched = 0;
             return Frame::TooLong;
         }
         self.searched = bound;
+        self.drop_given_out();
         Frame::NeedMore
+    }
+
+    /// Drops the bytes already given out: the bytes after them, if any, move to
+    /// a buffer of their own size, and the old buffer is freed.
+    fn drop_given_out(&mut self) {
+        if self.given_out == 0 {
+            return;
+        }
+        self.held = self
+            .held
+            .get(self.given_out..)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        self.given_out = 0;
     }
 
     /// Whether part of a frame is held: bytes that end no line yet, or a frame
@@ -1461,6 +1492,55 @@ mod tests {
             ("", Frame::TooLong, true),
         ];
         check_steps(MAX, &kept);
+    }
+
+    #[test]
+    fn a_line_is_given_out_without_moving_the_bytes_after_it() {
+        let size = usize::try_from(PIPE_BUFFER_BYTES).expect("the buffer size fits a usize");
+        let mut lines = LineAccumulator::new(MAX_FRAME_BYTES);
+        assert_eq!(
+            lines.push(&vec![b'\n'; size]),
+            line(""),
+            "the chunk gives its first line"
+        );
+        let address = lines.held.as_ptr();
+        let length = lines.held.len();
+        for given in 2..=size {
+            assert_eq!(
+                lines.push(&[]),
+                line(""),
+                "line {given} of {size} is given out"
+            );
+            if given < size {
+                assert_eq!(
+                    (lines.held.as_ptr(), lines.held.len()),
+                    (address, length),
+                    "line {given} of {size} leaves the buffer where it is and as long as it is"
+                );
+            }
+        }
+        assert_eq!(
+            lines.push(&[]),
+            Frame::NeedMore,
+            "the chunk gives as many lines as it has bytes"
+        );
+        assert!(!lines.has_partial(), "nothing is left of the chunk");
+
+        // The rest of the third line comes in while the two lines given out
+        // are still in the buffer.
+        for (bytes, whole) in [
+            ("first\nsecond\nthi", "first"),
+            ("", "second"),
+            ("rd\n", "third"),
+        ] {
+            assert_eq!(
+                lines.push(bytes.as_bytes()),
+                line(whole),
+                "a push of {bytes:?} gives a whole line"
+            );
+        }
+        assert_eq!(lines.push(&[]), Frame::NeedMore, "no fourth line is held");
+        assert!(!lines.has_partial(), "nothing is left of the third line");
     }
 
     /// How a byte stream splits into frames: its lines, whether a frame

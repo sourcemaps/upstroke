@@ -1227,6 +1227,13 @@ enum Transfer<'a> {
 /// frame, and `drive` does not return while the operation is pending, so
 /// neither they nor the buffer go away while Windows may still write to them.
 ///
+/// The wait for the operation to end, when its result is collected, has no
+/// limit, after a cancel as well, and that is deliberate. A cancel only asks
+/// Windows to end the operation, and until it has ended Windows may still write
+/// to the buffer and the record, which belong to the caller and to this call,
+/// so a limit there would free memory that is still in use. `deadline` ends the
+/// wait for the peer, and not this one.
+///
 /// An event that cannot be created ends the call before anything is issued, as
 /// [`IoEnd::Win32`] with the code `CreateEventW` failed with.
 #[cfg(windows)]
