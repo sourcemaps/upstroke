@@ -440,11 +440,22 @@ mod tests {
             Full,
             Earlier,
             AddedEffortMissing,
+            Astra63Missing,
+            Astra63EffortMissing,
             EarlierModelMissing,
             EarlierEffortMissing,
             UnrelatedFailure,
             Malformed,
             Absent,
+        }
+
+        impl Roster {
+            pub(crate) const UPGRADES: [Self; 4] = [
+                Self::Earlier,
+                Self::AddedEffortMissing,
+                Self::Astra63Missing,
+                Self::Astra63EffortMissing,
+            ];
         }
 
         pub(crate) struct ConfiguredCodex {
@@ -516,6 +527,7 @@ esac
                     .into_iter()
                     .filter(|slug| match roster {
                         Roster::Earlier => ["gpt-6-astra", "gpt-5.6-sol"].contains(slug),
+                        Roster::Astra63Missing => *slug != "gpt-6.3-astra",
                         Roster::EarlierModelMissing => *slug != "gpt-5.6-sol",
                         _ => true,
                     })
@@ -526,6 +538,7 @@ esac
                                 !(*effort == Effort::Max
                                     && match roster {
                                         Roster::AddedEffortMissing => slug == "gpt-6.2-astra",
+                                        Roster::Astra63EffortMissing => slug == "gpt-6.3-astra",
                                         Roster::EarlierEffortMissing => slug == "gpt-5.6-sol",
                                         _ => false,
                                     })
@@ -958,7 +971,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     #[test]
     fn model_catalog_requires_every_effort_for_each_known_codex_model() {
         let known = catalog::known_models(ADAPTER_ID);
-        for slug in ["gpt-6-astra", "gpt-5.6-sol", "gpt-6.2-sol", "gpt-6.2-astra"] {
+        for slug in [
+            "gpt-6-astra",
+            "gpt-5.6-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+        ] {
             assert!(known.contains(&slug), "`{slug}` is checked: {known:?}");
         }
         let required: Vec<String> = Effort::ALL.into_iter().map(|e| e.to_string()).collect();
@@ -969,6 +988,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         validate_model_efforts("0.147.0", &parsed).expect("all Upstroke levels are present");
 
         for slug in &known {
+            let upgrade = !["gpt-6-astra", "gpt-5.6-sol"].contains(slug);
             for missing in &every {
                 let models: Vec<Value> = known
                     .iter()
@@ -983,8 +1003,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .collect();
                 let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
                 let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("a missing shared level must refuse")
-                    .to_string();
+                    .expect_err("a missing shared level must refuse");
+                assert_eq!(
+                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
+                    upgrade,
+                    "`{slug}` without level {missing}: {error}"
+                );
+                let error = error.to_string();
                 assert!(
                     error.contains(&format!("model `{slug}` does not advertise")),
                     "{error}"
@@ -1005,8 +1030,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     .collect();
                 let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
                 let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("each catalogued model must be listed under its exact slug")
-                    .to_string();
+                    .expect_err("each catalogued model must be listed under its exact slug");
+                assert_eq!(
+                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
+                    upgrade,
+                    "`{slug}` with stand-in {stand_in:?}: {error}"
+                );
+                let error = error.to_string();
                 assert!(
                     error.contains(&format!("known model `{slug}`")),
                     "{stand_in:?}: {error}"
@@ -1246,6 +1276,35 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     }
 
     #[test]
+    fn astra_6_3_keeps_the_exact_model_and_effort_when_resuming() {
+        for resume in [None, Some("019ff122-4d61")] {
+            let mut task = run(PermissionMode::Edit, resume);
+            task.profile.model = "gpt-6.3-astra".to_owned();
+            task.profile.effort = Some(Effort::XHigh);
+            let mut expected = vec!["exec", "--sandbox", "workspace-write"];
+            if let Some(session) = resume {
+                expected.extend(["resume", session]);
+            }
+            expected.extend([
+                "--json",
+                "--model",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=xhigh",
+                "-c",
+                r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
+                "-c",
+                r#"approval_policy="never""#,
+                "-c",
+                "skills.include_instructions=false",
+                "-",
+            ]);
+            let args = build_args(&task).expect("valid fixture");
+            assert_eq!(args, expected, "{resume:?}");
+        }
+    }
+
+    #[test]
     fn every_effort_has_the_exact_config_spelling_on_fresh_and_resumed_attempts() {
         let expected = [
             (Effort::Low, "low"),
@@ -1415,6 +1474,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         assert_eq!(outcome.detail.as_deref(), Some("ok"));
     }
 
+    const API_KEY_LOGIN: &str = "Logged in using an API key - sk-***\n";
+
     #[test]
     fn signed_out_is_never_read_as_signed_in() {
         let signed_out = parse_login_status(&output(0, "Not logged in\n", ""));
@@ -1428,6 +1489,26 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             Some(PoolKind::SubscriptionWindow),
             "a ChatGPT plan is a window, not metered dollars"
         );
+
+        let by_key = parse_login_status(&output(0, API_KEY_LOGIN, ""));
+        assert_eq!(by_key.auth, AuthState::Authenticated);
+        assert_eq!(
+            by_key.shape,
+            Some(PoolKind::ApiKey),
+            "an API key is metered dollars, not a window"
+        );
+        assert!(
+            !by_key
+                .notes
+                .iter()
+                .any(|note| note.contains("default") || note.contains("sk-")),
+            "the kind was detected, and no note repeats the key: {:?}",
+            by_key.notes
+        );
+
+        let unnamed = parse_login_status(&output(0, "Logged in\n", ""));
+        assert_eq!(unnamed.auth, AuthState::Authenticated);
+        assert_eq!(unnamed.shape, None, "no way to pay was named");
 
         let odd = parse_login_status(&output(0, "something new entirely\n", ""));
         assert_eq!(odd.auth, AuthState::Unknown);
@@ -1640,6 +1721,79 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             second.programs(),
             "the second boundary in this process was asked something different from the first"
         );
+    }
+
+    struct ApiKeyRunner(RecordingRunner);
+
+    impl crate::runner::contract::tests::InlineRunner for ApiKeyRunner {
+        fn run_inline(
+            &self,
+            request: &crate::runner::RunnerRequest,
+        ) -> Result<ProcessOutput, crate::runner::RunnerError> {
+            if request.command.args == ["login", "status"] {
+                return Ok(output(0, API_KEY_LOGIN, ""));
+            }
+            crate::runner::contract::tests::InlineRunner::run_inline(&self.0, request)
+        }
+    }
+
+    struct ApiKeyCodex(ApiKeyRunner);
+
+    impl AgentAdapter for ApiKeyCodex {
+        fn id(&self) -> &'static str {
+            CodexAdapter.id()
+        }
+
+        fn probe(&self, _runner: &dyn Runner) -> Result<Caps, UpstrokeError> {
+            CodexAdapter.probe(&self.0)
+        }
+
+        fn discover(&self, _runner: &dyn Runner, caps: &Caps) -> Result<Discovery, UpstrokeError> {
+            CodexAdapter.discover(&self.0, caps)
+        }
+
+        fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+            CodexAdapter.build(run)
+        }
+
+        fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+            CodexAdapter.parse(out)
+        }
+    }
+
+    impl AdapterSource for ApiKeyCodex {
+        fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+            (id == ADAPTER_ID).then_some(self)
+        }
+    }
+
+    #[test]
+    fn connect_writes_the_kind_api_key_for_a_codex_login_by_api_key() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "codex-api-key")
+            .expect("acquire an isolated pools directory");
+        let path = tree.path().join("pools.toml");
+        let report = crate::connect::run_with(
+            &crate::connect::ConnectOptions {
+                pools_path: Some(path.clone()),
+                force: false,
+            },
+            &ApiKeyCodex(ApiKeyRunner(RecordingRunner::new())),
+            [ADAPTER_ID],
+        )
+        .expect("connect runs");
+        assert_eq!(report.outcome, crate::connect::Wrote::Written);
+
+        let written = std::fs::read_to_string(&path).expect("the written pools file");
+        let parsed: toml::Table = toml::from_str(&written).expect("the written file parses");
+        let kind = parsed
+            .get("pools")
+            .and_then(|pools| pools.get("codex"))
+            .and_then(|pool| pool.get("kind"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(kind, Some("api-key"), "{written}");
+        for wrong in ["subscription-window", "kind below is a default"] {
+            assert!(!written.contains(wrong), "{wrong:?} in:\n{written}");
+        }
     }
 
     #[test]

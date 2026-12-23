@@ -114,7 +114,7 @@ const NANO_PER_MICRO: u128 = 1_000;
 const RATIO_MILLIS_SCALE: u128 = 1_000;
 
 // ---------------------------------------------------------------------------
-// Grant-local BurnEvidence & 19-model nano-dollar pricing table
+// Grant-local BurnEvidence & nano-dollar pricing table
 // ---------------------------------------------------------------------------
 
 /// Grant-local API-equivalent burn evidence derived from a protocol [`Close`].
@@ -123,8 +123,8 @@ const RATIO_MILLIS_SCALE: u128 = 1_000;
 pub enum BurnEvidence {
     /// Complete grant-local burn in micro-dollars.
     Complete(u64),
-    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens, or
-    /// cache writes kept for an unknown time).
+    /// Verified lower bound on grant-local burn in micro-dollars (partial tokens, cache
+    /// writes kept for an unknown time, or enough input for one request at a higher price).
     LowerBound(u64),
     /// Burn could not be established reliably.
     Unknown,
@@ -149,16 +149,20 @@ pub struct ModelRates {
     pub model: &'static str,
     /// Uncached input token rate in nano-dollars per token.
     pub input_nano: u64,
-    /// Prompt cache-creation input token rate in nano-dollars per token: the one-hour
-    /// rate where writes are priced by how long they are kept.
+    /// Prompt cache-creation input token rate in nano-dollars per token: the rate
+    /// for the longest listed time where writes are priced by how long they are kept.
     pub cache_write_nano: u64,
-    /// Lowest listed cache-creation rate in nano-dollars per token: the five-minute
-    /// rate where writes are priced by how long they are kept, else `cache_write_nano`.
+    /// Lowest listed cache-creation rate in nano-dollars per token: the rate for the
+    /// shortest listed time where writes are priced by how long they are kept, else
+    /// `cache_write_nano`.
     pub cache_write_min_nano: u64,
     /// Prompt cache-read input token rate in nano-dollars per token.
     pub cache_read_nano: u64,
     /// Output token rate in nano-dollars per token (covers any reasoning subset).
     pub output_nano: u64,
+    /// Most input tokens, cached ones included, that one request may hold at these
+    /// rates. `None` where no higher price is listed for longer requests.
+    pub short_request_max: Option<u64>,
 }
 
 const fn rates(
@@ -175,6 +179,7 @@ const fn rates(
         cache_write_min_nano: cache_write_nano,
         cache_read_nano,
         output_nano,
+        short_request_max: None,
     }
 }
 
@@ -198,8 +203,49 @@ const fn anthropic_rates(
     }
 }
 
-/// Static nano-dollar/token pricing table covering all 19 catalogued models.
-pub const MODEL_RATES: [ModelRates; 19] = [
+/// Most input tokens in one Codex request at OpenAI's short-context list rates.
+const CODEX_SHORT_REQUEST_MAX: u64 = 272_000;
+
+const fn codex_rates(
+    model: &'static str,
+    input_nano: u64,
+    cache_write_30m_nano: u64,
+    cache_write_12h_nano: u64,
+    cache_read_nano: u64,
+    output_nano: u64,
+) -> ModelRates {
+    ModelRates {
+        cache_write_min_nano: cache_write_30m_nano,
+        short_request_max: Some(CODEX_SHORT_REQUEST_MAX),
+        ..rates(
+            model,
+            input_nano,
+            cache_write_12h_nano,
+            cache_read_nano,
+            output_nano,
+        )
+    }
+}
+
+/// Returns the Standard list rates for one request longer than
+/// [`ModelRates::short_request_max`], given the `short` rates listed up to it.
+///
+/// Every [`MODEL_RATES`] row with a `short_request_max` lists exactly these multiples for
+/// a longer request: twice each input and cache rate, and one and a half times the output
+/// rate.
+const fn long_request_rates(short: ModelRates) -> ModelRates {
+    ModelRates {
+        input_nano: short.input_nano.saturating_mul(2),
+        cache_write_nano: short.cache_write_nano.saturating_mul(2),
+        cache_write_min_nano: short.cache_write_min_nano.saturating_mul(2),
+        cache_read_nano: short.cache_read_nano.saturating_mul(2),
+        output_nano: short.output_nano.saturating_mul(3) / 2,
+        ..short
+    }
+}
+
+/// API-equivalent nano-dollar rates for each distinct catalogued model.
+pub const MODEL_RATES: [ModelRates; 20] = [
     // Anthropic family: input, five-minute write, one-hour write, cache read, output
     anthropic_rates("claude-opus-5-5", 4_000, 5_000, 8_000, 200, 20_000),
     anthropic_rates("claude-fable-5-2", 8_000, 10_000, 16_000, 200, 40_000),
@@ -213,15 +259,20 @@ pub const MODEL_RATES: [ModelRates; 19] = [
     // OpenAI family
     rates("gpt-5-mini", 250, 250, 25, 2_000),
     rates("gpt-5.3-codex", 1_750, 1_750, 175, 14_000),
-    rates("gpt-5.6-sol", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6-astra", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6.2-sol", 2_500, 2_500, 250, 15_000),
-    rates("gpt-6.2-astra", 2_500, 2_500, 250, 15_000),
+    // Codex: input, 30-minute write, 12-hour write, cache read, output
+    codex_rates("gpt-5.6-sol", 5_000, 6_250, 12_500, 500, 30_000),
+    codex_rates("gpt-6-astra", 10_000, 12_500, 25_000, 1_000, 50_000),
+    codex_rates("gpt-6.2-sol", 2_000, 2_500, 5_000, 100, 10_000),
+    codex_rates("gpt-6.2-astra", 8_000, 10_000, 20_000, 400, 40_000),
+    codex_rates("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000),
     // Google family
-    rates("gemini-3.1-pro", 2_000, 2_000, 200, 12_000),
-    rates("gemini-4-hydrogen", 500, 500, 50, 3_000),
-    rates("gemini-4-carbon", 1_500, 1_500, 150, 10_000),
-    rates("gemini-4-neon", 3_000, 3_000, 300, 18_000),
+    ModelRates {
+        short_request_max: Some(200_000),
+        ..rates("gemini-3.1-pro", 2_000, 2_000, 200, 12_000)
+    },
+    rates("gemini-4-hydrogen", 1_500, 1_500, 75, 7_500),
+    rates("gemini-4-carbon", 4_000, 4_000, 200, 20_000),
+    rates("gemini-4-neon", 3_000, 3_000, 150, 15_000),
 ];
 
 /// Resolves exact [`ModelRates`] for `(agent, model)`, matching both plaintext
@@ -288,13 +339,13 @@ pub fn tokens_complete(agent: &str, tokens: &TokenUsage) -> bool {
 }
 
 /// Prices disjoint grant-local token counts at `rates` in checked `u128`
-/// integer arithmetic, returning the uncapped `floor(total_nano / 1_000)` in
-/// micro-dollars.
+/// integer arithmetic, returning the exact total in nano-dollars.
 ///
-/// `reasoning_output` is an informational subset of `output` (design §27) and
-/// is never added. `None` means a rate above [`MAX_RATE_NANO_PER_TOKEN`] or
-/// `u128` overflow.
-pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+/// `reasoning_output` is a subset of `output` (design §27) and is never added to
+/// it. When `output` is missing, `reasoning_output` is priced as output, because
+/// the total cannot be less. `None` means a rate above
+/// [`MAX_RATE_NANO_PER_TOKEN`] or `u128` overflow.
+fn price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
     if rates.input_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_write_nano > MAX_RATE_NANO_PER_TOKEN
         || rates.cache_read_nano > MAX_RATE_NANO_PER_TOKEN
@@ -305,18 +356,23 @@ pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Optio
     let n_in = u128::from(tokens.input().map_or(0, TokenCount::get));
     let n_cw = u128::from(tokens.cache_creation_input().map_or(0, TokenCount::get));
     let n_cr = u128::from(tokens.cache_read_input().map_or(0, TokenCount::get));
-    let n_out = u128::from(tokens.output().map_or(0, TokenCount::get));
+    let output = tokens.output().or(tokens.reasoning_output());
+    let n_out = u128::from(output.map_or(0, TokenCount::get));
 
     let in_nano = n_in.checked_mul(u128::from(rates.input_nano))?;
     let cw_nano = n_cw.checked_mul(u128::from(rates.cache_write_nano))?;
     let cr_nano = n_cr.checked_mul(u128::from(rates.cache_read_nano))?;
     let out_nano = n_out.checked_mul(u128::from(rates.output_nano))?;
 
-    let total_nano = in_nano
+    in_nano
         .checked_add(cw_nano)?
         .checked_add(cr_nano)?
-        .checked_add(out_nano)?;
-    total_nano.checked_div(NANO_PER_MICRO)
+        .checked_add(out_nano)
+}
+
+/// Prices `tokens` as `price_tokens_nano` does, in uncapped micro-dollars rounded down.
+pub(crate) fn price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    price_tokens_nano(tokens, rates)?.checked_div(NANO_PER_MICRO)
 }
 
 /// Prices disjoint grant-local token counts at `rates` in micro-dollars, as
@@ -330,34 +386,88 @@ pub fn price_tokens(tokens: &TokenUsage, rates: ModelRates) -> Option<u64> {
     narrow_u64_bounded(micros, MAX_GRANT_BURN_MICROS)
 }
 
+/// Returns `rates` with every cache write at the model's lowest listed rate.
+const fn lowest_rates(rates: ModelRates) -> ModelRates {
+    ModelRates {
+        cache_write_nano: rates.cache_write_min_nano,
+        ..rates
+    }
+}
+
 /// Prices `tokens` as `price_tokens_u128` does, but with every cache write at the
 /// model's lowest listed rate.
 ///
 /// Protocol version 1 does not report how long a write was kept, so the counts alone
 /// prove no more than this price.
-pub(crate) fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
-    let lowest = ModelRates {
-        cache_write_nano: rates.cache_write_min_nano,
-        ..rates
+fn min_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    price_tokens_u128(tokens, lowest_rates(rates))
+}
+
+/// Prices `tokens` as `min_price_tokens_u128` does, but rounds a fraction of a
+/// micro-dollar up, so a sum of these prices is never below the sum of the exact ones.
+pub(crate) fn min_draw_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    Some(price_tokens_nano(tokens, lowest_rates(rates))?.div_ceil(NANO_PER_MICRO))
+}
+
+/// Returns the highest Standard list price that complete `tokens` can have, in
+/// nano-dollars.
+///
+/// Every cache write is at the model's highest listed rate. Once the counts may hold a
+/// request over [`ModelRates::short_request_max`], every token is at its long-request
+/// rate. `None` means what it does for `price_tokens_nano`.
+fn max_price_tokens_nano(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    let rates = if may_hold_a_long_request(tokens, rates) {
+        long_request_rates(rates)
+    } else {
+        rates
     };
-    price_tokens_u128(tokens, lowest)
+    price_tokens_nano(tokens, rates)
+}
+
+/// Prices `tokens` as `max_price_tokens_nano` does, in micro-dollars. A fraction rounds
+/// up, so a sum of these prices is never below what the tokens cost.
+pub(crate) fn max_price_tokens_u128(tokens: &TokenUsage, rates: ModelRates) -> Option<u128> {
+    Some(max_price_tokens_nano(tokens, rates)?.div_ceil(NANO_PER_MICRO))
+}
+
+/// Reports whether the input, cache writes and cache reads in `tokens` add up to more
+/// than [`ModelRates::short_request_max`]. A close gives totals, not single requests, so
+/// one request may then have been charged a higher price than `rates`.
+fn may_hold_a_long_request(tokens: &TokenUsage, rates: ModelRates) -> bool {
+    let input: u128 = [
+        tokens.input(),
+        tokens.cache_creation_input(),
+        tokens.cache_read_input(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|count| u128::from(count.get()))
+    .sum();
+    rates
+        .short_request_max
+        .is_some_and(|max| input > u128::from(max))
 }
 
 /// Derives grant-local [`BurnEvidence`] for a protocol [`Close`].
 ///
 /// With exact-model rates, `p` is the [`price_tokens`] price and `min` the same price
 /// with cache writes at [`ModelRates::cache_write_min_nano`], because a close does not
-/// say how long a write was kept.
+/// say how long a write was kept. `max` is the highest price the counts can have, at
+/// long-request rates where they may apply. `p`, `min` and `max` all round down to a
+/// micro-dollar.
 ///
 /// - [`Outcome::NotStarted`] always returns [`BurnEvidence::NotStarted`].
 /// - `claude-code` with both `cost` and `tokens` and [`RateQuality::ExactModel`]
-///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(p))`;
+///   cross-checks the reported cost: complete tokens yield `Complete(cost.min(max))`, or
+///   `Unknown` if `min` is over [`MAX_GRANT_BURN_MICROS`];
 ///   partial tokens yield `Complete(cost)` only when `cost >= min`, else `Unknown`.
 /// - Any adapter with `Some(cost)` and `tokens == None` (or without exact-model
 ///   cross-check) yields `Complete(cost)`.
 /// - Any adapter with `cost == None` and `Some(tokens)` yields `Unknown` under
 ///   [`RateQuality::TierFallback`] or overflow, `Complete(p)` when
-///   [`tokens_complete`] and `p == min`, and `LowerBound(min)` otherwise.
+///   [`tokens_complete`], `p` and `min` are equal before rounding and the input, cache
+///   writes and cache reads add up to at most [`ModelRates::short_request_max`], if set,
+///   else `LowerBound(min)`.
 /// - Absence of both yields `Unknown`.
 #[must_use]
 pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
@@ -391,8 +501,14 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
     match (cost, tokens) {
         (Some(c), Some(t)) if agent == "claude-code" => match exact_rates {
             Some(model_rates) if tokens_complete(agent, &t) => {
-                match price_tokens(&t, model_rates) {
-                    Some(p) => BurnEvidence::Complete(c.min(p)),
+                // Only the lowest price can contradict a cost within the limit.
+                let max_nano = min_price_tokens_u128(&t, model_rates)
+                    .filter(|&min| min <= u128::from(MAX_GRANT_BURN_MICROS))
+                    .and_then(|_| max_price_tokens_nano(&t, model_rates));
+                match max_nano {
+                    Some(nano) => BurnEvidence::Complete(
+                        narrow_u64_bounded(nano / NANO_PER_MICRO, c).unwrap_or(c),
+                    ),
                     None => BurnEvidence::Unknown,
                 }
             }
@@ -411,8 +527,12 @@ fn evidence_at_rates(agent: &str, exact_rates: Option<ModelRates>, close: &Close
                 else {
                     return BurnEvidence::Unknown;
                 };
-                // Equal prices mean that no write's retention could change the amount.
-                if tokens_complete(agent, &t) && price_tokens(&t, model_rates) == Some(min) {
+                // Equal exact prices mean that no write's retention could change the amount.
+                if tokens_complete(agent, &t)
+                    && price_tokens_nano(&t, model_rates)
+                        == price_tokens_nano(&t, lowest_rates(model_rates))
+                    && !may_hold_a_long_request(&t, model_rates)
+                {
                     BurnEvidence::Complete(min)
                 } else {
                     BurnEvidence::LowerBound(min)
@@ -732,8 +852,8 @@ fn supported_effort_count(agent: &str, model: &str) -> u32 {
 /// `(agent, model)`.
 ///
 /// Narrower buckets rank lower so tie-breaking spends narrower capacity before
-/// broader capacity: `6` (Antigravity 3P) < `11` (Antigravity Gemini) < `20`
-/// (Codex) < `25` (Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
+/// broader capacity: `6` (Antigravity 3P) < `11` (Antigravity Gemini) < `25`
+/// (Codex and Copilot) < `40` (Claude Code) < `u32::MAX` (unknown).
 #[must_use]
 pub fn capability_breadth(agent: &str, model: &Name) -> u32 {
     let target_buckets = if agent == "antigravity" && model.text().is_none() {
