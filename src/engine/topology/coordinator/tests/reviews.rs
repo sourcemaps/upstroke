@@ -350,6 +350,11 @@ fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker() {
 }
 
 #[test]
+fn a_sum_the_log_rounds_is_the_same_live_and_after_a_resume() {
+    attempt_charges::a_sum_the_log_rounds_is_the_same_live_and_after_a_resume();
+}
+
+#[test]
 fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
     attempt_charges::a_worker_price_that_is_unusable_is_recorded_as_unknown();
 }

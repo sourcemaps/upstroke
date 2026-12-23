@@ -70,8 +70,9 @@ fn live_total_is_the_logs(wide: &Wide, key: TaskKey) {
         ("run", replayed.run_usd(), live.run_usd()),
         ("task", replayed.task_usd(key), live.task_usd(key)),
     ] {
-        assert!(
-            (replayed - live).abs() < 1e-9,
+        assert_eq!(
+            replayed.to_bits(),
+            live.to_bits(),
             "the {what}'s live total {live} is what the log replays, {replayed}: {:?}",
             kinds_of(&events)
         );
@@ -544,6 +545,35 @@ pub(super) fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_
     let kinds = kinds_of(&events);
     assert_eq!(count(&events, "attempt_started"), 1, "{kinds:?}");
     assert_eq!(count(&events, "attempt_charged"), 1, "{kinds:?}");
+}
+
+pub(super) fn a_sum_the_log_rounds_is_the_same_live_and_after_a_resume() {
+    let key = TaskKey(0);
+    let worker_usd: f64 = 0.07 + 0.04;
+    let (mut wide, answering) =
+        reviewed_twice("coordinator-rounded-sum", Some(worker_usd), Some(0.06));
+    let charged = charged_when_the_second_reviews_snapshot_fails(&mut wide);
+    assert_ne!(
+        charged.cost_usd.map(f64::to_bits),
+        Some(worker_usd.to_bits()),
+        "the log gives the worker's price back unchanged, so this run tells nothing"
+    );
+    live_total_is_the_logs(&wide, key);
+    let totals = |wide: &Wide| {
+        let spend = wide.run.spend();
+        [spend.run_usd(), spend.task_usd(key)].map(f64::to_bits)
+    };
+    let live = totals(&wide);
+
+    let (_, wide) = wide
+        .resume("inc-2", answering(), unlimited())
+        .expect("the next process resumes");
+    live_total_is_the_logs(&wide, key);
+    assert_eq!(
+        totals(&wide),
+        live,
+        "the next process starts from the totals its predecessor held"
+    );
 }
 
 pub(super) fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {

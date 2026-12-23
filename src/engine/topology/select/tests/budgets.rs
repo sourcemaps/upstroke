@@ -556,6 +556,120 @@ fn an_interrupted_attempts_charge_reaches_the_run_and_task_totals_once() {
 }
 
 #[test]
+fn a_ceiling_decides_the_same_live_and_after_a_replay() {
+    use crate::events::log::TopologyLine;
+    use crate::topology::events::{
+        AttemptCharged, MergeVerificationCharged, MergeVerificationStarted, SequenceId,
+        VerificationBasis,
+    };
+
+    let worker = Some(0.06);
+    let pass = Some(0.07 + 0.04);
+
+    let charged = AttemptCharged {
+        key: ALEPH,
+        generation: GenerationId(0),
+        attempt: AttemptNumber(1),
+        cost_usd: worker,
+        reviews: vec![review_costing(pass)],
+    };
+    let mut live_charged = Spend::new();
+    live_charged.record_charge(ALEPH, charged.cost_usd, &charged.reviews);
+
+    let mut fold = started();
+    in_flight(&mut fold, ALEPH, 0);
+    let mut attempt = finished(ALEPH, 0, 1, Next::Fail);
+    attempt.record.cost_usd = worker;
+    attempt.record.reviews = vec![review_costing(pass)];
+    let settled = settle_into(&mut fold, &attempt);
+    let mut live_settled = Spend::new();
+    live_settled.record(ALEPH, &settled.record);
+
+    let passes = vec![review_costing(worker), review_costing(pass)];
+    let mut live_verified = Spend::new();
+    live_verified.record_reviews(ALEPH, &passes);
+    let verified = vec![
+        ev(TopologyEventBody::MergeVerificationStarted {
+            data: MergeVerificationStarted {
+                sequence: SequenceId(1),
+                candidate: candidate_of(ALEPH, 0),
+                basis: VerificationBasis::AlreadyPresent,
+                expected_head: sha("head"),
+                proposed_sha: sha("head"),
+            },
+        }),
+        ev(TopologyEventBody::MergeVerificationCharged {
+            data: MergeVerificationCharged {
+                sequence: SequenceId(1),
+                reviews: passes,
+            },
+        }),
+    ];
+
+    for (what, live, events) in [
+        (
+            "attempt_charged",
+            live_charged,
+            vec![ev(TopologyEventBody::AttemptCharged { data: charged })],
+        ),
+        (
+            "attempt_finished",
+            live_settled,
+            vec![ev(TopologyEventBody::AttemptFinished {
+                data: Box::new(settled),
+            })],
+        ),
+        ("a verification's passes", live_verified, verified),
+    ] {
+        let logged: Vec<TopologyEvent> = events
+            .iter()
+            .map(|event| {
+                let (_, read) = TopologyLine::round_trip(event).expect("the event has a log line");
+                read
+            })
+            .collect();
+        let replayed = Spend::replay(&logged);
+        assert_ne!(
+            Spend::replay(&events).run_usd().to_bits(),
+            replayed.run_usd().to_bits(),
+            "{what}: the log gives every price back unchanged, so this case tells nothing"
+        );
+        for (whose, live, replayed) in [
+            ("run", live.run_usd(), replayed.run_usd()),
+            ("task", live.task_usd(ALEPH), replayed.task_usd(ALEPH)),
+        ] {
+            assert_eq!(
+                live.to_bits(),
+                replayed.to_bits(),
+                "{what}: the {whose}'s live total {live} is the replayed one, {replayed}"
+            );
+        }
+        for (run_usd, task_usd) in [(Some(0.17), None), (None, Some(0.17))] {
+            let ceiling = Ceiling { run_usd, task_usd };
+            assert_eq!(
+                ceiling.breach(&live, ALEPH),
+                ceiling.breach(&replayed, ALEPH),
+                "{what}: {ceiling:?} decides the same live and after a replay"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_price_the_log_writes_as_null_adds_nothing_to_the_live_totals() {
+    let mut live = Spend::new();
+    live.record_charge(ALEPH, Some(f64::NAN), &[review_costing(Some(0.25))]);
+    live.record_review_cost(ALEPH, Some(f64::INFINITY));
+    for (whose, total) in [("run", live.run_usd()), ("task", live.task_usd(ALEPH))] {
+        assert_eq!(
+            total.to_bits(),
+            0.25_f64.to_bits(),
+            "the {whose}'s total holds the one price JSON has a number for: {total}"
+        );
+    }
+}
+
+#[test]
 fn the_backoff_branch_is_entered_only_while_the_run_is_not_ending() {
     let mut fold = started();
     in_flight(&mut fold, ALEPH, 0);

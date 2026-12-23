@@ -143,15 +143,14 @@ impl TopologyRun {
             return Ok(());
         }
         let (sequence, passes) = (charged.sequence, charged.reviews.len());
-        let body = TopologyEventBody::MergeVerificationCharged {
-            data: MergeVerificationCharged {
-                sequence,
-                reviews: charged.reviews,
-            },
-        };
         let probe = TopologyEvent {
             ts: seams.clock.now_rfc3339(),
-            body: body.clone(),
+            body: TopologyEventBody::MergeVerificationCharged {
+                data: MergeVerificationCharged {
+                    sequence,
+                    reviews: charged.reviews,
+                },
+            },
         };
         if let Err(refusal) = self.handle.fold.plan_transition(&probe) {
             let recorded = self.handle.events.iter().any(|event| {
@@ -175,7 +174,7 @@ impl TopologyRun {
             }
             return Ok(());
         }
-        self.emit(body, seams, hooks)?;
+        self.emit(probe.body, seams, hooks)?;
         Ok(())
     }
 
@@ -200,12 +199,12 @@ impl TopologyRun {
         seams: &RunSeams<'_>,
         hooks: &mut dyn TopologyHooks,
     ) -> Result<(), UpstrokeError> {
-        let body = TopologyEventBody::AttemptCharged {
-            data: charged.clone(),
-        };
+        // The append takes the event's copy of the charge. The warning and the total read this one.
         let probe = TopologyEvent {
             ts: seams.clock.now_rfc3339(),
-            body: body.clone(),
+            body: TopologyEventBody::AttemptCharged {
+                data: charged.clone(),
+            },
         };
         if let Err(refusal) = self.handle.fold.plan_transition(&probe) {
             if carries_the_spend_of(&self.handle.events, &charged) {
@@ -232,7 +231,7 @@ impl TopologyRun {
             });
             return Ok(());
         }
-        self.emit(body, seams, hooks)?;
+        self.emit(probe.body, seams, hooks)?;
         self.spend
             .record_charge(charged.key, charged.cost_usd, &charged.reviews);
         Ok(())
