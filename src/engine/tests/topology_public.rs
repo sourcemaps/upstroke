@@ -343,38 +343,26 @@ fn relative_common_dir_topology_helper() {
     git_env_and_object_graph::run_relative_common_dir_topology_helper();
 }
 
-#[cfg(unix)]
-#[test]
-fn a_relative_object_directory_refuses_a_schema_4_run_and_its_resume_before_any_lock() {
-    git_env_and_object_graph::run_a_relative_object_directory_refuses_a_schema_4_run_and_its_resume_before_any_lock();
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "subprocess helper"]
-fn relative_object_directory_topology_helper() {
-    git_env_and_object_graph::run_relative_object_directory_topology_helper();
-}
-
 // ===========================================================================
 // What a capture refuses, held in whole runs
 // ===========================================================================
 //
 // A capture refuses, before its Git stages anything, a worktree whose index
 // records a repository, one that holds a repository Git does not ignore, and
-// one with a path under a clean or smudge filter (`Workspace::capture_problem`).
-// The runs below go through the public entry point with the topology stub,
-// whose worker is a shell script run in its worktree. Where a worker leaves a
-// filter, the filter's clean command is the planted program, which appends a
-// line to a marker outside the worktree. Every worker ends by checking that
-// the marker does not stand yet, so a line in it can only come from something
-// the run started after the worker ended.
+// one with a path it would stage under a clean or smudge filter
+// (`Workspace::capture_problem`). The runs below go through the public entry
+// point with the topology stub, whose worker is a shell script run in its
+// worktree. Where a worker leaves a filter, the filter's clean command is the
+// planted program, which appends a line to a marker outside the worktree.
+// Every worker ends by checking that the marker does not stand yet, so a line
+// in it can only come from something the run started after the worker ended.
 
-/// The planted program: a clean filter's command that appends a line to the
-/// marker and then copies its input to its output. [`run_one_task`] replaces
-/// `@MARKER@` with the marker's path.
+/// `text` as one POSIX shell word: in single quotes, with each single quote
+/// in it written as `'\''`.
 #[cfg(unix)]
-const PLANTED_PROGRAM: &str = "echo the planted program ran >> '@MARKER@'; cat";
+fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
 
 /// Shell lines that leave a repository at `dir` with one committed file,
 /// `f.txt`, which holds `one`.
@@ -397,7 +385,7 @@ fn a_repository_in(dir: &str) -> String {
 fn the_planted_filter_in(dir: &str) -> String {
     format!(
         "printf 'f.txt filter=planted\\n' > {dir}/.gitattributes\n\
-         git -C {dir} config filter.planted.clean \"{PLANTED_PROGRAM}\"\n\
+         git -C {dir} config filter.planted.clean \"$planted\"\n\
          printf 'two\\n' > {dir}/f.txt\n"
     )
 }
@@ -463,7 +451,7 @@ struct OneTaskRun {
 
 #[cfg(unix)]
 impl OneTaskRun {
-    /// The directory outside the worktree that `@OUTSIDE@` names.
+    /// The directory outside the worktree that `"$outside"` names.
     fn outside(&self) -> PathBuf {
         self.tree.path().join("outside")
     }
@@ -474,9 +462,13 @@ impl OneTaskRun {
 /// a gate marker outside the worktree and succeeds. `prepare` gets the
 /// repository before it is seeded. The worker runs `worker` under `set -e`,
 /// then writes `TOO EARLY` into the marker if the marker already stands, and
-/// exits `exit`. In the script, `@MARKER@` names the marker and `@OUTSIDE@` a
-/// directory, both outside the worktree. With `keeps_sessions` the stub is
-/// behind [`SessionKeepingStub`].
+/// exits `exit`. The script starts by setting `marker`, `outside` and
+/// `planted`, each to one shell word: the marker's path, the path of a
+/// directory, both outside the worktree, and the planted program, a clean
+/// filter's command that appends a line to the marker and then copies its
+/// input to its output. The worker names them `"$marker"`, `"$outside"` and
+/// `"$planted"`. With `keeps_sessions` the stub is behind
+/// [`SessionKeepingStub`].
 #[cfg(unix)]
 fn run_one_task(
     tag: &str,
@@ -486,28 +478,42 @@ fn run_one_task(
     exit: i32,
     keeps_sessions: bool,
 ) -> OneTaskRun {
+    let text = |path: &Path| -> String {
+        path.to_str()
+            .unwrap_or_else(|| panic!("the path is no UTF-8: {}", path.display()))
+            .to_owned()
+    };
     let (tree, repo) = temp_engine_repo(tag);
     let marker = tree.path().join("planted-marker");
     let gate_marker = tree.path().join("gate-marker");
     let outside = tree.path().join("outside");
     fs_create_dir(&outside).expect("a directory outside the worktree");
     prepare(&repo);
+    let gate = toml::Value::String(format!(
+        "echo the gate ran >> {}",
+        shell_word(&text(&gate_marker))
+    ));
     seed(
         &repo,
         "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nMake it.\n",
         Some(&format!(
             "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = {attempts} }}\n\
              review = {{ enabled = false }}\n\n\
-             [[gates]]\nname = \"gate-marker\"\ncmd = \"echo the gate ran >> '{}'\"\n",
-            gate_marker.display()
+             [[gates]]\nname = \"gate-marker\"\ncmd = {gate}\n"
         )),
     );
+    let planted = format!(
+        "echo the planted program ran >> {}; cat",
+        shell_word(&text(&marker))
+    );
     let script = format!(
-        "set -e\n{worker}\nif [ -e '@MARKER@' ]; then echo TOO EARLY >> '@MARKER@'; fi\n\
-         exit {exit}\n"
-    )
-    .replace("@MARKER@", &marker.display().to_string())
-    .replace("@OUTSIDE@", &outside.display().to_string());
+        "marker={}\noutside={}\nplanted={}\n\
+         set -e\n{worker}\nif [ -e \"$marker\" ]; then echo TOO EARLY >> \"$marker\"; fi\n\
+         exit {exit}\n",
+        shell_word(&text(&marker)),
+        shell_word(&text(&outside)),
+        shell_word(&planted),
+    );
     let stub = std::sync::Arc::new(TopologyStub::new(&script, 0));
     let opts = topology_options(&repo);
     let report = if keeps_sessions {
@@ -525,9 +531,20 @@ fn run_one_task(
         }
         _ => Vec::new(),
     };
+    let planted = match fs::read_to_string(&marker) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("reading the marker {}: {error}", marker.display()),
+    };
+    let gated = gate_marker.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "asking whether the gate marker {} stands: {error}",
+            gate_marker.display()
+        )
+    });
     OneTaskRun {
-        planted: fs::read_to_string(&marker).ok(),
-        gated: gate_marker.exists(),
+        planted,
+        gated,
         tree,
         repo,
         report,
@@ -616,14 +633,14 @@ fn a_schema_4_retry_after_a_refused_capture_starts_in_a_fresh_worktree() {
         2,
         |_| {},
         &format!(
-            "if mkdir '@OUTSIDE@/first' 2>/dev/null; then\n\
+            "if mkdir \"$outside/first\" 2>/dev/null; then\n\
              {}\
-             echo left > '@OUTSIDE@/first/left-sub'\n\
+             echo left > \"$outside/first/left-sub\"\n\
              elif [ -d sub ]; then\n\
              {}\
-             echo 'sub was there' > '@OUTSIDE@/second'\n\
+             echo 'sub was there' > \"$outside/second\"\n\
              else\n\
-             echo 'sub was not there' > '@OUTSIDE@/second'\n\
+             echo 'sub was not there' > \"$outside/second\"\n\
              fi\n",
             a_repository_in("sub"),
             the_planted_filter_in("sub"),
@@ -675,11 +692,9 @@ fn a_schema_4_run_never_runs_a_users_filter_from_a_workers_files() {
             fs_write(repo.join("tools").join("clean.sh"), "cat\n").expect("the tracked script");
             git_in(repo, &["config", "filter.tidy.clean", "sh tools/clean.sh"]);
         },
-        &format!(
-            "printf '*.md filter=tidy\\n' > .gitattributes\n\
-             printf 'notes\\n' > notes.md\n\
-             printf '%s\\n' \"{PLANTED_PROGRAM}\" > tools/clean.sh\n"
-        ),
+        "printf '*.md filter=tidy\\n' > .gitattributes\n\
+         printf 'notes\\n' > notes.md\n\
+         printf '%s\\n' \"$planted\" > tools/clean.sh\n",
         0,
         false,
     );
@@ -701,6 +716,52 @@ fn a_schema_4_run_never_runs_a_users_filter_from_a_workers_files() {
                  configured filter code"
             ),
         "the question names the filter: {context}"
+    );
+}
+
+/// A worker that deletes the attributes file that keeps a folder's files from
+/// every filter, writes one at the root that puts them under a filter the
+/// repository's configuration defines, edits a file there without changing
+/// its length, and rewrites the tracked script that filter runs, parks its
+/// task: nothing the run started ran the filter, and the question names the
+/// path and the filter.
+#[cfg(unix)]
+#[test]
+fn a_schema_4_run_parks_a_task_whose_file_a_filter_newly_covers() {
+    let run = run_one_task(
+        "capture-newly-filtered",
+        1,
+        |repo| {
+            fs_create_dir(repo.join("docs")).expect("the docs directory");
+            fs_write(repo.join("docs").join(".gitattributes"), "* -filter\n")
+                .expect("the docs attributes file");
+            fs_write(repo.join("docs").join("a"), "one\n").expect("the tracked file");
+            fs_create_dir(repo.join("tools")).expect("the tools directory");
+            fs_write(repo.join("tools").join("clean.sh"), "cat\n").expect("the tracked script");
+            git_in(repo, &["config", "filter.tidy.clean", "sh tools/clean.sh"]);
+        },
+        "rm docs/.gitattributes\n\
+         printf 'docs/* filter=tidy\\n' > .gitattributes\n\
+         printf 'two\\n' > docs/a\n\
+         printf '%s\\n' \"$planted\" > tools/clean.sh\n",
+        0,
+        false,
+    );
+    assert!(
+        run.planted.is_none(),
+        "nothing the run started ran the filter: {:?}",
+        run.planted
+    );
+    let report = run.report.as_ref().expect("the run ended Ok");
+    assert_eq!(report.outcome(), RunOutcome::Parked, "{report:#?}");
+    let [asked] = report.questions.as_slice() else {
+        panic!("one question: {report:#?}");
+    };
+    let context = &asked.question.context;
+    assert!(
+        context.contains("working-tree path `docs/a` uses clean/smudge filter `tidy`; refusing")
+            && context.contains("can execute configured filter code"),
+        "the question names the path and the filter: {context}"
     );
 }
 
@@ -826,9 +887,13 @@ fn a_repository_without_a_commit_parks_its_task_and_lets_the_other_finish() {
         let first = tree.path().join("first");
         let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
             &format!(
-                "set -e\nif mkdir '{}' 2>/dev/null; then\n{TOPOLOGY_STUB_EDIT}\n{leave}else\n\
+                "set -e\nif mkdir {} 2>/dev/null; then\n{TOPOLOGY_STUB_EDIT}\n{leave}else\n\
                  {TOPOLOGY_STUB_EDIT}\nfi\n",
-                first.display()
+                shell_word(
+                    first
+                        .to_str()
+                        .unwrap_or_else(|| panic!("the path is no UTF-8: {}", first.display()))
+                )
             ),
             0,
         )));
@@ -896,15 +961,14 @@ fn an_ignored_repository_and_a_git_directory_among_tracked_files_are_captured() 
         (
             "a Git directory among tracked files",
             true,
-            format!(
-                "git -C lib init -q\n\
-                 git -C lib add -A\n\
-                 git -C lib -c user.name=worker -c user.email=worker@upstroke.local commit -q \
-                 -m files\n\
-                 git -C lib config filter.planted.clean \"{PLANTED_PROGRAM}\"\n\
-                 printf '* filter=planted\\n' > lib/.git/info/attributes\n\
-                 printf 'two\\n' > lib/f.txt\n"
-            ),
+            "git -C lib init -q\n\
+             git -C lib add -A\n\
+             git -C lib -c user.name=worker -c user.email=worker@upstroke.local commit -q \
+             -m files\n\
+             git -C lib config filter.planted.clean \"$planted\"\n\
+             printf '* filter=planted\\n' > lib/.git/info/attributes\n\
+             printf 'two\\n' > lib/f.txt\n"
+                .to_owned(),
             "lib/f.txt",
             "two\n",
         ),
@@ -947,4 +1011,17 @@ fn an_ignored_repository_and_a_git_directory_among_tracked_files_are_captured() 
             "{row}: the merged tree records no repository: {merged}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_object_directory_refuses_a_schema_4_run_and_its_resume_before_any_lock() {
+    git_env_and_object_graph::run_a_relative_object_directory_refuses_a_schema_4_run_and_its_resume_before_any_lock();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn relative_object_directory_topology_helper() {
+    git_env_and_object_graph::run_relative_object_directory_topology_helper();
 }

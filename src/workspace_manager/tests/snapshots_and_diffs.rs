@@ -1566,9 +1566,11 @@ fn reading_the_unmerged_entries_enters_no_repository() {
 }
 
 /// `candidate_diff` shows a submodule's change whatever the repository's
-/// settings would hide: the removal of an entry of mode 160000, between two
-/// trees written with plain Git, under a gitmodules file that says `ignore =
-/// all` and then under `diff.ignoreSubmodules` set to `all`.
+/// settings would hide: the removal and the addition of an entry of mode
+/// 160000, between two trees written with plain Git, under a gitmodules file
+/// that says `ignore = all`, under `diff.ignoreSubmodules` set to `all`, and
+/// under `diff.submodule` set to `log` and then to `diff`. Each row starts
+/// with the settings of the others unset.
 #[test]
 fn the_candidate_diff_shows_a_submodules_change_whatever_the_settings_hide() {
     let fixture = Fixture::created("candidate-diff-submodule");
@@ -1590,61 +1592,81 @@ fn the_candidate_diff_shows_a_submodules_change_whatever_the_settings_hide() {
         git(&checkout, &["update-index", "--force-remove", "vendored"]);
         (with, git(&checkout, &["write-tree"]))
     };
-    let removal = "deleted file mode 160000";
+    let plain = "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n";
+    let ignored =
+        "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n";
     for (what, gitmodules, setting) in [
-        (
-            "the gitmodules file says `ignore = all`",
-            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n",
-            None,
-        ),
+        ("the gitmodules file says `ignore = all`", ignored, None),
         (
             "`diff.ignoreSubmodules` is `all`",
-            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n",
-            Some("all"),
+            plain,
+            Some(("diff.ignoreSubmodules", "all")),
+        ),
+        (
+            "`diff.submodule` is `log`",
+            plain,
+            Some(("diff.submodule", "log")),
+        ),
+        (
+            "`diff.submodule` is `diff`",
+            plain,
+            Some(("diff.submodule", "diff")),
         ),
     ] {
-        if let Some(value) = setting {
-            git(&fixture.base, &["config", "diff.ignoreSubmodules", value]);
+        for key in ["diff.ignoreSubmodules", "diff.submodule"] {
+            let unset = git_out(&fixture.base, &["config", "--unset-all", key]);
+            assert!(
+                matches!(unset.status.code(), Some(0 | 5)),
+                "{what}: unsetting {key}: {unset:?}"
+            );
+        }
+        if let Some((key, value)) = setting {
+            git(&fixture.base, &["config", key, value]);
         }
         let (with, without) = trees(gitmodules);
-        let hidden = git(&checkout, &["diff", &with, &without, "--"]);
-        assert!(
-            !hidden.contains(removal),
-            "{what}: plain `git diff` leaves the removal out, so the setting hides \
-             something: {hidden}"
-        );
-        let diff = fixture
-            .manager
-            .candidate_diff(&slot, &with, &without)
-            .expect("the candidate diff");
-        assert!(diff.contains(removal), "{what}: {diff}");
+        for (direction, from, to, line) in [
+            ("the removal", &with, &without, "deleted file mode 160000"),
+            ("the addition", &without, &with, "new file mode 160000"),
+        ] {
+            let hidden = git(&checkout, &["diff", from, to, "--"]);
+            assert!(
+                !hidden.contains(line),
+                "{what}, {direction}: plain `git diff` leaves `{line}` out, so the setting \
+                 hides something: {hidden}"
+            );
+            let diff = fixture
+                .manager
+                .candidate_diff(&slot, from, to)
+                .expect("the candidate diff");
+            assert!(diff.contains(line), "{what}, {direction}: {diff}");
+        }
     }
 }
 
 /// `changed_paths` names a submodule's change whatever the repository's
 /// settings would hide, as the candidate diff shows it: a base that holds an
 /// entry of mode 160000 and a gitmodules file, against an index that no longer
-/// holds the entry, both written with plain Git, under a gitmodules file that
-/// says `ignore = all` and then under `diff.ignoreSubmodules` set to `all`.
+/// holds the entry, and a base without the entry against an index that holds
+/// it, all written with plain Git, under a gitmodules file that says `ignore =
+/// all` and then under `diff.ignoreSubmodules` set to `all`.
 #[test]
 fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
     let fixture = Fixture::created("changed-paths-submodule");
     let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
     let checkout = fixture.manager.slot_path(&slot);
-    let a_base = |gitmodules: &str| -> String {
-        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
-        git(&checkout, &["add", ".gitmodules"]);
+    let entry = format!("160000,{},vendored", fixture.seed);
+    let add_the_entry = || {
         git(
             &checkout,
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                &format!("160000,{},vendored", fixture.seed),
-            ],
+            &["update-index", "--add", "--cacheinfo", entry.as_str()],
         );
+    };
+    let remove_the_entry = || {
+        git(&checkout, &["update-index", "--force-remove", "vendored"]);
+    };
+    let commit_the_index = |message: &str| -> String {
         let tree = git(&checkout, &["write-tree"]);
-        let base = git(
+        git(
             &checkout,
             &[
                 "-c",
@@ -1654,11 +1676,9 @@ fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
                 "commit-tree",
                 &tree,
                 "-m",
-                "a base that holds the entry",
+                message,
             ],
-        );
-        git(&checkout, &["update-index", "--force-remove", "vendored"]);
-        base
+        )
     };
     for (what, gitmodules, setting) in [
         (
@@ -1675,24 +1695,35 @@ fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
         if let Some(value) = setting {
             git(&fixture.base, &["config", "diff.ignoreSubmodules", value]);
         }
-        let base = a_base(gitmodules);
-        let hidden = git(&checkout, &["diff", "--cached", "--name-status", &base]);
-        assert!(
-            !hidden.contains("vendored"),
-            "{what}: plain `git diff --cached --name-status` leaves the path out, so the \
-             setting hides something: {hidden}"
-        );
-        let captured = fixture
-            .manager
-            .changed_paths(&slot, &base)
-            .expect("the changed paths");
-        let paths: Vec<&str> = captured
-            .prefixes()
-            .expect("decoded")
-            .iter()
-            .map(GitPath::as_str)
-            .collect();
-        assert_eq!(paths, vec!["vendored"], "{what}");
+        let named = |direction: &str, base: &str| {
+            let hidden = git(&checkout, &["diff", "--cached", "--name-status", base]);
+            assert!(
+                !hidden.contains("vendored"),
+                "{what}, {direction}: plain `git diff --cached --name-status` leaves the path \
+                 out, so the setting hides something: {hidden}"
+            );
+            let captured = fixture
+                .manager
+                .changed_paths(&slot, base)
+                .expect("the changed paths");
+            let paths: Vec<&str> = captured
+                .prefixes()
+                .expect("decoded")
+                .iter()
+                .map(GitPath::as_str)
+                .collect();
+            assert_eq!(paths, vec!["vendored"], "{what}, {direction}");
+        };
+        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
+        git(&checkout, &["add", ".gitmodules"]);
+        add_the_entry();
+        let holding = commit_the_index("a base that holds the entry");
+        remove_the_entry();
+        named("the removed entry", &holding);
+        let lacking = commit_the_index("a base without the entry");
+        add_the_entry();
+        named("the added entry", &lacking);
+        remove_the_entry();
     }
 }
 

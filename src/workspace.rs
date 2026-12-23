@@ -47,6 +47,11 @@ pub(crate) const REVIEW_DIFF_FLAGS: &[&str] = &[
     // A gitmodules file's `ignore = all`, or `diff.ignoreSubmodules`, would
     // otherwise leave a submodule's change out of the diff a reviewer judges.
     "--ignore-submodules=none",
+    // With `diff.submodule` set to `log` or `diff`, Git writes a submodule's
+    // change in words of its own and leaves its mode line out, so the diff
+    // would not say that a repository was added or removed; `short` holds the
+    // `new file mode 160000` or `deleted file mode 160000` line.
+    "--submodule=short",
 ];
 
 pub(crate) const KEPT_PIN_SUFFIX: &str = "-kept";
@@ -690,7 +695,7 @@ impl Workspace {
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
         {
-            if line.len() < 3 || line[1] != b' ' {
+            if line.len() < 3 || line.get(1) != Some(&b' ') {
                 return Ok(Some(format!(
                     "the staged task still has unstaged or dirty nested-worktree state (`{}`); gates could observe bytes absent from the reviewed commit",
                     String::from_utf8_lossy(line)
