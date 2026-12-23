@@ -317,6 +317,15 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
     }
 }
 
+/// What Codex offers a model by default and no attempt gets: its web tool, the apps connected to the
+/// user's `ChatGPT` account, and plugins, which can bring an MCP server of their own. All three
+/// reach outside the sandbox. The MCP servers in the user's own Codex configuration stay.
+const TURNED_OFF: [&str; 3] = [
+    r#"web_search="disabled""#,
+    "features.apps=false",
+    "features.plugins=false",
+];
+
 /// Returns the arguments `codex` runs `run` with; the prompt goes on stdin.
 ///
 /// # Errors
@@ -349,6 +358,12 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push("-c".to_owned());
     args.push("skills.include_instructions=false".to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
+    // Of two `-c` settings of one key Codex takes the last, so these follow the profile's
+    // arguments. An `--enable` for apps or plugins there would still win; no caller passes one.
+    for setting in TURNED_OFF {
+        args.push("-c".to_owned());
+        args.push(setting.to_owned());
+    }
     args.push("-".to_owned());
     Ok(args)
 }
@@ -1089,6 +1104,12 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "skills.include_instructions=false",
             "-c",
             r#"model_verbosity="low""#,
+            "-c",
+            r#"web_search="disabled""#,
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.plugins=false",
             "-",
         ];
         let list = |head: &[&str]| -> Vec<String> {
@@ -1120,9 +1141,46 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox, checkout and approval policy, and list no \
-             skills"
+            "every attempt must name its own sandbox, checkout and approval policy, list no \
+             skills, and turn off the web tool, the account's apps and plugins"
         );
+    }
+
+    #[test]
+    fn the_settings_that_turn_things_off_follow_a_profiles_own() {
+        let own = [
+            r#"web_search="live""#,
+            "features.apps=true",
+            "features.plugins=true",
+        ];
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            for resume in [None, Some("019ff122-4d61")] {
+                let mut task = run(permissions, resume);
+                task.profile.extra_args = own
+                    .iter()
+                    .flat_map(|setting| ["-c".to_owned(), (*setting).to_owned()])
+                    .collect();
+                let args = build_args(&task).expect("valid fixture");
+                let settings: Vec<&str> = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c")
+                    .map(|pair| pair[1].as_str())
+                    .collect();
+                for (own, off) in own.into_iter().zip([
+                    r#"web_search="disabled""#,
+                    "features.apps=false",
+                    "features.plugins=false",
+                ]) {
+                    let key = own.split('=').next();
+                    let named: Vec<&str> = settings
+                        .iter()
+                        .copied()
+                        .filter(|setting| setting.split('=').next() == key)
+                        .collect();
+                    assert_eq!(named, [own, off], "{permissions:?}, resuming {resume:?}");
+                }
+            }
+        }
     }
 
     #[test]
