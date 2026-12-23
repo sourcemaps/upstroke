@@ -18,10 +18,11 @@ use crate::util::{DurabilityLedger, DurableStep, EntryObserved};
 #[cfg(windows)]
 use super::refuse_git_dir_over_budget;
 use super::{
-    Again, Destination, EffectHooks, InstanceTag, ObjectId, Primitive, Quiescence, Refusal,
+    Again, Destination, EffectHooks, InstanceTag, Leaf, ObjectId, Primitive, Quiescence, Refusal,
     RegistrationStore, RegistryHold, RemovalBinding, Slot, Snapshot, SnapshotHead, SnapshotInput,
     SnapshotName, SnapshotObject, VerifyFailure, WorkspaceManager, WriterProof, canonical_prefix,
-    funnel, funnel_lending, remove_tree_once_handles_close, tolerant_registry_access,
+    funnel, funnel_lending, refuse_reparse_points, remove_tree_once_handles_close,
+    tolerant_registry_access,
 };
 
 impl WorkspaceManager {
@@ -289,8 +290,9 @@ impl WorkspaceManager {
     /// never absorbed.
     ///
     /// The registration's deletion is made durable the same way, by a barrier
-    /// on the store that held it ([`sync_registration_removed`]), taken after
-    /// the checkout's and before the emptied store is removed.
+    /// on the store that held it and, for the repository's own store, one on
+    /// the common git directory above it ([`Self::sync_registration_removed`]),
+    /// taken after the checkout's and before the emptied store is removed.
     ///
     /// **The scan is a tolerant registry access, and nothing holds R-X.** The
     /// registration scan runs before any hook, through
@@ -411,8 +413,10 @@ impl WorkspaceManager {
     /// derivation is spelled below the pinned target first
     /// ([`Self::registration_spelled`]), before anything is touched, and
     /// refused there if the pin no longer holds; it is walked and removed
-    /// below the target. No `git worktree prune` runs, and no entry the scan
-    /// did not bind to this instance is touched.
+    /// below the target. With no registration bound, the store the barrier
+    /// opens is proven in the same place ([`Self::registration_unbound`]). No
+    /// `git worktree prune` runs, and no entry the scan did not bind to this
+    /// instance is touched.
     fn remove_bound(
         &self,
         slot: &Slot,
@@ -421,13 +425,14 @@ impl WorkspaceManager {
         registration: Option<&Path>,
         ledger: &DurabilityLedger,
     ) -> Result<(), UpstrokeError> {
-        let registration = registration
-            .map(|admin| self.registration_spelled(admin))
-            .transpose()?;
+        let admin = match registration {
+            Some(admin) => self.registration_spelled(admin)?,
+            None => self.registration_unbound(path)?,
+        };
         self.revalidate_acted_through_instance(
             Primitive::RemoveWorktree,
             Some((slot, tag)),
-            registration.as_deref(),
+            registration.is_some().then_some(admin.as_path()),
         )?;
         let present = match fs::symlink_metadata(path) {
             Ok(_) => true,
@@ -441,13 +446,13 @@ impl WorkspaceManager {
         };
         let checkout = if present {
             let contained = self.contained(path)?;
-            remove_tree_once_handles_close(&contained).map_err(|source| {
-                UpstrokeError::Filesystem {
+            if let Err(source) = remove_tree_once_handles_close(&contained) {
+                return Err(UpstrokeError::Filesystem {
                     operation: "remove",
-                    path: contained.clone(),
+                    path: contained,
                     source,
-                }
-            })?;
+                });
+            }
             contained
         } else {
             canonical_prefix(path)?
@@ -456,17 +461,17 @@ impl WorkspaceManager {
             message: format!("{} has no parent directory", checkout.display()),
         })?;
         sync_checkout_removed(&checkout, parent, ledger)?;
-        let Some(admin) = registration.as_deref() else {
+        if registration.is_none() {
             // No registration names this slot: nothing of the store is this
             // removal's to touch. That is also what an attempt that deleted
             // the registration and ended before its barrier leaves, so the
             // store is synced here too.
-            return sync_registration_removed(&self.registration_named_for(path)?, ledger);
-        };
-        if !self.registration_still_names(admin, path)? {
+            return self.sync_registration_removed(&admin, ledger);
+        }
+        if !self.registration_still_names(&admin, path)? {
             // Its identity metadata is already absent: forced cleanup
             // converges without inferring or deleting an admin path.
-            return sync_registration_removed(admin, ledger);
+            return self.sync_registration_removed(&admin, ledger);
         }
         let locked = admin.join("locked");
         match fs::remove_file(&locked) {
@@ -486,12 +491,14 @@ impl WorkspaceManager {
         // identity just now: only that proved registration is removed, and
         // the same way whether its `commondir` was written or a killed add
         // left it empty, which Git can enumerate nothing past.
-        remove_tree_once_handles_close(admin).map_err(|source| UpstrokeError::Filesystem {
-            operation: "remove",
-            path: admin.to_path_buf(),
-            source,
-        })?;
-        sync_registration_removed(admin, ledger)?;
+        if let Err(source) = remove_tree_once_handles_close(&admin) {
+            return Err(UpstrokeError::Filesystem {
+                operation: "remove",
+                path: admin,
+                source,
+            });
+        }
+        self.sync_registration_removed(&admin, ledger)?;
         // The store itself, when this removal left it empty, as `git worktree
         // prune` removed an emptied store; an `rmdir`, so it fails on a store
         // another registration still holds, and best effort, as Git's is. The
@@ -508,16 +515,64 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// The entry of the registration store Git names first for a checkout at
-    /// `path`: the checkout's own last component. It names what a removal with
-    /// no registration bound observes when it syncs the store, and nothing is
-    /// deleted by it: Git suffixes the name when another checkout holds it, so
-    /// it does not identify a registration.
-    fn registration_named_for(&self, path: &Path) -> Result<PathBuf, UpstrokeError> {
+    /// What a removal with no registration bound observes when it syncs the
+    /// store: the entry Git names first for a checkout at `path`, the
+    /// checkout's own last component. Nothing is deleted by it: Git suffixes
+    /// the name when another checkout holds it, so it does not identify a
+    /// registration.
+    ///
+    /// The store is proven here, before anything is touched, because the walk
+    /// of a bound registration does not reach it: an earlier attempt may have
+    /// deleted the registration there and been refused its barrier, and a
+    /// barrier taken through a link to another directory would answer for that
+    /// directory. A store pinned at derivation must still resolve to its
+    /// target, below which the entry is spelled
+    /// ([`Self::registration_spelled`]); the repository's own must not be a
+    /// link.
+    fn registration_unbound(&self, path: &Path) -> Result<PathBuf, UpstrokeError> {
         let name = path.file_name().ok_or_else(|| UpstrokeError::Git {
             message: format!("{} has no final component", path.display()),
         })?;
-        Ok(self.common_git_dir.join("worktrees").join(name))
+        let store = self.common_git_dir.join("worktrees");
+        if self.store == RegistrationStore::Own {
+            refuse_reparse_points(&self.common_git_dir, &store, Leaf::Directory)?;
+        }
+        self.registration_spelled(&store.join(name))
+    }
+
+    /// Make a registration's removal durable: [`sync_checkout_removed`]'s
+    /// barrier taken on the store that held `admin`, before the caller removes
+    /// the intent that names the slot. Without it a power loss could keep the
+    /// intent's removal and bring the registration back, with nothing left to
+    /// name its slot; one an interrupted add left torn then stops Git's
+    /// enumeration until an operator deletes it.
+    ///
+    /// It is taken whether or not this attempt deleted the registration, as
+    /// the checkout's is: a registration already gone is not proof that the
+    /// attempt which deleted it finished its barrier.
+    ///
+    /// The repository's own store can go too: every removal takes away the
+    /// store it emptied, and the next add makes another at the same path. The
+    /// store synced here is then not the one the registration was deleted
+    /// from, and what made that deletion durable is the old store's own
+    /// removal, held by the common git directory. That directory is therefore
+    /// synced as well, and after the store: a store taken away before the
+    /// first barrier is covered by the second. A store that is gone and was
+    /// not made again is synced there by [`sync_checkout_removed`]. No removal
+    /// takes away a store pinned at derivation, so its own barrier is enough.
+    fn sync_registration_removed(
+        &self,
+        admin: &Path,
+        ledger: &DurabilityLedger,
+    ) -> Result<(), UpstrokeError> {
+        let store = admin.parent().ok_or_else(|| UpstrokeError::Git {
+            message: format!("{} has no parent directory", admin.display()),
+        })?;
+        let there = sync_checkout_removed(admin, store, ledger)?;
+        if there && self.store == RegistrationStore::Own {
+            sync_directory_entry(store, ledger)?;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -637,14 +692,17 @@ impl WorkspaceManager {
 /// a checkout back into a directory that does not exist, and a rollback of
 /// the directory's own removal restores an empty one; what is made durable
 /// then is the directory's absence, in the execution root above it
-/// ([`sync_slot_directory_absent`]), recorded the same way with the directory
+/// ([`sync_directory_entry`]), recorded the same way with the directory
 /// as the entry observed. A `parent` absent while the checkout is present is
 /// impossible and is left to the error.
+///
+/// Answers whether `parent` was there to sync: `false` when its absence was
+/// synced above it instead.
 fn sync_checkout_removed(
     checkout: &Path,
     parent: &Path,
     ledger: &DurabilityLedger,
-) -> Result<(), UpstrokeError> {
+) -> Result<bool, UpstrokeError> {
     let present = match fs::symlink_metadata(checkout) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -665,9 +723,10 @@ fn sync_checkout_removed(
         },
     );
     match outcome {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !present => {
-            sync_slot_directory_absent(parent, ledger)
+            sync_directory_entry(parent, ledger)?;
+            Ok(false)
         }
         Err(source) => Err(UpstrokeError::Io {
             path: parent.to_path_buf(),
@@ -676,36 +735,19 @@ fn sync_checkout_removed(
     }
 }
 
-/// Make a registration's removal durable: [`sync_checkout_removed`]'s barrier
-/// taken on the store that held `admin`, before the caller removes the intent
-/// that names the slot. Without it a power loss could keep the intent's removal
-/// and bring the registration back, with nothing left to name its slot; one an
-/// interrupted add left torn then stops Git's enumeration until an operator
-/// deletes it.
+/// The barrier of the directory above `directory`, with `directory`'s presence
+/// read by `symlink_metadata` in the statement immediately before the barrier
+/// and carried on the record. The record is written whether or not the barrier
+/// held, and the barrier's error is the funnel's.
 ///
-/// It is taken whether or not this attempt deleted the registration, as the
-/// checkout's is: a registration already gone is not proof that the attempt
-/// which deleted it finished its barrier. A store that is gone too, removed
-/// with its last registration, is made durable in the common git directory
-/// above it.
-fn sync_registration_removed(admin: &Path, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
-    let store = admin.parent().ok_or_else(|| UpstrokeError::Git {
-        message: format!("{} has no parent directory", admin.display()),
-    })?;
-    sync_checkout_removed(admin, store, ledger)
-}
-
-/// The barrier [`sync_checkout_removed`] takes when the slot kind's directory
-/// is absent along with the checkout: the execution root above it synced,
-/// with the directory's presence read by `symlink_metadata` in the statement
-/// immediately before the barrier and carried on the record, so the
-/// directory's absence — and the checkout's with it — is durable before the
-/// intent that names the checkout is removed. The record is written whether
-/// or not the barrier held, and the barrier's error is the funnel's.
-fn sync_slot_directory_absent(
-    directory: &Path,
-    ledger: &DurabilityLedger,
-) -> Result<(), UpstrokeError> {
+/// [`sync_checkout_removed`] takes it on the execution root when the slot
+/// kind's directory is absent along with the checkout, so the directory's
+/// absence — and the checkout's with it — is durable before the intent that
+/// names the checkout is removed.
+/// [`WorkspaceManager::sync_registration_removed`] takes it on the common git
+/// directory whether or not the store is there: a store another removal took
+/// away may have been made again since.
+fn sync_directory_entry(directory: &Path, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
     let root = directory.parent().ok_or_else(|| UpstrokeError::Git {
         message: format!("{} has no parent directory", directory.display()),
     })?;

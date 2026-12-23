@@ -4030,29 +4030,53 @@ fn an_absent_registration_gitdir_is_already_gone_for_forced_cleanup() {
     assert!(!path.exists(), "the exact contained checkout is reclaimed");
 }
 
-/// The directory barriers `ledger` holds of `directory`, each with the entry
-/// it observed as (the entry, whether it was there), in order.
-fn barriers_of(ledger: &DurabilityLedger, directory: &Path) -> Vec<(PathBuf, bool)> {
-    ledger
-        .records()
-        .into_iter()
-        .filter(|record| record.step == DurableStep::SyncedDirectory && record.path == directory)
-        .filter_map(|record| record.entry.map(|entry| (entry.path, entry.present)))
-        .collect()
+/// Hold the directory barriers `ledger` has of `directories` to `expected`, in
+/// the order they were taken: the directory synced, the entry the barrier
+/// observed, and whether that entry was there.
+fn assert_barriers(
+    ledger: &DurabilityLedger,
+    directories: &[&Path],
+    expected: &[(&Path, &Path, bool)],
+    what: &str,
+) {
+    let records = ledger.records();
+    let taken: Vec<(&Path, &Path, bool)> = records
+        .iter()
+        .filter(|record| record.step == DurableStep::SyncedDirectory)
+        .filter(|record| directories.contains(&record.path.as_path()))
+        .filter_map(|record| {
+            let entry = record.entry.as_ref()?;
+            Some((record.path.as_path(), entry.path.as_path(), entry.present))
+        })
+        .collect();
+    assert_eq!(taken, expected, "{what}");
+}
+
+/// Remove `slot` with every barrier on `store` refused: what an attempt leaves
+/// that deleted the registration and could not make that durable.
+fn refuse_the_store_barrier(manager: &WorkspaceManager, slot: &Slot, store: &Path) {
+    let _fault = crate::util::fail_barriers_at(store);
+    let error = manager
+        .remove_worktree(&mut NoHooks, slot)
+        .expect_err("the store's barrier is refused");
+    assert!(
+        error.to_string().contains("injected barrier fault"),
+        "the removal ends at the barrier's own error: {error}"
+    );
 }
 
 /// A power loss after the intent's removal could bring a registration back
 /// with no intent naming its slot, and one an interrupted add left torn then
 /// stops Git's enumeration. The removal therefore syncs the store that held
 /// the registration, after the deletion: the entry the barrier observed is
-/// gone. When the store itself is gone, its absence is synced in the common
-/// git directory above it.
+/// gone. The common git directory above the store is synced after it, whether
+/// the store is there or gone, and once either way.
 #[test]
 fn a_registrations_deletion_is_made_durable_before_its_removal_returns() {
     let fixture = Fixture::created("registration-durable");
     let torn = fixture.add_task(&mut NoHooks, "alpha", 1);
     let whole = fixture.add_task(&mut NoHooks, "beta", 1);
-    let common = fixture.manager.common_git_dir().to_path_buf();
+    let common = fixture.manager.common_git_dir();
     let store = common.join("worktrees");
     tear_registration(&fixture.manager, &fixture.manager.slot_path(&torn));
     for (case, slot) in [
@@ -4067,10 +4091,11 @@ fn a_registrations_deletion_is_made_durable_before_its_removal_returns() {
             .manager
             .remove_worktree(&mut hooks, slot)
             .unwrap_or_else(|error| panic!("{case}: {error}"));
-        assert_eq!(
-            barriers_of(&hooks.ledger(), &store),
-            vec![(admin.clone(), false)],
-            "{case}: the store is synced once, after the registration went"
+        assert_barriers(
+            &hooks.ledger(),
+            &[&store, common],
+            &[(&store, &admin, false), (common, &store, true)],
+            case,
         );
         assert!(!admin.exists(), "{case}: the registration is removed");
     }
@@ -4081,10 +4106,18 @@ fn a_registrations_deletion_is_made_durable_before_its_removal_returns() {
         .manager
         .remove_worktree(&mut hooks, &whole)
         .expect("a removal with nothing left to remove");
-    assert_eq!(
-        barriers_of(&hooks.ledger(), &common),
-        vec![(store, false)],
-        "the store's own absence is synced in the common git directory"
+    let admin = store.join(
+        fixture
+            .manager
+            .slot_path(&whole)
+            .file_name()
+            .expect("a checkout name"),
+    );
+    assert_barriers(
+        &hooks.ledger(),
+        &[&store, common],
+        &[(&store, &admin, false), (common, &store, false)],
+        "the store's own absence is synced in the common git directory",
     );
 }
 
@@ -4096,37 +4129,237 @@ fn a_refused_registration_barrier_is_retaken_by_every_retry() {
     let fixture = Fixture::created("registration-barrier-retry");
     let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
     let checkout = fixture.manager.slot_path(&slot);
-    let store = fixture.manager.common_git_dir().join("worktrees");
+    let common = fixture.manager.common_git_dir();
+    let store = common.join("worktrees");
     let admin = store.join(checkout.file_name().expect("a checkout name"));
     assert!(admin.is_dir(), "registered under its own name");
 
-    let fault = crate::util::fail_barriers_at(&store);
     for attempt in ["the removal", "its retry, with nothing left to delete"] {
-        let error = fixture
-            .manager
-            .remove_worktree(&mut NoHooks, &slot)
-            .expect_err("the store's barrier is refused");
-        assert!(
-            error.to_string().contains("injected barrier fault"),
-            "{attempt}: ends at the barrier's own error: {error}"
-        );
+        refuse_the_store_barrier(&fixture.manager, &slot, &store);
         assert!(
             !checkout.exists() && !admin.exists() && store.is_dir(),
             "{attempt}: the checkout and its registration are gone, the store is not"
         );
     }
-    drop(fault);
 
     let mut hooks = harness().0.recording_durability();
     fixture
         .manager
         .remove_worktree(&mut hooks, &slot)
         .expect("the barrier holds");
-    assert_eq!(
-        barriers_of(&hooks.ledger(), &store),
-        vec![(admin, false)],
-        "the retry that converges took the barrier the first attempt was refused"
+    assert_barriers(
+        &hooks.ledger(),
+        &[&store, common],
+        &[(&store, &admin, false), (common, &store, true)],
+        "the retry that converges took the barrier the first attempt was refused",
     );
+}
+
+/// The store a retry finds need not be the one its registration was deleted
+/// from. Another removal takes away the store this one emptied, and an add
+/// makes another at the same path, so a barrier on the store alone would
+/// answer for a directory that never held the registration. The common git
+/// directory, which held the old store, is synced after the store, and a
+/// barrier refused there ends the retry as well.
+#[test]
+fn a_retry_over_a_store_made_again_also_syncs_the_common_git_directory() {
+    let fixture = Fixture::created("registration-store-made-again");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let common = fixture.manager.common_git_dir();
+    let store = common.join("worktrees");
+    let admin = store.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered under its own name");
+    refuse_the_store_barrier(&fixture.manager, &slot, &store);
+    fs::remove_dir(&store).expect("another removal takes the emptied store away");
+    let beside = fixture.add_task(&mut NoHooks, "beta", 1);
+    assert!(store.is_dir(), "the add made the store again");
+
+    let fault = crate::util::fail_barriers_at(common);
+    let error = fixture
+        .manager
+        .remove_worktree(&mut NoHooks, &slot)
+        .expect_err("the common git directory's barrier is refused");
+    assert!(
+        error.to_string().contains("injected barrier fault"),
+        "the retry ends at the barrier's own error: {error}"
+    );
+    drop(fault);
+
+    let mut hooks = harness().0.recording_durability();
+    fixture
+        .manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect("both barriers hold");
+    assert_barriers(
+        &hooks.ledger(),
+        &[&store, common],
+        &[(&store, &admin, false), (common, &store, true)],
+        "the store as it is now, and then the directory that held the old one",
+    );
+    let beside = fixture.manager.slot_path(&beside);
+    assert!(
+        beside.is_dir()
+            && store
+                .join(beside.file_name().expect("a checkout name"))
+                .is_dir(),
+        "the other checkout and its registration are untouched"
+    );
+}
+
+/// A retry whose registration an earlier attempt deleted binds nothing, and a
+/// barrier taken through a link would answer for the directory it names. A
+/// link planted at the store since the manager was derived therefore refuses
+/// the retry, before its scan or at its `Before` hook, as it refuses a removal
+/// that bound its registration
+/// ([`a_store_linked_after_derive_refuses_the_removal_at_the_link`]). With the
+/// real store back, the retry takes its barrier there.
+#[test]
+fn a_retry_with_no_registration_left_refuses_a_store_linked_after_derive() {
+    let fixture = Fixture::created("registration-gone-store-linked");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let common = fixture.manager.common_git_dir();
+    let store = common.join("worktrees");
+    let admin = store.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered under its own name");
+    refuse_the_store_barrier(&fixture.manager, &slot, &store);
+    let moved = store.with_extension("moved-away");
+    let victim = fixture.root.join("victim");
+    fs::create_dir(&victim).expect("another directory");
+    let exchange = || {
+        fs::rename(&store, &moved).expect("move the real store aside");
+        plant_directory_link(&victim, &store);
+    };
+    for at_hook in [true, false] {
+        let result = if at_hook {
+            let mut hooks = AtPhase::new(slot.remove_site(), HookPhase::Before, exchange);
+            fixture.manager.remove_worktree(&mut hooks, &slot)
+        } else {
+            exchange();
+            fixture.manager.remove_worktree(&mut NoHooks, &slot)
+        };
+        let error = result.expect_err("a link at the store refuses the retry");
+        let message = refusal_of(&error);
+        assert!(
+            message.contains("symlink or reparse point")
+                && message.contains(&store.display().to_string()),
+            "at the hook {at_hook}: the refusal names the link: {message}"
+        );
+        super::fixture::unlink_directory(&store);
+        fs::rename(&moved, &store).expect("the real store back");
+    }
+
+    let mut hooks = harness().0.recording_durability();
+    fixture
+        .manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect("the real store takes the barrier");
+    assert_barriers(
+        &hooks.ledger(),
+        &[&store, common],
+        &[(&store, &admin, false), (common, &store, true)],
+        "the retry that converges",
+    );
+}
+
+/// The same retry where the store was a link when the manager was derived. The
+/// registration was deleted below the pinned target, so a store that is no
+/// longer that link refuses the retry, and the barrier is taken on the target
+/// itself, whose link is not this removal's to take away.
+///
+/// **Admission.** As for T-PIN-2: the registration is made in this process,
+/// which inherits nothing, and the manager is derived and every removal made
+/// in a [`pinned_store_retry_child`] that inherits the run's canonical common
+/// directory as an absolute `GIT_COMMON_DIR`.
+#[test]
+fn a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost() {
+    let fixture = Fixture::created("pin-retry");
+    fixture.add_task(&mut NoHooks, "alpha", 1);
+    link_store_to(&fixture, &fixture.root.join("pinned"));
+    let outcome = run_pin_child("pinned_store_retry_child", &fixture, "pin-retry", &[]);
+    report_cases(&[("pin-retry".to_owned(), outcome)]);
+}
+
+/// The child of [`a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost`],
+/// over the store its parent linked: each loss of the store, made at the
+/// retry's `Before` hook and before its scan, and then the retry with the link
+/// back.
+#[test]
+#[ignore = "linked child of the pinned-store tests"]
+fn pinned_store_retry_child() {
+    let handed = PinChild::handed();
+    handed.case_of([("pin-retry", ())]);
+    let manager = handed.derive("derive the manager over the linked store");
+    let slot = Slot::Task {
+        key: "alpha".to_owned(),
+        generation: 1,
+    };
+    let checkout = manager.slot_path(&slot);
+    let common = manager.common_git_dir();
+    let store = common.join("worktrees");
+    let target = pinned_target(&handed.root.join("pinned"));
+    let admin = target.join(checkout.file_name().expect("a checkout name"));
+    assert!(admin.is_dir(), "registered below the target");
+    refuse_the_store_barrier(&manager, &slot, &target);
+    assert!(
+        !checkout.exists() && !admin.exists(),
+        "the checkout and its registration are gone"
+    );
+    let substitute = handed.root.join("substitute");
+    fs::create_dir(&substitute).expect("another directory");
+    for (loss, found) in [
+        (StoreLoss::Repointed, "now resolves to"),
+        (
+            StoreLoss::PlainDirectory,
+            "is now a plain directory, not a link",
+        ),
+        (StoreLoss::Removed, "is gone"),
+    ] {
+        let lose = || {
+            super::fixture::unlink_directory(&store);
+            match loss {
+                StoreLoss::Removed => {}
+                StoreLoss::PlainDirectory => {
+                    fs::create_dir(&store).expect("a plain directory at the store");
+                }
+                StoreLoss::Repointed => plant_directory_link(&substitute, &store),
+            }
+        };
+        for at_hook in [true, false] {
+            let result = if at_hook {
+                let mut hooks = AtPhase::new(slot.remove_site(), HookPhase::Before, lose);
+                manager.remove_worktree(&mut hooks, &slot)
+            } else {
+                lose();
+                manager.remove_worktree(&mut NoHooks, &slot)
+            };
+            let error = result.expect_err("a lost store refuses the retry");
+            let message = refusal_of(&error);
+            assert!(
+                message.contains("when this run's manager was derived") && message.contains(found),
+                "{loss:?}, at the hook {at_hook}: the refusal names the loss: {message}"
+            );
+            match loss {
+                StoreLoss::Removed => {}
+                StoreLoss::PlainDirectory => fs::remove_dir(&store).expect("the directory gone"),
+                StoreLoss::Repointed => super::fixture::unlink_directory(&store),
+            }
+            plant_directory_link(&target, &store);
+        }
+    }
+
+    let mut hooks = harness().0.recording_durability();
+    manager
+        .remove_worktree(&mut hooks, &slot)
+        .expect("the pinned store takes the barrier");
+    assert_barriers(
+        &hooks.ledger(),
+        &[&target, &store, common],
+        &[(&target, &admin, false)],
+        "the retry that converges",
+    );
+    assert_pinned_link(&store, &target, "the retry that converges");
 }
 
 /// A registration another process removes between this removal's scan and its
