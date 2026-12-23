@@ -149,6 +149,10 @@ impl AgentAdapter for AntigravityAdapter {
              upstroke, not something confirmed here",
         ))
     }
+
+    fn check_before_start(&self, workspace: &Path) -> Result<(), UpstrokeError> {
+        refuse_named_programs(workspace)
+    }
 }
 
 fn cli() -> Invocation {
@@ -158,25 +162,25 @@ fn cli() -> Invocation {
 /// Refuses a checkout that holds one of `PROGRAM_FOLDERS` as anything but a folder holding only
 /// `PASSING_ENTRIES`: the CLI starts the hooks, MCP servers and plugins such a folder names, as
 /// the user, in a read-only attempt too, and no flag or setting found turns all of that off. The
-/// check is made once, when the command is built, so an entry that appears later is met by the
-/// next attempt.
+/// check is made when the command is built and again right before its process starts, so an entry
+/// that appears while the attempt waits for its slot is refused too.
 fn refuse_named_programs(checkout: &Path) -> Result<(), UpstrokeError> {
     for name in PROGRAM_FOLDERS {
         let found = refusing_entry(checkout, name).map_err(|cause| UpstrokeError::Refused {
             message: format!(
-                "the checkout's {name:?} cannot be read ({cause}). A worker must not add or \
-                 remove it unless its task says so. The Antigravity CLI starts the programs such \
-                 a folder names, outside the limits upstroke sets. The person running upstroke \
-                 can remove it from the repository, or select a different agent."
+                "A worker must not add or remove the entry named here unless its task says so. \
+                 The checkout's {name:?} cannot be read ({cause}). The Antigravity CLI starts the \
+                 programs such a folder names, outside the limits upstroke sets. The person \
+                 running upstroke can remove it from the repository, or select a different agent."
             ),
         })?;
         if let Some(entry) = found {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "the checkout holds {:?}. A worker must not add or remove it unless its task \
-                     says so. The Antigravity CLI starts the programs such a folder names, \
-                     outside the limits upstroke sets. The person running upstroke can remove it \
-                     from the repository, or select a different agent.",
+                    "A worker must not add or remove the entry named here unless its task says \
+                     so. The checkout holds {:?}. The Antigravity CLI starts the programs such a \
+                     folder names, outside the limits upstroke sets. The person running upstroke \
+                     can remove it from the repository, or select a different agent.",
                     entry.as_path()
                 ),
             });

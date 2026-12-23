@@ -497,10 +497,10 @@ mod suite {
 
     fn names_programs(entry: &Path) -> String {
         format!(
-            "the checkout holds {entry:?}. A worker must not add or remove it unless its task \
-             says so. The Antigravity CLI starts the programs such a folder names, outside the \
-             limits upstroke sets. The person running upstroke can remove it from the \
-             repository, or select a different agent."
+            "A worker must not add or remove the entry named here unless its task says so. The \
+             checkout holds {entry:?}. The Antigravity CLI starts the programs such a folder \
+             names, outside the limits upstroke sets. The person running upstroke can remove it \
+             from the repository, or select a different agent."
         )
     }
 
@@ -665,10 +665,10 @@ mod suite {
 
         let cannot_be_read = |name: &str, cause: &std::io::Error| {
             format!(
-                "the checkout's {name:?} cannot be read ({cause}). A worker must not add or \
-                 remove it unless its task says so. The Antigravity CLI starts the programs such \
-                 a folder names, outside the limits upstroke sets. The person running upstroke \
-                 can remove it from the repository, or select a different agent."
+                "A worker must not add or remove the entry named here unless its task says so. \
+                 The checkout's {name:?} cannot be read ({cause}). The Antigravity CLI starts the \
+                 programs such a folder names, outside the limits upstroke sets. The person \
+                 running upstroke can remove it from the repository, or select a different agent."
             )
         };
         let tree = scratch("antigravity-unreadable-checkout");

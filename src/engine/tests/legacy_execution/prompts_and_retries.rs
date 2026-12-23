@@ -330,59 +330,73 @@ fn a_refused_antigravity_reviewer_gives_the_next_worker_no_order_to_remove_files
         Err(UpstrokeError::Refused { message }) => message,
         other => panic!("the reviewer was not refused: {other:?}"),
     };
-    let task = Task {
-        id: TaskId::from("t1"),
-        kind: TaskKind::Implement,
-        title: "Do the thing".to_owned(),
-        body: String::new(),
-        depends_on: Vec::new(),
-        acceptance: Vec::new(),
-        path_hints: Vec::new(),
-        suggested_tier: None,
-        min_tier: None,
-        artifacts_in: Vec::new(),
-        artifacts_out: Vec::new(),
+    let subject = crate::engine::assembly::WorkerSubject {
+        title: "Do the thing",
+        body: "",
+        acceptance: &[],
+        artifacts_in: &[],
+        artifacts_out: &[],
     };
+    let invocation = crate::runner::InvocationId::attempt(
+        crate::topology::registry::TaskKey(0),
+        crate::topology::events::GenerationId(0),
+        crate::topology::events::AttemptNumber(1),
+        crate::runner::invocation::AttemptRole::ReviewPass(0),
+        0,
+    );
+    let entry = format!("{:?}", Path::new(".agents").join("n"));
+    let order = format!(
+        "A worker must not add or remove the entry named here unless its task says so. The \
+         checkout holds {}",
+        entry.strip_suffix('"').expect("a closing double quote")
+    );
     let longest = "n".repeat(255);
     for name in ["notes.txt", longest.as_str()] {
         let message = refused.replace("notes.txt", name);
-        let result = review::ReviewResult::Unavailable {
-            status: OutcomeStatus::AgentError,
-            detail: format!("review command setup failed: {message}"),
-            limit_message: None,
-        };
-        let failure = review_failure(result, false).expect("an unavailable reviewer fails");
-        let feedback = events::Feedback {
-            attempt: 1,
-            tier: "mid".to_owned(),
-            summary: failure.reason.clone(),
-            detail: failure.feedback.clone(),
-            human: false,
-        };
-        let entry = Path::new(".agents").join(name);
-        let order = format!(
-            "the checkout holds {entry:?}. A worker must not add or remove it unless its task \
-             says so."
-        );
-        for resumed in [false, true] {
-            let retry = crate::engine::attempt::RetryBrief {
-                resumed,
-                feedback: vec![feedback.clone()],
+        let before_its_start = UpstrokeError::from(crate::runner::RunnerError::never_started(
+            &invocation,
+            UpstrokeError::Refused {
+                message: message.clone(),
+            },
+        ));
+        for (refused_at, detail) in [
+            ("build", format!("review command setup failed: {message}")),
+            (
+                "start",
+                format!("review process failed: {before_its_start}"),
+            ),
+        ] {
+            let result = review::ReviewResult::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
             };
-            let prompt = materialize_prompt(
-                crate::engine::assembly::WorkerSubject::of(&task),
-                &[],
-                tree.path(),
-                Some(&retry),
-            );
-            let case = format!("a name of {} bytes, resumed {resumed}", name.len());
-            assert!(prompt.contains(&order), "{case}: {prompt}");
-            assert!(
-                !prompt.contains("Remove it from the repository"),
-                "{case}: {prompt}"
-            );
-            if name == "notes.txt" {
-                assert!(prompt.contains(&message), "{case}: {prompt}");
+            let failure = review_failure(result, false).expect("an unavailable reviewer fails");
+            let feedback = events::Feedback {
+                attempt: 1,
+                tier: "mid".to_owned(),
+                summary: failure.reason.clone(),
+                detail: failure.feedback.clone(),
+                human: false,
+            };
+            for resumed in [false, true] {
+                let retry = crate::engine::attempt::RetryBrief {
+                    resumed,
+                    feedback: vec![feedback.clone()],
+                };
+                let prompt = materialize_prompt(subject, &[], tree.path(), Some(&retry));
+                let case = format!(
+                    "a name of {} bytes, refused at its {refused_at}, resumed {resumed}",
+                    name.len()
+                );
+                assert!(prompt.contains(&order), "{case}: {prompt}");
+                assert!(
+                    !prompt.contains("Remove it from the repository"),
+                    "{case}: {prompt}"
+                );
+                if name == "notes.txt" && refused_at == "build" {
+                    assert!(prompt.contains(&message), "{case}: {prompt}");
+                }
             }
         }
     }

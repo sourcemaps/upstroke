@@ -55,6 +55,7 @@ use super::recover::{
 use super::run::TopologyRun;
 use super::seams::{IdSource, NoTopologyHooks, RealIds, SystemClock, TopologyHooks};
 use super::select::Ceiling;
+use super::start_check::start_checked;
 use super::startup::{CensusInputs, WorktreeLocked, startup_census};
 
 pub struct FreshPrepared {
@@ -335,6 +336,7 @@ impl FreshLeased {
                 base,
             )?),
         };
+        let runner = start_checked(runner, harness.adapters.shared());
         let runner = profiled(runner, &analysis.config.pools);
         let census = startup_census(
             WorktreeLocked::from(worktree),
@@ -684,6 +686,7 @@ impl ResumeVerified {
                 base,
             )?),
         };
+        let runner = start_checked(runner, harness.adapters.shared());
         let runner = profiled(runner, &config.pools);
         one_spelling(&include_spelling, &manager)?;
         let paths = RunPaths::from_parts(
