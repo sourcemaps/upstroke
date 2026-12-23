@@ -97,12 +97,13 @@ contexts (`upstroke-ci`, `upstroke-pr-policy`) green; frontier review of the exa
 (`claude-opus-5-5` at the lane's `effort_for` level — default `max` in `review-three.sh` — single
 `frontier` pass on non-feature lanes and `frontier` + `regression` on `feature/` lanes per
 `scripts/lane.sh`, the verdict posted to the PR as one SHA-bound comment); triage: serious P1s
-relevant to the change and any `security-trust` P2 are fixed and re-reviewed; a `MUST` deviation
-in touched code and any finding carrying a failing test, reproduction or mutation witness are
-fixed whatever their label; unwitnessed, non-`MUST`, non-`security-trust` P2s in `P0–P1` lanes may
-be `deferred` or `accepted-risk` when filed once under `findings/`; unwitnessed, non-`MUST`,
-non-`security-trust` P3s may be `accepted-risk` ledger-only; enqueue once green, and the merge
-queue lands the merge commit after both contexts pass on the entry it builds. The PR body must
+relevant to the change and any `security-trust` P2 or P3 are fixed and re-reviewed; a `MUST`
+deviation in touched code, and any P0–P2 carrying a failing test, reproduction or mutation witness,
+are fixed whatever their label; unwitnessed, non-`MUST`, non-`security-trust` P2s in `P0–P1` lanes
+may be `deferred` or `accepted-risk` when filed once under `findings/`; any other P3 to which its
+review gives a category is not recorded (no row, no file, no fix, no new review); enqueue once
+green, and the merge queue lands the merge commit after both contexts pass on the entry it builds.
+The PR body must
 carry the six sections and the exact canonical ledger header; run `validate-pr-body.sh` against it
 locally.
 
@@ -154,7 +155,7 @@ the owner's read of that PR's diff. `MAINTAINING.md` step 7 governs.
 | `docs/` | GitHub Pages source for upstroke.rs (anything added there is published). Per-module internal notes were retired on 2026-12-15; concise Rustdoc lives inline in `src/` (§13), and historical essays remain in git history |
 | `.github/scripts/` | The 5 `test-*.sh` gates and the `validate-*` helpers they exercise |
 | `scripts/pr-ready-audit.sh` | Lane readiness audit: maintains `lane:*` and `ready-to-merge`, enqueues with `--enqueue` |
-| `findings/` | The standing finding ledger, one file per tracked open finding (`deferred`, `security-trust`, uncategorised-review P3 `accepted-risk`, and P2+ `accepted-risk`; unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay in their PR body ledger); `findings/README.md` names and shapes a finding, `findings/PROCESS.md` is how the ledger is worked |
+| `findings/` | The standing finding ledger, one file per tracked open finding; `findings/README.md` names and shapes a finding, `findings/PROCESS.md` is how the ledger is worked |
 | `effects/` | The effect-governance allowlists the `src/effects/tests.rs` census enforces |
 | `src/` | One crate: `plan/` (ingestion), `agent/` (the Claude Code, Copilot and Codex adapters, with `proc/` for subprocess handling), `engine/` (the conductor), `topology/` (the v0.2 execution topology), `runner/` (host and container execution), `events/`, `validate/`, `status/`, `effects/`, `connect/`, `capacity/` (the estimator, the machine-level fold, the usage-report schema), `tracker/` (the capacity tracker: provider endpoints and the `curl` transport), and flat modules such as `review.rs`, `gates.rs`, `ladder.rs`, `route.rs`, `rundir.rs`, `workspace.rs`, `workspace_manager.rs`, `export.rs`. Large modules are being split into per-concern children; check the tree rather than this list |
 
