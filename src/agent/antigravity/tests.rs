@@ -391,6 +391,8 @@ mod suite {
         assert_eq!(flags, expected.split(' ').collect::<Vec<_>>());
         let mut expected = json!({
             "toolPermission": "request-review",
+            "agentMode": "accept-edits",
+            "allowNonWorkspaceAccess": false,
             "permissions": {
                 "allow": ["command(cargo test)"],
                 "deny": ["command(curl)", "command(wget)"],
@@ -408,6 +410,8 @@ mod suite {
         let (_, settings) = flags_and_settings(&task_run(PermissionMode::ReadOnly));
         let expected = json!({
             "toolPermission": "request-review",
+            "agentMode": "",
+            "allowNonWorkspaceAccess": false,
             "permissions": { "deny": ["write_file(*)", "command(*)"] },
         });
         assert_eq!(settings, expected, "and nothing is allowed");
@@ -747,7 +751,7 @@ mod suite {
     #[test]
     fn settings_over_the_inline_bound_are_refused_with_their_length() {
         let mut run = task_run(PermissionMode::Edit);
-        run.gate_cmds = vec!["x".repeat(8_078)];
+        run.gate_cmds = vec!["x".repeat(8_019)];
         assert_eq!(built(&run).last().map(String::len), Some(8_192));
         run.gate_cmds[0].push('x');
         let one_over = refused(&run);
@@ -755,7 +759,7 @@ mod suite {
         run.gate_cmds = (0..160)
             .map(|index| format!("echo {index} {}", "x".repeat(900)))
             .collect();
-        for (message, length) in [(one_over, "8193"), (refused(&run), "147352")] {
+        for (message, length) in [(one_over, "8193"), (refused(&run), "147411")] {
             assert!(message.contains(length), "{message}");
             assert!(message.contains("8192"), "{message}");
         }
@@ -775,11 +779,11 @@ mod suite {
 
     #[test]
     fn arguments_are_passed_at_their_byte_bound_and_refused_one_byte_over() {
-        let emoji = "\u{1F600}".repeat(3_934);
+        let emoji = "\u{1F600}".repeat(3_919);
         for (at_the_bound, one_over) in [
-            (extra("x".repeat(15_738)), extra("x".repeat(15_739))),
-            (extra(format!("{emoji}xx")), extra(format!("{emoji}xxx"))),
-            (resumed("x".repeat(15_728)), resumed("x".repeat(15_729))),
+            (extra("x".repeat(15_679)), extra("x".repeat(15_680))),
+            (extra(format!("{emoji}xxx")), extra(format!("{emoji}xxxx"))),
+            (resumed("x".repeat(15_669)), resumed("x".repeat(15_670))),
         ] {
             let args = built(&at_the_bound);
             let counted: usize = args.iter().map(|arg| arg.len() + 2).sum();
@@ -807,10 +811,10 @@ mod suite {
             run
         };
         for (run, length, bound) in [
-            (extra("x".repeat(32_495)), "32757", "16000"),
-            (resumed("x".repeat(32_486)), "32758", "16000"),
-            (quoted(4_062), "16367", "8192"),
-            (quoted(4_066), "16383", "8192"),
+            (extra("x".repeat(32_436)), "32757", "16000"),
+            (resumed("x".repeat(32_427)), "32758", "16000"),
+            (quoted(4_047), "16366", "8192"),
+            (quoted(4_051), "16382", "8192"),
         ] {
             let message = refused(&run);
             assert!(message.contains(length), "{message}");

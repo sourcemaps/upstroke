@@ -213,8 +213,10 @@ fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::P
 /// `--model` with the profile's model, `--effort` when the profile asks for one and the model's
 /// name does not fix it, `--settings` with the session settings as inline JSON, `--resume` for a
 /// resumed session, and last the profile's `extra_args` as given. The settings set
-/// `toolPermission` to `request-review`; they deny a read-only run every file write and command,
-/// and allow an edit run exactly its gate commands while denying `curl` and `wget`.
+/// `toolPermission` to `request-review`, `agentMode` to `accept-edits` for an edit run and to the
+/// CLI's default mode for a read-only one, and `allowNonWorkspaceAccess` to `false`; they deny a
+/// read-only run every file write and command, and allow an edit run exactly its gate commands
+/// while denying `curl` and `wget`.
 ///
 /// # Errors
 ///
@@ -368,6 +370,13 @@ fn join_levels(levels: &[Effort]) -> String {
 struct SessionSettings {
     #[serde(rename = "toolPermission")]
     tool_permission: &'static str,
+    /// Named in both modes: a session without it starts in the CLI's `auto` mode wherever that is
+    /// offered, and there the CLI runs commands no rule allows.
+    #[serde(rename = "agentMode")]
+    agent_mode: &'static str,
+    /// Named because the user's own settings can turn it on.
+    #[serde(rename = "allowNonWorkspaceAccess")]
+    allow_non_workspace_access: bool,
     permissions: Permissions,
 }
 
@@ -380,18 +389,26 @@ struct Permissions {
 
 fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
     let rules = run.gate_cmds.iter().map(|gate| gate_rule(gate));
-    let permissions = match run.profile.permissions {
-        PermissionMode::ReadOnly => Permissions {
-            allow: None,
-            deny: ["write_file(*)", "command(*)"],
-        },
-        PermissionMode::Edit => Permissions {
-            allow: Some(rules.collect::<Result<_, _>>()?),
-            deny: ["command(curl)", "command(wget)"],
-        },
+    let (agent_mode, permissions) = match run.profile.permissions {
+        PermissionMode::ReadOnly => (
+            "",
+            Permissions {
+                allow: None,
+                deny: ["write_file(*)", "command(*)"],
+            },
+        ),
+        PermissionMode::Edit => (
+            "accept-edits",
+            Permissions {
+                allow: Some(rules.collect::<Result<_, _>>()?),
+                deny: ["command(curl)", "command(wget)"],
+            },
+        ),
     };
     let settings = SessionSettings {
         tool_permission: "request-review",
+        agent_mode,
+        allow_non_workspace_access: false,
         permissions,
     };
     let text = serde_json::to_string(&settings).map_err(|error| UpstrokeError::Agent {
