@@ -11,7 +11,8 @@
 //! no answer timestamp (`as_of` is `None`).
 //!
 //! Unlike Claude Code and Codex, whose window readers preserve each CLI's
-//! reported percentage number verbatim, Antigravity reports a remaining share
+//! reported percentage number verbatim (except that a Claude Code share below
+//! 0.005 is written as `0`), Antigravity reports a remaining share
 //! (`remaining_fraction` in `[0, 1]`). Under the Q2 conversion exception, this
 //! reader inverts that share to `used_percent` and rounds to hundredths of a
 //! percent (`bp = round((1 - share) * 10_000)`, clamped to `10_000`), emitting

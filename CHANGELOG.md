@@ -64,7 +64,8 @@
   `buckets` are malformed, without voiding valid primary Gemini `windows`, while failing closed as
   `cli-answer-unrecognised` if a group matches both Gemini and third-party predicates; other
   unrelated groups are ignored, and `as_of` and `age_seconds` stay `null`).
-  Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  Unlike Claude Code and Codex (whose reported used percentages pass through as given, except that a
+  Claude Code share below 0.005 prints as `0`),
   Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
   hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
   decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero
@@ -73,6 +74,14 @@
   and voids the whole read (`cli-answer-unrecognised`). An absent, `null`, or empty `reset_time`
   yields `resets_at: null`, while an invalid, out-of-range, or non-future `reset_time` marks only
   that window `unreadable` without voiding its sibling.
+- Three cases are repaired in which `upstroke capacity --windows` printed a document that Upstroke's
+  own strict reader of saved window documents refuses whole; no command uses that reader yet. A
+  known model that Claude Code lists more than once is now one row. An unreadable row never replaces
+  one that can be read. If the rows that can be read differ, the one row has the highest use and
+  `resets_at` is `null`, so the document gives no reset time for such a model. A share below 0.005
+  percent prints as `0`, where a very small one printed as `1e-8` and negative zero as `-0.0`. A
+  pool in the pools file whose `agent` is empty or blank is now refused like one with no `agent`,
+  where it loaded with a warning before: give it its agent's name, such as `claude-code`.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
