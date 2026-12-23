@@ -619,8 +619,11 @@ and the loosest fix set with nothing said. Thirteen prefixes, eleven lanes, elev
 category is the one the name **begins with** — before the `_` in a `fix-P3/<category>_<desc>` name,
 and at the front of a `bulk-fix-P3/` slug, so `bulk-fix-P3/docs-contract-sweep` is a `docs-contract`
 batch. It ends at a word boundary, so `docs-contractual-review` begins with `docs` and not with a
-category. A P3 name that carries none is reviewed at high, like any other code fix; a branch that
-is not passed, or that has neither P3 prefix, is reviewed at max. Fail expensive, never cheap.
+category. A P3 name that carries none is reviewed at high, like any other code fix. `lane_for` puts
+no branch without a P3 prefix in this lane. Should `effort_for` still be asked for this lane with
+one, it answers low where the part after the first slash (the whole name, if it has none) begins
+with the `docs-contract` category. With any other such branch, or with no branch, it answers max.
+Fail expensive, never cheap.
 The review of a `findings/` branch asks one question: whether any finding it files
 duplicates one already filed. There is one exception: a `findings/` pull request that records a
 red, where each pass also checks every fact the record gives against the logs and the source
