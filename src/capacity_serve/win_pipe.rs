@@ -1968,6 +1968,8 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    use std::convert::Infallible;
+    #[cfg(windows)]
     use std::ffi::OsString;
     #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt as _;
@@ -2166,9 +2168,144 @@ mod tests {
         );
     }
 
-    /// How long one read, write or connect of a test may take.
+    /// How long one read, write or connect of a test may take, and how long a
+    /// test waits for the work of a thread to be over.
     #[cfg(windows)]
     const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// A thread that runs work for a test, and the one owner of that thread.
+    ///
+    /// [`TestThread::answer`] uses the owner up and gives what the work
+    /// returned. An owner dropped before that, as when its test unwinds, stops
+    /// the signal and joins the thread. So no thread outlives its owner, and a
+    /// panic of the thread fails the test.
+    ///
+    /// A join while the work still runs relies on this: every wait of the work
+    /// ends at a deadline of its own or when `stop` stops. Such a join can hang
+    /// only when a stop does not end a wait, which is a defect in the cancelling
+    /// itself, and then the time limit of the job that runs the tests ends it.
+    #[cfg(windows)]
+    struct TestThread<T> {
+        /// The signal that ends the waits of the work.
+        stop: StopSignal,
+        /// The thread, which returns the work's answer. `None` once it is
+        /// joined.
+        worker: Option<thread::JoinHandle<T>>,
+        /// The receiving end of a channel that nothing is sent on. The thread
+        /// holds the sending end until the work has returned or panicked, and
+        /// a receive ends then.
+        over: mpsc::Receiver<Infallible>,
+    }
+
+    #[cfg(windows)]
+    impl<T> TestThread<T> {
+        /// Runs `work` on a new thread. `stop` is the signal that ends the waits
+        /// of `work`.
+        fn new<F>(stop: &StopSignal, work: F) -> Self
+        where
+            T: Send + 'static,
+            F: FnOnce() -> T + Send + 'static,
+        {
+            let (working, over) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                // Dropped once the work is over, whether it returned or
+                // panicked.
+                let _working = working;
+                work()
+            });
+            Self {
+                stop: stop.clone(),
+                worker: Some(worker),
+                over,
+            }
+        }
+
+        /// Waits until [`TEST_DEADLINE`] for the work to be over, joins the
+        /// thread and gives the work's answer.
+        ///
+        /// Work that is over in time leaves the signal alone, because the test
+        /// goes on with it. When the work is late, the signal is stopped before
+        /// the join, and the test fails for the lateness, whatever the thread
+        /// does after the stop. When work that was in time panicked, the test
+        /// fails with that panic.
+        #[track_caller]
+        fn answer(mut self) -> T {
+            let late =
+                self.over.recv_timeout(TEST_DEADLINE) == Err(mpsc::RecvTimeoutError::Timeout);
+            if late {
+                // The owner still holds the thread here, so when the stop fails,
+                // the owner's drop joins it.
+                self.stop
+                    .stop()
+                    .expect("the signal of a thread that did not answer in time is stopped");
+            }
+            let worker = self.worker.take().expect("the thread is not joined yet");
+            let joined = worker.join();
+            assert!(!late, "the thread did not answer in time");
+            match joined {
+                Ok(answer) => answer,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+
+        /// Waits until Windows says that the thread has an operation pending
+        /// that it issued. The test fails when the thread has finished instead,
+        /// or when [`TEST_DEADLINE`] passes first.
+        fn wait_until_pending(&self) {
+            // How long to wait before Windows is asked again.
+            const PAUSE: Duration = Duration::from_millis(5);
+
+            let worker = self.worker.as_ref().expect("the thread is not joined yet");
+            let deadline = Deadline::from_now(TEST_DEADLINE);
+            loop {
+                assert!(
+                    !worker.is_finished(),
+                    "the thread finished before it was seen with an operation pending"
+                );
+                let mut pending = 0;
+                // SAFETY: `worker` is borrowed from `self`, which owns the
+                // thread's handle and keeps it open for the whole call even if
+                // the thread ends, and `pending` is a writable local that
+                // outlives the call, which writes only to it.
+                let asked = unsafe { GetThreadIOPendingFlag(worker.as_raw_handle(), &mut pending) };
+                assert_ne!(
+                    asked,
+                    0,
+                    "Windows says whether the thread has an operation pending: {}",
+                    last_error("GetThreadIOPendingFlag")
+                );
+                if pending != 0 {
+                    break;
+                }
+                assert_ne!(
+                    deadline.remaining_ms(),
+                    0,
+                    "the thread has an operation pending before the deadline"
+                );
+                thread::sleep(PAUSE);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl<T> Drop for TestThread<T> {
+        fn drop(&mut self) {
+            let Some(worker) = self.worker.take() else {
+                return;
+            };
+            let stopped = self.stop.stop();
+            let joined = worker.join();
+            // A test that unwinds is failing already, and a second panic would
+            // abort the process.
+            if thread::panicking() {
+                return;
+            }
+            if let Err(panic) = joined {
+                std::panic::resume_unwind(panic);
+            }
+            stopped.expect("the thread's signal is stopped");
+        }
+    }
 
     /// A serve directory created in a scratch tree tagged `tag`, and the tree
     /// it lives in, which must outlive it.
@@ -2626,16 +2763,9 @@ mod tests {
             "a clone made after the stop sees it"
         );
 
-        let (sender, receiver) = mpsc::channel();
         let elsewhere = signal.clone();
-        // The thread is never joined: the answer it sends is awaited with a
-        // deadline instead.
-        let _detached = thread::spawn(move || sender.send(elsewhere.is_stopped()));
-        assert_eq!(
-            receiver.recv_timeout(Duration::from_secs(10)),
-            Ok(true),
-            "a clone on another thread sees the stop"
-        );
+        let seen = TestThread::new(&signal, move || elsewhere.is_stopped()).answer();
+        assert!(seen, "a clone on another thread sees the stop");
 
         signal.stop().expect("a second stop succeeds");
         assert!(signal.is_stopped(), "a second stop leaves it stopped");
@@ -2739,29 +2869,22 @@ mod tests {
         ]
     }
 
-    /// Runs `listener.accept()` on a thread of its own and waits for its answer
-    /// until [`TEST_DEADLINE`]. When the deadline passes first, `stop`, the
-    /// listener's signal, is stopped, which ends the wait for a client, and the
-    /// test fails. The listener comes back with the answer, so the instance it
+    /// Runs `listener.accept()` on a thread of its own and gives its answer,
+    /// which must come before [`TEST_DEADLINE`]. `stop` is the listener's
+    /// signal, so when the answer is late, stopping it ends the wait for a
+    /// client. The listener comes back with the answer, so the instance it
     /// keeps lives on.
     #[cfg(windows)]
+    #[track_caller]
     fn accept_by_deadline(
         mut listener: PipeListener,
         stop: &StopSignal,
     ) -> (PipeListener, Result<PipeConnection, PipeError>) {
-        let (sender, receiver) = mpsc::channel();
-        // The thread is never joined: the answer it sends is awaited with a
-        // deadline instead. The send fails only once the receiver has gone,
-        // after the deadline, when the test has failed already.
-        let _detached = thread::spawn(move || {
+        let acceptor = TestThread::new(stop, move || {
             let accepted = listener.accept();
-            sender.send((listener, accepted)).is_ok()
+            (listener, accepted)
         });
-        let answer = receiver.recv_timeout(TEST_DEADLINE);
-        if answer.is_err() {
-            stop.stop().expect("the stop signal is stopped");
-        }
-        answer.expect("the accept returns before the deadline")
+        acceptor.answer()
     }
 
     #[cfg(windows)]
@@ -2873,114 +2996,24 @@ mod tests {
     #[cfg(windows)]
     const SHORT_DEADLINE: Duration = Duration::from_millis(100);
 
-    /// A stop signal that is stopped when the guard is dropped, as the test
-    /// that holds it ends, whether it passes or fails, so that no accept and no
-    /// read the test left on another thread waits on.
-    #[cfg(windows)]
-    struct StopAtEnd(StopSignal);
-
-    #[cfg(windows)]
-    impl StopAtEnd {
-        /// The guard of a new signal that is not stopped.
-        fn new() -> Self {
-            Self(StopSignal::create().expect("a stop signal is created"))
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for StopAtEnd {
-        fn drop(&mut self) {
-            // A stop that fails leaves nothing else to do as the test ends.
-            let _ = self.0.stop();
-        }
-    }
-
-    /// Runs `work` on a thread of its own and returns the receiver its answer
-    /// comes back on, which the test awaits with a deadline. The thread is
-    /// never joined, and its send fails only once the receiver has gone, after
-    /// the test has failed.
-    #[cfg(windows)]
-    fn on_thread<T, F>(work: F) -> mpsc::Receiver<T>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let (_detached, receiver) = on_kept_thread(work);
-        receiver
-    }
-
-    /// Runs `work` as [`on_thread`] does, and returns the thread's handle
-    /// beside the receiver, for a test that asks about the thread or joins it.
-    /// The thread ends by saying whether its answer was sent.
-    #[cfg(windows)]
-    fn on_kept_thread<T, F>(work: F) -> (thread::JoinHandle<bool>, mpsc::Receiver<T>)
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        let (sender, receiver) = mpsc::channel();
-        let handle = thread::spawn(move || sender.send(work()).is_ok());
-        (handle, receiver)
-    }
-
-    /// Waits until Windows says that `worker` has an operation pending that it
-    /// issued. The test fails when the thread has finished instead, or when
-    /// [`TEST_DEADLINE`] passes first.
-    #[cfg(windows)]
-    fn wait_until_pending<T>(worker: &thread::JoinHandle<T>) {
-        // How long to wait before Windows is asked again.
-        const PAUSE: Duration = Duration::from_millis(5);
-
-        let deadline = Deadline::from_now(TEST_DEADLINE);
-        loop {
-            assert!(
-                !worker.is_finished(),
-                "the thread finished before it was seen with an operation pending"
-            );
-            let mut pending = 0;
-            // SAFETY: `worker` owns the thread's handle, which stays open for
-            // the whole call even if the thread ends, and `pending` is a
-            // writable local that outlives the call, which writes only to it.
-            let asked = unsafe { GetThreadIOPendingFlag(worker.as_raw_handle(), &mut pending) };
-            assert_ne!(
-                asked,
-                0,
-                "Windows says whether the thread has an operation pending: {}",
-                last_error("GetThreadIOPendingFlag")
-            );
-            if pending != 0 {
-                break;
-            }
-            assert_ne!(
-                deadline.remaining_ms(),
-                0,
-                "the thread has an operation pending before the deadline"
-            );
-            thread::sleep(PAUSE);
-        }
-    }
-
-    /// The answer `receiver` brings before [`TEST_DEADLINE`].
-    #[cfg(windows)]
-    fn answer_of<T>(receiver: &mpsc::Receiver<T>) -> T {
-        receiver
-            .recv_timeout(TEST_DEADLINE)
-            .expect("the thread answers before the deadline")
-    }
-
     /// The line that client `index` of a test writes, without its line feed.
     #[cfg(windows)]
     fn client_line(index: usize) -> Vec<u8> {
         format!("client {index}").into_bytes()
     }
 
-    /// Writes `line` and a line feed on `client`, and reads the answer.
+    /// Writes `line` and a line feed on `client`, and reads the answer. When
+    /// there is a `stop`, it ends both waits.
     #[cfg(windows)]
-    fn exchange(client: &mut PipeConnection, line: &[u8]) -> Result<ReadLine, PipeError> {
+    fn exchange(
+        client: &mut PipeConnection,
+        line: &[u8],
+        stop: Option<&StopSignal>,
+    ) -> Result<ReadLine, PipeError> {
         let mut bytes = line.to_vec();
         bytes.push(b'\n');
-        client.send_line(&bytes, TEST_DEADLINE, None)?;
-        client.receive_line(TEST_DEADLINE, None)
+        client.send_line(&bytes, TEST_DEADLINE, stop)?;
+        client.receive_line(TEST_DEADLINE, stop)
     }
 
     /// Serves one client on `connection`: reads its line, writes the line back
@@ -3007,19 +3040,21 @@ mod tests {
         // As many clients as the server may hold at once, one after another.
         const CLIENTS: usize = 64;
 
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-reconnect");
-        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let mut listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         let server_stop = stop.clone();
-        let report = on_thread(move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
-            let mut exchanges = Vec::new();
-            for _ in 0..CLIENTS {
-                let mut connection = listener.accept()?;
-                exchanges.push(echo_until_left(&mut connection, &server_stop)?);
-            }
-            Ok(exchanges)
-        });
+        let server = TestThread::new(
+            &stop,
+            move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
+                let mut exchanges = Vec::new();
+                for _ in 0..CLIENTS {
+                    let mut connection = listener.accept()?;
+                    exchanges.push(echo_until_left(&mut connection, &server_stop)?);
+                }
+                Ok(exchanges)
+            },
+        );
 
         for index in 0..CLIENTS {
             let connected = connect(served.endpoint(), TEST_DEADLINE);
@@ -3030,7 +3065,7 @@ mod tests {
             let mut client = connected.expect("each client connects");
             let line = client_line(index);
             assert_eq!(
-                exchange(&mut client, &line).expect("each client is answered"),
+                exchange(&mut client, &line, None).expect("each client is answered"),
                 ReadLine::Line(line),
                 "client {index} hears its own line back"
             );
@@ -3038,7 +3073,7 @@ mod tests {
             drop(client);
         }
 
-        let exchanges = answer_of(&report).expect("the server serves every client");
+        let exchanges = server.answer().expect("the server serves every client");
         assert_eq!(
             exchanges.len(),
             CLIENTS,
@@ -3063,44 +3098,50 @@ mod tests {
     fn eight_clients_at_once_are_all_served() {
         const CLIENTS: usize = 8;
 
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-eight-at-once");
-        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let mut listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         let server_stop = stop.clone();
         // The server accepts every client before it answers any, so all eight
         // are connected at once.
-        let report = on_thread(move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
-            let mut connections = Vec::new();
-            for _ in 0..CLIENTS {
-                connections.push(listener.accept()?);
-            }
-            let mut exchanges = Vec::new();
-            for connection in &mut connections {
-                exchanges.push(echo_until_left(connection, &server_stop)?);
-            }
-            Ok(exchanges)
-        });
+        let server = TestThread::new(
+            &stop,
+            move || -> Result<Vec<(ReadLine, ReadLine)>, PipeError> {
+                let mut connections = Vec::new();
+                for _ in 0..CLIENTS {
+                    connections.push(listener.accept()?);
+                }
+                let mut exchanges = Vec::new();
+                for connection in &mut connections {
+                    exchanges.push(echo_until_left(connection, &server_stop)?);
+                }
+                Ok(exchanges)
+            },
+        );
 
         // Every client sets out before any answer is awaited, because the
         // server answers none until all of them have connected.
         let mut clients = Vec::new();
         for index in 0..CLIENTS {
             let endpoint = served.endpoint().clone();
-            clients.push(on_thread(move || -> Result<ReadLine, PipeError> {
-                let mut client = connect(&endpoint, TEST_DEADLINE)?;
-                exchange(&mut client, &client_line(index))
-            }));
+            let client_stop = stop.clone();
+            clients.push(TestThread::new(
+                &stop,
+                move || -> Result<ReadLine, PipeError> {
+                    let mut client = connect(&endpoint, TEST_DEADLINE)?;
+                    exchange(&mut client, &client_line(index), Some(&client_stop))
+                },
+            ));
         }
-        for (index, heard) in clients.iter().enumerate() {
+        for (index, client) in clients.into_iter().enumerate() {
             assert_eq!(
-                answer_of(heard).expect("each client is answered"),
+                client.answer().expect("each client is answered"),
                 ReadLine::Line(client_line(index)),
                 "client {index} hears its own line back"
             );
         }
 
-        let exchanges = answer_of(&report).expect("the server serves every client");
+        let exchanges = server.answer().expect("the server serves every client");
         assert_eq!(
             exchanges.len(),
             CLIENTS,
@@ -3122,14 +3163,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn an_overlong_line_is_refused_and_can_still_be_answered() {
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-overlong");
-        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let mut listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         let server_stop = stop.clone();
         // The server hands its listener and its end of the connection back with
         // its report, so the answer it wrote is not left on a pipe it closed.
-        let report = on_thread(move || {
+        let server = TestThread::new(&stop, move || {
             let mut connection = listener.accept()?;
             let read = connection.receive_line(TEST_DEADLINE, Some(&server_stop))?;
             connection.send_line(b"refused\n", TEST_DEADLINE, Some(&server_stop))?;
@@ -3150,7 +3190,7 @@ mod tests {
             ReadLine::Line(b"refused".to_vec()),
             "the client reads the answer to its overlong line"
         );
-        let (_listener, _server, read) = answer_of(&report).expect("the server answers");
+        let (_listener, _connection, read) = server.answer().expect("the server answers");
         assert_eq!(
             read,
             ReadLine::TooLong,
@@ -3161,15 +3201,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_silent_peer_times_out_and_its_partial_line_is_kept() {
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-silent-peer");
-        let listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         let mut client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
-        let (_listener, accepted) = accept_by_deadline(listener, stop);
+        let (_listener, accepted) = accept_by_deadline(listener, &stop);
         let mut server = accepted.expect("the listener accepts the client");
 
-        let silent = server.receive_line(SHORT_DEADLINE, Some(stop));
+        let silent = server.receive_line(SHORT_DEADLINE, Some(&stop));
         assert!(
             matches!(silent, Err(PipeError::TimedOut)),
             "a read from a silent peer times out: {silent:?}"
@@ -3178,7 +3217,7 @@ mod tests {
         client
             .send_line(b"abc", TEST_DEADLINE, None)
             .expect("the client writes part of a line");
-        let partial = server.receive_line(SHORT_DEADLINE, Some(stop));
+        let partial = server.receive_line(SHORT_DEADLINE, Some(&stop));
         assert!(
             matches!(partial, Err(PipeError::TimedOut)),
             "a read of part of a line times out: {partial:?}"
@@ -3189,7 +3228,7 @@ mod tests {
             .expect("the client ends the line");
         assert_eq!(
             server
-                .receive_line(TEST_DEADLINE, Some(stop))
+                .receive_line(TEST_DEADLINE, Some(&stop))
                 .expect("the server reads"),
             ReadLine::Line(b"abcdef".to_vec()),
             "the bytes read before the time-out begin the line"
@@ -3201,7 +3240,7 @@ mod tests {
         drop(client);
         assert_eq!(
             server
-                .receive_line(TEST_DEADLINE, Some(stop))
+                .receive_line(TEST_DEADLINE, Some(&stop))
                 .expect("the server reads"),
             ReadLine::Eof { partial: true },
             "the server sees the client leave inside a line"
@@ -3211,53 +3250,49 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_stop_ends_a_pending_accept_and_a_pending_read() {
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-stop-pending");
-        let listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         // The client stays connected and says nothing, so a read waits for it.
         let client = connect(served.endpoint(), TEST_DEADLINE).expect("the client connects");
-        let (mut listener, accepted) = accept_by_deadline(listener, stop);
+        let (mut listener, accepted) = accept_by_deadline(listener, &stop);
         let mut server = accepted.expect("the listener accepts the client");
 
         // No other client comes, so the accept waits too.
-        let (acceptor, accepting) = on_kept_thread(move || listener.accept());
+        let acceptor = TestThread::new(&stop, move || listener.accept());
         let reader_stop = stop.clone();
-        let (reader, reading) =
-            on_kept_thread(move || server.receive_line(TEST_DEADLINE, Some(&reader_stop)));
+        let reader = TestThread::new(&stop, move || {
+            server.receive_line(TEST_DEADLINE, Some(&reader_stop))
+        });
         // Each thread makes one call and does no other I/O, so what it has
         // pending is the accept or the read.
-        wait_until_pending(&acceptor);
-        wait_until_pending(&reader);
+        acceptor.wait_until_pending();
+        reader.wait_until_pending();
 
         stop.stop().expect("the stop signal is stopped");
-        let accepted = answer_of(&accepting);
+        let accepted = acceptor.answer();
         assert!(
             matches!(accepted, Err(PipeError::Stopped)),
             "the stop ends the pending accept: {accepted:?}"
         );
-        let read = answer_of(&reading);
+        let read = reader.answer();
         assert!(
             matches!(read, Err(PipeError::Stopped)),
             "the stop ends the pending read: {read:?}"
         );
-        // Both have answered, so neither join waits for the pipe.
-        acceptor.join().expect("the accepting thread ends");
-        reader.join().expect("the reading thread ends");
         drop(client);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_full_server_is_busy_and_recovers() {
-        let end = StopAtEnd::new();
-        let stop = &end.0;
         let (_tree, served) = fresh_serve_dir("pipe-full");
-        let mut listener = listen(served.endpoint(), stop).expect("the pipe is listened on");
+        let stop = StopSignal::create().expect("a stop signal is created");
+        let mut listener = listen(served.endpoint(), &stop).expect("the pipe is listened on");
         let mut held = Vec::new();
         for _ in 0..pipe_model::MAX_ACTIVE_CONNECTIONS {
             let client = connect(served.endpoint(), TEST_DEADLINE).expect("a client connects");
-            let (back, accepted) = accept_by_deadline(listener, stop);
+            let (back, accepted) = accept_by_deadline(listener, &stop);
             listener = back;
             let server = accepted.expect("the listener accepts while it has room");
             held.push((client, server));
@@ -3267,7 +3302,7 @@ mod tests {
         // client, but no instance can be created to take its place.
         let mut waiting =
             connect(served.endpoint(), TEST_DEADLINE).expect("one more client connects");
-        let (back, accepted) = accept_by_deadline(listener, stop);
+        let (back, accepted) = accept_by_deadline(listener, &stop);
         listener = back;
         assert!(
             matches!(accepted, Err(PipeError::Busy)),
@@ -3282,20 +3317,20 @@ mod tests {
         let (client, server) = held.pop().expect("a connection is held");
         drop(server);
         drop(client);
-        let (_listener, accepted) = accept_by_deadline(listener, stop);
+        let (_listener, accepted) = accept_by_deadline(listener, &stop);
         let mut server = accepted.expect("the accept succeeds once a connection has closed");
         waiting
             .send_line(b"waited\n", TEST_DEADLINE, None)
             .expect("the waiting client writes a line");
         assert_eq!(
             server
-                .receive_line(TEST_DEADLINE, Some(stop))
+                .receive_line(TEST_DEADLINE, Some(&stop))
                 .expect("the server reads"),
             ReadLine::Line(b"waited".to_vec()),
             "the connection the accept hands out is the waiting client's"
         );
         server
-            .send_line(b"served\n", TEST_DEADLINE, Some(stop))
+            .send_line(b"served\n", TEST_DEADLINE, Some(&stop))
             .expect("the server answers");
         assert_eq!(
             waiting
