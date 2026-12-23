@@ -722,6 +722,25 @@ impl RunState {
         const KIND: &str = "attempt_charged";
         let task = self.task(KIND, charged.key)?;
         self.in_flight(KIND, task, charged.key, charged.generation, charged.attempt)?;
+        if charged.cost_usd.is_none() && charged.reviews.is_empty() {
+            return Err(FoldError::InconsistentRecord {
+                kind: KIND,
+                detail: format!(
+                    "it records neither a price the worker of attempt {} of task {} generation {} \
+                     reported nor a review pass, and a charge with nothing in it has nothing to \
+                     record",
+                    charged.attempt.0, charged.key, charged.generation.0
+                ),
+            });
+        }
+        if let Some(price) = charged.cost_usd {
+            check_price(KIND, "the worker's price", price)?;
+        }
+        for (index, pass) in charged.reviews.iter().enumerate() {
+            if let Some(price) = pass.cost_usd {
+                check_price(KIND, &format!("the price of review pass {index}"), price)?;
+            }
+        }
         self.check_attempt_spend_unrecorded(KIND, charged.key, charged.generation, charged.attempt)
     }
 
@@ -795,4 +814,17 @@ impl RunState {
         }
         Ok(())
     }
+}
+
+fn check_price(kind: &'static str, what: &str, price: f64) -> Result<(), FoldError> {
+    if price.is_finite() && price >= 0.0 {
+        return Ok(());
+    }
+    Err(FoldError::InconsistentRecord {
+        kind,
+        detail: format!(
+            "{what} is {price}, and a price is a finite amount of at least zero; a total that \
+             summed it would be no amount at all"
+        ),
+    })
 }

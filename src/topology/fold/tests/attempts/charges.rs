@@ -243,6 +243,61 @@ fn a_charge_for_any_other_attempt_generation_or_task_is_refused() {
 }
 
 #[test]
+fn an_empty_charge_and_an_unusable_price_are_refused() {
+    let (fold, log) = zeta_in_flight();
+    let cases = [
+        ("no price and no pass", charge(ZETA, 0, 1, None, Vec::new())),
+        (
+            "a negative worker price",
+            charge(ZETA, 0, 1, Some(-0.25), Vec::new()),
+        ),
+        (
+            "a NaN worker price",
+            charge(ZETA, 0, 1, Some(f64::NAN), Vec::new()),
+        ),
+        (
+            "an infinite worker price",
+            charge(ZETA, 0, 1, Some(f64::INFINITY), vec![priced(0.5)]),
+        ),
+        (
+            "a negative price of a pass",
+            charge(ZETA, 0, 1, Some(0.5), vec![priced(0.5), priced(-1.0)]),
+        ),
+        (
+            "a non-finite price of a pass",
+            charge(ZETA, 0, 1, None, vec![priced(f64::NEG_INFINITY)]),
+        ),
+        (
+            "a NaN price of a pass",
+            charge(ZETA, 0, 1, None, vec![priced(f64::NAN)]),
+        ),
+    ];
+    for (what, event) in &cases {
+        let error = refused_naming(&fold, &log, event, KIND);
+        assert!(
+            matches!(error, FoldError::InconsistentRecord { .. }),
+            "{what}: refused for its content, not as {error}"
+        );
+    }
+
+    for free in [
+        charge(ZETA, 0, 1, Some(0.0), Vec::new()),
+        charge(ZETA, 0, 1, None, vec![priced(0.0)]),
+        charge(
+            ZETA,
+            0,
+            1,
+            None,
+            vec![review_pass("primary", ReviewPassOutcome::Unavailable)],
+        ),
+    ] {
+        let (mut fold, mut log) = zeta_in_flight();
+        taken_live_and_on_replay(&mut fold, &mut log, free);
+        assert_eq!(spend_recorded(&fold, ZETA, 0), Some(AttemptNumber(1)));
+    }
+}
+
+#[test]
 fn after_a_charge_only_the_interruption_settles_the_attempt() {
     let base = sha("base");
     let (unchanged, unchanged_log) = zeta_in_flight();
@@ -304,4 +359,80 @@ fn after_a_charge_only_the_interruption_settles_the_attempt() {
         "a charge belongs to its generation"
     );
     taken_live_and_on_replay(&mut fold, &mut log, retry(ZETA, 1, 1));
+}
+
+#[test]
+fn a_halted_and_a_budget_stopped_run_still_take_the_charge() {
+    let base = sha("base");
+    let (mut fold, mut log) = zeta_in_flight();
+    push(&mut fold, &mut log, dispatch(ALPHA, 0, &base));
+    let start = attempt_started(&fold, ALPHA, 0, 1, 0);
+    push(&mut fold, &mut log, start);
+    push(
+        &mut fold,
+        &mut log,
+        settle(
+            ALPHA,
+            0,
+            1,
+            AttemptSettlement::Closed {
+                transition: SettlementTransition::Failed {
+                    halts_run: true,
+                    reason: "  the fixture's halting failure  ".to_owned(),
+                },
+                lease: LeaseDisposition::PredictedReleased,
+            },
+        ),
+    );
+    assert_eq!(
+        fold.run.as_ref().and_then(|run| run.halted_at),
+        Some(ALPHA),
+        "the run is halted"
+    );
+    taken_live_and_on_replay(&mut fold, &mut log, worker_charge(1));
+    assert_eq!(spend_recorded(&fold, ZETA, 0), Some(AttemptNumber(1)));
+    refused_as_counted_twice(&fold, &log, &worker_charge(1), KIND);
+    taken_live_and_on_replay(&mut fold, &mut log, interrupted(ZETA, 0, 1));
+
+    let (mut fold, mut log) = zeta_in_flight();
+    push(&mut fold, &mut log, budget_exceeded(0, Some(ZETA)));
+    assert!(
+        fold.run
+            .as_ref()
+            .is_some_and(RunState::budget_stop_is_current),
+        "the run is stopped by its budget"
+    );
+    taken_live_and_on_replay(&mut fold, &mut log, worker_charge(1));
+    assert_eq!(spend_recorded(&fold, ZETA, 0), Some(AttemptNumber(1)));
+    refused_as_counted_twice(&fold, &log, &worker_charge(1), KIND);
+    taken_live_and_on_replay(&mut fold, &mut log, interrupted(ZETA, 0, 1));
+}
+
+#[test]
+fn a_charge_survives_a_resume_and_is_still_refused_twice() {
+    let base = sha("base");
+    let (mut fold, mut log) = zeta_in_flight();
+    taken_live_and_on_replay(&mut fold, &mut log, worker_charge(1));
+    taken_live_and_on_replay(&mut fold, &mut log, resume(container_runner()));
+    assert_eq!(
+        spend_recorded(&fold, ZETA, 0),
+        Some(AttemptNumber(1)),
+        "a resume forgets no charge"
+    );
+    refused_as_counted_twice(&fold, &log, &worker_charge(1), KIND);
+    refused_as_counted_twice(&fold, &log, &retry(ZETA, 0, 1), "attempt_finished");
+    refused_as_counted_twice(
+        &fold,
+        &log,
+        &candidate_prepared(ZETA, 0, &base),
+        "candidate_prepared",
+    );
+
+    let parsed = TopologyFold::parse_log(&wire(&log)).expect("the log parses");
+    assert_eq!(parsed, log, "the charge reads back as it was written");
+    let reopened = TopologyFold::replay(inputs(), &parsed).expect("the written log replays");
+    assert_eq!(reopened.run, fold.run);
+    refused_as_counted_twice(&reopened, &parsed, &worker_charge(1), KIND);
+
+    taken_live_and_on_replay(&mut fold, &mut log, interrupted(ZETA, 0, 1));
 }

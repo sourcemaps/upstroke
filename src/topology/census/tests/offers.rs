@@ -6,7 +6,8 @@
 
 use super::*;
 
-/// A charge for `attempt`, with no review pass. The fold takes one for the attempt in flight, once.
+/// A charge for `attempt`, with no review pass: priced it is a charge the fold takes once for
+/// the attempt in flight, and with no price it is the empty charge the fold always refuses.
 pub(super) fn attempt_charged(
     key: TaskKey,
     generation: u32,
@@ -175,10 +176,12 @@ pub(super) fn classes(fold: &TopologyFold) -> Vec<Candidate> {
                     .map(|held| held.class.clone())
             });
             if let Some(GenerationClass::InFlight { attempt }) = &class {
-                out.push(Candidate::new(
-                    format!("attempt_charged/priced/{name}/g{generation}/a{}", attempt.0),
-                    attempt_charged(key, generation, *attempt, Some(0.25)),
-                ));
+                for (tag, cost_usd) in [("empty", None), ("priced", Some(0.25))] {
+                    out.push(Candidate::new(
+                        format!("attempt_charged/{tag}/{name}/g{generation}/a{}", attempt.0),
+                        attempt_charged(key, generation, *attempt, cost_usd),
+                    ));
+                }
             }
             let mut reasons = Vec::new();
             if let Ok(outcome) = crate::engine::topology::closure::ending_outcome(fold) {
