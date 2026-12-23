@@ -460,6 +460,9 @@
 #   MUT-KEEP-HASH-NAME           a checked-out file named with a commit's hash ended the audit
 #   MUT-KEEP-BASE-MOVES          two questions about one push were answered from two bases
 #   MUT-KEEP-UNREADABLE          a commit git cannot read was judged from what it could
+#   MUT-KEEP-WHOLE-TREE          from a subfolder, or under some git settings, a gate edit or a changed
+#                                merge went unseen
+#   MUT-KEEP-LOCALE              in a Turkish locale a held name in capitals was read as a new one
 set -euo pipefail
 export PATH="/usr/bin:/bin:$PATH"
 # NOTHING HERE WRITES INTO THE TREE IT JUDGES. This gate runs `scripts/pr-review-parse.py`
@@ -10227,6 +10230,7 @@ keep_put src/lib.rs "$keep_lib"
 keep_put findings/README.md readme
 keep_put findings/PROCESS.md process
 keep_put findings/P2_open.md "$keep_open"
+keep_put findings/P2_info.md "$keep_open"
 keep_base="$(keep_git commit-tree "$(keep_git write-tree)" -m base)"
 keep_git update-ref refs/remotes/origin/master "$keep_base"
 keep_git remote add origin "$keep_repo"
@@ -10373,6 +10377,39 @@ keep_git checkout-index -- "$keep_added" "$keep_base"
 keep_case MUT-KEEP-HASH-NAME repairs
 rm -- "$keep_repo/$keep_added" "$keep_repo/$keep_base"
 
+# Who starts the audit, and where, must not change its answer. Each file is reviewed beside a new one
+# and merged with a master that made the same edit (not to the gate). Every row starts in findings/,
+# under a Git setting that hid the answer.
+keep_at "$keep_base"; keep_put src/lib.rs 'pub fn one() {}'; keep_put vendor 'pub fn one() {}' 160000
+keep_commit "master moves"; keep_y="$keep_head"
+keep_git update-ref refs/remotes/origin/master "$keep_y"
+for keep_name in '.github/workflows/ci.yml 100644 diff.relative=true' 'src/lib.rs 100644 diff.relative=true' \
+  'src/lib.rs 100644 diff.external=true' 'vendor 160000 diff.ignoreSubmodules=all'; do
+  read -r keep_name keep_mode keep_set <<< "$keep_name"
+  keep_at "$keep_reviewed"; keep_put "$keep_name" 'pub fn one() {}' "$keep_mode"; keep_put src/own.rs own
+  keep_commit "$keep_name"; keep_review "$tmp/keep-own.md" "$keep_head" PASS ''
+  keep_merge "$keep_head" "$keep_y"; keep_want=(NEEDS-ATTEST "merge-edits:${keep_head:0:7}")
+  [[ "$keep_name" == .github/* ]] \
+    && keep_want=(NOT-READY 'merges-only blockers=review-stale:gate-edit-with-merge-in')
+  keep_reads "MUT-KEEP-WHOLE-TREE [$keep_name $keep_set]" "$(keep_dir="$keep_repo/findings" \
+    keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" "$keep_head" GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="${keep_set%%=*}" GIT_CONFIG_VALUE_0="${keep_set#*=}")" "${keep_want[@]}"
+done
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+got="$(keep_dir="$keep_repo/.git" keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+expect "MUT-KEEP-WHOLE-TREE [no checkout] status" "${got%%|*}" 2
+contains "MUT-KEEP-WHOLE-TREE [no checkout]" "$got" "refusing: this folder is in no git checkout"
+
+# In Turkish `I` is not the capital of `i`. The log below holds the C locale on every machine; this
+# holds the answer where a Turkish locale can be built, and says so where it cannot.
+localedef -i tr_TR -f UTF-8 "$tmp/tr_TR.UTF-8" > /dev/null 2>&1 || true
+if [[ "$(LOCPATH="$tmp" LC_ALL=tr_TR.UTF-8 bash -c 'x=I; printf %s "${x,,}"' 2> /dev/null)" != i ]]; then
+  keep_at "$keep_reviewed"; keep_put findings/P2_INFO.md "$keep_new"; keep_commit "in capitals"
+  keep_case "MUT-KEEP-LOCALE [tr_TR.UTF-8]" ledger-rewrite LOCPATH="$tmp" LC_ALL=tr_TR.UTF-8
+else
+  echo "test-pr-ready-audit: MUT-KEEP-LOCALE [tr_TR.UTF-8] did not run: no such locale here"
+fi
+
 # The base ref moves from X to Y once the audit has looked it up, and the head merges both; then a
 # base that cannot be looked up at all.
 keep_at "$keep_reviewed"; keep_put src/y.rs y; keep_commit Y; keep_y="$keep_head"
@@ -10382,17 +10419,17 @@ mkdir "$tmp/keep-wrap"
 cat > "$tmp/keep-wrap/git" <<'WRAP'
 #!/usr/bin/env bash
 if [[ "$*" != *origin/master* ]]; then exec "$KEEP_GIT" "$@"; fi
-printf '%s\n' "$*" >> "$KEEP_LOG"
+printf '%s %s\n' "${LC_ALL-}" "$*" >> "$KEEP_LOG"
 status=0; "$KEEP_GIT" "$@" || status=$?
 "$KEEP_GIT" update-ref refs/remotes/origin/master "$KEEP_NEXT" && exit "$status"
 WRAP
 chmod +x "$tmp/keep-wrap/git"
 keep_git update-ref refs/remotes/origin/master "$keep_x"
 keep_reads MUT-KEEP-BASE-MOVES "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_head" \
-  KEEP_GIT="$(command -v git)" KEEP_LOG="$tmp/keep-wrap/log" KEEP_NEXT="$keep_y" \
+  LC_ALL=C.UTF-8 KEEP_GIT="$(command -v git)" KEEP_LOG="$tmp/keep-wrap/log" KEEP_NEXT="$keep_y" \
   PATH="$tmp/keep-wrap:$accept_gh:$PATH")" NEEDS-ATTEST repairs
 expect "MUT-KEEP-BASE-MOVES calls naming the base" "$(< "$tmp/keep-wrap/log")" \
-  "rev-parse --verify --quiet origin/master^{commit}"
+  "C rev-parse --verify --quiet origin/master^{commit}"
 keep_git update-ref -d refs/remotes/origin/master
 got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
 contains "MUT-KEEP-BASE-MOVES [no base]" "$got" " NOT-READY "

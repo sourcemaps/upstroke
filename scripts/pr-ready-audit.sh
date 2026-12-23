@@ -874,6 +874,15 @@ main() {
     exit 2
   fi
 
+  # Neither the folder, the locale nor a Git setting of whoever starts this may decide an answer.
+  # Git reads paths and `diff.relative` from the current folder, and bash folds case by the locale,
+  # so everything below runs at the checkout's top and in C.
+  local top
+  local -x LC_ALL=C
+  if ! top="$(git rev-parse --show-toplevel)" || [[ -z "$top" ]] || ! cd -- "$top"; then
+    echo "refusing: this folder is in no git checkout, so there are no commits to judge." >&2
+    exit 2
+  fi
   repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
   local owner_login owner_type
   owner_login="$(gh api "repos/$repo" --jq .owner.login)"
@@ -1198,6 +1207,7 @@ audit_one() {
       # branch's diff against its base is byte-identical before and after the merge, and the pull
       # request edits no gate. Anything wider is reviewed again.
       local merge_edits="" merges m expected before after touched t rest held="" bases name
+      local -a whole=(--no-ext-diff --no-textconv --ignore-submodules=none)   # whatever the settings
       merges="$(git rev-list --merges "$reviewed..$head" --not "$base_sha" --)"
       for m in $merges; do
         local parents
@@ -1212,8 +1222,8 @@ audit_one() {
         [[ "$(git rev-parse "$m^{tree}")" == "$expected" ]] || { merge_edits="$m"; break; }
         # Byte-identical branch diff: the branch side against its base before the merge, and the
         # merge against the side it merged in, must be the same patch.
-        before="$(git diff "$(git merge-base "$m^1" "$m^2")" "$m^1" | git hash-object --stdin)"
-        after="$(git diff "$m^2" "$m" | git hash-object --stdin)"
+        before="$(git diff "${whole[@]}" "$(git merge-base "$m^1" "$m^2")" "$m^1" | git hash-object --stdin)"
+        after="$(git diff "${whole[@]}" "$m^2" "$m" | git hash-object --stdin)"
         [[ "$before" == "$after" ]] || { merge_edits="$m"; break; }
       done
       # Each branch commit's own changes, one record per path with its modes and status; what the
@@ -1232,7 +1242,7 @@ audit_one() {
         # made the condition false, which is the same as "this pull request edits no gate" -- the
         # exemption granted by a read that did not happen.
         local gate_edits
-        if ! gate_edits="$(git diff --name-only "$base_sha...$head" -- .github/workflows .github/scripts)"; then
+        if ! gate_edits="$(git diff "${whole[@]}" --name-only "$base_sha...$head" -- .github/workflows .github/scripts)"; then
           blockers+=("gate-edit-check-failed")
         elif [[ -n "$gate_edits" ]]; then
           blockers+=("review-stale:gate-edit-with-merge-in")   # step 5: no exemption for a gate-editing pull request
