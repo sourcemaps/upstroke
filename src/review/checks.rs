@@ -5,8 +5,9 @@
 )]
 
 use crate::catalog;
+use crate::config::Config;
 use crate::error::UpstrokeError;
-use crate::ir::{Effort, Plan};
+use crate::ir::{Effort, Plan, Tier};
 use crate::route::ResolvedChain;
 
 use super::{PassBinding, ReviewPlan};
@@ -90,15 +91,41 @@ impl SelfReviewRisk<'_> {
     }
 }
 
+/// Returns the primary reviewer `cfg` names: its pin for the review tier (frontier unless `cfg`
+/// names one), or else the catalog's example binding for that tier.
+///
+/// It answers whether or not review is enabled: it reads neither `cfg.review_enabled` nor a plan.
+pub(crate) fn primary_binding(cfg: &Config) -> PassBinding {
+    let tier = cfg.review_tier.unwrap_or(Tier::Frontier);
+    match cfg.pins.iter().find(|p| p.tier == tier) {
+        Some(pin) => PassBinding::new(pin.agent.clone(), pin.model.clone()),
+        None => PassBinding::from_entry(catalog::example_binding(tier)),
+    }
+}
+
+/// Checks the review `effort` for `primary` in the `primary` review role. Like
+/// [`primary_binding`], it answers whether or not review is enabled.
+///
+/// # Errors
+///
+/// Returns `UpstrokeError::Refused` when `primary` is on the Antigravity adapter and its model
+/// does not support `effort`, as `agent::antigravity::validate_effort` decides.
+pub(crate) fn check_primary_effort(
+    primary: &PassBinding,
+    effort: Effort,
+) -> Result<(), UpstrokeError> {
+    check_review_effort("the `primary` review role", primary, effort)
+}
+
+/// Checks `effort` against the alternative reviewer, where a task could reach it, and against
+/// every second opinion, and only those: the primary has its own check, [`check_primary_effort`],
+/// which `plan_for` runs first.
 pub(super) fn check_review_efforts(
     plan: &Plan,
     chains: &[ResolvedChain],
     reviews: &ReviewPlan,
     effort: Effort,
 ) -> Result<(), UpstrokeError> {
-    if let Some(primary) = &reviews.primary {
-        check_review_effort("the `primary` review role", primary, effort)?;
-    }
     if let Some(alternative) = &reviews.alternative {
         // `passes_for` turns to the alternative only where the primary would review its own work.
         if reviews.self_review_risk(plan, chains).is_some() {

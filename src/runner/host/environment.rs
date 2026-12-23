@@ -35,9 +35,7 @@ impl KeyCase {
     pub fn same_key(self, left: &OsStr, right: &OsStr) -> bool {
         match self {
             Self::Sensitive => left == right,
-            Self::Insensitive => left
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&right.to_string_lossy()),
+            Self::Insensitive => left.eq_ignore_ascii_case(right),
         }
     }
 }
@@ -146,6 +144,38 @@ impl ManagedRepository {
                  so it cannot tell where Git must match the path with case and where without"
             ))
         };
+        // A filesystem may find a name outside ASCII under spellings its bytes do not match:
+        // another case, another Unicode normalisation. In such a name each run of bytes outside
+        // ASCII, with the ASCII byte before it, as an accent may be a character of its own after
+        // its letter, is `*[! -~]*`: text with a byte outside printable ASCII, which no neighbour
+        // in printable ASCII and no empty name has. A run that may be all ASCII in another case,
+        // as `ß` may be `SS`, is `?*`, or `[!.]*` where it starts the name, so it is never `.` or
+        // `..`. A dot, wherever it stands, stays out of any run, so the pattern still asks for
+        // it. The cost: a repository whose path differs from this one only in names that fit
+        // the same pattern is matched as well.
+        let written = |into: &mut Vec<u8>, spelled: &[u8], folded: bool| {
+            let name = spelled.strip_prefix(b".").unwrap_or(spelled);
+            into.extend((name.len() < spelled.len()).then_some(b'.'));
+            let start = into.len();
+            for part in name.chunk_by(|byte, next| byte.is_ascii() || !next.is_ascii()) {
+                let ascii = part.iter().take_while(|byte| byte.is_ascii()).count();
+                let before = part.iter().take(ascii).next_back();
+                let joins = ascii < part.len() && before.is_some_and(|byte| *byte != b'.');
+                let kept = ascii - usize::from(joins);
+                let (kept, run) = part.split_at_checked(kept).unwrap_or((part, b""));
+                matched(into, kept, folded);
+                let run = String::from_utf8_lossy(run);
+                into.extend_from_slice(if run.is_empty() {
+                    b""
+                } else if !run.to_lowercase().to_uppercase().is_ascii() {
+                    b"*[! -~]*"
+                } else if into.len() == start {
+                    b"[!.]*"
+                } else {
+                    b"?*"
+                });
+            }
+        };
         let mut common = Vec::new();
         let mut parent = PathBuf::new();
         for component in common_dir.components() {
@@ -153,14 +183,24 @@ impl ManagedRepository {
                 return Err(refuse(unicode));
             };
             match component {
-                Component::Prefix(_) => matched(&mut common, &rule.spelling(&bytes), false),
+                // A share's server and share name are judged each by itself, and a share name
+                // ignores case: what is kept of one outside ASCII carries both cases.
+                Component::Prefix(_) => {
+                    let spelled = rule.spelling(&bytes);
+                    for (at, name) in spelled.split(|byte| *byte == b'/').enumerate() {
+                        if at > 0 {
+                            common.push(b'/');
+                        }
+                        written(&mut common, name, !name.is_ascii());
+                    }
+                }
                 Component::RootDir => common.push(b'/'),
                 Component::Normal(name) => {
                     let folded = folds(&parent, name).map_err(unmeasured)?;
                     if common.last().is_some_and(|last| *last != b'/') {
                         common.push(b'/');
                     }
-                    matched(&mut common, &rule.spelling(&bytes), folded);
+                    written(&mut common, &rule.spelling(&bytes), folded);
                 }
                 Component::CurDir | Component::ParentDir => {
                     return Err(refuse(
@@ -439,9 +479,10 @@ impl HostEnvironment {
                 );
             }
             ObjectGraph::RecordedIn(repository) => {
+                // The last entry of the name, which is the one a child would have received.
                 let mut parameters = composed
                     .iter()
-                    .find(|(name, _)| self.case.same_key(name, OsStr::new(CONFIG_PARAMETERS)))
+                    .rfind(|(name, _)| self.case.same_key(name, OsStr::new(CONFIG_PARAMETERS)))
                     .map(|(_, value)| value.clone())
                     .unwrap_or_default();
                 if !parameters.is_empty() {
@@ -487,12 +528,25 @@ impl HostEnvironment {
     }
 }
 
+/// Leaves one entry of `key`, holding `value`, in the place and spelling of the first one, and
+/// removes the others: a child receives the last entry of a name, so a later one would win.
 fn upsert(into: &mut Vec<(OsString, OsString)>, case: KeyCase, key: OsString, value: OsString) {
-    if let Some(slot) = into.iter_mut().find(|(name, _)| case.same_key(name, &key)) {
-        slot.1 = value;
-        return;
+    let mut value = Some(value);
+    into.retain_mut(|(name, held)| {
+        if !case.same_key(name, &key) {
+            return true;
+        }
+        match value.take() {
+            Some(value) => {
+                *held = value;
+                true
+            }
+            None => false,
+        }
+    });
+    if let Some(value) = value {
+        into.push((key, value));
     }
-    into.push((key, value));
 }
 
 #[cfg(test)]
@@ -651,6 +705,281 @@ mod tests {
         .expect_err("Git matches a path with no `..` in it")
         .to_string();
         assert!(refused.contains("`..`"), "{refused}");
+    }
+
+    #[test]
+    fn a_component_outside_ascii_is_matched_by_its_kept_characters_and_a_wildcard() {
+        let (root, spelled) = if cfg!(windows) {
+            (r"C:\", "C:/")
+        } else {
+            ("/", "/")
+        };
+        let path = |names: &[&OsStr]| {
+            names
+                .iter()
+                .fold(PathBuf::from(root), |path, name| path.join(name))
+        };
+        let include = path(&["qxz-star", "include"].map(OsStr::new));
+        let included = format!("{spelled}qxz-star/include");
+        let accented = path(&["qxz-star", "caf\u{e9}", "repo", ".git"].map(OsStr::new));
+        // The bytes `caf` and 0xe9, which are no UTF-8.
+        #[cfg(unix)]
+        let not_utf8 = [(
+            <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"caf\xe9").to_os_string(),
+            false,
+            "ca*[! -~]*",
+        )];
+        #[cfg(not(unix))]
+        let not_utf8: [(OsString, bool, &str); 0] = [];
+        let rows = [
+            ("caf\u{e9}", false, "ca*[! -~]*"),
+            ("caf\u{e9}", true, "[cC][aA]*[! -~]*"),
+            ("cafe\u{301}", false, "caf*[! -~]*"),
+            ("\u{fc}ber", false, "*[! -~]*ber"),
+            (
+                "\u{43f}\u{440}\u{43e}\u{435}\u{43a}\u{442}",
+                false,
+                "*[! -~]*",
+            ),
+            (".x\u{e9}", false, ".*[! -~]*"),
+            (".\u{e9}", false, ".*[! -~]*"),
+            ("..\u{e9}", false, "..*[! -~]*"),
+            ("a.\u{e9}", false, "a.*[! -~]*"),
+            ("\u{e9}a\u{e9}", false, "*[! -~]**[! -~]*"),
+            ("[\u{e9}]", false, r"*[! -~]*\]"),
+            ("stra\u{df}e", false, "str?*e"),
+            ("stra\u{df}e", true, "[sS][tT][rR]?*[eE]"),
+            ("\u{df}", false, "[!.]*"),
+            (".\u{df}", false, ".[!.]*"),
+            ("..\u{df}", false, "..?*"),
+            ("...\u{df}", false, "...?*"),
+            ("a\u{df}", false, "[!.]*"),
+            (".a\u{df}", false, ".[!.]*"),
+            ("..a\u{df}", false, "..?*"),
+            ("\u{e9}.\u{df}", false, "*[! -~]*.?*"),
+            ("\u{e9}\u{df}", false, "*[! -~]*"),
+        ]
+        .map(|(name, folds, pattern)| (OsString::from(name), folds, pattern));
+        for (name, folding, pattern) in rows.into_iter().chain(not_utf8) {
+            let common = path(&[
+                OsStr::new("qxz-star"),
+                &name,
+                OsStr::new("repo"),
+                OsStr::new(".git"),
+            ]);
+            let mut asked = Vec::new();
+            let scope = ManagedRepository::matching(
+                &common,
+                &include,
+                GitdirRule::native(),
+                |parent, component| {
+                    asked.push(parent.join(component));
+                    Ok(folding && component == name.as_os_str())
+                },
+            )
+            .expect("a fixed absolute path Git can read in a key");
+            assert_eq!(
+                scope.parameters(),
+                entries(
+                    &format!("gitdir:{spelled}qxz-star/{pattern}/repo/.git"),
+                    "worktrees",
+                    &included
+                ),
+                "{}, its directory folding: {folding}: each run of bytes outside ASCII, with \
+                 the ASCII byte before it unless that is a dot, is a wildcard that asks for a byte \
+                 outside printable ASCII, or for any text where its letters may all be ASCII in \
+                 another case, \
+                 every other byte is written as before, and the ASCII letters a folding \
+                 directory keeps carry both cases",
+                common.display()
+            );
+            let mut looked_up: Vec<PathBuf> = common
+                .ancestors()
+                .filter(|ancestor| ancestor.parent().is_some())
+                .map(Path::to_path_buf)
+                .collect();
+            looked_up.reverse();
+            looked_up.push(common.join("refs"));
+            assert_eq!(
+                asked,
+                looked_up,
+                "{}: each component is looked up in the directory that holds it, one outside \
+                 ASCII too, and then `refs` in the common directory",
+                common.display()
+            );
+        }
+        let refused = ManagedRepository::matching(
+            &accented,
+            &include,
+            GitdirRule::native(),
+            |parent, name| {
+                if name == "caf\u{e9}" {
+                    Err(format!("{} is gone", parent.join(name).display()))
+                } else {
+                    Ok(false)
+                }
+            },
+        )
+        .expect_err("a component outside ASCII whose case nobody measured is never written")
+        .to_string();
+        assert!(
+            refused.contains("could not look the directories on that path up in another case")
+                && refused.contains("caf\u{e9} is gone"),
+            "{refused}"
+        );
+        if cfg!(windows) {
+            let share = format!(r"\\?\UNC\server\{}\repo\.git", "caf\u{e9}");
+            let scope = ManagedRepository::matching(
+                Path::new(&share),
+                &include,
+                GitdirRule::Windows,
+                |_, _| Ok(false),
+            )
+            .expect("a share Git can read in a key");
+            assert_eq!(
+                scope.parameters(),
+                entries(
+                    "gitdir://server/[cC][aA]*[! -~]*/repo/.git",
+                    "worktrees",
+                    &included
+                ),
+                "{share}: the server and the share name are judged each by itself, and the \
+                 letters kept of a share name outside ASCII carry both cases"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_the_base_repeats_leaves_the_runners_entries_last() {
+        let (common, include) = if cfg!(windows) {
+            (r"C:\qxz-repeated\.git", r"C:\qxz-repeated\include")
+        } else {
+            ("/qxz-repeated/.git", "/qxz-repeated/include")
+        };
+        let scope = ManagedRepository::matching(
+            Path::new(common),
+            Path::new(include),
+            GitdirRule::native(),
+            |_, _| Ok(false),
+        )
+        .expect("a fixed absolute path Git can read in a key");
+        let ours = scope.parameters().to_string_lossy().into_owned();
+        let made_up = "QXZ_REPEATED_NAME";
+        let kept = "QXZ_KEPT_TWICE";
+        for case in KeyCase::ALL {
+            for (name, objects, overlay, expected) in [
+                (
+                    CONFIG_PARAMETERS,
+                    ObjectGraph::RecordedIn(scope.clone()),
+                    None,
+                    format!("'core.useReplaceRefs'='true' {ours}"),
+                ),
+                (
+                    CONFIG_PARAMETERS,
+                    ObjectGraph::RecordedIn(scope.clone()),
+                    Some("'color.ui'='auto'"),
+                    format!("'color.ui'='auto' {ours}"),
+                ),
+                (
+                    NO_REPLACEMENT_OBJECTS.0,
+                    ObjectGraph::Recorded,
+                    None,
+                    NO_REPLACEMENT_OBJECTS.1.to_owned(),
+                ),
+                (
+                    made_up,
+                    ObjectGraph::Recorded,
+                    Some("overlaid"),
+                    "overlaid".to_owned(),
+                ),
+            ] {
+                let (first, second) = if name == CONFIG_PARAMETERS {
+                    ("'color.ui'='false'", "'core.useReplaceRefs'='true'")
+                } else {
+                    ("0", "the-operators-own")
+                };
+                let spelled = match case {
+                    KeyCase::Sensitive => name.to_owned(),
+                    KeyCase::Insensitive => name.to_ascii_lowercase(),
+                };
+                let base = [
+                    (kept, "kept-first"),
+                    (spelled.as_str(), first),
+                    (kept, "kept-second"),
+                    (name, second),
+                ]
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .to_vec();
+                let overlay: Vec<(String, String)> = overlay
+                    .map(|value| vec![(name.to_owned(), value.to_owned())])
+                    .unwrap_or_default();
+                let composed = HostEnvironment::with_base(base, *case)
+                    .reading(objects)
+                    .compose(&ExecutionRole::Gate, None, None, &overlay)
+                    .expect("compose");
+                let held = |name: &str| -> Vec<(usize, String, String)> {
+                    composed
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (held, _))| case.same_key(held, OsStr::new(name)))
+                        .map(|(at, (held, value))| {
+                            (
+                                at,
+                                held.to_string_lossy().into_owned(),
+                                value.to_string_lossy().into_owned(),
+                            )
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    held(name),
+                    [(1, spelled.clone(), expected)],
+                    "{case:?}, {name}, overlay {overlay:?}: a base that holds the name twice \
+                     leaves one entry, where the first was and spelled as it was, holding what \
+                     the runner and the overlay set, because a child receives the last entry \
+                     of a name"
+                );
+                assert_eq!(
+                    held(kept),
+                    [
+                        (0, kept.to_owned(), "kept-first".to_owned()),
+                        (2, kept.to_owned(), "kept-second".to_owned()),
+                    ],
+                    "{case:?}, {name}: a name nobody sets keeps its entries as they are"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_unicode_is_not_the_name_it_is_shown_as() {
+        #[cfg(unix)]
+        let raw = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"X\xff").to_os_string();
+        #[cfg(windows)]
+        let raw = <OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x58, 0xd800]);
+        let shown = raw.to_string_lossy().into_owned();
+        assert_eq!(shown, "X\u{fffd}", "both names are shown alike");
+        let base = vec![
+            (OsString::from(&shown), OsString::from("first")),
+            (raw.clone(), OsString::from("second")),
+        ];
+        let overlay = [(shown.to_ascii_lowercase(), "overlaid".to_owned())];
+        let held: Vec<(OsString, OsString)> =
+            HostEnvironment::with_base(base, KeyCase::Insensitive)
+                .compose(&ExecutionRole::Gate, None, None, &overlay)
+                .expect("compose")
+                .into_iter()
+                .filter(|(name, _)| name.to_string_lossy() == shown)
+                .collect();
+        assert_eq!(
+            held,
+            [
+                (OsString::from(&shown), OsString::from("overlaid")),
+                (raw, OsString::from("second")),
+            ],
+            "setting a name in either case leaves an entry of another name where it was, one that \
+             is not valid Unicode and only shown alike too"
+        );
     }
 
     #[test]
