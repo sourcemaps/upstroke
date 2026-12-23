@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use crate::topology::events::{CandidateRef, GenerationId, SequenceId};
 use crate::topology::leases::LeaseTable;
@@ -33,7 +34,7 @@ pub enum Ineligible {
     BehindOlderLineage { root: TaskKey },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CandidateQueue {
     entries: Vec<QueueEntry>,
     /// How many of the `entries` each task has, the `lent` one left out.
@@ -41,6 +42,16 @@ pub struct CandidateQueue {
     /// The place of the entry `get_mut` handed out last. Its borrower can put another task's entry
     /// there, so `holds_task` looks at it until the next `remove` or `get_mut` counts it again.
     lent: Option<usize>,
+}
+
+/// The census tells two states apart by their debug text. `counted` and `lent` also depend on the
+/// order of the events that led to a state, so the text has the entries only.
+impl fmt::Debug for CandidateQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateQueue")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 /// Two queues are equal when they hold the same entries in the same order.
@@ -260,6 +271,11 @@ mod tests {
         assert_eq!(
             *queue, pushed_afresh,
             "two queues of the same entries after {steps:?}"
+        );
+        assert_eq!(
+            format!("{queue:?}"),
+            format!("CandidateQueue {{ entries: {scanned:?} }}"),
+            "the text of the queue after {steps:?}"
         );
     }
 
