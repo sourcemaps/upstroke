@@ -1894,6 +1894,64 @@ pub(super) mod checks {
                 ],
                 unlisted("ConnectNamedPipe", CONNECT),
             ),
+            (
+                "the listed file renames it in a group, after a glob and a group that closes",
+                vec![(
+                    LISTED,
+                    "use super::{\n\
+                     \x20   io::*,\n\
+                     \x20   wait::{Pending},\n\
+                     \x20   ConnectNamedPipe as connect,\n\
+                     };\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file's macro renames it behind an optional `$(…)?`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($module:ident)?) => { use $($module::)?ConnectNamedPipe as connect; };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "a call after a public `use` of another item stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     pub use crate::pipe::Listener;\n\
+                     fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a cast of the function after its import renames nothing",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn address() -> usize { ConnectNamedPipe as usize }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a name that begins with `use` is not the keyword",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect(user: HANDLE) -> i32 { ConnectNamedPipe(user, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the listed file imports it with `as _`, which binds no name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as _;\n",
+                )],
+                Vec::new(),
+            ),
         ];
         let read = |sources: Vec<(&str, &str)>| -> Vec<(String, String)> {
             sources
@@ -2843,6 +2901,22 @@ pub(super) mod checks {
                 "let limit = windows_sys::Win32::System::JobObjects::\
                  JOB_OBJECT_LIMIT_\u{212A}ILL_ON_JOB_CLOSE;\n",
                 paths(&["Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"]),
+            ),
+            (
+                "a cast after an earlier `use` binds no name",
+                "use windows_sys::Win32::Foundation::HANDLE;\n\
+                 let raw = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as usize;\n\
+                 let limit = usize::MAX;\n",
+                paths(&[
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Foundation::INVALID_HANDLE_VALUE",
+                ]),
+            ),
+            (
+                "an imported function called with a turbofish",
+                "use windows_sys::Win32::Foundation::CloseHandle;\n\
+                 let closed = CloseHandle::<u8>(handle);\n",
+                paths(&["Win32::Foundation::CloseHandle"]),
             ),
         ];
         for (rule, source, expected) in rows {
