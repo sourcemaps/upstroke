@@ -337,3 +337,107 @@ pub(super) mod oracles {
         );
     }
 }
+
+#[cfg(test)]
+mod token_starts {
+    use crate::effects::{blank_comments, blank_comments_and_strings, with_literal_identity};
+
+    type Row = (&'static str, &'static str, &'static str);
+
+    // A row spells only the text between the brackets, because that is where the
+    // rows differ; the constants hold the whole line.
+    macro_rules! row {
+        ($label:literal, $source:literal, $blanked:literal) => {
+            (
+                $label,
+                concat!("take!(", $source, "); call();"),
+                concat!("take!(", $blanked, "); call();"),
+            )
+        };
+    }
+
+    const AFTER_A_WORD: &[Row] = &[
+        row!("lifetime r", r#"'r"\"""#, "'r    "),
+        row!("lifetime br", r#"'br"\"""#, "'br    "),
+        row!("lifetime cr", r#"'cr"\"""#, "'cr    "),
+        row!("raw lifetime", r#"'r#r"\"""#, "'r#r    "),
+        row!("integer suffix r", r#"1r"\"""#, "1r    "),
+        row!("integer suffix br", r#"1br"\"""#, "1br    "),
+        row!("word after a point", r#"1.0r"\"""#, "1.0r    "),
+        row!("non-ASCII suffix", r#"1ér"\"""#, "1ér    "),
+        row!("string suffix r", r#""x"r"\"""#, "   r    "),
+        row!("string suffix cr", r#""x"cr"\"""#, "   cr    "),
+        row!("character suffix", r#"'x'r"\"""#, "   r    "),
+        row!("byte suffix", r#"b'x'r"\"""#, "b   r    "),
+        row!("raw string suffix", r##"r#"x"#r"\"""##, "      r    "),
+        row!("raw identifier", r#"r#r"\"""#, "r#r    "),
+    ];
+
+    const AT_A_TOKEN_START: &[Row] = &[
+        row!("raw", r#"r"\""#, "    "),
+        row!("raw, one hash", r##"r#"\"#"##, "      "),
+        row!("raw byte", r#"br"\""#, "     "),
+        row!("raw byte, one hash", r##"br#"\"#"##, "       "),
+        row!("byte string", r#"b"\"""#, "     "),
+        row!("byte, its b is code", r#"b'"'"#, "b   "),
+        row!("C string", r#"c"\"""#, "c    "),
+        row!("raw C string", r#"cr"\""#, "c    "),
+        row!("raw C, one hash", r##"cr#"\"#"##, "c      "),
+        row!("after r#type", r#"r#type "\"""#, "r#type     "),
+        row!("after an equals sign", r#"=r"\""#, "=    "),
+        row!("after a hash", r#"#r"\""#, "#    "),
+        row!("after a point", r#"1.r"\""#, "1.    "),
+        row!("after a suffix and hash", r#"1r#r"\""#, "1r#    "),
+        row!("after lifetime q", r#"'q"\"""#, "'q    "),
+        row!("lifetime, space", r#"'r '"'"#, "'r    "),
+        row!("lifetime, colon", r#"'r:'"'"#, "'r:   "),
+        row!("character suffix b", r#"'r'b'"'"#, "   b   "),
+        row!("after a line break", "\nr\"\\\"", "\n    "),
+        row!("after U+2028", "\u{2028}r\"\\\"", "       "),
+    ];
+
+    fn no_row_is_wrong(tables: &[&[Row]], misread: impl Fn(&str, &str) -> Option<String>) {
+        let mut wrong = Vec::new();
+        for &(label, source, blanked) in tables.iter().copied().flatten() {
+            if let Some(read) = misread(source, blanked) {
+                wrong.push(format!("{label}: {source:?} was read as {read:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "misread rows:\n{}", wrong.join("\n"));
+    }
+
+    fn blanked_otherwise(source: &str, blanked: &str) -> Option<String> {
+        let read = blank_comments_and_strings(source);
+        (read != blanked).then_some(read)
+    }
+
+    #[test]
+    fn the_code_after_a_string_that_follows_a_word_stays_visible() {
+        no_row_is_wrong(&[AFTER_A_WORD], blanked_otherwise);
+    }
+
+    #[test]
+    fn a_literal_still_starts_at_every_token_start() {
+        no_row_is_wrong(&[AT_A_TOKEN_START], blanked_otherwise);
+    }
+
+    #[test]
+    fn a_comment_after_any_of_these_literals_is_removed() {
+        no_row_is_wrong(&[AFTER_A_WORD, AT_A_TOKEN_START], |source, _| {
+            let kept = format!("{source} ");
+            let read = blank_comments(&format!("{kept}// gone"));
+            (read != kept).then_some(read)
+        });
+    }
+
+    #[test]
+    fn a_predicate_reads_these_literals_as_the_blanking_does() {
+        no_row_is_wrong(&[AFTER_A_WORD, AT_A_TOKEN_START], |source, _| {
+            let shape = blank_comments_and_strings(source);
+            match with_literal_identity(source, &shape) {
+                Some(read) => (!read.ends_with("); call();")).then_some(read),
+                None => Some("nothing".to_owned()),
+            }
+        });
+    }
+}

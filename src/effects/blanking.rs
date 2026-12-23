@@ -4,7 +4,79 @@
     clippy::disallowed_macros
 )]
 
-pub(super) fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
+use super::RUSTC_WHITESPACE;
+use super::module_scan::is_ident_byte;
+
+pub(super) struct Token {
+    pub(super) literal: Option<usize>,
+    pub(super) end: usize,
+}
+
+// Whether a letter opens a literal depends on the token it is in, and the byte
+// before it cannot tell: `#r"\"` holds a raw string and `r#r"\""` does not. So
+// every reader goes from `end` to `end` and never looks inside a token.
+pub(super) fn token_at(bytes: &[u8], from: usize) -> Token {
+    let quote = bytes.get(from) == Some(&b'\'');
+    let literal = if quote {
+        char_literal_end(bytes, from)
+    } else {
+        literal_end(bytes, from)
+    };
+    let end = if let Some(end) = literal {
+        name_end(bytes, end)
+    } else if quote {
+        word_end(bytes, from + 1)
+    } else if starts_raw_c_string(bytes, from) {
+        from + 1
+    } else {
+        word_end(bytes, from).max(character_end(bytes, from))
+    };
+    Token { literal, end }
+}
+
+fn starts_raw_c_string(bytes: &[u8], from: usize) -> bool {
+    bytes.get(from) == Some(&b'c')
+        && bytes.get(from + 1) == Some(&b'r')
+        && literal_end(bytes, from + 1).is_some()
+}
+
+fn word_end(bytes: &[u8], from: usize) -> usize {
+    let name = from + 2;
+    if bytes.get(from..name).is_some_and(|prefix| prefix == b"r#") {
+        let end = name_end(bytes, name);
+        if end > name {
+            return end;
+        }
+    }
+    name_end(bytes, from)
+}
+
+fn name_end(bytes: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while bytes.get(at).is_some_and(|byte| {
+        is_ident_byte(*byte) || (!byte.is_ascii() && !starts_with_whitespace(bytes, at))
+    }) {
+        at += 1;
+    }
+    at
+}
+
+fn starts_with_whitespace(bytes: &[u8], from: usize) -> bool {
+    let rest = bytes.get(from..).unwrap_or_default();
+    RUSTC_WHITESPACE
+        .iter()
+        .any(|space| rest.starts_with(space.encode_utf8(&mut [0; 4]).as_bytes()))
+}
+
+fn character_end(bytes: &[u8], from: usize) -> usize {
+    let mut at = from + 1;
+    while bytes.get(at).is_some_and(|byte| byte & 0xC0 == 0x80) {
+        at += 1;
+    }
+    at
+}
+
+fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     if bytes.get(from) != Some(&b'\'') {
         return None;
     }
@@ -31,7 +103,7 @@ pub(super) fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     (bytes.get(at) == Some(&b'\'')).then_some(at + 1)
 }
 
-pub(super) fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
+fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     let mut j = from;
     if bytes.get(j) == Some(&b'b') {
         j += 1;
@@ -64,7 +136,6 @@ pub(super) fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     Some((j + 1).min(bytes.len()))
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn code_bytes_only(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = vec![b' '; bytes.len()];
@@ -105,61 +176,14 @@ pub(super) fn code_bytes_only(source: &str) -> String {
                 }
                 code_start = i;
             }
-            b'r' | b'b' => {
-                let mut j = i;
-                if bytes[j] == b'b' {
-                    j += 1;
-                }
-                let raw = j < bytes.len() && bytes[j] == b'r';
-                if raw {
-                    j += 1;
-                }
-                let hash_start = j;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    j += 1;
-                }
-                let hashes = j - hash_start;
-                if j < bytes.len() && bytes[j] == b'"' && (raw || hashes == 0) {
+            _ => {
+                let token = token_at(bytes, i);
+                if let Some(end) = token.literal {
                     keep(&mut out, code_start, i);
-                    j += 1;
-                    if raw {
-                        let close: Vec<u8> = std::iter::once(b'"')
-                            .chain(std::iter::repeat_n(b'#', hashes))
-                            .collect();
-                        while j < bytes.len() && !bytes[j..].starts_with(&close) {
-                            j += 1;
-                        }
-                        j = (j + close.len()).min(bytes.len());
-                    } else {
-                        while j < bytes.len() && bytes[j] != b'"' {
-                            j += if bytes[j] == b'\\' { 2 } else { 1 };
-                        }
-                        j = (j + 1).min(bytes.len());
-                    }
-                    i = j;
-                    code_start = i;
-                } else {
-                    i += 1;
+                    code_start = end;
                 }
+                i = token.end;
             }
-            b'"' => {
-                keep(&mut out, code_start, i);
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(bytes.len());
-                code_start = i;
-            }
-            b'\'' => match char_literal_end(bytes, i) {
-                Some(end) => {
-                    keep(&mut out, code_start, i);
-                    i = end;
-                    code_start = i;
-                }
-                None => i += 1,
-            },
-            _ => i += 1,
         }
     }
     keep(&mut out, code_start, bytes.len());

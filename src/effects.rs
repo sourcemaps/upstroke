@@ -18,14 +18,13 @@ mod reachable;
 pub use allows::{
     GOVERNED_LINTS, GovernedAllow, USED_GOVERNED_LINTS, governed_allows, normalize_lint,
 };
-use blanking::{char_literal_end, code_bytes_only, literal_end};
+use blanking::{code_bytes_only, token_at};
 pub use inventory::{
     ALLOWLIST_TOML, CLASSIFIED_MODULES, CLIPPY_TOML, EFFECT_SITES_JSON, FUNNEL_MODULES_JSON,
     REGENERATE, RESIDUE_CLASSES_JSON, RESIDUE_HISTOGRAM_JSON, RESIDUE_SYNTHETIC_JSON,
     SEQUENTIAL_RESIDUE_HISTOGRAM_JSON, TOPOLOGY_MODULES, WRAPPERS_TOML, legacy_growth,
     topology_modules_among,
 };
-use module_scan::is_ident_byte;
 #[allow(unused_imports, reason = "pub(crate) re-export used by effects::tests")]
 pub(crate) use module_scan::{block_comment_end, is_doc_comment};
 #[allow(unused_imports, reason = "pub(crate) re-export used by effects::tests")]
@@ -87,34 +86,10 @@ pub fn blank_comments(source: &str) -> String {
                     }
                 }
             }
-            b'r' | b'b' if i == 0 || !is_ident_byte(bytes[i - 1]) => match literal_end(bytes, i) {
-                Some(end) => {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                }
-                None => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            },
-            b'"' => {
-                let end = literal_end(bytes, i).unwrap_or(bytes.len());
-                out.extend_from_slice(&bytes[i..end]);
+            _ => {
+                let end = token_at(bytes, i).end;
+                out.extend_from_slice(bytes.get(i..end).unwrap_or_default());
                 i = end;
-            }
-            b'\'' => match char_literal_end(bytes, i) {
-                Some(end) => {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                }
-                None => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            },
-            byte => {
-                out.push(byte);
-                i += 1;
             }
         }
     }
