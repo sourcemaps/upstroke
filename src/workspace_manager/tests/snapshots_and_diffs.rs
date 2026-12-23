@@ -2075,3 +2075,464 @@ fn the_engines_picks_take_their_strategy_and_signing_from_no_setting() {
         "and its checkout holds it"
     );
 }
+
+/// The bytes [`filter_brought_back`] commits `docs/a` with.
+#[cfg(unix)]
+const COMMITTED: &[u8] = b"committed\n";
+
+/// The bytes a slot of [`filter_brought_back`] writes into `docs/a`: other
+/// bytes of the same length, because Git sees a change of size without
+/// reading the file, and so without starting a filter over it.
+#[cfg(unix)]
+const REWRITTEN: &[u8] = b"rewritten\n";
+
+#[cfg(unix)]
+const _: () = assert!(COMMITTED.len() == REWRITTEN.len());
+
+/// What [`filter_brought_back`] made.
+#[cfg(unix)]
+struct BroughtBack {
+    fixture: Fixture,
+    /// Where a planted filter appends a line each time it runs: in the
+    /// fixture's root, outside every slot.
+    marker: PathBuf,
+    /// The slot made for each key, with its checkout, in the keys' order.
+    slots: Vec<(Slot, PathBuf)>,
+}
+
+/// The set-up the tests below share, made before anything names a filter.
+///
+/// A commit on the fixture's head whose `docs/.gitattributes` says `* -filter`
+/// beside `docs/a` ([`COMMITTED`]), made in the managed base with plain Git,
+/// and a task slot at that commit for each of `keys`. In each slot the slot's
+/// own files bring the filter `name` back over `docs/a`: the committed
+/// attributes file is deleted from the disk, a root `.gitattributes` says
+/// `docs/* filter=<name>`, and `docs/a` holds [`REWRITTEN`]. Measured on Git
+/// 2.43.0 and 2.54.0, the staging there runs the filter `name` over the file.
+/// Each test configures the filter itself, afterwards.
+#[cfg(unix)]
+fn filter_brought_back(tag: &str, name: &str, keys: &[&str]) -> BroughtBack {
+    let fixture = Fixture::created(tag);
+    let base = &fixture.base;
+    git(base, &["checkout", "-q", "--detach", &fixture.head]);
+    write_file(&base.join("docs").join(".gitattributes"), b"* -filter\n");
+    write_file(&base.join("docs").join("a"), COMMITTED);
+    git(base, &["add", "--", "docs"]);
+    git(
+        base,
+        &["commit", "-q", "-m", "every filter switched off in docs"],
+    );
+    let commit = git(base, &["rev-parse", "HEAD"]);
+    git(base, &["checkout", "-q", "main"]);
+    let slots = keys
+        .iter()
+        .map(|key| {
+            let (slot, checkout, _) = task_slot_at(&fixture, key, &commit);
+            let attributes = checkout.join("docs").join(".gitattributes");
+            assert!(attributes.exists(), "the slot checks the attributes out");
+            super::fixture::remove_file(&attributes);
+            write_file(
+                &checkout.join(".gitattributes"),
+                format!("docs/* filter={name}\n").as_bytes(),
+            );
+            write_file(&checkout.join("docs").join("a"), REWRITTEN);
+            (slot, checkout)
+        })
+        .collect();
+    let marker = fixture.root.join("planted-ran");
+    BroughtBack {
+        fixture,
+        marker,
+        slots,
+    }
+}
+
+#[cfg(unix)]
+impl BroughtBack {
+    /// A planted filter's command: it appends `what` to the marker and copies
+    /// its input.
+    fn planted(&self, what: &str) -> String {
+        format!("printf '{what}\\n' >> '{}'; cat", self.marker.display())
+    }
+
+    /// No planted filter has run by the end of `what`.
+    fn assert_no_filter_ran(&self, what: &str) {
+        assert!(
+            !self.marker.exists(),
+            "{what}: a planted filter ran: {}",
+            fs::read_to_string(&self.marker).unwrap_or_default()
+        );
+    }
+
+    /// `candidate_stage` with no resolution in the first slot succeeds, no
+    /// planted filter runs, and the index holds `docs/a`'s bytes as they stand
+    /// on the disk.
+    fn assert_stages_unfiltered(&self, what: &str) {
+        let (slot, checkout) = &self.slots[0];
+        self.fixture
+            .manager
+            .candidate_stage(&mut NoHooks, slot, &[])
+            .unwrap_or_else(|error| panic!("{what}: the staging failed: {error:?}"));
+        self.assert_no_filter_ran(what);
+        let staged = git_out(checkout, &["cat-file", "blob", ":docs/a"]);
+        assert!(
+            staged.status.success(),
+            "{what}: the index holds no `docs/a`: {}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        assert_eq!(
+            staged.stdout,
+            fs::read(checkout.join("docs").join("a")).expect("the file on the disk"),
+            "{what}: the index holds the file's bytes as they stand on the disk"
+        );
+    }
+}
+
+/// Set the modification time of the file at `path` to `seconds` after the
+/// epoch, as the parent module's `age_tracked_file` sets one. This file may
+/// not name `OpenOptions`, and on Unix a handle opened for reading is enough:
+/// the file's owner may set its times.
+#[cfg(unix)]
+fn date_file(path: &Path, seconds: u64) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+        })
+        .unwrap_or_else(|error| panic!("dating {}: {error}", path.display()));
+}
+
+/// **The staging runs no filter a slot's own files bring back**
+/// ([`filter_brought_back`]): `candidate_stage` with no resolution, under a
+/// clean command, under a clean command with `required` set too, and under a
+/// `process` command, each configured in the repository once its slot is
+/// made. Each staging succeeds, no planted filter runs, and the index holds
+/// `docs/a`'s bytes as they stand on the disk.
+#[cfg(unix)]
+#[test]
+fn staging_runs_no_filter_an_attribute_brings_back() {
+    for (round, (what, settings)) in [
+        ("a clean command", &["clean"][..]),
+        (
+            "a clean command with `required` set",
+            &["clean", "required"][..],
+        ),
+        ("a process command", &["process"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let set_up =
+            filter_brought_back(&format!("stage-brings-back-{round}"), "planted", &["alpha"]);
+        for setting in settings {
+            let value = if *setting == "required" {
+                "true".to_owned()
+            } else {
+                set_up.planted(setting)
+            };
+            git(
+                &set_up.fixture.base,
+                &["config", &format!("filter.planted.{setting}"), &value],
+            );
+        }
+        set_up.assert_stages_unfiltered(what);
+    }
+}
+
+/// **Writing the tree runs no filter over a file dated in the future.** With
+/// `docs/a`'s modification time in the future before the staging, `write-tree`
+/// runs the filter once more after the staging has (measured on Git 2.43.0
+/// and 2.54.0). In [`filter_brought_back`]'s slot, the file dated in 2035 and
+/// a clean command configured, `candidate_stage` and then
+/// `candidate_write_tree` succeed, no planted filter runs, and the written
+/// tree holds the file's bytes.
+#[cfg(unix)]
+#[test]
+fn writing_the_tree_runs_no_filter_over_a_file_dated_in_the_future() {
+    /// 2035-01-01T00:00:00Z.
+    const IN_2035: u64 = 2_051_222_400;
+    let set_up = filter_brought_back("write-tree-brings-back", "planted", &["alpha"]);
+    let (slot, checkout) = &set_up.slots[0];
+    let file = checkout.join("docs").join("a");
+    date_file(&file, IN_2035);
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.planted.clean", &set_up.planted("clean")],
+    );
+
+    set_up.assert_stages_unfiltered("the staging of a file dated in 2035");
+    let tree = set_up
+        .fixture
+        .manager
+        .candidate_write_tree(&mut NoHooks, slot)
+        .expect("the tree is written");
+    set_up.assert_no_filter_ran("the tree's writing");
+    let written = git_out(
+        &set_up.fixture.base,
+        &["cat-file", "blob", &format!("{tree}:docs/a")],
+    );
+    assert!(
+        written.status.success(),
+        "the written tree holds no `docs/a`: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert_eq!(
+        written.stdout,
+        fs::read(&file).expect("the file on the disk"),
+        "the written tree holds the bytes of {}",
+        file.display()
+    );
+}
+
+/// **A filter named only in the slot's own configuration is switched off.**
+/// With `extensions.worktreeConfig` on, the clean command is set with `git
+/// config --worktree` in [`filter_brought_back`]'s slot alone, which Git
+/// reads in the slot and not in the managed base. The staging succeeds and no
+/// planted filter runs.
+#[cfg(unix)]
+#[test]
+fn a_filter_named_only_in_the_slots_own_configuration_is_switched_off() {
+    let set_up = filter_brought_back("worktree-config-brings-back", "planted", &["alpha"]);
+    let (_, checkout) = &set_up.slots[0];
+    let command = set_up.planted("clean");
+    git(
+        &set_up.fixture.base,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git(
+        checkout,
+        &["config", "--worktree", "filter.planted.clean", &command],
+    );
+    assert_eq!(
+        git(checkout, &["config", "--get", "filter.planted.clean"]),
+        command,
+        "the slot's configuration names the filter"
+    );
+    assert_eq!(
+        git_out(
+            &set_up.fixture.base,
+            &["config", "--get", "filter.planted.clean"]
+        )
+        .status
+        .code(),
+        Some(1),
+        "and the managed base's does not"
+    );
+
+    set_up.assert_stages_unfiltered("the staging under the slot's own configuration");
+}
+
+/// **A name with an equals sign stops the command before Git runs it.** A
+/// filter named `a=b`, which `-c` cannot switch off, with a clean command, in
+/// [`filter_brought_back`]'s slot: `candidate_stage` is refused with a
+/// message naming the key, no planted filter runs, and the slot's index holds
+/// the bytes it held before.
+#[cfg(unix)]
+#[test]
+fn a_name_with_an_equals_sign_stops_the_command_before_git_runs() {
+    let set_up = filter_brought_back("equals-sign-brings-back", "a=b", &["alpha"]);
+    let (slot, checkout) = &set_up.slots[0];
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.a=b.clean", &set_up.planted("clean")],
+    );
+    let index = PathBuf::from(git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ));
+    let before = fs::read(&index).expect("the slot's index");
+
+    match set_up
+        .fixture
+        .manager
+        .candidate_stage(&mut NoHooks, slot, &[])
+    {
+        Err(UpstrokeError::Refused { message }) => assert!(
+            message.contains("`filter.a=b.clean`"),
+            "the refusal names the key: {message}"
+        ),
+        other => panic!("a filter named with an equals sign refuses the staging: {other:?}"),
+    }
+    set_up.assert_no_filter_ran("the refused staging");
+    assert_eq!(
+        fs::read(&index).expect("the slot's index"),
+        before,
+        "the index {} is as it was",
+        index.display()
+    );
+}
+
+/// **A read in a slot runs no configured filter.** In two slots of
+/// [`filter_brought_back`], plain Git stages the slots' files while nothing
+/// names a filter, and `docs/a` is then dated in 2001: its content is what the
+/// index records and its time is not. With a clean command configured, plain
+/// Git's `status` in the second slot runs the filter over the file, which is
+/// the premise; `read_only_git` in the first (`ReadAt::WorkTree`), with
+/// `status --porcelain`, succeeds, runs no planted filter, and lists the file
+/// as `M  docs/a`: changed in the index against the commit, and unchanged in
+/// the work tree.
+#[cfg(unix)]
+#[test]
+fn a_read_in_a_slot_runs_no_configured_filter() {
+    /// 2001-09-09T01:46:40Z.
+    const IN_2001: u64 = 1_000_000_000;
+    let set_up = filter_brought_back("read-brings-back", "planted", &["alpha", "bravo"]);
+    for (_, checkout) in &set_up.slots {
+        git(checkout, &["add", "-A"]);
+        date_file(&checkout.join("docs").join("a"), IN_2001);
+    }
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.planted.clean", &set_up.planted("clean")],
+    );
+    let (_, read) = &set_up.slots[0];
+    let (_, premise) = &set_up.slots[1];
+
+    git(premise, &["status", "--porcelain"]);
+    assert!(
+        set_up.marker.exists(),
+        "plain Git's `status` runs the filter over the file, or the read below measures nothing"
+    );
+    super::fixture::remove_file(&set_up.marker);
+
+    let output = read_only_git(
+        ReadAt::WorkTree {
+            checkout: &set_up.fixture.base,
+        },
+        read,
+        &["status", "--porcelain"],
+    )
+    .expect("the read starts");
+    assert!(
+        output.status.success(),
+        "the read succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    set_up.assert_no_filter_ran("the read");
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        listed.lines().any(|line| line == "M  docs/a"),
+        "the file's staged change is listed, and its content is what the index records, so \
+         the read lists no change in the work tree: {listed}"
+    );
+}
+
+/// The variable naming the file an `inherited_git_config_staging_helper`
+/// child writes at its end.
+#[cfg(unix)]
+const INHERITED_GIT_CONFIG_DONE: &str = "UPSTROKE_INHERITED_GIT_CONFIG_HELPER_DONE";
+
+/// **The names are read whatever `GIT_CONFIG` is inherited.** An inherited
+/// `GIT_CONFIG` makes `git config`, alone among Git's commands, read and write
+/// only the file it names, so a read of the names that kept it would list
+/// that file's keys and not the repository's. `inherited_git_config_staging_helper`
+/// runs with the variable naming an empty file, given by its absolute path,
+/// and does what [`staging_runs_no_filter_an_attribute_brings_back`] does
+/// with a clean command. A test name that matches nothing succeeds too, so
+/// the helper is named by its full path and writes a file at its end, and
+/// this test asserts that the file stands. The child is given a commit
+/// identity as well: the fixture's `git config user.*` writes go into the
+/// named file, and the child's global configuration is pinned empty.
+#[cfg(unix)]
+#[test]
+fn the_names_are_read_whatever_git_config_variable_is_inherited() {
+    let tree = scratch("inherited-git-config");
+    let inherited = tree.path().join("inherited.gitconfig");
+    write_file(&inherited, b"");
+    assert!(
+        inherited.is_absolute(),
+        "the inherited file is named by an absolute path: {}",
+        inherited.display()
+    );
+    let done = tree.path().join("helper-done");
+    let status = super::fixture::run_challenged_replacement_witness_child(
+        "workspace_manager::tests::snapshots_and_diffs::inherited_git_config_staging_helper",
+        &[
+            ("GIT_CONFIG", inherited.into_os_string()),
+            (INHERITED_GIT_CONFIG_DONE, done.clone().into_os_string()),
+            ("GIT_AUTHOR_NAME", OsString::from("upstroke tests")),
+            ("GIT_AUTHOR_EMAIL", OsString::from("tests@upstroke.local")),
+            ("GIT_COMMITTER_NAME", OsString::from("upstroke tests")),
+            (
+                "GIT_COMMITTER_EMAIL",
+                OsString::from("tests@upstroke.local"),
+            ),
+        ],
+    );
+    assert!(status.success(), "the helper ended {status:?}");
+    assert!(
+        done.exists(),
+        "the helper never reached its end, so it measured nothing"
+    );
+}
+
+/// `value` as a Git configuration file spells it, for any value without a
+/// newline: in double quotes, each backslash and double quote escaped.
+#[cfg(unix)]
+fn config_quoted(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The child of [`the_names_are_read_whatever_git_config_variable_is_inherited`],
+/// under the inherited `GIT_CONFIG`. `git config` would write the filter's
+/// setting into the file that variable names, so the setting is appended to
+/// the repository's own configuration file as text: `git config --file` reads
+/// it back from there, and a plain `git config` lists no such name. Then the
+/// staging of [`staging_runs_no_filter_an_attribute_brings_back`], and the
+/// file [`INHERITED_GIT_CONFIG_DONE`] names is written last.
+///
+/// `#[ignore]`-guarded for the reason `REPLACEMENT_WITNESS` is.
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn inherited_git_config_staging_helper() {
+    if std::env::var_os(REPLACEMENT_WITNESS).is_none() {
+        return;
+    }
+    let done = PathBuf::from(
+        std::env::var_os(INHERITED_GIT_CONFIG_DONE).expect("the file this child writes last"),
+    );
+    assert!(
+        std::env::var_os("GIT_CONFIG").is_some(),
+        "this child inherits a `GIT_CONFIG`"
+    );
+    let set_up = filter_brought_back("inherited-git-config-staging", "planted", &["alpha"]);
+    let (_, checkout) = &set_up.slots[0];
+    let command = set_up.planted("clean");
+    let config = set_up.fixture.manager.common_git_dir().join("config");
+    let mut text = fs::read(&config).expect("the repository's own configuration");
+    text.extend_from_slice(
+        format!(
+            "[filter \"planted\"]\n\tclean = {}\n",
+            config_quoted(&command)
+        )
+        .as_bytes(),
+    );
+    write_file(&config, &text);
+    assert_eq!(
+        git(
+            checkout,
+            &[
+                "config",
+                "--file",
+                &config.to_string_lossy(),
+                "--get",
+                "filter.planted.clean"
+            ]
+        ),
+        command,
+        "the repository's own configuration names the filter"
+    );
+    assert_eq!(
+        git_out(checkout, &["config", "--get", "filter.planted.clean"])
+            .status
+            .code(),
+        Some(1),
+        "and a `git config` that obeys the inherited variable lists no such name"
+    );
+
+    set_up.assert_stages_unfiltered("the staging under an inherited `GIT_CONFIG`");
+    write_file(&done, b"done\n");
+}
