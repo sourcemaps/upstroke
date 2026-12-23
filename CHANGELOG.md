@@ -174,6 +174,9 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- `upstroke run` and `upstroke resume` no longer overwrite what they find at `.upstroke/.gitignore`.
+  A repository could commit a link there, or at `.upstroke`, and have a file of yours replaced by a
+  single `*`. Both now refuse a link there, and a file without `*`.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
