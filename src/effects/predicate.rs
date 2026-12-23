@@ -4,9 +4,9 @@
     clippy::disallowed_macros
 )]
 
-use super::blanking::token_at;
+use super::blanking::{comment_end, shebang_line, token_at};
 use super::is_rustc_whitespace;
-use super::module_scan::{block_comment_end, is_doc_comment};
+use super::module_scan::is_doc_comment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Predicate {
@@ -158,20 +158,20 @@ pub(crate) fn with_literal_identity(raw: &str, blanked: &str) -> Option<String> 
             .get(from..to)
             .is_some_and(|run| run.iter().all(|byte| matches!(byte, b' ' | b'\n')))
     };
+    let shebang = shebang_line(raw);
+    let mark = raw.get(..shebang.start)?;
+    let line = blanked.strip_prefix(mark)?.get(..shebang.len())?;
+    if line.bytes().any(|byte| byte != b' ') {
+        return None;
+    }
     let mut out = String::with_capacity(raw.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let comment_end = match (byte, bytes.get(at + 1)) {
-            (b'/', Some(b'/')) => Some(
-                bytes
-                    .get(at..)
-                    .and_then(|rest| rest.iter().position(|next| *next == b'\n'))
-                    .map_or(bytes.len(), |length| at + length),
-            ),
-            (b'/', Some(b'*')) => Some(block_comment_end(bytes, at)),
-            _ => None,
-        };
-        if let Some(end) = comment_end {
+    out.push_str(mark);
+    if !shebang.is_empty() {
+        out.push(' ');
+    }
+    let mut at = shebang.end;
+    while at < bytes.len() {
+        if let Some(end) = comment_end(bytes, at) {
             if !erased(at, end) || is_doc_comment(bytes, at) {
                 return None;
             }

@@ -440,4 +440,114 @@ mod token_starts {
             }
         });
     }
+
+    type HeadRow = (&'static str, &'static str, &'static str, &'static str);
+    type Answer = (&'static str, Option<String>, bool);
+
+    const RAW_LITERALS: &[Row] = &[
+        ("raw", r#"r"\""#, "    "),
+        ("raw, one hash", r##"r#"\"#"##, "      "),
+        ("raw byte", r#"br"\""#, "     "),
+        ("raw byte, one hash", r##"br#"\"#"##, "       "),
+        ("raw C string", r#"cr"\""#, "c    "),
+        ("raw C, one hash", r##"cr#"\"#"##, "c      "),
+    ];
+
+    const SHEBANG_LINES: &[HeadRow] = &[
+        ("comment", "", "#!/run x /*", "\ncall();"),
+        ("mark, comment", "\u{feff}", "#!/run x /*", "\ncall();"),
+        ("quote", "", "#!/run x \"", "\ncall();"),
+        ("mark, quote", "\u{feff}", "#!/run x \"", "\ncall();"),
+        ("raw string", "", "#!/run x r#\"", "\ncall();"),
+        ("Windows line end", "", "#!/run x /*\r", "\ncall();"),
+        ("doc comment, bracket", "", "#!/** d */[x] \"", "\ncall();"),
+        ("end of the file", "", "#!/run x \"", ""),
+    ];
+
+    const INNER_ATTRIBUTES: &[HeadRow] = &[
+        ("attribute", "#![allow(dead_code)]", "", "\ncall();"),
+        ("mark", "\u{feff}#![allow(dead_code)]", "", "\ncall();"),
+        ("line", "#!", "// c \"", "\n[allow(dead_code)]\ncall();"),
+        ("block", "#!", "/* \" */", "[allow(dead_code)]\ncall();"),
+    ];
+
+    fn exactly(reader: &'static str, read: Option<String>, expected: &str) -> Answer {
+        let right = read.as_deref() == Some(expected);
+        (reader, read, right)
+    }
+
+    fn no_answer_is_wrong(rows: impl Iterator<Item = (&'static str, [Answer; 3])>) {
+        let mut wrong = Vec::new();
+        for (label, answers) in rows {
+            for (reader, read, right) in answers {
+                if !right {
+                    wrong.push(format!("{label}: {reader} read {read:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "misread rows:\n{}", wrong.join("\n"));
+    }
+
+    fn no_head_is_misread(rows: &[HeadRow]) {
+        no_answer_is_wrong(rows.iter().map(|&(label, kept, hidden, rest)| {
+            let source = format!("{kept}{hidden}{rest}");
+            let blanked = format!("{kept}{}{rest}", " ".repeat(hidden.len()));
+            let space = if hidden.is_empty() { "" } else { " " };
+            let answers = [
+                exactly(
+                    "blank_comments_and_strings",
+                    Some(blank_comments_and_strings(&source)),
+                    &blanked,
+                ),
+                exactly(
+                    "blank_comments",
+                    Some(blank_comments(&source)),
+                    &format!("{kept}{rest}"),
+                ),
+                exactly(
+                    "with_literal_identity",
+                    with_literal_identity(&source, &blanked),
+                    &format!("{kept}{space}{rest}"),
+                ),
+            ];
+            (label, answers)
+        }));
+    }
+
+    #[test]
+    fn a_raw_string_right_after_a_byte_order_mark_is_a_literal() {
+        no_answer_is_wrong(RAW_LITERALS.iter().map(|&(label, literal, spaces)| {
+            let source = format!("\u{feff}{literal}; call();");
+            let blanked = format!("\u{feff}{spaces}; call();");
+            let kept = format!("{source} ");
+            let identified = with_literal_identity(&source, &blanked);
+            let right = identified
+                .as_deref()
+                .is_some_and(|read| read.starts_with('\u{feff}') && read.ends_with("; call();"));
+            let answers = [
+                exactly(
+                    "blank_comments_and_strings",
+                    Some(blank_comments_and_strings(&source)),
+                    &blanked,
+                ),
+                exactly(
+                    "blank_comments",
+                    Some(blank_comments(&format!("{kept}// gone"))),
+                    &kept,
+                ),
+                ("with_literal_identity", identified, right),
+            ];
+            (label, answers)
+        }));
+    }
+
+    #[test]
+    fn a_shebang_line_hides_no_code_after_it() {
+        no_head_is_misread(SHEBANG_LINES);
+    }
+
+    #[test]
+    fn an_inner_attribute_at_the_head_stays_code() {
+        no_head_is_misread(INNER_ATTRIBUTES);
+    }
 }

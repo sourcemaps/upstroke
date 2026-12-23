@@ -4,8 +4,33 @@
     clippy::disallowed_macros
 )]
 
+use std::ops::Range;
+
 use super::RUSTC_WHITESPACE;
-use super::module_scan::is_ident_byte;
+use super::module_scan::{block_comment_end, is_ident_byte, past_comments_and_whitespace};
+
+// The compiler skips this line before it reads any token, so a quote or a `/*`
+// in it opens nothing. With `[` as the next token after `#!` it is an attribute,
+// and an attribute is code.
+pub(super) fn shebang_line(source: &str) -> Range<usize> {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let start = source.len() - text.len();
+    let next = || past_comments_and_whitespace(text, "#!".len(), false);
+    if !text.starts_with("#!") || text.as_bytes().get(next()) == Some(&b'[') {
+        return start..start;
+    }
+    start..start + text.find('\n').unwrap_or(text.len())
+}
+
+pub(super) fn comment_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let rest = bytes.get(from..)?;
+    if rest.starts_with(b"//") {
+        let length = rest.iter().position(|byte| *byte == b'\n');
+        return Some(from + length.unwrap_or(rest.len()));
+    }
+    rest.starts_with(b"/*")
+        .then(|| block_comment_end(bytes, from))
+}
 
 pub(super) struct Token {
     pub(super) literal: Option<usize>,
@@ -113,11 +138,11 @@ fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
         j += 1;
     }
     let hash_start = j;
-    while bytes.get(j) == Some(&b'#') {
+    while raw && bytes.get(j) == Some(&b'#') {
         j += 1;
     }
     let hashes = j - hash_start;
-    if bytes.get(j) != Some(&b'"') || (!raw && hashes > 0) {
+    if bytes.get(j) != Some(&b'"') {
         return None;
     }
     j += 1;
@@ -125,67 +150,35 @@ fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
         let close: Vec<u8> = std::iter::once(b'"')
             .chain(std::iter::repeat_n(b'#', hashes))
             .collect();
-        while j < bytes.len() && !bytes[j..].starts_with(&close) {
-            j += 1;
-        }
-        return Some((j + close.len()).min(bytes.len()));
+        let mut runs = bytes.get(j..)?.windows(close.len());
+        let length = runs.position(|run| run == close);
+        return Some(length.map_or(bytes.len(), |length| j + length + close.len()));
     }
-    while j < bytes.len() && bytes[j] != b'"' {
-        j += if bytes[j] == b'\\' { 2 } else { 1 };
+    while let Some(byte) = bytes.get(j).filter(|byte| **byte != b'"') {
+        j += if *byte == b'\\' { 2 } else { 1 };
     }
     Some((j + 1).min(bytes.len()))
 }
 
 pub(super) fn code_bytes_only(source: &str) -> String {
     let bytes = source.as_bytes();
-    let mut out = vec![b' '; bytes.len()];
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'\n' {
-            out[index] = b'\n';
-        }
+    let part = |range: Range<usize>| bytes.get(range).unwrap_or_default().iter();
+    let blank = |byte: &u8| if *byte == b'\n' { b'\n' } else { b' ' };
+    let shebang = shebang_line(source);
+    let mut at = shebang.end;
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    out.extend(part(0..shebang.start));
+    out.extend(part(shebang).map(blank));
+    while at < bytes.len() {
+        let (code_start, end) = if let Some(end) = comment_end(bytes, at) {
+            (end, end)
+        } else {
+            let token = token_at(bytes, at);
+            (token.literal.unwrap_or(at), token.end)
+        };
+        out.extend(part(at..code_start).map(blank));
+        out.extend(part(code_start..end));
+        at = end;
     }
-    let keep = |out: &mut Vec<u8>, from: usize, to: usize| {
-        out[from..to].copy_from_slice(&bytes[from..to]);
-    };
-
-    let mut i = 0;
-    let mut code_start = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                keep(&mut out, code_start, i);
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                code_start = i;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                keep(&mut out, code_start, i);
-                let mut depth = 1;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                code_start = i;
-            }
-            _ => {
-                let token = token_at(bytes, i);
-                if let Some(end) = token.literal {
-                    keep(&mut out, code_start, i);
-                    code_start = end;
-                }
-                i = token.end;
-            }
-        }
-    }
-    keep(&mut out, code_start, bytes.len());
     String::from_utf8_lossy(&out).into_owned()
 }
