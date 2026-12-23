@@ -327,3 +327,29 @@ fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
 fn a_torn_settlement_append_leaves_the_live_total_with_the_log() {
     attempt_charges::a_torn_settlement_append_leaves_the_live_total_with_the_log();
 }
+
+#[test]
+fn four_paid_workers_whose_snapshots_fail_use_up_the_ceiling_and_no_fifth_starts() {
+    attempt_charges::four_paid_workers_whose_snapshots_fail_use_up_the_ceiling_and_no_fifth_starts(
+    );
+}
+
+#[test]
+fn a_promotion_that_fails_before_its_append_charges_the_attempt_once() {
+    attempt_charges::a_promotion_that_fails_before_its_append_charges_the_attempt_once();
+}
+
+#[test]
+fn a_promotion_that_fails_after_its_append_records_no_charge() {
+    attempt_charges::a_promotion_that_fails_after_its_append_records_no_charge();
+}
+
+#[test]
+fn a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned() {
+    attempt_charges::a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned();
+}
+
+#[test]
+fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning() {
+    attempt_charges::a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning();
+}

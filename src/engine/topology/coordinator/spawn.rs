@@ -1,3 +1,4 @@
+use super::super::attempt::AttemptSpend;
 use super::*;
 
 impl Coordinator<'_> {
@@ -230,6 +231,7 @@ impl Coordinator<'_> {
             },
         );
         let handle = self.runtime.spawn_blocking(move || {
+            let mut spend = AttemptSpend::default();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut work = Work {
                     manager: &seams.manager,
@@ -244,7 +246,7 @@ impl Coordinator<'_> {
                     reviews: &*seams.reviews,
                     input_policy: &*seams.input_policy,
                 };
-                attempt_body(&mut work, &owned)
+                attempt_body(&mut work, &owned, &mut spend)
             }))
             .unwrap_or_else(|panic| Err(panicked(panic.as_ref())));
             client.send(ToCoordinator::Judged {

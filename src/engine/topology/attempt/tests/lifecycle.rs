@@ -63,6 +63,38 @@ fn attempt_started_is_durable_before_any_spawn() {
 }
 
 #[test]
+fn a_reported_price_that_is_no_amount_is_kept_as_unknown_and_charges_nothing() {
+    let attempt = crate::topology::events::AttemptNumber(2);
+    let charge_of = |reported: Option<f64>| {
+        let mut spend = AttemptSpend::default();
+        spend.worker_reported(reported);
+        spend.charge(ALPHA, GENERATION, attempt)
+    };
+    for unknown in [
+        None,
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(-0.25),
+    ] {
+        assert_eq!(charge_of(unknown), None, "{unknown:?} is nothing to record");
+    }
+    for price in [0.0, 0.25] {
+        assert_eq!(
+            charge_of(Some(price)),
+            Some(crate::topology::events::AttemptCharged {
+                key: ALPHA,
+                generation: GENERATION,
+                attempt,
+                cost_usd: Some(price),
+                reviews: Vec::new(),
+            }),
+            "a price of {price} is charged to the attempt it was reported for"
+        );
+    }
+}
+
+#[test]
 fn every_process_of_an_attempt_is_recorded_reviewers_included() {
     let mut run = Run::started("ledger-covers-reviews");
     let dispatched = run.dispatch(ALPHA, 0);

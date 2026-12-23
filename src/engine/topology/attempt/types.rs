@@ -4,7 +4,10 @@ use crate::events::ReviewRecord;
 use crate::ir::WorkerProfile;
 use crate::review;
 use crate::runner::{AgentId, CommandSpec, Runner};
-use crate::topology::events::{AttemptNumber, Materialization, RungBinding, SessionId};
+use crate::topology::events::{
+    AttemptCharged, AttemptNumber, GenerationId, Materialization, RungBinding, SessionId,
+};
+use crate::topology::registry::TaskKey;
 use crate::workspace_manager::ComposedCommonDir;
 
 use super::super::identity::AttemptIdentities;
@@ -143,6 +146,38 @@ pub struct AttemptRun {
     pub identities: AttemptIdentities,
     pub worker: ProcessOutput,
     pub worker_common_dir: ComposedCommonDir,
+}
+
+/// What an attempt has been charged so far. [`attempt_body`](super::attempt_body) fills it for
+/// its caller, which still holds it when the attempt ends in an error.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttemptSpend {
+    worker_usd: Option<f64>,
+}
+
+impl AttemptSpend {
+    /// Keeps the price the worker reported. One that is not finite or is below zero is no
+    /// amount: it is kept as unknown, since the fold refuses a charge that holds it.
+    pub fn worker_reported(&mut self, cost_usd: Option<f64>) {
+        self.worker_usd = cost_usd.filter(|price| price.is_finite() && *price >= 0.0);
+    }
+
+    /// The record of this spend for one attempt; `None` when there is nothing to record.
+    #[must_use]
+    pub fn charge(
+        &self,
+        key: TaskKey,
+        generation: GenerationId,
+        attempt: AttemptNumber,
+    ) -> Option<AttemptCharged> {
+        self.worker_usd.map(|price| AttemptCharged {
+            key,
+            generation,
+            attempt,
+            cost_usd: Some(price),
+            reviews: Vec::new(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

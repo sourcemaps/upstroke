@@ -35,9 +35,9 @@ pub use self::judge::{
 )]
 pub use self::types::NoReviewAccount;
 pub use self::types::{
-    AttemptPlan, AttemptPlans, AttemptRun, Capture, GatePlan, InputsRequest, PlanRequest,
-    ReviewAccount, ReviewInputPolicy, ReviewInputs, ReviewPasses, ReviewerPlan, VerificationPlan,
-    VerificationRequest,
+    AttemptPlan, AttemptPlans, AttemptRun, AttemptSpend, Capture, GatePlan, InputsRequest,
+    PlanRequest, ReviewAccount, ReviewInputPolicy, ReviewInputs, ReviewPasses, ReviewerPlan,
+    VerificationPlan, VerificationRequest,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -349,13 +349,13 @@ impl AttemptContext<'_> {
         diff: &str,
         kind: crate::ir::TaskKind,
     ) -> Result<Assessment, UpstrokeError> {
+        let worked = Worked::parsed(self.adapters, plan, run)?;
         Assessor {
             manager: self.manager,
-            adapters: self.adapters,
             input_policy: self.input_policy,
             checkout: self.manager.base(),
         }
-        .assess(site, plan, run, capture, diff, kind)
+        .assess(site, plan, worked, capture, diff, kind)
     }
 
     pub fn judge(
@@ -502,9 +502,33 @@ fn capture_tree(
     })
 }
 
+/// A worker's run and the outcome its adapter read in the run's output.
+struct Worked<'a> {
+    run: &'a AttemptRun,
+    outcome: crate::ir::Outcome,
+}
+
+impl<'a> Worked<'a> {
+    fn parsed(
+        adapters: &dyn AdapterSource,
+        plan: &AttemptPlan,
+        run: &'a AttemptRun,
+    ) -> Result<Self, UpstrokeError> {
+        let adapter = adapters
+            .get(plan.agent.as_str())
+            .ok_or_else(|| UpstrokeError::Refused {
+                message: format!(
+                    "this attempt ran as agent `{}` and no adapter answers to that name",
+                    plan.agent.as_str()
+                ),
+            })?;
+        let outcome = adapter.parse(&run.worker)?;
+        Ok(Self { run, outcome })
+    }
+}
+
 struct Assessor<'a> {
     manager: &'a WorkspaceManager,
-    adapters: &'a dyn AdapterSource,
     input_policy: &'a dyn ReviewInputPolicy,
     checkout: &'a std::path::Path,
 }
@@ -514,21 +538,12 @@ impl Assessor<'_> {
         &self,
         site: AttemptSite<'_>,
         plan: &AttemptPlan,
-        run: &AttemptRun,
+        worked: Worked<'_>,
         capture: &Capture,
         diff: &str,
         kind: crate::ir::TaskKind,
     ) -> Result<Assessment, UpstrokeError> {
-        let adapter =
-            self.adapters
-                .get(plan.agent.as_str())
-                .ok_or_else(|| UpstrokeError::Refused {
-                    message: format!(
-                        "this attempt ran as agent `{}` and no adapter answers to that name",
-                        plan.agent.as_str()
-                    ),
-                })?;
-        let mut outcome = adapter.parse(&run.worker)?;
+        let Worked { run, mut outcome } = worked;
         outcome.diff = diff.to_owned();
 
         // The worker's own end (an error exit, a timeout, a question it asked) is
@@ -634,20 +649,34 @@ impl Work<'_> {
     }
 }
 
-pub fn attempt_body(work: &mut Work<'_>, job: &AttemptJob) -> Result<Judged, UpstrokeError> {
+/// Runs one attempt's worker and judges what it left. The worker's price is in `spend` as soon as
+/// the worker's output is parsed, so a caller that gets an error from a later step still has it.
+pub fn attempt_body(
+    work: &mut Work<'_>,
+    job: &AttemptJob,
+    spend: &mut AttemptSpend,
+) -> Result<Judged, UpstrokeError> {
     let site = job.site();
     let run = work.judge().run_worker(site, &job.plan)?;
+    let worked = Worked::parsed(work.adapters, &job.plan, &run)?;
+    spend.worker_reported(worked.outcome.cost_usd);
     let capture = capture_tree(work.manager, &mut *work.hooks, site)?;
     let diff = work
         .manager
         .candidate_diff(site.slot, &capture.parent, &capture.tree)?;
     let assessed = Assessor {
         manager: work.manager,
-        adapters: work.adapters,
         input_policy: work.input_policy,
         checkout: work.manager.base(),
     }
-    .assess(site, &job.plan, &run, &capture, &diff, job.entry.spec.kind)?;
+    .assess(
+        site,
+        &job.plan,
+        worked,
+        &capture,
+        &diff,
+        job.entry.spec.kind,
+    )?;
     let inputs = work.plans.inputs(&InputsRequest {
         entry: &job.entry,
         diff,

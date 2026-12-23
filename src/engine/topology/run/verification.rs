@@ -353,3 +353,11 @@ pub(in crate::engine::topology) fn superseded(cause: &str) -> String {
          ends the command in place of what had ended the verification: {cause}"
     )
 }
+
+/// [`superseded`] for an attempt.
+pub(in crate::engine::topology) fn superseded_attempt(cause: &str) -> String {
+    format!(
+        "the append recording what an attempt was charged failed, so its error ends the command \
+         in place of what had ended the attempt: {cause}"
+    )
+}
