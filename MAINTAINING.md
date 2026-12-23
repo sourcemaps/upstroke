@@ -808,14 +808,10 @@ runs `cargo publish --locked`. Create releases from an already merged mainline c
 green publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*`
 tag.
 
-**Before the first release that writes schema-4 logs, two obligations must be met.** They predate
-the 2026-12-20 retirement (*Tech debt sweeps*), which left them in force. Their full records are at
+**Before the first release that writes schema-4 logs, one obligation must be met.** It predates
+the 2026-12-20 retirement (*Tech debt sweeps*), which left it in force. Its full record is at
 `c1931863`, and `findings/README.md` gives the lookup:
 
-- `PR454-POSITIONAL-AMENDMENT`: one check in `parse_log` (`src/topology/fold/parse.rs`) that
-  refuses any committed line the writer would not write, with a table test over the canonical
-  corpus. Every line the writer writes stays readable. The change keeps an explicit `"mounts": []`
-  reading as empty, or changes that reading on purpose.
 - `PR454-BULK-EDIT-QUEUE-SCAN`: a fix of its own, which lets the candidate queue
   (`src/topology/queue.rs`) answer for a task without a scan.
 
