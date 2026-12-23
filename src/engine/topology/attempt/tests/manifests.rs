@@ -1622,6 +1622,166 @@ fn a_declared_deletion_of_an_override_is_asked_about_again() {
     );
 }
 
+/// Configures in `worktree` the clean filter `planted`, which appends a line
+/// to `marker` when it runs.
+#[cfg(unix)]
+fn plant_a_filter(worktree: &std::path::Path, marker: &std::path::Path) {
+    git(
+        worktree,
+        &[
+            "config",
+            "filter.planted.clean",
+            &format!("printf 'ran\\n' >> '{}'; cat", marker.display()),
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_manifest_or_a_deleted_path_under_a_filter_completes_its_capture() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    // A repair whose only path under the configured filter is the worker's
+    // manifest, which the staging leaves out: the capture's question and the
+    // staging's second asking pass, and the capture completes.
+    let mut run = Run::started("filtered-manifest");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published\n", "filtered-manifest-pub");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    let marker = run.fixture.root.join("manifest-filter-ran");
+    plant_a_filter(&dispatched.worktree, &marker);
+    write_file(
+        &dispatched.worktree.join(".gitattributes"),
+        format!("{RESOLUTION_MANIFEST} filter=planted\n").as_bytes(),
+    );
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the repair's capture");
+    assert_eq!(capture.refused, None, "the manifest is not staged");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == "c.txt")
+            && names.iter().any(|name| name == ".gitattributes")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+        "{names:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the filter never ran: {}",
+        marker.display()
+    );
+    assert!(process.balances());
+
+    // An ordinary attempt that deletes a tracked file and leaves an
+    // attributes file that would put it under the filter: the staging only
+    // takes the file out of the index, and the capture completes.
+    let mut run = Run::started("filtered-deletion");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(&head, "doomed.txt", "doomed\n", "filtered-deletion-tracks");
+    run.fixture.head = tracking;
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    let marker = run.fixture.root.join("deletion-filter-ran");
+    plant_a_filter(&dispatched.worktree, &marker);
+    write_file(
+        &dispatched.worktree.join(".gitattributes"),
+        b"doomed.txt filter=planted\n",
+    );
+    remove_file(&dispatched.worktree.join("doomed.txt"));
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the attempt's capture");
+    assert_eq!(capture.refused, None, "a deleted path is read by no filter");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == ".gitattributes")
+            && !names.iter().any(|name| name == "doomed.txt")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+        "{names:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the filter never ran: {}",
+        marker.display()
+    );
+    assert!(process.balances());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_worktree_with_an_unreadable_directory_is_refused() {
+    use crate::ladder::FailureKind;
+
+    let mut run = Run::started("unreadable-directory");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(&head, "locked/inside.txt", "inside\n", "unreadable-tracks");
+    run.fixture.head = tracking;
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    let locked = dispatched.worktree.join("locked");
+    // Declared after the run, so its `Drop` gives the directory its mode back
+    // before the run's scratch folder is removed.
+    let _restored = crate::workspace_manager::fixture::ModeRestored::of(&locked);
+    crate::workspace_manager::fixture::set_mode(&locked, 0);
+    assert!(
+        std::fs::read_dir(&locked).is_err(),
+        "a directory of mode 0 can still be read, so the test runs as root and its mode binds \
+         nothing; run it as an ordinary user"
+    );
+
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    let refusal = capture
+        .refused
+        .clone()
+        .unwrap_or_else(|| panic!("the capture refuses the worktree: {capture:?}"));
+    assert_eq!(
+        refusal,
+        "`locked/inside.txt` cannot be read, so Upstroke cannot tell whether a Git repository \
+         stands there. Say in your answer that the worker must leave every file and directory \
+         readable. The next attempt starts in a fresh worktree."
+    );
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let diff = run
+        .fixture
+        .manager
+        .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+        .expect("diff");
+    let failure = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &diff,
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed")
+        .failure
+        .expect("a refused capture fails");
+    assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+    assert_eq!(failure.reason, refusal);
+    assert!(process.balances());
+}
+
 /// The name an ordinary attempt's worker leaves an untracked repository under.
 const LEFT_REPOSITORY: &str = "left-repository";
 

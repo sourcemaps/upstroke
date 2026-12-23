@@ -1312,6 +1312,182 @@ fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
     let _ = marker;
 }
 
+/// The capture's answer for `path` under the filter `upstroke-capture`, as
+/// `filter_problem_for_paths` writes it.
+fn under_the_capture_filter(path: &str) -> String {
+    format!(
+        "working-tree path `{path}` uses clean/smudge filter `upstroke-capture`; refusing \
+         before git add can execute configured filter code"
+    )
+}
+
+/// A repository whose seed commit adds `tracked` beside its own file, and
+/// whose filter `upstroke-capture` writes a marker beside the repository when
+/// it runs (on Unix). Returns the scratch tree, the repository and the marker.
+fn a_repository_with_the_capture_filter(
+    tag: &str,
+    tracked: &[(&str, &str)],
+) -> (crate::rundir::scratch_tree::ScratchTree, PathBuf, PathBuf) {
+    let (tree, repo) = temp_repo(tag);
+    for (path, content) in tracked {
+        let place = repo.join(path);
+        if let Some(parent) = place.parent() {
+            test_fixture::create_dir_all(parent).expect("the tracked file's directory");
+        }
+        test_fixture::write_file(&place, content).expect("a tracked file");
+    }
+    commit_all(&repo, "the tracked files");
+    let marker = tree.path().join("filter-ran");
+    #[cfg(unix)]
+    let command = "printf 'ran\\n' > ../filter-ran; cat";
+    #[cfg(not(unix))]
+    let command = "cat";
+    run_git(&repo, &["config", "filter.upstroke-capture.clean", command]);
+    run_git(&repo, &["config", "filter.upstroke-capture.smudge", "cat"]);
+    (tree, repo, marker)
+}
+
+#[test]
+fn a_capture_asks_for_a_filter_over_the_paths_it_would_stage() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let (_tree, repo, marker) = a_repository_with_the_capture_filter(
+        "capture-filter-staged-paths",
+        &[
+            ("deleted.txt", "deleted\n"),
+            ("gone/inside.txt", "inside\n"),
+            ("changed.txt", "changed\n"),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        test_fixture::symlink("changed.txt", repo.join("link")).expect("a link");
+        commit_all(&repo, "a tracked link");
+    }
+    let ws = Workspace::open(&repo).expect("open");
+
+    // A deleted path, a path whose directory is gone and the worker's
+    // untracked manifest, each under the filter: the staging reads none of
+    // them, so the capture passes, where the question over every recorded
+    // path refuses.
+    let passed = format!(
+        "deleted.txt filter=upstroke-capture\n\
+         gone/inside.txt filter=upstroke-capture\n\
+         {RESOLUTION_MANIFEST} filter=upstroke-capture\n"
+    );
+    test_fixture::write_file(repo.join(".gitattributes"), &passed).expect("the attributes");
+    test_fixture::remove_file(repo.join("deleted.txt")).expect("a tracked file deleted");
+    test_fixture::remove_dir_all(repo.join("gone")).expect("a tracked directory removed");
+    test_fixture::write_file(repo.join(RESOLUTION_MANIFEST), "resolved c.txt\n")
+        .expect("the worker's manifest");
+    assert!(
+        ws.worktree_filter_problem("git add")
+            .expect("the filter question over every recorded path")
+            .is_some(),
+        "the attributes put recorded paths under the filter"
+    );
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        None,
+        "no path the staging would read is under a filter"
+    );
+
+    // A changed tracked path, an untracked one and a link, each under the
+    // filter beside those passed, are each named.
+    test_fixture::write_file(repo.join("changed.txt"), "changed again\n")
+        .expect("a tracked file changed");
+    test_fixture::write_file(repo.join("new.txt"), "new\n").expect("an untracked file");
+    let mut refused = vec!["changed.txt", "new.txt"];
+    if cfg!(unix) {
+        refused.push("link");
+    }
+    for path in refused {
+        test_fixture::write_file(
+            repo.join(".gitattributes"),
+            format!("{passed}{path} filter=upstroke-capture\n"),
+        )
+        .expect("the attributes");
+        assert_eq!(
+            ws.capture_problem().expect("the capture's question"),
+            Some(under_the_capture_filter(path)),
+            "`{path}` is named"
+        );
+    }
+
+    // A tracked file of the manifest's name is the repository's, and counts
+    // like any other.
+    let (_tracking_tree, tracking, tracking_marker) = a_repository_with_the_capture_filter(
+        "capture-filter-tracked-manifest",
+        &[(RESOLUTION_MANIFEST, "the repository's own data\n")],
+    );
+    test_fixture::write_file(
+        tracking.join(".gitattributes"),
+        format!("{RESOLUTION_MANIFEST} filter=upstroke-capture\n"),
+    )
+    .expect("the attributes");
+    let tracking_ws = Workspace::open(&tracking).expect("open");
+    assert_eq!(
+        tracking_ws
+            .capture_problem()
+            .expect("the capture's question"),
+        Some(under_the_capture_filter(RESOLUTION_MANIFEST))
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(
+            !marker.exists() && !tracking_marker.exists(),
+            "asking the question ran no filter"
+        );
+        // Changed, so that Git's staging reads the file whatever its index
+        // entry's timestamps say.
+        test_fixture::write_file(
+            tracking.join(RESOLUTION_MANIFEST),
+            "the repository's own data, changed\n",
+        )
+        .expect("the tracked manifest changed");
+        run_git(&tracking, &["add", "-A"]);
+        assert!(
+            tracking_marker.exists(),
+            "Git's own staging runs the filter, so the marker measures something"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (marker, tracking_marker);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_capture_names_a_recorded_path_it_may_not_look_at() {
+    let (_tree, repo) = temp_repo("capture-unreadable-place");
+    test_fixture::create_dir(repo.join("locked")).expect("a tracked directory");
+    test_fixture::write_file(repo.join("locked").join("inside.txt"), "inside\n")
+        .expect("a tracked file");
+    commit_all(&repo, "a tracked directory");
+    let ws = Workspace::open(&repo).expect("open");
+
+    let locked = repo.join("locked");
+    // Declared after the scratch tree, so its `Drop` gives the directory its
+    // mode back before the tree is removed.
+    let _restored = wm_fixture::ModeRestored::of(&locked);
+    wm_fixture::set_mode(&locked, 0);
+    assert!(
+        fs::read_dir(&locked).is_err(),
+        "a directory of mode 0 can still be read, so the test runs as root and its mode binds \
+         nothing; run it as an ordinary user"
+    );
+
+    assert_eq!(
+        ws.capture_problem().expect("the capture's question"),
+        Some(
+            "`locked/inside.txt` cannot be read, so Upstroke cannot tell whether a Git \
+             repository stands there. Say in your answer that the worker must leave every file \
+             and directory readable. The next attempt starts in a fresh worktree."
+                .to_owned()
+        )
+    );
+}
+
 /// The review-input read asks the tree and then the index before it runs
 /// `git status`, which starts Git inside every repository the index records.
 /// A committed submodule whose repository puts its file under a clean filter
