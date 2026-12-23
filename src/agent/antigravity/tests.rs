@@ -382,6 +382,47 @@ mod suite {
         (args, settings)
     }
 
+    /// The deny rules of an edit run in `checkout`, on this machine.
+    fn denials(checkout: &Path) -> Vec<String> {
+        let names = [
+            ".agents",
+            ".agent",
+            "_agents",
+            "_agent",
+            ".gemini",
+            ".git",
+            ".gitmodules",
+        ];
+        let upstroke = crate::util::user_upstroke_dir().expect("a home folder is set");
+        let home = upstroke
+            .parent()
+            .expect("the folder lies in the home folder");
+        let mut rules = vec!["command(curl)".to_owned(), "command(wget)".to_owned()];
+        rules.extend(names.map(|name| format!("write_file({name})")));
+        rules.extend(names.map(|name| written(&checkout.join(name))));
+        rules.push(written(
+            &home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("worktrees"),
+        ));
+        rules.push(written(&std::env::temp_dir()));
+        let system = "write_file(/tmp)".to_owned();
+        if cfg!(unix) && !rules.contains(&system) {
+            rules.push(system);
+        }
+        rules
+    }
+
+    /// `path` as a deny rule names it: with nothing after its last name.
+    fn written(path: &Path) -> String {
+        let text = path.to_str().expect("this machine's folders are UTF-8");
+        format!(
+            "write_file({})",
+            text.trim_end_matches(std::path::MAIN_SEPARATOR)
+        )
+    }
+
     #[test]
     fn an_edit_run_is_granted_exactly_its_gate_commands() {
         let mut run = task_run(PermissionMode::Edit);
@@ -395,14 +436,7 @@ mod suite {
             "allowNonWorkspaceAccess": false,
             "permissions": {
                 "allow": ["command(cargo test)"],
-                "deny": [
-                    "command(curl)",
-                    "command(wget)",
-                    "write_file(.agents)",
-                    "write_file(.agent)",
-                    "write_file(_agents)",
-                    "write_file(_agent)",
-                ],
+                "deny": denials(&run.workspace),
             },
         });
         assert_eq!(settings, expected);
@@ -410,6 +444,97 @@ mod suite {
         run.gate_cmds.clear();
         expected["permissions"]["allow"] = json!([]);
         assert_eq!(flags_and_settings(&run).1, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_run_may_write_neither_in_the_cli_folder_of_worktrees_nor_in_a_temporary_folder() {
+        let checkout = Path::new("/private root/tasks/a*)\nb");
+        let from_checkout = [
+            "command(curl)",
+            "command(wget)",
+            "write_file(.agents)",
+            "write_file(.agent)",
+            "write_file(_agents)",
+            "write_file(_agent)",
+            "write_file(.gemini)",
+            "write_file(.git)",
+            "write_file(.gitmodules)",
+            "write_file(/private root/tasks/a*)\nb/.agents)",
+            "write_file(/private root/tasks/a*)\nb/.agent)",
+            "write_file(/private root/tasks/a*)\nb/_agents)",
+            "write_file(/private root/tasks/a*)\nb/_agent)",
+            "write_file(/private root/tasks/a*)\nb/.gemini)",
+            "write_file(/private root/tasks/a*)\nb/.git)",
+            "write_file(/private root/tasks/a*)\nb/.gitmodules)",
+            "write_file(/home/someone/.gemini/antigravity-cli/worktrees)",
+        ];
+        for (home, temporary, last) in [
+            ("/home/someone", "/tmp", &["write_file(/tmp)"][..]),
+            ("/home/someone/", "/tmp/", &["write_file(/tmp)"]),
+            (
+                "/home//someone",
+                "/var/scratch/",
+                &["write_file(/var/scratch)", "write_file(/tmp)"],
+            ),
+        ] {
+            let denied = edit_denials(checkout, Some(Path::new(home)), Path::new(temporary))
+                .expect("every path can be named");
+            assert_eq!(
+                denied,
+                [&from_checkout[..], last].concat(),
+                "{home}, {temporary}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_run_with_a_folder_no_rule_can_name_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let bytes = Path::new(std::ffi::OsStr::from_bytes(b"/a\xffb"));
+        let (checkout, home, temporary) = (
+            Path::new("/checkout"),
+            Path::new("/home"),
+            Path::new("/tmp"),
+        );
+        let worktrees = ".gemini/antigravity-cli/worktrees";
+        for (checkout, home, temporary, named) in [
+            (
+                Path::new("a/checkout"),
+                Some(home),
+                temporary,
+                "a/checkout/.agents".into(),
+            ),
+            (bytes, Some(home), temporary, bytes.join(".agents")),
+            (checkout, None, temporary, PathBuf::from(worktrees)),
+            (checkout, Some(Path::new("")), temporary, worktrees.into()),
+            (
+                checkout,
+                Some(Path::new("home")),
+                temporary,
+                Path::new("home").join(worktrees),
+            ),
+            (checkout, Some(bytes), temporary, bytes.join(worktrees)),
+            (checkout, Some(home), Path::new(""), PathBuf::new()),
+            (checkout, Some(home), Path::new("scratch"), "scratch".into()),
+            (checkout, Some(home), bytes, bytes.to_path_buf()),
+        ] {
+            let Err(UpstrokeError::Refused { message }) = edit_denials(checkout, home, temporary)
+            else {
+                panic!("a rule that names nothing keeps the file tools out of nothing: {named:?}");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "an Antigravity worker cannot edit files here: its file tools must stay out \
+                     of {named:?}, and no rule can name that path, because it is not absolute or \
+                     not UTF-8. Antigravity can still review. Change the path, or pin another \
+                     agent for this tier (`[[pins]]`), and start a new run."
+                )
+            );
+        }
     }
 
     #[test]
@@ -525,6 +650,97 @@ mod suite {
         "starts the programs of the folder such a file names, outside the limits upstroke sets";
     const RUNS_GIT: &str = "runs Git in a checkout, and Git can then start programs that a \
                             submodule's own configuration names, outside the limits upstroke sets";
+
+    /// What every command of this adapter carries in its environment, and nothing else.
+    fn git_settings() -> Vec<(String, String)> {
+        [
+            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+            ("GIT_CONFIG_VALUE_0", "/dev/null"),
+            ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_1", "false"),
+            ("GIT_CONFIG_KEY_2", "diff.ignoreSubmodules"),
+            ("GIT_CONFIG_VALUE_2", "all"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into()
+    }
+
+    #[test]
+    fn every_command_carries_the_same_git_settings() {
+        use crate::workspace_manager::fixture::{scratch, write_file};
+
+        let (caps, probes) = probe(known_version(), answered("", HELP));
+        caps.expect("the scripted CLI certifies");
+        let probes = probes.into_iter().map(|request| request.command);
+        let mut commands: Vec<_> = probes
+            .map(|command| ("a probe".to_owned(), command))
+            .collect();
+        assert_eq!(commands.len(), 2, "both probes");
+
+        let tree = scratch("antigravity-git-settings");
+        let checkout = tree.path();
+        write_file(&checkout.join(".git"), b"gitdir: away");
+        let no_worker = finds_another_spelling(checkout);
+        for (attempt, run) in attempts(checkout) {
+            if no_worker && run.profile.permissions == PermissionMode::Edit {
+                assert_eq!(answer(&run), EDIT_REFUSAL, "{attempt}");
+                continue;
+            }
+            let command = AntigravityAdapter
+                .build(&run)
+                .unwrap_or_else(|error| panic!("{attempt}: {error}"));
+            commands.push((attempt, command));
+        }
+        assert_eq!(commands.len(), if no_worker { 6 } else { 10 });
+        for (what, command) in commands {
+            assert_eq!(command.env, git_settings(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_container_hands_the_git_settings_on() {
+        use crate::runner::container::env::{BoundaryLayout, ContainerEnvironment, RoleScope};
+        use crate::runner::{AgentId, ExecutionRole, ProbeTarget};
+
+        let image = [
+            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+            ("GIT_CONFIG_VALUE_0", "/image/hooks"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let environment = ContainerEnvironment::from_image(image.into());
+        let agent = AgentId::new(ADAPTER_ID);
+        let overlay = command(&cli(), &["--version".to_owned()])
+            .expect("the program's name is Unicode")
+            .env;
+        for role in [
+            ExecutionRole::Implement,
+            ExecutionRole::Review,
+            ExecutionRole::Probe(ProbeTarget::Agent(agent.clone())),
+        ] {
+            let composed = environment
+                .compose(
+                    &RoleScope {
+                        role: &role,
+                        agent: Some(&agent),
+                        volumes: &std::collections::BTreeMap::new(),
+                        layout: &BoundaryLayout::new(),
+                    },
+                    &overlay,
+                )
+                .unwrap_or_else(|error| panic!("{role}: {error}"));
+            let mut git: Vec<_> = composed
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("GIT_CONFIG_"))
+                .collect();
+            git.sort();
+            let mut expected = git_settings();
+            expected.sort();
+            assert_eq!(git, expected, "{role}: the adapter's, not the image's");
+        }
+    }
 
     /// Checks that no attempt in `checkout` is refused for what the checkout holds. An edit attempt
     /// is still refused for its file system where that finds `.git` by another spelling.
@@ -1013,39 +1229,65 @@ mod suite {
     #[test]
     fn settings_over_the_inline_bound_are_refused_with_their_length() {
         let mut run = task_run(PermissionMode::Edit);
-        run.gate_cmds = vec!["x".repeat(7_933)];
-        assert_eq!(built(&run).last().map(String::len), Some(8_192));
+        run.gate_cmds = vec!["x".to_owned()];
+        let length = |run: &TaskRun| built(run).last().map_or(0, String::len);
+        run.gate_cmds = vec!["x".repeat(8_193 - length(&run))];
+        assert_eq!(length(&run), 8_192);
         run.gate_cmds[0].push('x');
         let one_over = refused(&run);
 
         run.gate_cmds = (0..160)
             .map(|index| format!("echo {index} {}", "x".repeat(900)))
             .collect();
-        for (message, length) in [(one_over, "8193"), (refused(&run), "147497")] {
-            assert!(message.contains(length), "{message}");
+        for (message, length) in [(one_over, 8_193), (refused(&run), settings_length(&run))] {
+            assert!(
+                message.contains(&format!("are {length} bytes")),
+                "{message}"
+            );
             assert!(message.contains("8192"), "{message}");
+            assert!(
+                message
+                    .contains("Shorten the gate commands or the path of the checkout, or select"),
+                "{message}"
+            );
         }
     }
 
+    /// How long the settings of the edit run `run` are, counted from those without a gate command.
+    fn settings_length(run: &TaskRun) -> usize {
+        let mut bare = task_run(PermissionMode::Edit);
+        bare.gate_cmds.clear();
+        let bare = built(&bare).last().map_or(0, String::len);
+        let rules = run.gate_cmds.iter().map(|gate| format!("command({gate})"));
+        let rules: Vec<_> = rules.collect();
+        let rules = serde_json::to_string(&rules)
+            .expect("strings are JSON")
+            .len();
+        bare + rules - "[]".len()
+    }
+
+    /// A read-only run: its settings name no folder of this machine, so its length is the same
+    /// everywhere.
     fn extra(argument: String) -> TaskRun {
-        let mut run = task_run(PermissionMode::Edit);
+        let mut run = task_run(PermissionMode::ReadOnly);
         run.profile.extra_args = vec![argument];
         run
     }
 
+    /// Read-only as `extra` is.
     fn resumed(session: String) -> TaskRun {
-        let mut run = task_run(PermissionMode::Edit);
+        let mut run = task_run(PermissionMode::ReadOnly);
         run.resume_session = Some(session);
         run
     }
 
     #[test]
     fn arguments_are_passed_at_their_byte_bound_and_refused_one_byte_over() {
-        let emoji = "\u{1F600}".repeat(3_898);
+        let emoji = "\u{1F600}".repeat(3_931);
         for (at_the_bound, one_over) in [
-            (extra("x".repeat(15_593)), extra("x".repeat(15_594))),
-            (extra(format!("{emoji}x")), extra(format!("{emoji}xx"))),
-            (resumed("x".repeat(15_583)), resumed("x".repeat(15_584))),
+            (extra("x".repeat(15_726)), extra("x".repeat(15_727))),
+            (extra(format!("{emoji}xx")), extra(format!("{emoji}xxx"))),
+            (resumed("x".repeat(15_716)), resumed("x".repeat(15_717))),
         ] {
             let args = built(&at_the_bound);
             let counted: usize = args.iter().map(|arg| arg.len() + 2).sum();
@@ -1073,13 +1315,13 @@ mod suite {
             run
         };
         for (run, length, bound) in [
-            (extra("x".repeat(32_350)), "32757", "16000"),
-            (resumed("x".repeat(32_341)), "32758", "16000"),
-            (quoted(4_025), "16364", "8192"),
-            (quoted(4_029), "16380", "8192"),
+            (extra("x".repeat(32_483)), 32_757, "16000"),
+            (resumed("x".repeat(32_474)), 32_758, "16000"),
+            (quoted(4_025), settings_length(&quoted(4_025)), "8192"),
+            (quoted(4_029), settings_length(&quoted(4_029)), "8192"),
         ] {
             let message = refused(&run);
-            assert!(message.contains(length), "{message}");
+            assert!(message.contains(&format!(" {length} bytes")), "{message}");
             assert!(message.contains(bound), "{message}");
         }
     }

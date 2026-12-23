@@ -85,10 +85,35 @@ const SUBMODULE_FILE: &str = ".gitmodules";
 /// The files at the top of a checkout whose text the CLI sends to the model, through a link too.
 const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "GEMINI.md"];
 
+/// The entries at the top of a checkout that an edit run's file tools may not write: those that
+/// name programs to the CLI or submodules to Git, and `.git`, which names the repository the CLI
+/// runs Git in.
+const CLOSED_ENTRIES: [&str; 7] = [
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    CONFIG_FOLDER,
+    ".git",
+    SUBMODULE_FILE,
+];
+
+/// Where, below the user's home, the CLI makes the worktree of a sub-agent that gets one.
+const SUBAGENT_WORKTREES: [&str; 3] = [".gemini", "antigravity-cli", "worktrees"];
+
+/// What every command of this adapter tells the Git that the CLI starts by itself in a checkout:
+/// to run no hook and no file system monitor, and to leave submodules out of `git diff`. A checkout
+/// or a submodule's own configuration can name a program for each of the three.
+const GIT_SETTINGS: [(&str, &str); 3] = [
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("diff.ignoreSubmodules", "all"),
+];
+
 /// The CLI versions the constants above and the effect of `SessionSettings` were measured with.
 const MEASURED_VERSIONS: [&str; 2] = ["1.6.2", "1.6.3"];
 
-/// Why no Antigravity worker may edit where another spelling can name one of `PROGRAM_FOLDERS`.
+/// Why no Antigravity worker may edit where another spelling can name one of `CLOSED_ENTRIES`.
 pub(crate) const EDIT_REFUSAL: &str = "\
      an Antigravity worker cannot edit files here: this file system can take another spelling, such \
      as `.Agents`, for the same folder, so the rule that keeps the worker's file tools out of \
@@ -111,8 +136,9 @@ mod probe_ordinal {
 /// Probing runs `agy --version` and `agy --help`, and refuses the CLI unless both finish cleanly,
 /// a version is printed, and the help advertises every flag and value this adapter passes and
 /// every effort level. A built command carries the run's permissions inline as `--settings` JSON,
-/// so no settings file is written, and the prompt goes on standard input. Parsing reads the
-/// `stream-json` events; discovery starts no process.
+/// so no settings file is written, and the prompt goes on standard input. Its environment, like
+/// that of both probes, carries `GIT_SETTINGS`. Parsing reads the `stream-json` events; discovery
+/// starts no process.
 pub struct AntigravityAdapter;
 
 impl AgentAdapter for AntigravityAdapter {
@@ -126,7 +152,7 @@ impl AgentAdapter for AntigravityAdapter {
         let out = runner
             .run_blocking(&probe_request(
                 ADAPTER_ID,
-                invocation.spec(&["--version".to_owned()])?,
+                command(&invocation, &["--version".to_owned()])?,
                 probe_ordinal::VERSION,
                 PROBE_TIMEOUT,
             )?)
@@ -143,7 +169,7 @@ impl AgentAdapter for AntigravityAdapter {
 
         let help = runner.run_blocking(&probe_request(
             ADAPTER_ID,
-            invocation.spec(&["--help".to_owned()])?,
+            command(&invocation, &["--help".to_owned()])?,
             probe_ordinal::HELP,
             PROBE_TIMEOUT,
         )?)?;
@@ -166,7 +192,7 @@ impl AgentAdapter for AntigravityAdapter {
         if run.profile.permissions == PermissionMode::Edit {
             refuse_other_spellings(&run.workspace)?;
         }
-        cli().spec(&args)
+        command(&cli(), &args)
     }
 
     fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
@@ -203,6 +229,25 @@ impl AgentAdapter for AntigravityAdapter {
 
 fn cli() -> Invocation {
     Invocation::named(CLI)
+}
+
+/// `invocation` with `args`, and with `GIT_SETTINGS` in the environment, where every Git below it
+/// reads them after the configuration files.
+fn command(invocation: &Invocation, args: &[String]) -> Result<CommandSpec, UpstrokeError> {
+    let count = (
+        "GIT_CONFIG_COUNT".to_owned(),
+        GIT_SETTINGS.len().to_string(),
+    );
+    let settings = GIT_SETTINGS.iter().enumerate();
+    let pairs = settings.flat_map(|(index, (key, value))| {
+        [
+            (format!("GIT_CONFIG_KEY_{index}"), (*key).to_owned()),
+            (format!("GIT_CONFIG_VALUE_{index}"), (*value).to_owned()),
+        ]
+    });
+    let spec = invocation.spec(args)?;
+    let entries = std::iter::once(count).chain(pairs);
+    Ok(entries.fold(spec, |spec, (name, value)| spec.env(name, value)))
 }
 
 /// Refuses a checkout with an entry the CLI would act on outside the limits upstroke sets, in a
@@ -331,11 +376,11 @@ fn looked_up(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-/// Refuses `checkout` for an edit attempt unless its file system finds an entry by one spelling
-/// alone, because the deny rules of the settings list exact names. The checkout's own `.git` tells:
-/// another spelling is taken if `.GIT`, or `.git` with a full-width letter, finds it. Without a
-/// `.git` nothing tells, and Windows takes more spellings than two lookups show, so both are
-/// refused.
+/// Refuses `checkout` for an edit attempt unless its file system names one of `CLOSED_ENTRIES` by
+/// that spelling alone, because the deny rules of the settings list exact names. The checkout's
+/// own `.git` tells: another spelling is taken if `.GIT`, or `.git` with a full-width letter, finds
+/// it. Without a `.git` nothing tells, and Windows takes more spellings than two lookups show, so
+/// both are refused.
 fn refuse_other_spellings(checkout: &Path) -> Result<(), UpstrokeError> {
     let unknown = |name: &str, why: &str| UpstrokeError::Refused {
         message: format!(
@@ -371,8 +416,12 @@ fn refuse_other_spellings(checkout: &Path) -> Result<(), UpstrokeError> {
 /// `toolPermission` to `request-review`, `agentMode` to `accept-edits` for an edit run and to the
 /// CLI's default mode for a read-only one, and `allowNonWorkspaceAccess` to `false`; they deny a
 /// read-only run every file write and command, and allow an edit run exactly its gate commands
-/// while denying `curl`, `wget` and every write of its file tools to the folders `.agents`,
-/// `.agent`, `_agents` and `_agent`.
+/// while denying `curl`, `wget` and every write of its file tools to:
+/// - `.agents`, `.agent`, `_agents`, `_agent`, `.gemini`, `.git` and `.gitmodules` of the checkout,
+///   by relative and by full path, because a relative rule counts from each session's own folder
+///   and a sub-agent can have another one;
+/// - `.gemini/antigravity-cli/worktrees` in the user's home, where the CLI makes such a folder;
+/// - the system's temporary folder, and `/tmp` on Unix.
 ///
 /// # Errors
 ///
@@ -382,6 +431,8 @@ fn refuse_other_spellings(checkout: &Path) -> Result<(), UpstrokeError> {
 ///   `--resume` or `-p`, with one dash or two and with or without `=value`;
 /// - an edit run has a gate command that is blank or contains `*`, `)`, a carriage return or a
 ///   line feed;
+/// - an edit run's checkout, the user's home or the temporary folder has a path that is not
+///   absolute or not UTF-8, or no home folder is set;
 /// - the session settings are longer than 8,192 bytes;
 /// - the arguments come to more than 16,000 bytes, each counted as its UTF-8 length plus 2; the
 ///   program path is not counted, and the bound is checked on every system so that Windows quoting
@@ -545,6 +596,7 @@ struct Permissions {
 
 fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
     let rules = run.gate_cmds.iter().map(|gate| gate_rule(gate));
+    let home = crate::util::user_upstroke_dir();
     let (agent_mode, permissions) = match run.profile.permissions {
         PermissionMode::ReadOnly => (
             "",
@@ -557,7 +609,11 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
             "accept-edits",
             Permissions {
                 allow: Some(rules.collect::<Result<_, _>>()?),
-                deny: edit_denials(),
+                deny: edit_denials(
+                    &run.workspace,
+                    home.as_deref().and_then(Path::parent),
+                    &std::env::temp_dir(),
+                )?,
             },
         ),
     };
@@ -575,7 +631,7 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
             message: format!(
                 "the `{CLI}` session settings are {} bytes long, and at most \
                  {MAX_INLINE_SETTINGS_BYTES} are passed on a command line. Shorten the gate \
-                 commands, or select a different agent.",
+                 commands or the path of the checkout, or select a different agent.",
                 text.len()
             ),
         });
@@ -583,13 +639,65 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
     Ok(text)
 }
 
-/// What an edit run may not do whatever else allows it. The CLI reads `PROGRAM_FOLDERS` when a
-/// conversation starts, and a sub-agent is a new conversation, so the run's own file tools may put
-/// nothing there; a rule that names a folder covers everything below it.
-fn edit_denials() -> Vec<String> {
+/// What an edit run may not do whatever else allows it; a rule that names a folder covers
+/// everything below it.
+///
+/// The CLI, or the Git it runs, reads `CLOSED_ENTRIES` when a conversation starts or gets a
+/// worktree, and a sub-agent is a new conversation, so the run's own file tools may put nothing
+/// there. A sub-agent can work in a worktree of its own: it and its parent can write in each
+/// other's folder, and there a relative rule does not count for the other one. So the checkout's
+/// entries are named by their full path too, and the folder with those worktrees is closed.
+fn edit_denials(
+    checkout: &Path,
+    home: Option<&Path>,
+    temporary: &Path,
+) -> Result<Vec<String>, UpstrokeError> {
     let commands = ["curl", "wget"].map(|program| format!("command({program})"));
-    let folders = PROGRAM_FOLDERS.map(|name| format!("write_file({name})"));
-    [&commands[..], &folders[..]].concat()
+    let entries = CLOSED_ENTRIES.map(|name| format!("write_file({name})"));
+    let mut denied = [&commands[..], &entries[..]].concat();
+    let in_checkout = CLOSED_ENTRIES.map(|name| checkout.join(name));
+    for path in in_checkout
+        .into_iter()
+        .chain(outer_folders(home, temporary))
+    {
+        let rule = path_rule(&path).map_err(|why| UpstrokeError::Refused {
+            message: format!("{why}."),
+        })?;
+        if !denied.contains(&rule) {
+            denied.push(rule);
+        }
+    }
+    Ok(denied)
+}
+
+/// The folders outside a checkout that an edit run's file tools may not write to: the one where the
+/// CLI makes the worktrees of sub-agents, and the temporary ones, which the CLI alone leaves open
+/// to writing.
+fn outer_folders(home: Option<&Path>, temporary: &Path) -> Vec<PathBuf> {
+    let worktrees: PathBuf = SUBAGENT_WORKTREES.iter().collect();
+    let mut folders = vec![
+        home.unwrap_or(Path::new("")).join(worktrees),
+        temporary.to_path_buf(),
+    ];
+    if cfg!(unix) {
+        folders.push(PathBuf::from("/tmp"));
+    }
+    folders
+}
+
+/// The rule that names `path`, without a separator at its end, or why there is none. No character
+/// of a path was found to break such a rule.
+fn path_rule(path: &Path) -> Result<String, String> {
+    let tidy: PathBuf = path.components().collect();
+    match tidy.to_str() {
+        Some(text) if tidy.is_absolute() => Ok(format!("write_file({text})")),
+        _ => Err(format!(
+            "an Antigravity worker cannot edit files here: its file tools must stay out of \
+             {path:?}, and no rule can name that path, because it is not absolute or not UTF-8. \
+             Antigravity can still review. Change the path, or pin another agent for this tier \
+             (`[[pins]]`), and start a new run"
+        )),
+    }
 }
 
 fn gate_rule(gate: &str) -> Result<String, UpstrokeError> {

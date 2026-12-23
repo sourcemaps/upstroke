@@ -1143,6 +1143,23 @@ fn every_production_command_spec_payload_is_classified() {
 
     const EXPECTED: &[(&str, usize, usize, usize, &str)] = &[
         (
+            "src/agent/antigravity.rs",
+            0,
+            1,
+            0,
+            "the Git settings on every command the Antigravity adapter builds, \
+             its two probes included: `GIT_CONFIG_COUNT` and a key and a value \
+             for each of three settings, written by one fold over a constant \
+             list, so no plan, path, profile or answer reaches them. They tell \
+             the Git that the CLI starts by itself in a checkout to run no hook \
+             and no file system monitor, and to leave submodules out of `git \
+             diff`. It is a spec field that a run's Runner carries: the role \
+             grid gives the same entries to its three requests that name an \
+             agent and none to the other two, and \
+             `every_command_carries_the_same_git_settings` holds the exact list \
+             on a worker's, a reviewer's and both probes' commands",
+        ),
+        (
             "src/agent/bin.rs",
             0,
             0,
