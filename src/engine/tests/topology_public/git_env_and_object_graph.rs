@@ -267,6 +267,12 @@ const TWO_ATTEMPTS: &str = "[routing]\nimplement = { chain = [\"small\"], attemp
 const BESIDE: &str = "beside=$(git rev-parse --path-format=absolute --git-common-dir) && \
                       beside=${beside%/*/*}";
 
+/// `text` as one word of a shell line, also when it has a single quote in it.
+#[cfg(unix)]
+fn shell_word(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 /// The attempt records the log holds, in order: a failed attempt's stands in its
 /// `attempt_finished`, and that of one that passed in its `candidate_prepared`.
 #[cfg(unix)]
@@ -437,10 +443,10 @@ pub(super) fn run_linked_registry_topology_helper() {
     opts.private_root = Some(private);
     let stub = TopologyStub::new(
         &format!(
-            "if [ -e '{mark}' ]; then rm -f latest; else \
-             ln -s '{outside}' latest && : > '{mark}'; fi && {TOPOLOGY_STUB_EDIT}",
-            mark = beside.join("the-worker-linked").display(),
-            outside = beside.join("outside").display()
+            "if [ -e {mark} ]; then rm -f latest; else \
+             ln -s {outside} latest && : > {mark}; fi && {TOPOLOGY_STUB_EDIT}",
+            mark = shell_word(&beside.join("the-worker-linked").display().to_string()),
+            outside = shell_word(&beside.join("outside").display().to_string())
         ),
         0,
     );
@@ -475,22 +481,22 @@ fn together_leading_out(markers: &Path, outside: &Path) -> String {
     let below_the_root = outside
         .strip_prefix("/")
         .expect("a canonical path starts at the root");
-    let target = format!(
+    let target = shell_word(&format!(
         "{}{}{}",
         "d/".repeat(FOLDERS_DOWN),
         "../".repeat(FOLDERS_DOWN),
         below_the_root.display()
-    );
+    ));
     format!(
-        "m='{markers}'; \
+        "m={markers}; \
          both() {{ : > \"$m/$1\"; i=0; while [ ! -e \"$m/$2\" ] && [ \"$i\" -lt 1000 ]; do \
          sleep 0.05; i=$((i+1)); done; [ -e \"$m/$2\" ]; }}; \
          case \"$(basename \"$PWD\")\" in \
-         k0-g0*) both one two && ln -s '{target}' packages && f=widget ;; \
+         k0-g0*) both one two && ln -s {target} packages && f=widget ;; \
          k1-g0*) both two one && ln -s . d && f=gadget ;; \
          *) rm -f packages && f=repaired ;; \
          esac && mkdir -p \"$f\" && echo edited by the topology stub>> \"$f/out.txt\"",
-        markers = markers.display()
+        markers = shell_word(&markers.display().to_string())
     )
 }
 
