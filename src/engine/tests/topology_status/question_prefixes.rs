@@ -305,6 +305,81 @@ pub(super) fn a_schema_4_run_that_cannot_be_read_keeps_a_lone_legacy_prefix_from
     assert!(shown.contains("widget formats"), "{shown}");
 }
 
+/// A schema-4 run keeps its questions in its log and writes no question file, so a file under its
+/// `questions/` answers for nothing: a readable log's question is the one shown, and once the log
+/// is refused the id is not found. One file here offers the log's two options in the other order,
+/// the other names a question the log never raised.
+#[test]
+fn a_question_file_beside_a_schema_4_log_answers_for_nothing() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-own-file");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let mut turned = asked.question.clone();
+    turned.context = "the question of the file".to_owned();
+    turned.options.reverse();
+    let questions = public.join("questions");
+    fs_create_dir_all(&questions).expect("a questions directory this run never wrote");
+    let mut laid = turned.clone();
+    laid.id = QuestionId::from("q-LAID-BY-HAND");
+    for file in [turned, laid] {
+        write_question_file(&questions, &QuestionRecord::open(file)).expect("a question file");
+    }
+
+    for wanted in [id.as_str(), &id[..id.len() - 1]] {
+        let shown = crate::answer::show(&repo, wanted).expect("the question of the log");
+        assert!(shown.contains("widget formats"), "{shown}");
+        assert!(!shown.contains("the question of the file"), "{shown}");
+    }
+    for refused in answer_and_show(&repo, "q-LAID-BY-HAND") {
+        let message = refused
+            .expect_err("a question the log never raised")
+            .to_string();
+        assert!(message.contains("no question with that id"), "{message}");
+    }
+
+    let log = public.join("events.jsonl");
+    let committed = fs::read_to_string(&log).expect("the committed log");
+    let kind = format!(
+        "\"kind\":{}",
+        serde_json::to_string(&asked.question.kind).expect("the kind")
+    );
+    let as_an_object = kind.replacen(':', ":{", 1) + ":null}";
+    assert_eq!(committed.matches(&kind).count(), 1, "{committed}");
+    fs_write(&log, committed.replacen(&kind, &as_an_object, 1)).expect("one value rewritten");
+    assert!(
+        crate::engine::topology::observe::observe(&repo, &parked.run_id).is_err(),
+        "the premise: the schema-4 log cannot be observed"
+    );
+    for wanted in [id.as_str(), &id[..id.len() - 1], "q-LAID-BY-HAND"] {
+        for refused in answer_and_show(&repo, wanted) {
+            let message = refused
+                .expect_err("a question file of a run whose log is refused")
+                .to_string();
+            assert!(message.contains("no question with that id"), "{message}");
+            assert!(message.contains(&parked.run_id), "{message}");
+        }
+    }
+    assert_eq!(
+        answer_files(&repo),
+        Vec::<PathBuf>::new(),
+        "a refused id wrote an answer"
+    );
+
+    fs_write(&log, &committed).expect("the log as it was");
+    let shown = crate::answer::show(&repo, &id).expect("read again, the question of the log");
+    assert!(shown.contains("widget formats"), "{shown}");
+}
+
 pub(super) fn a_run_whose_initial_log_read_fails_after_the_census_keeps_a_shared_prefix_from_answering()
  {
     let (_tree, repo) = temp_engine_repo("topology-answer-unread-initial");

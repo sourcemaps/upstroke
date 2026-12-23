@@ -177,10 +177,10 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
 fn locate(repo_root: &Path, wanted: &str) -> Result<Located, UpstrokeError> {
     let census = census(repo_root);
     let topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
-    if topology.is_silent() && census.unclassified.is_empty() {
+    if topology.legacy == census.committed && census.unclassified.is_empty() {
         return rundir::find_question(repo_root, wanted).map(Located::Legacy);
     }
-    let legacy = legacy_candidates(repo_root, &census.committed, wanted);
+    let legacy = legacy_candidates(repo_root, &topology.legacy, wanted);
     decide(
         wanted,
         &rundir::runs_root(repo_root),
@@ -615,6 +615,7 @@ mod tests {
             prefixed,
             settled,
             unread: unread.iter().map(|run_id| (*run_id).to_owned()).collect(),
+            legacy: Vec::new(),
         }
     }
 

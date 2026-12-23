@@ -442,21 +442,14 @@ pub struct OpenCandidates {
     pub prefixed: Vec<FoundOpen>,
     pub settled: Vec<SettledQuestion>,
     pub unread: Vec<String>,
+    /// The runs whose first line does not read as schema 4 or newer: only these keep their
+    /// questions in files.
+    pub legacy: Vec<String>,
 }
 
 pub struct SettledQuestion {
     pub run_id: String,
     pub question_id: String,
-}
-
-impl OpenCandidates {
-    #[must_use]
-    pub fn is_silent(&self) -> bool {
-        self.exact.is_none()
-            && self.prefixed.is_empty()
-            && self.settled.is_empty()
-            && self.unread.is_empty()
-    }
 }
 
 pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> OpenCandidates {
@@ -467,11 +460,15 @@ pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str)
         prefixed: Vec::new(),
         settled: Vec::new(),
         unread: Vec::new(),
+        legacy: Vec::new(),
     };
     for run_id in runs {
         let observed = match observe(repo_root, run_id) {
             Ok(Some(observed)) => observed,
-            Ok(None) => continue,
+            Ok(None) => {
+                candidates.legacy.push(run_id.clone());
+                continue;
+            }
             Err(_) => {
                 candidates.unread.push(run_id.clone());
                 continue;
