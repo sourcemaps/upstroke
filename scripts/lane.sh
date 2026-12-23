@@ -31,9 +31,9 @@
 #   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
 #   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
 #   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2 (+ security-trust P3)
-#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2 (+ security-trust P3)
+#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               high                             P0-P2 (+ security-trust P3)
 #   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2 (+ security-trust P3)
-#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max
+#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category high
 #
 # A `findings/` pull request touches findings/ and nothing else, which is what makes its
 # `low` review safe -- the limit is enforced by validate-pr-branch.sh and not here. THE REVIEW OF A
@@ -179,17 +179,18 @@ lenses_for() {
 # documentation contract and a P3 anywhere else is code.
 #
 # FAIL EXPENSIVE, NEVER CHEAP. `effort_for fix-p3` with no branch answers `max`. A caller that
-# forgets to pass the branch must not be CHEAPENED into a low review by its own omission; the only
-# way to reach `low` here is to name a branch that says `docs-contract`.
+# forgets to pass the branch must not be CHEAPENED into a lower review by its own omission; the only
+# way to reach `low` here is to name a branch that says `docs-contract`, and the only way to reach
+# `high` is to name one that starts with `fix-P3/` or `bulk-fix-P3/`. Any other name answers `max`.
 #
 # THE CATEGORY IS THE ONE THE NAME BEGINS WITH, and it is one rule for both P3 prefixes.
 # `fix-P3/` names always carry a category -- the grammar is `<category>_<desc>` -- and a
 # `bulk-fix-P3/` slug is hyphen-joined words that may begin with one and may not:
 #
 #   fix-P3/docs-contract_stale-comment     docs-contract   low
-#   fix-P3/correctness_a-bad-thing         correctness     max
+#   fix-P3/correctness_a-bad-thing         correctness     high
 #   bulk-fix-P3/docs-contract-sweep        docs-contract   low
-#   bulk-fix-P3/misc-cleanup               none            max
+#   bulk-fix-P3/misc-cleanup               none            high
 #
 # THE CATEGORY ENDS AT A WORD BOUNDARY -- a `_`, a `-`, or the end of the name -- and not at an
 # arbitrary byte. `<slug>` is lower-case words joined by single hyphens, so "begins with a category
@@ -199,7 +200,7 @@ lenses_for() {
 # word nobody chose, and the cheap review is the answer that has to be earned.
 #
 # Only `docs-contract` is tested, because it is the only category the table treats differently: a
-# name that begins with any of the other seven and a name that begins with none both answer `max`,
+# P3 name that begins with any of the other seven and one that begins with none both answer `high`,
 # and writing the seven out would be seven arms that change no answer. The eight are the ones
 # .github/scripts/validate-pr-branch.sh, .github/scripts/validate-pr-body.sh, and
 # scripts/pr-review-parse.py already share -- `correctness`, `crash-consistency`, `security-trust`,
@@ -208,9 +209,9 @@ lenses_for() {
 effort_for() {
   local lane="${1:-}" branch="${2:-}" rest
   case "$lane" in
-    feature|refactor|ci|gate|fix-p0p1|bulk-fix-p2) echo max ;;
-    standards|fix-p2)                              echo high ;;
-    docs|findings)                                 echo low ;;
+    feature|refactor|ci|gate|fix-p0p1) echo max ;;
+    standards|fix-p2|bulk-fix-p2)      echo high ;;
+    docs|findings)                     echo low ;;
     fix-p3)
       if [[ -z "$branch" ]]; then
         echo max
@@ -219,7 +220,12 @@ effort_for() {
       rest="${branch#*/}"
       case "$rest" in
         docs-contract|docs-contract_*|docs-contract-*) echo low ;;
-        *) echo max ;;
+        *)
+          case "$branch" in
+            fix-P3/*|bulk-fix-P3/*) echo high ;;
+            *) echo max ;;
+          esac
+          ;;
       esac
       ;;
     *) return 1 ;;
@@ -255,12 +261,12 @@ lane_vocabulary() {
     "    fix-P0/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
     "    fix-P1/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
     "    fix-P2/<category>_<desc>   fix-p2       lenses frontier             review high  fix P0-P2" \
-    "    bulk-fix-P2/<slug>         bulk-fix-p2  lenses frontier             review max   fix P0-P2" \
+    "    bulk-fix-P2/<slug>         bulk-fix-p2  lenses frontier             review high  fix P0-P2" \
     "    fix-P3/<category>_<desc>   fix-p3       lenses frontier             review by category, below" \
     "    bulk-fix-P3/<slug>         fix-p3       lenses frontier             review by category, below" \
     "" \
     "  A fix-P3 or bulk-fix-P3 name that BEGINS WITH the category docs-contract is reviewed at" \
-    "  low effort; every other category, and a name carrying none, is reviewed at max. The" \
+    "  low effort; every other category, and a name carrying none, is reviewed at high. The" \
     "  category ends at a word boundary, so docs-contract-sweep begins with it and" \
     "  docs-contractual does not." \
     "" \
