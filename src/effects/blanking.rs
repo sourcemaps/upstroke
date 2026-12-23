@@ -9,17 +9,17 @@ use std::ops::Range;
 use super::RUSTC_WHITESPACE;
 use super::module_scan::{block_comment_end, is_ident_byte, past_comments_and_whitespace};
 
-// The compiler skips this line before it reads any token, so a quote or a `/*`
-// in it opens nothing. With `[` as the next token after `#!` it is an attribute,
-// and an attribute is code.
-pub(super) fn shebang_line(source: &str) -> Range<usize> {
+// The compiler drops a byte-order mark and then a `#!` line before it reads any
+// token, so a quote or a `/*` in that line opens nothing. With `[` as the next
+// token after `#!` the line is an attribute, and an attribute is code.
+pub(super) fn start_of_code(source: &str) -> usize {
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let start = source.len() - text.len();
+    let mark = source.len() - text.len();
     let next = || past_comments_and_whitespace(text, "#!".len(), false);
     if !text.starts_with("#!") || text.as_bytes().get(next()) == Some(&b'[') {
-        return start..start;
+        return mark;
     }
-    start..start + text.find('\n').unwrap_or(text.len())
+    mark + text.find('\n').unwrap_or(text.len())
 }
 
 pub(super) fn comment_end(bytes: &[u8], from: usize) -> Option<usize> {
@@ -164,11 +164,9 @@ pub(super) fn code_bytes_only(source: &str) -> String {
     let bytes = source.as_bytes();
     let part = |range: Range<usize>| bytes.get(range).unwrap_or_default().iter();
     let blank = |byte: &u8| if *byte == b'\n' { b'\n' } else { b' ' };
-    let shebang = shebang_line(source);
-    let mut at = shebang.end;
+    let mut at = start_of_code(source);
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    out.extend(part(0..shebang.start));
-    out.extend(part(shebang).map(blank));
+    out.extend(std::iter::repeat_n(b' ', at));
     while at < bytes.len() {
         let (code_start, end) = if let Some(end) = comment_end(bytes, at) {
             (end, end)

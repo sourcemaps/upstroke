@@ -340,7 +340,12 @@ pub(super) mod oracles {
 
 #[cfg(test)]
 mod token_starts {
-    use crate::effects::{blank_comments, blank_comments_and_strings, with_literal_identity};
+    use crate::effects::census_domain::macro_invocations_outside_function_bodies;
+    use crate::effects::lint_levels::file_level_lint_state;
+    use crate::effects::{
+        blank_comments, blank_comments_and_strings, externally_reachable_fns, governed_allows,
+        with_literal_identity,
+    };
 
     type Row = (&'static str, &'static str, &'static str);
 
@@ -455,9 +460,9 @@ mod token_starts {
 
     const SHEBANG_LINES: &[HeadRow] = &[
         ("comment", "", "#!/run x /*", "\ncall();"),
-        ("mark, comment", "\u{feff}", "#!/run x /*", "\ncall();"),
+        ("mark, comment", "", "\u{feff}#!/run x /*", "\ncall();"),
         ("quote", "", "#!/run x \"", "\ncall();"),
-        ("mark, quote", "\u{feff}", "#!/run x \"", "\ncall();"),
+        ("mark, quote", "", "\u{feff}#!/run x \"", "\ncall();"),
         ("raw string", "", "#!/run x r#\"", "\ncall();"),
         ("Windows line end", "", "#!/run x /*\r", "\ncall();"),
         ("doc comment, bracket", "", "#!/** d */[x] \"", "\ncall();"),
@@ -466,7 +471,7 @@ mod token_starts {
 
     const INNER_ATTRIBUTES: &[HeadRow] = &[
         ("attribute", "#![allow(dead_code)]", "", "\ncall();"),
-        ("mark", "\u{feff}#![allow(dead_code)]", "", "\ncall();"),
+        ("mark", "", "\u{feff}", "#![allow(dead_code)]\ncall();"),
         ("line", "#!", "// c \"", "\n[allow(dead_code)]\ncall();"),
         ("block", "#!", "/* \" */", "[allow(dead_code)]\ncall();"),
     ];
@@ -518,12 +523,12 @@ mod token_starts {
     fn a_raw_string_right_after_a_byte_order_mark_is_a_literal() {
         no_answer_is_wrong(RAW_LITERALS.iter().map(|&(label, literal, spaces)| {
             let source = format!("\u{feff}{literal}; call();");
-            let blanked = format!("\u{feff}{spaces}; call();");
-            let kept = format!("{source} ");
+            let blanked = format!("   {spaces}; call();");
+            let kept = format!("{literal}; call(); ");
             let identified = with_literal_identity(&source, &blanked);
             let right = identified
                 .as_deref()
-                .is_some_and(|read| read.starts_with('\u{feff}') && read.ends_with("; call();"));
+                .is_some_and(|read| read.starts_with(' ') && read.ends_with("; call();"));
             let answers = [
                 exactly(
                     "blank_comments_and_strings",
@@ -532,7 +537,7 @@ mod token_starts {
                 ),
                 exactly(
                     "blank_comments",
-                    Some(blank_comments(&format!("{kept}// gone"))),
+                    Some(blank_comments(&format!("{source} // gone"))),
                     &kept,
                 ),
                 ("with_literal_identity", identified, right),
@@ -549,5 +554,54 @@ mod token_starts {
     #[test]
     fn an_inner_attribute_at_the_head_stays_code() {
         no_head_is_misread(INNER_ATTRIBUTES);
+    }
+
+    type ReadRow = (&'static str, &'static str, fn(&str) -> (String, bool));
+
+    const HEADS: &[&str] = &["\u{feff}", "\u{feff}#!/run x \"\n", "#!/run x \"\n"];
+
+    const ALLOW: &str = "#![allow(clippy::disallowed_methods)]";
+
+    const FIRST_ITEMS: &[ReadRow] = &[
+        (
+            "trait impl",
+            "impl Trait for Thing { fn hidden() {} }",
+            |source| {
+                let read = externally_reachable_fns(source);
+                (format!("{read:?}"), read == ["hidden"])
+            },
+        ),
+        ("inner allow", ALLOW, |source| {
+            let state = |text: &str| file_level_lint_state(text, "clippy::disallowed_methods");
+            let allows = governed_allows(source);
+            let placed = allows.len() == 1 && allows.iter().all(|allow| allow.module_level);
+            let right = placed && state(source) == state(ALLOW);
+            (format!("{allows:?} and {:?}", state(source)), right)
+        }),
+        ("macro call", "fn first() { call!(); }", |source| {
+            let read = macro_invocations_outside_function_bodies(source);
+            (format!("{read:?}"), read.is_empty())
+        }),
+        // Other text checks take a `use` for a declaration only with nothing but
+        // whitespace before it.
+        ("use", "use a::b;", |source| {
+            let read = blank_comments(source);
+            let right = read.trim_start().starts_with("use a::b;");
+            (format!("{read:?}"), right)
+        }),
+    ];
+
+    #[test]
+    fn a_file_with_a_head_gives_the_answers_of_the_same_file_without_it() {
+        let mut wrong = Vec::new();
+        for head in HEADS {
+            for (label, text, reader) in FIRST_ITEMS {
+                let (read, right) = reader(&format!("{head}{text}"));
+                if !right {
+                    wrong.push(format!("{label} after {head:?}: read {read}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "misread files:\n{}", wrong.join("\n"));
     }
 }

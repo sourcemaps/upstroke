@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use super::blanking::{comment_end, shebang_line, token_at};
+use super::blanking::{comment_end, start_of_code, token_at};
 use super::is_rustc_whitespace;
 use super::module_scan::is_doc_comment;
 
@@ -158,18 +158,14 @@ pub(crate) fn with_literal_identity(raw: &str, blanked: &str) -> Option<String> 
             .get(from..to)
             .is_some_and(|run| run.iter().all(|byte| matches!(byte, b' ' | b'\n')))
     };
-    let shebang = shebang_line(raw);
-    let mark = raw.get(..shebang.start)?;
-    let line = blanked.strip_prefix(mark)?.get(..shebang.len())?;
-    if line.bytes().any(|byte| byte != b' ') {
+    let mut at = start_of_code(raw);
+    if shape.iter().take(at).any(|byte| *byte != b' ') {
         return None;
     }
     let mut out = String::with_capacity(raw.len());
-    out.push_str(mark);
-    if !shebang.is_empty() {
+    if at > 0 {
         out.push(' ');
     }
-    let mut at = shebang.end;
     while at < bytes.len() {
         if let Some(end) = comment_end(bytes, at) {
             if !erased(at, end) || is_doc_comment(bytes, at) {
