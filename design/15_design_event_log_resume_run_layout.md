@@ -145,8 +145,9 @@ Current host-process crash containment is deliberately platform-specific. On Uni
 
 **A registry another process is writing.** *In force for the topology's registry accesses, as
 `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md` designs them (§8, over §7, §6 and §5) and its implementation section
-records. It needs no packet change. The frozen legacy engine's accesses are a separate change, follow-up D, and the
-owner's decision.*
+records. It needs no packet change. The frozen legacy engine's three accesses take it too: the item below that
+begins "The frozen legacy engine's three registry accesses" names them, and "A legacy attempt the worktree
+registry refused" says what a refusal does to an attempt.*
 
 **The defect.** Every checkout of a repository registers its linked worktrees in one shared store,
 `<common git dir>/worktrees/`, and Git writes a registration one file at a time.
@@ -425,9 +426,11 @@ ref there.
   environment instead. §26 states the full rule.
 - An instance a still-running earlier writer creates after terminal finalization's last sweep is
   not prevented, and no run reports it. The resource ledger's model, which only tests evaluate,
-  classes it as resumably open in its slot's row only when that sweep took the at-sweep inventory;
-  without that inventory no instance crosses the final sweep. It stays until a later finalization
-  or resume reclaims it, or the operator removes it.
+  classes it as resumably open in its slot's row only when it is given a listing of the instances
+  that stood at that sweep. The sweep gives it none: a test's observer takes one at the sweep's
+  first removal, and so has none when the sweep removes nothing. Without it the model counts no
+  instance as late. It stays until a later finalization or resume reclaims it, or the operator
+  removes it.
 - A prune the engine did not start (a host agent's, the user's, an IDE's, or Git's own maintenance
   in another checkout) is outside it: the external-prune paragraph above. The legacy engine's own
   Git commands start none, because they run with automatic maintenance off.
@@ -532,14 +535,11 @@ Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data
 unfreeze the PR5-frozen legacy modules it changes and with ruling B-W924-R1-S, as an agent decision by
 `pr11_decide_d` under the owner's delegation of 2026-10-11 (babysit's `0194a1e4…`) — follow-up D
 (`48f2af7a:reviews/2026-10-02-pr11-follow-up-d-record.md` §1, as §2 to §4 amend it, and its Implementation section),
-implemented on draft pull request #331. Nothing in this paragraph is in force until that pull request merges, after
-follow-up B's (pull request #329), whose registry access it calls.
-Once in force, it replaces the last item of "A registry another process is writing" above, which says the frozen
-legacy engine's accesses do not take that access, and with it that item's sentence on the owner's ruling B-W924-R1:
-at the legacy snapshots' add, removal and list, the whole of that ruling's scope, B-W924-R1-S supersedes its retry
-with this paragraph's access. Its sentences on a pin that cannot be written are follow-up D's repair of F1 of the
-owner's full review of #331, made on 2026-10-13 under the owner's instruction "we fix F1 and record the rest", after
-that adoption.* A schema 1–3 run shares its repository's
+in force since pull request #331 merged on 2026-10-14. It calls the registry access of follow-up B (pull
+request #329). At the legacy snapshots' add, removal and list, the whole scope of the owner's ruling B-W924-R1,
+ruling B-W924-R1-S supersedes the retry it gave them with this paragraph's access. Its sentences on a pin that
+cannot be written are follow-up D's repair of F1 of the owner's full review of #331, made on 2026-10-13 under the
+owner's instruction "we fix F1 and record the rest", after that adoption.* A schema 1–3 run shares its repository's
 worktree registry with every other checkout's runs. Its three Git children that
 enumerate the registry — a gate or review snapshot's `git worktree add`, a snapshot's removal together with the
 `git worktree list` that decides it, and the resume's `git switch` — each run as one attempt of that registry
