@@ -1125,6 +1125,15 @@ fn every_kind() -> Vec<TopologyEvent> {
                 }],
             },
         }),
+        ev(TopologyEventBody::AttemptCharged {
+            data: AttemptCharged {
+                key: ZETA,
+                generation: GenerationId(0),
+                attempt: AttemptNumber(1),
+                cost_usd: Some(0.375),
+                reviews: vec![review_pass("primary", ReviewPassOutcome::Passed)],
+            },
+        }),
     ];
     assert_eq!(
         events.len(),

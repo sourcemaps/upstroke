@@ -498,6 +498,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "topology/fold/tests/attempts/attempt_starts.rs",
         "topology/fold/tests/attempts/binding_overrides.rs",
         "topology/fold/tests/attempts/candidate_records.rs",
+        "topology/fold/tests/attempts/charges.rs",
         "topology/fold/tests/attempts/preparation_and_promotion.rs",
         "topology/fold/tests/attempts/settlements_and_closes.rs",
         "topology/fold/tests/decisions.rs",

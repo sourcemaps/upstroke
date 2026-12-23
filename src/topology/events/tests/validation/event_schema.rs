@@ -1,6 +1,6 @@
 use super::*;
 
-const FROZEN_VOCABULARY: [(&str, bool); 26] = [
+const FROZEN_VOCABULARY: [(&str, bool); 27] = [
     ("run_started", true),
     ("run_resumed", true),
     ("task_spawned", true),
@@ -27,6 +27,7 @@ const FROZEN_VOCABULARY: [(&str, bool); 26] = [
     ("design_defect", false),
     ("merge_verification_charged", true),
     ("plan_amended", true),
+    ("attempt_charged", true),
 ];
 
 pub(super) fn run_the_vocabulary_and_its_transaction_class_match_a_test_owned_frozen_table() {

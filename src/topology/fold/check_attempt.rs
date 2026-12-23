@@ -564,6 +564,12 @@ impl RunState {
             finished.generation,
             finished.attempt,
         )?;
+        self.check_attempt_spend_unrecorded(
+            KIND,
+            finished.key,
+            finished.generation,
+            finished.attempt,
+        )?;
 
         match &finished.settlement {
             AttemptSettlement::Retained {
@@ -710,6 +716,43 @@ impl RunState {
             interrupted.attempt,
         )?;
         check_lease_disposition(KIND, interrupted.key, generation.lease, interrupted.lease)
+    }
+
+    pub(super) fn check_attempt_charged(&self, charged: &AttemptCharged) -> Result<(), FoldError> {
+        const KIND: &str = "attempt_charged";
+        let task = self.task(KIND, charged.key)?;
+        self.in_flight(KIND, task, charged.key, charged.generation, charged.attempt)?;
+        self.check_attempt_spend_unrecorded(KIND, charged.key, charged.generation, charged.attempt)
+    }
+
+    /// Refuses a record that carries the spend of an attempt whose `attempt_charged` is already
+    /// in the log. A second charge, an `attempt_finished` and a `candidate_prepared` each carry
+    /// it, and it is counted once.
+    pub(super) fn check_attempt_spend_unrecorded(
+        &self,
+        kind: &'static str,
+        key: TaskKey,
+        generation: GenerationId,
+        attempt: AttemptNumber,
+    ) -> Result<(), FoldError> {
+        let recorded = self
+            .task(kind, key)?
+            .generations
+            .iter()
+            .find(|fold| fold.id == generation)
+            .and_then(|fold| fold.spend_recorded);
+        if recorded == Some(attempt) {
+            return Err(FoldError::InconsistentRecord {
+                kind,
+                detail: format!(
+                    "an `attempt_charged` already records what attempt {} of task {key} \
+                     generation {} reported, so this would count it twice; an attempt's spend is \
+                     recorded once, and after its charge only `attempt_interrupted` settles it",
+                    attempt.0, generation.0
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn check_generation_closed(
