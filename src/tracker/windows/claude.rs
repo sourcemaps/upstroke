@@ -336,8 +336,8 @@ mod tests {
     };
     use crate::capacity::protocol::{Name, Outcome};
 
-    const CAMLCLAUDE_RECEIVED: u64 = 1_796_214_048;
-    const CL84CLAUDE_RECEIVED: u64 = 1_796_214_049;
+    const FABLE_OPEN_RECEIVED: u64 = 1_796_214_048;
+    const FABLE_FULL_RECEIVED: u64 = 1_796_214_049;
 
     const ANSWER_HEAD: &str = concat!(
         r#"{"type":"control_response","response":{"subtype":"success","#,
@@ -349,28 +349,28 @@ mod tests {
 
     const ANSWER_TAIL: &str = r#","behaviors":null}}}"#;
 
-    const CAMLCLAUDE_FIVE_HOUR: &str = concat!(
+    const FABLE_OPEN_FIVE_HOUR: &str = concat!(
         r#"{"utilization":70,"utilization_precise":0.7,"#,
         r#""resets_at":"2026-12-02T14:10:00.354557+00:00","#,
         r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
         r#""locked_reason":null}"#,
     );
 
-    const CAMLCLAUDE_SEVEN_DAY: &str = concat!(
+    const FABLE_OPEN_SEVEN_DAY: &str = concat!(
         r#"{"utilization":74,"utilization_precise":0.74,"#,
         r#""resets_at":"2026-12-07T12:00:00.354577+00:00","#,
         r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
         r#""locked_reason":null}"#,
     );
 
-    const CAMLCLAUDE_EXTRA_USAGE: &str = concat!(
+    const FABLE_OPEN_EXTRA_USAGE: &str = concat!(
         r#"{"is_enabled":false,"user_disabled":false,"spend_limit_reached":false,"#,
         r#""credits_ever_enabled":false,"utilization":0,"monthly_limit":null,"#,
         r#""used_credits":null,"decimal_places":null,"currency":null,"#,
         r#""disabled_reason":null,"credits_can_pay":"no","daily":null,"weekly":null}"#,
     );
 
-    const CAMLCLAUDE_LIMITS: &str = concat!(
+    const FABLE_OPEN_LIMITS: &str = concat!(
         r#"[{"kind":"session","group":"session","percent":70,"severity":"normal","#,
         r#""resets_at":"2026-12-02T14:10:00.354557+00:00","scope":null,"is_active":true,"#,
         r#""percent_precise":0.7},"#,
@@ -383,19 +383,20 @@ mod tests {
         r#""is_active":true,"percent_precise":0.37}]"#,
     );
 
-    const CAMLCLAUDE_SPEND: &str = concat!(
+    const FABLE_OPEN_SPEND: &str = concat!(
         r#"{"used":{"amount_minor":0,"currency":"USD","exponent":2},"#,
         r#""limit":null,"percent":0,"severity":"normal","enabled":false,"#,
         r#""disabled_reason":null,"cap":null,"balance":null,"auto_reload":null,"#,
         r#""disclaimer":"text","can_purchase_credits":false,"can_toggle":false}"#,
     );
 
-    // The two answers in these tests, camlclaude's and cl84claude's, are rebuilt from the record of
-    // two answers captured on 2026-12-02. The record kept `seven_day_breakdown.as_of` only as a
-    // string of 32 characters, so this constant's `as_of` and `CL84CLAUDE_SEVEN_DAY_BREAKDOWN`'s
-    // are reconstructed: the tests that use them show the recorded figures and resets are read, not
+    // The two answers in these tests, `fable_open`'s and `fable_full`'s, are rebuilt from the
+    // record of two answers captured on 2026-12-02. Fable's week stands at 37 percent in the first
+    // and at 100 in the second. The record kept `seven_day_breakdown.as_of` only as a string of 32
+    // characters, so this constant's `as_of` and `FABLE_FULL_SEVEN_DAY_BREAKDOWN`'s are
+    // reconstructed: the tests that use them show the recorded figures and resets are read, not
     // that the judge took the dates those answers carried.
-    const CAMLCLAUDE_SEVEN_DAY_BREAKDOWN: &str = concat!(
+    const FABLE_OPEN_SEVEN_DAY_BREAKDOWN: &str = concat!(
         r#"{"as_of":"2026-12-02T12:20:47.412345+00:00","#,
         r#""window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":["#,
         r#"{"key":"a","display_name":"A","percent":1,"percent_of_limit":1},"#,
@@ -404,37 +405,37 @@ mod tests {
         r#"{"key":"d","display_name":"D","percent":4,"percent_of_limit":4}]}"#,
     );
 
-    const CAMLCLAUDE_WEEKLY_SCOPED_SHARES: &str = concat!(
+    const FABLE_OPEN_WEEKLY_SCOPED_SHARES: &str = concat!(
         r#"[{"limit_index":2,"used_percent_of_weekly":10,"#,
         r#""allowance_percent_of_weekly":20}]"#,
     );
 
-    const CAMLCLAUDE_MODEL_SCOPED: &str = concat!(
+    const FABLE_OPEN_MODEL_SCOPED: &str = concat!(
         r#"[{"display_name":"Fable","utilization":37,"#,
         r#""resets_at":"2026-12-07T12:00:00.354717+00:00"}]"#,
     );
 
-    const CL84CLAUDE_FIVE_HOUR: &str = concat!(
+    const FABLE_FULL_FIVE_HOUR: &str = concat!(
         r#"{"utilization":0,"utilization_precise":0.0,"resets_at":null,"#,
         r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
         r#""locked_reason":null}"#,
     );
 
-    const CL84CLAUDE_SEVEN_DAY: &str = concat!(
+    const FABLE_FULL_SEVEN_DAY: &str = concat!(
         r#"{"utilization":99,"utilization_precise":0.99,"#,
         r#""resets_at":"2026-12-05T08:59:59.536141+00:00","#,
         r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
         r#""locked_reason":null}"#,
     );
 
-    const CL84CLAUDE_EXTRA_USAGE: &str = concat!(
+    const FABLE_FULL_EXTRA_USAGE: &str = concat!(
         r#"{"is_enabled":false,"user_disabled":false,"spend_limit_reached":false,"#,
         r#""credits_ever_enabled":false,"utilization":null,"monthly_limit":null,"#,
         r#""used_credits":null,"decimal_places":null,"currency":null,"#,
         r#""disabled_reason":null,"credits_can_pay":"no","daily":null,"weekly":null}"#,
     );
 
-    const CL84CLAUDE_LIMITS: &str = concat!(
+    const FABLE_FULL_LIMITS: &str = concat!(
         r#"[{"kind":"session","group":"session","percent":0,"severity":"normal","#,
         r#""resets_at":null,"scope":null,"is_active":true,"#,
         r#""percent_precise":0.0},"#,
@@ -447,7 +448,7 @@ mod tests {
         r#""is_active":true,"percent_precise":1.0}]"#,
     );
 
-    const CL84CLAUDE_SEVEN_DAY_BREAKDOWN: &str = concat!(
+    const FABLE_FULL_SEVEN_DAY_BREAKDOWN: &str = concat!(
         r#"{"as_of":"2026-12-02T12:20:48.612345+00:00","#,
         r#""window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":["#,
         r#"{"key":"a","display_name":"A","percent":1,"percent_of_limit":1},"#,
@@ -456,7 +457,7 @@ mod tests {
         r#"{"key":"d","display_name":"D","percent":4,"percent_of_limit":4}]}"#,
     );
 
-    const CL84CLAUDE_MODEL_SCOPED: &str = concat!(
+    const FABLE_FULL_MODEL_SCOPED: &str = concat!(
         r#"[{"display_name":"Fable","utilization":100,"#,
         r#""resets_at":"2026-12-05T08:59:59.536301+00:00"}]"#,
     );
@@ -468,10 +469,10 @@ mod tests {
             .collect()
     }
 
-    fn camlclaude() -> Vec<(String, String)> {
+    fn fable_open() -> Vec<(String, String)> {
         let members = [
-            ("five_hour", CAMLCLAUDE_FIVE_HOUR),
-            ("seven_day", CAMLCLAUDE_SEVEN_DAY),
+            ("five_hour", FABLE_OPEN_FIVE_HOUR),
+            ("seven_day", FABLE_OPEN_SEVEN_DAY),
             ("seven_day_oauth_apps", "null"),
             ("seven_day_opus", "null"),
             ("seven_day_sonnet", "null"),
@@ -501,26 +502,26 @@ mod tests {
             ("usage_scopes", "null"),
             ("usage_credits_settings_path", "null"),
             ("cedar_ember", "null"),
-            ("extra_usage", CAMLCLAUDE_EXTRA_USAGE),
-            ("limits", CAMLCLAUDE_LIMITS),
-            ("spend", CAMLCLAUDE_SPEND),
+            ("extra_usage", FABLE_OPEN_EXTRA_USAGE),
+            ("limits", FABLE_OPEN_LIMITS),
+            ("spend", FABLE_OPEN_SPEND),
             ("member_dashboard_available", "false"),
-            ("seven_day_breakdown", CAMLCLAUDE_SEVEN_DAY_BREAKDOWN),
-            ("weekly_scoped_shares", CAMLCLAUDE_WEEKLY_SCOPED_SHARES),
-            ("model_scoped", CAMLCLAUDE_MODEL_SCOPED),
+            ("seven_day_breakdown", FABLE_OPEN_SEVEN_DAY_BREAKDOWN),
+            ("weekly_scoped_shares", FABLE_OPEN_WEEKLY_SCOPED_SHARES),
+            ("model_scoped", FABLE_OPEN_MODEL_SCOPED),
         ];
         owned(&members)
     }
 
-    fn cl84claude() -> Vec<(String, String)> {
-        let mut members = camlclaude();
+    fn fable_full() -> Vec<(String, String)> {
+        let mut members = fable_open();
         let changed = [
-            ("five_hour", CL84CLAUDE_FIVE_HOUR),
-            ("seven_day", CL84CLAUDE_SEVEN_DAY),
-            ("extra_usage", CL84CLAUDE_EXTRA_USAGE),
-            ("limits", CL84CLAUDE_LIMITS),
-            ("seven_day_breakdown", CL84CLAUDE_SEVEN_DAY_BREAKDOWN),
-            ("model_scoped", CL84CLAUDE_MODEL_SCOPED),
+            ("five_hour", FABLE_FULL_FIVE_HOUR),
+            ("seven_day", FABLE_FULL_SEVEN_DAY),
+            ("extra_usage", FABLE_FULL_EXTRA_USAGE),
+            ("limits", FABLE_FULL_LIMITS),
+            ("seven_day_breakdown", FABLE_FULL_SEVEN_DAY_BREAKDOWN),
+            ("model_scoped", FABLE_FULL_MODEL_SCOPED),
         ];
         for (name, value) in changed {
             set(&mut members, name, value);
@@ -585,13 +586,13 @@ mod tests {
         text.replace(from, to)
     }
 
-    fn camlclaude_with(name: &str, value: &str) -> String {
-        let mut members = camlclaude();
+    fn fable_open_with(name: &str, value: &str) -> String {
+        let mut members = fable_open();
         set(&mut members, name, value);
         answer(&members)
     }
 
-    fn camlclaude_five_hour() -> WindowState {
+    fn fable_open_five_hour() -> WindowState {
         WindowState::Read {
             used_percent: Number::from(70_u64),
             resets_at: Some(1_796_220_600),
@@ -600,7 +601,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_the_one_control_response_that_carries_this_requests_id() {
-        let alone = answer(&camlclaude());
+        let alone = answer(&fable_open());
         let other_request = swap_once(
             &alone,
             r#""request_id":"usage-only""#,
@@ -612,20 +613,20 @@ mod tests {
             r#""rate_limits_available":false"#,
         );
         let init = "{\"type\":\"system\",\"subtype\":\"init\"}\n";
-        let expected = judge(&alone, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
-        assert_eq!(expected.windows.five_hour, camlclaude_five_hour());
+        let expected = judge(&alone, FABLE_OPEN_RECEIVED).expect("fable_open's answer is read");
+        assert_eq!(expected.windows.five_hour, fable_open_five_hour());
         let expected = Ok(expected);
         for output in [
             format!("{other_answer}{init}{alone}"),
             format!("{alone}{other_answer}{init}"),
         ] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), expected);
         }
     }
 
     #[test]
     fn two_responses_to_this_request_are_no_answer_whatever_their_subtypes() {
-        let success = answer(&camlclaude());
+        let success = answer(&fable_open());
         let error = swap_once(&success, r#""subtype":"success""#, r#""subtype":"error""#);
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for output in [
@@ -633,46 +634,46 @@ mod tests {
             format!("{success}{error}"),
             format!("{error}{success}"),
         ] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn a_response_that_is_not_a_success_is_no_answer() {
-        let success = answer(&camlclaude());
+        let success = answer(&fable_open());
         let error = swap_once(&success, r#""subtype":"success""#, r#""subtype":"error""#);
         let missing = swap_once(&success, r#""subtype":"success","#, "");
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for output in [error, missing] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn a_line_that_is_not_one_json_object_voids_the_read() {
-        let success = answer(&camlclaude());
+        let success = answer(&fable_open());
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for line in ["not json", "[1]", "\"text\"", "{} {}", "{\"a\":1}x", ""] {
             let output = format!("{line}\n{success}");
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn a_repeated_member_name_at_any_depth_voids_the_read() {
         let in_envelope = swap_once(
-            &answer(&camlclaude()),
+            &answer(&fable_open()),
             r#"{"type":"control_response","#,
             r#"{"type":"control_response","type":"control_response","#,
         );
-        let mut in_rate_limits = camlclaude();
+        let mut in_rate_limits = fable_open();
         in_rate_limits.push((String::from("five_hour"), window("70", "null")));
-        let in_window = camlclaude_with(
+        let in_window = fable_open_with(
             "five_hour",
             r#"{"utilization":70,"utilization":71,"resets_at":null}"#,
         );
         let spend = swap_once(
-            CAMLCLAUDE_SPEND,
+            FABLE_OPEN_SPEND,
             r#""currency":"USD""#,
             r#""currency":"USD","currency":"USD""#,
         );
@@ -681,48 +682,48 @@ mod tests {
             in_envelope,
             answer(&in_rate_limits),
             in_window,
-            camlclaude_with("spend", &spend),
+            fable_open_with("spend", &spend),
         ] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn a_number_no_float_can_hold_voids_the_read_wherever_it_is() {
         let five_hour = swap_once(
-            CAMLCLAUDE_FIVE_HOUR,
+            FABLE_OPEN_FIVE_HOUR,
             r#""utilization_precise":0.7"#,
             r#""utilization_precise":1e400"#,
         );
         let session = swap_once(
-            &answer(&camlclaude()),
+            &answer(&fable_open()),
             r#""total_cost_usd":0"#,
             r#""total_cost_usd":1e400"#,
         );
         let model_scoped = swap_once(
-            CAMLCLAUDE_MODEL_SCOPED,
+            FABLE_OPEN_MODEL_SCOPED,
             r#""utilization":37"#,
             r#""utilization":1e400"#,
         );
         let shares = swap_once(
-            CAMLCLAUDE_WEEKLY_SCOPED_SHARES,
+            FABLE_OPEN_WEEKLY_SCOPED_SHARES,
             r#""limit_index":2"#,
             r#""limit_index":-1e400"#,
         );
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for output in [
-            camlclaude_with("five_hour", &five_hour),
+            fable_open_with("five_hour", &five_hour),
             session,
-            camlclaude_with("model_scoped", &model_scoped),
-            camlclaude_with("weekly_scoped_shares", &shares),
+            fable_open_with("model_scoped", &model_scoped),
+            fable_open_with("weekly_scoped_shares", &shares),
         ] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn output_with_the_replacement_character_or_no_final_line_feed_is_no_answer() {
-        let success = answer(&camlclaude());
+        let success = answer(&fable_open());
         let unended = success.strip_suffix('\n').expect("ends in a line feed");
         let replaced = swap_once(
             &success,
@@ -733,17 +734,17 @@ mod tests {
         let noted = format!("{note}{success}");
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for output in [unended, replaced.as_str(), noted.as_str(), ""] {
-            assert_eq!(judge(output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn only_an_explicit_false_reports_windows_unavailable() {
-        let success = answer(&camlclaude());
+        let success = answer(&fable_open());
         let available = r#""rate_limits_available":true"#;
         let unavailable = swap_once(&success, available, r#""rate_limits_available":false"#);
         assert_eq!(
-            judge(&unavailable, CAMLCLAUDE_RECEIVED),
+            judge(&unavailable, FABLE_OPEN_RECEIVED),
             Err(Reason::CliReportsWindowsUnavailable)
         );
         let mut outputs = Vec::new();
@@ -761,7 +762,7 @@ mod tests {
         let string_payload = swap_once(array_payload, r#""response":[]"#, r#""response":"x""#);
         outputs.push(String::from(array_payload));
         outputs.push(string_payload);
-        let rate_limits = object(&camlclaude());
+        let rate_limits = object(&fable_open());
         let present = format!("\"rate_limits\":{rate_limits},\"behaviors\"");
         for value in ["null", "[]"] {
             let replaced = format!("\"rate_limits\":{value},\"behaviors\"");
@@ -769,19 +770,19 @@ mod tests {
         }
         let unrecognised = Err(Reason::CliAnswerUnrecognised);
         for output in outputs {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+            assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), unrecognised);
         }
     }
 
     #[test]
     fn a_reading_is_dated_by_the_answers_own_as_of() {
-        let caml = answer(&camlclaude());
-        for received in [CAMLCLAUDE_RECEIVED, CAMLCLAUDE_RECEIVED + 100] {
-            let judged = judge(&caml, received).expect("camlclaude's answer is read");
+        let open = answer(&fable_open());
+        for received in [FABLE_OPEN_RECEIVED, FABLE_OPEN_RECEIVED + 100] {
+            let judged = judge(&open, received).expect("fable_open's answer is read");
             assert_eq!(judged.as_of, 1_796_214_047);
         }
-        let cl84 = answer(&cl84claude());
-        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        let full = answer(&fable_full());
+        let judged = judge(&full, FABLE_FULL_RECEIVED).expect("fable_full's answer is read");
         assert_eq!(judged.as_of, 1_796_214_048);
     }
 
@@ -802,12 +803,12 @@ mod tests {
         breakdowns.push(String::from("null"));
         let mut outputs = Vec::new();
         for value in breakdowns {
-            outputs.push(camlclaude_with("seven_day_breakdown", &value));
+            outputs.push(fable_open_with("seven_day_breakdown", &value));
         }
-        outputs.push(answer(&without(&camlclaude(), "seven_day_breakdown")));
+        outputs.push(answer(&without(&fable_open(), "seven_day_breakdown")));
         for output in outputs {
             assert_eq!(
-                judge(&output, CAMLCLAUDE_RECEIVED),
+                judge(&output, FABLE_OPEN_RECEIVED),
                 Err(Reason::CliAnswerUndated)
             );
         }
@@ -816,14 +817,14 @@ mod tests {
     #[test]
     fn an_answer_older_than_two_minutes_is_stale_and_keeps_no_figure() {
         let oldest = breakdown("\"2026-12-02T12:18:48Z\"");
-        let output = camlclaude_with("seven_day_breakdown", &oldest);
-        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read at 120 seconds old");
+        let output = fable_open_with("seven_day_breakdown", &oldest);
+        let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read at 120 seconds old");
         assert_eq!(judged.as_of, 1_796_213_928);
-        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        assert_eq!(judged.windows.five_hour, fable_open_five_hour());
         let stale = breakdown("\"2026-12-02T12:18:47Z\"");
-        let output = camlclaude_with("seven_day_breakdown", &stale);
+        let output = fable_open_with("seven_day_breakdown", &stale);
         assert_eq!(
-            judge(&output, CAMLCLAUDE_RECEIVED),
+            judge(&output, FABLE_OPEN_RECEIVED),
             Err(Reason::CliAnswerStale)
         );
     }
@@ -831,13 +832,13 @@ mod tests {
     #[test]
     fn an_answer_dated_more_than_five_minutes_ahead_is_refused() {
         let latest = breakdown("\"2026-12-02T12:25:48Z\"");
-        let output = camlclaude_with("seven_day_breakdown", &latest);
-        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read at 300 seconds ahead");
+        let output = fable_open_with("seven_day_breakdown", &latest);
+        let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read at 300 seconds ahead");
         assert_eq!(judged.as_of, 1_796_214_348);
         let ahead = breakdown("\"2026-12-02T12:25:49Z\"");
-        let output = camlclaude_with("seven_day_breakdown", &ahead);
+        let output = fable_open_with("seven_day_breakdown", &ahead);
         assert_eq!(
-            judge(&output, CAMLCLAUDE_RECEIVED),
+            judge(&output, FABLE_OPEN_RECEIVED),
             Err(Reason::CliAnswerDatedAhead)
         );
     }
@@ -845,8 +846,8 @@ mod tests {
     const WEEK_RESET: u64 = 1_796_644_800;
 
     fn judged_with(name: &str, value: &str) -> Judged {
-        let output = camlclaude_with(name, value);
-        judge(&output, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read")
+        let output = fable_open_with(name, value);
+        judge(&output, FABLE_OPEN_RECEIVED).expect("fable_open's answer is read")
     }
 
     fn read_at(used_percent: &str, resets_at: Option<u64>) -> WindowState {
@@ -904,19 +905,19 @@ mod tests {
         };
         let models = ModelWindows::Read(vec![fable, opus, sonnet]);
         assert_eq!(judged.model_windows, models);
-        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        assert_eq!(judged.windows.five_hour, fable_open_five_hour());
         assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
     }
 
     #[test]
     fn a_window_the_answer_does_not_hold_or_holds_as_null_is_absent_never_zero() {
-        let output = answer(&without(&camlclaude(), "five_hour"));
-        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read without five_hour");
+        let output = answer(&without(&fable_open(), "five_hour"));
+        let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read without five_hour");
         assert_eq!(judged.windows.five_hour, WindowState::Absent);
         assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
         let judged = judged_with("seven_day", "null");
         assert_eq!(judged.windows.week, WindowState::Absent);
-        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        assert_eq!(judged.windows.five_hour, fable_open_five_hour());
         let judged = judged_with("model_scoped", "[null]");
         let unknown = Window {
             period: WindowPeriod::Week,
@@ -933,8 +934,8 @@ mod tests {
             let judged = judged_with("five_hour", &value);
             assert_eq!(judged.windows.five_hour, read_at("0", None), "{value}");
         }
-        let cl84 = answer(&cl84claude());
-        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        let full = answer(&fable_full());
+        let judged = judge(&full, FABLE_FULL_RECEIVED).expect("fable_full's answer is read");
         assert_eq!(judged.windows.five_hour, read_at("0", None));
     }
 
@@ -978,20 +979,20 @@ mod tests {
 
     #[test]
     fn a_reset_not_after_the_answers_own_time_makes_the_window_unreadable() {
-        let mut members = camlclaude();
+        let mut members = fable_open();
         let ahead = breakdown("\"2026-12-02T12:24:48Z\"");
         set(&mut members, "seven_day_breakdown", &ahead);
         for reset in ["\"2026-12-02T12:21:48Z\"", "\"2026-12-02T12:24:48Z\""] {
             set(&mut members, "five_hour", &window("70", reset));
             let output = answer(&members);
-            let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read 240 seconds ahead");
+            let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read 240 seconds ahead");
             assert_eq!(judged.as_of, 1_796_214_288);
             assert_eq!(judged.windows.five_hour, WindowState::Unreadable);
         }
         let after = window("70", "\"2026-12-02T12:24:49Z\"");
         set(&mut members, "five_hour", &after);
         let output = answer(&members);
-        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read 240 seconds ahead");
+        let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read 240 seconds ahead");
         assert_eq!(judged.as_of, 1_796_214_288);
         let expected = read_at("70", Some(1_796_214_289));
         assert_eq!(judged.windows.five_hour, expected);
@@ -999,30 +1000,30 @@ mod tests {
 
     #[test]
     fn an_unread_member_changes_nothing() {
-        let members = camlclaude();
+        let members = fable_open();
         assert_eq!(members.len(), 38);
-        let caml = answer(&members);
-        let expected = judge(&caml, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
+        let open = answer(&members);
+        let expected = judge(&open, FABLE_OPEN_RECEIVED).expect("fable_open's answer is read");
         let mut reordered = without(&members, "limits");
         reordered.reverse();
         assert_eq!(reordered.len(), 37);
         let expected = Ok(expected);
         let output = answer(&reordered);
-        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
+        assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), expected);
         let nested = String::from(r#"{"nested":[1,2,{"a":null}]}"#);
         reordered.push((String::from("new_member"), nested));
-        let five_hour = swap_once(CAMLCLAUDE_FIVE_HOUR, "}", r#","new_field":"x"}"#);
+        let five_hour = swap_once(FABLE_OPEN_FIVE_HOUR, "}", r#","new_field":"x"}"#);
         let seven_day = swap_once(
-            CAMLCLAUDE_SEVEN_DAY,
+            FABLE_OPEN_SEVEN_DAY,
             "}",
             r#","as_of":"2020-01-01T00:00:00Z"}"#,
         );
-        let model_scoped = swap_once(CAMLCLAUDE_MODEL_SCOPED, "}", r#","model_id":"x"}"#);
+        let model_scoped = swap_once(FABLE_OPEN_MODEL_SCOPED, "}", r#","model_id":"x"}"#);
         set(&mut reordered, "five_hour", &five_hour);
         set(&mut reordered, "seven_day", &seven_day);
         set(&mut reordered, "model_scoped", &model_scoped);
         let output = answer(&reordered);
-        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
+        assert_eq!(judge(&output, FABLE_OPEN_RECEIVED), expected);
     }
 
     #[test]
@@ -1064,8 +1065,8 @@ mod tests {
 
     #[test]
     fn a_missing_model_list_is_absent_and_an_empty_one_read() {
-        let output = answer(&without(&camlclaude(), "model_scoped"));
-        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read without model_scoped");
+        let output = answer(&without(&fable_open(), "model_scoped"));
+        let judged = judge(&output, FABLE_OPEN_RECEIVED).expect("read without model_scoped");
         assert_eq!(judged.model_windows, ModelWindows::Absent);
         let null = judged_with("model_scoped", "null");
         assert_eq!(null.model_windows, ModelWindows::Absent);
@@ -1100,13 +1101,13 @@ mod tests {
 
     fn read_back(judged: Judged) -> Result<WindowsSnapshot, SnapshotDefect> {
         let document = Document {
-            asked_at: CAMLCLAUDE_RECEIVED,
+            asked_at: FABLE_OPEN_RECEIVED,
             pools: vec![PoolReading {
                 pool: String::from("work"),
                 agent: String::from("claude-code"),
                 account: Some(Account::Default),
                 state: PoolState::Read(Reading {
-                    received_at: CAMLCLAUDE_RECEIVED,
+                    received_at: FABLE_OPEN_RECEIVED,
                     as_of: Some(judged.as_of),
                     windows: judged.windows,
                     model_windows: judged.model_windows,
@@ -1309,8 +1310,8 @@ mod tests {
                 agent: String::from("claude-code"),
                 pool_sha256: None,
                 model: Name::of("claude-fable-5-2"),
-                grant_at: CAMLCLAUDE_RECEIVED + 10,
-                closed_at: CAMLCLAUDE_RECEIVED + 20,
+                grant_at: FABLE_OPEN_RECEIVED + 10,
+                closed_at: FABLE_OPEN_RECEIVED + 20,
                 expected_micros: None,
                 evidence: BurnEvidence::Complete(1_000_000),
                 outcome: Outcome::Held,
@@ -1330,8 +1331,8 @@ mod tests {
                 };
                 calibrator.ingest_poll(&capture, &ledger, &pools, at)
             };
-            poll(first, CAMLCLAUDE_RECEIVED);
-            let calibration = poll(second, CAMLCLAUDE_RECEIVED + 900).calibration;
+            poll(first, FABLE_OPEN_RECEIVED);
+            let calibration = poll(second, FABLE_OPEN_RECEIVED + 900).calibration;
             let bucket = calibration
                 .buckets
                 .iter()
@@ -1382,8 +1383,8 @@ mod tests {
 
     #[test]
     fn the_captured_answers_read_as_the_numbers_shape_md_recorded() {
-        let caml = answer(&camlclaude());
-        let judged = judge(&caml, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
+        let open = answer(&fable_open());
+        let judged = judge(&open, FABLE_OPEN_RECEIVED).expect("fable_open's answer is read");
         let fable = Window {
             period: WindowPeriod::Week,
             model: Model::Fable,
@@ -1399,7 +1400,7 @@ mod tests {
         };
         assert_eq!(judged, expected);
         let ModelWindows::Read(listed) = &judged.model_windows else {
-            panic!("camlclaude's model windows are not read: {judged:?}");
+            panic!("fable_open's model windows are not read: {judged:?}");
         };
         let states = [
             &judged.windows.five_hour,
@@ -1407,8 +1408,8 @@ mod tests {
             &listed[0].state,
         ];
         assert_eq!(states.map(printed), ["70", "74", "37"]);
-        let cl84 = answer(&cl84claude());
-        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        let full = answer(&fable_full());
+        let judged = judge(&full, FABLE_FULL_RECEIVED).expect("fable_full's answer is read");
         let fable = Window {
             period: WindowPeriod::Week,
             model: Model::Fable,
@@ -1424,7 +1425,7 @@ mod tests {
         };
         assert_eq!(judged, expected);
         let ModelWindows::Read(listed) = &judged.model_windows else {
-            panic!("cl84claude's model windows are not read: {judged:?}");
+            panic!("fable_full's model windows are not read: {judged:?}");
         };
         let states = [
             &judged.windows.five_hour,

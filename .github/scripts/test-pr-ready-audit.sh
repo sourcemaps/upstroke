@@ -42,8 +42,8 @@
 #   MUT-P3-EFFORT-FROM-LANE-ALONE  the P3 row's effort ignored the branch, or read the category as
 #                                a PREFIX of the slug rather than as the whole first token -- so
 #                                `bulk-fix-P3/docs-contract-cleanup` was reviewed at low effort --
-#                                or answered low for a caller that passed no branch at all, which
-#                                cheapens a review by omission
+#                                or answered less than max for no branch at all, or high for one that
+#                                is not a P3 branch, which cheapens a review by omission
 #   MUT-P3-DROP-MISSING          a P3 the review puts in a non-`security-trust` category, with no
 #                                MUST deviation, still blocked in some lane: for its missing row or
 #                                file, its witness, an id it shares, how many there are, or on the
@@ -700,9 +700,9 @@ lane_rows=(
   'fix-P0/correctness_a-slug|fix-p0p1|frontier|max|P0 P1|P2'
   'fix-P1/correctness_a-slug|fix-p0p1|frontier|max|P0 P1|P2'
   'fix-P2/correctness_a-slug|fix-p2|frontier|high|P0 P1 P2|'
-  'bulk-fix-P2/a-slug|bulk-fix-p2|frontier|max|P0 P1 P2|'
-  'fix-P3/correctness_a-slug|fix-p3|frontier|max|P0 P1 P2|'
-  'bulk-fix-P3/a-slug|fix-p3|frontier|max|P0 P1 P2|'
+  'bulk-fix-P2/a-slug|bulk-fix-p2|frontier|high|P0 P1 P2|'
+  'fix-P3/correctness_a-slug|fix-p3|frontier|high|P0 P1 P2|'
+  'bulk-fix-P3/a-slug|fix-p3|frontier|high|P0 P1 P2|'
 )
 for row in "${lane_rows[@]}"; do
   branch="${row%%|*}"; rest="${row#*|}"
@@ -753,15 +753,16 @@ done
 
 # --- the P3 row's effort is a function of the NAME, and it fails expensive ----------------------
 # One row of the table makes effort a function of the branch rather than of the lane, and there are
-# three ways to get it wrong.
+# four ways to get it wrong.
 #
 # `effort_for fix-p3` with NO BRANCH must answer max: a caller that forgets the argument must not be
-# cheapened into a low review by its own omission.
+# cheapened into a lower review by its own omission. Nor may a branch that starts with NEITHER P3
+# PREFIX, slash included, answer `high`: that is for a minor fix, and the name does not say it is one.
 #
 # The category is THE ONE THE NAME BEGINS WITH, one rule for both P3 prefixes: `fix-P3/` names carry
 # it before the `_`, and a `bulk-fix-P3/` slug may begin with it -- `bulk-fix-P3/docs-contract-sweep`
 # is a docs-contract batch and takes the docs-contract effort. Read as an exact `_`-delimited token
-# instead, a hyphenated bulk slug can never equal a bare category name and every P3 batch is `max`,
+# instead, a hyphenated bulk slug can never equal a bare category name and every P3 batch is `high`,
 # which is the table's own row not being applied.
 #
 # And the category ends at a WORD BOUNDARY. A bare byte prefix reads `docs-contract` out of
@@ -773,13 +774,17 @@ expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/docs-contract_a
 expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/docs-contract_docs-are-wrong)" low
 expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs-contract)" low
 expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs-contract-sweep)" low
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/correctness_a-slug)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/liveness_a-slug)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/correctness-sweep)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/misc-cleanup)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/a-batch-of-things)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs-contractual-review)" max
-expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs)" max
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/correctness_a-slug)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3/liveness_a-slug)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/correctness-sweep)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/misc-cleanup)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/a-batch-of-things)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs-contractual-review)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 bulk-fix-P3/docs)" high
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 a-slug)" max
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 fix-P3)" max
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 feature/a-slug)" max
+expect MUT-P3-EFFORT-FROM-LANE-ALONE "$(effort_for fix-p3 codex/findings-p3-x)" max
 # Every other lane is answered from the lane alone, so `effort_for "$lane"` stays true for them and
 # a branch passed alongside changes nothing.
 for row in "${lane_rows[@]}"; do

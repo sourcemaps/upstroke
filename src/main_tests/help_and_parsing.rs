@@ -49,6 +49,10 @@ fn cli_help_lists_every_command_description() {
             "plan",
             "Check what asking an agent to draft a plan would use (drafting is not built yet)",
         ),
+        (
+            "skill",
+            "Show, install or delete the skill that shows an agent how to use upstroke",
+        ),
     ];
     for flag in ["-h", "--help"] {
         let root = rendered_cli_help(&["upstroke", flag]);
@@ -1178,7 +1182,7 @@ fn no_command_but_capacity_takes_windows() {
         .filter(|(name, _, _)| *name != "capacity")
         .map(|(_, argv, _)| *argv)
         .collect();
-    assert_eq!(others.len(), 9, "every subcommand but capacity");
+    assert_eq!(others.len(), 10, "every subcommand but capacity");
     for argv in others {
         assert!(
             Cli::try_parse_from(argv).is_ok(),
@@ -1354,5 +1358,66 @@ fn plan_takes_one_brief_source_and_an_output() {
             2,
             "{argv:?} was refused, but not as a parser error"
         );
+    }
+}
+
+#[test]
+fn every_skill_agent_name_parses_to_that_agent() {
+    for wanted in skill::Agent::ALL {
+        for form in ["install", "uninstall"] {
+            for forced in [false, true] {
+                let mut argv = vec!["upstroke", "skill", form, "--agent", wanted.id()];
+                if forced {
+                    argv.push("--force");
+                }
+                let cli = Cli::try_parse_from(&argv)
+                    .unwrap_or_else(|error| panic!("{argv:?} does not parse: {error}"));
+                let Command::Skill { action } = cli.command else {
+                    panic!("{argv:?} did not parse as skill");
+                };
+                let parsed = match action {
+                    SkillCommand::Status => panic!("{argv:?} parsed as status"),
+                    SkillCommand::Install { agent, force } => ("install", agent.chosen(), force),
+                    SkillCommand::Uninstall { agent, force } => {
+                        ("uninstall", agent.chosen(), force)
+                    }
+                };
+                assert_eq!(parsed, (form, wanted, forced), "{argv:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn skill_without_a_known_agent_or_form_is_a_usage_error() {
+    use clap::error::ErrorKind;
+
+    for (argv, kind) in [
+        (
+            vec!["upstroke", "skill"],
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+        ),
+        (
+            vec!["upstroke", "skill", "install"],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["upstroke", "skill", "uninstall"],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["upstroke", "skill", "install", "--agent", "claude"],
+            ErrorKind::InvalidValue,
+        ),
+        (
+            vec!["upstroke", "skill", "uninstall", "--agent", "claude"],
+            ErrorKind::InvalidValue,
+        ),
+    ] {
+        let Err(refused) = Cli::try_parse_from(&argv) else {
+            panic!("{argv:?} parsed: skill takes a form, and a change takes a known agent");
+        };
+        assert_eq!(refused.kind(), kind, "{argv:?}");
+        assert_eq!(refused.exit_code(), 2, "{argv:?}");
     }
 }
