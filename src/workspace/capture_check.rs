@@ -100,7 +100,7 @@ impl Workspace {
     /// mode 160000, at any stage), from `ls-files --stage`, answered with the
     /// same sentence; `None` when it records none. `ls-files` reads the index
     /// and starts Git inside no repository.
-    pub(super) fn recorded_repository_problem(&self) -> Result<Option<String>, UpstrokeError> {
+    pub(crate) fn recorded_repository_problem(&self) -> Result<Option<String>, UpstrokeError> {
         let staged = self.git_output_with_private_hooks(&["ls-files", "--stage", "-z"])?;
         Ok(recorded_repository(&recorded_entries(&staged)?))
     }

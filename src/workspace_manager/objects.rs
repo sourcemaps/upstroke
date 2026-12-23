@@ -199,16 +199,24 @@ impl WorkspaceManager {
     /// refuses first), so an ordinary capture passes an empty list and runs
     /// the one `add -A` it always ran.
     ///
-    /// # No repository is staged
+    /// # The capture's questions are asked again
     ///
-    /// After the declared resolutions and before anything else is staged, the
-    /// index is read once more ([`Self::refuse_a_recorded_repository`]), and an
-    /// entry of mode 160000 fails the staging: a resolution's `git add` records
-    /// a conflicted path that a repository now stands in as one, and the `add
-    /// -A` after it would look inside that repository. The capture has already
-    /// asked the wider question of the whole worktree before it calls this
-    /// (`Workspace::capture_problem`), and this read holds the staging again
-    /// whether or not a resolution was declared.
+    /// The capture asks its four questions of the worktree before it calls
+    /// this (`Workspace::capture_problem`), and staging the declared
+    /// resolutions changes the index they were answered from: a resolution's
+    /// `git add` records a conflicted path that a repository now stands in as
+    /// one; a path declared deleted leaves the index, and a directory in which
+    /// the index then records no file is a repository to Git when it holds
+    /// one; an ignore file or an attributes file declared deleted no longer
+    /// hides or unsets anything. So after the declared resolutions and the
+    /// read of the manifest's name ([`Self::manifest_name`], which stages
+    /// nothing), and before anything else is staged, the question is asked
+    /// again ([`Self::problem_after_resolutions`]) — all four with declared
+    /// resolutions, and with none only whether the index records a repository,
+    /// since the capture has just asked the rest. A hit is returned as the
+    /// sentence for the person, never as an error, and nothing more is
+    /// staged: neither the `add -A`, which would look inside that repository
+    /// or run that filter, nor the manifest's removal.
     ///
     /// # The manifest stays out of the candidate
     ///
@@ -257,32 +265,41 @@ impl WorkspaceManager {
     /// declaration is the current attempt's, and the manifest's presence is
     /// that record exactly when no completed capture leaves one behind. A
     /// capture that refuses the manifest never reaches this funnel and leaves
-    /// it standing with nothing staged; one that fails inside this funnel
-    /// before the removal — the declared staging, the displaced staging or the
-    /// `add -A` returning a Git error — leaves it standing with whatever was
-    /// staged. A further capture of the worktree would read it again; the
-    /// driver makes none, because either outcome closes the generation
+    /// it standing with nothing staged; one that this funnel refuses after the
+    /// declared resolutions leaves it standing with only those staged; one
+    /// that fails inside this funnel before the removal — the declared
+    /// staging, the displaced staging or the `add -A` returning a Git error —
+    /// leaves it standing with whatever was staged. A further capture of the
+    /// worktree would read it again; the driver makes none, because each
+    /// outcome closes the generation
     /// ([`super::RESOLUTION_MANIFEST`]'s doc, `design/26` §26.4). Until PR #249's
     /// sixth repair round this paragraph said the next capture reads a refused
     /// manifest.
     ///
-    /// # Errors
+    /// # Returns and errors
     ///
-    /// The containment refusals or a Git error, which is
+    /// `None` when it staged the candidate; `Some` with the sentence for the
+    /// person when the question after the declared resolutions found
+    /// something, the worktree then holding only those resolutions staged. A
+    /// stop is no error: the caller parks the attempt with the sentence.
+    ///
+    /// The errors are the containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
     /// registration is not whole ([`Self::refused_if_pruned`]); and the
-    /// manifest name's own refusal of an answer read while it is not whole
+    /// refusal of an answer read while it is not whole, the question's own
+    /// ([`Self::problem_after_resolutions`]) or the manifest name's
     /// ([`Self::manifest_name`]).
     ///
-    /// A declared resolution's `git add` runs before that read, and it writes
-    /// a deleted `index` again, so a deletion that lands before it is not seen
-    /// there (R-REWRITE-index, with the engine's own command as the writer).
+    /// A declared resolution's `git add` runs before those reads, and it
+    /// writes a deleted `index` again, so a deletion that lands before it is
+    /// not seen there (R-REWRITE-index, with the engine's own command as the
+    /// writer).
     pub fn candidate_stage(
         &self,
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         resolutions: &[DeclaredResolution],
-    ) -> Result<(), UpstrokeError> {
+    ) -> Result<Option<String>, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
         funnel(
@@ -293,8 +310,10 @@ impl WorkspaceManager {
                 for resolution in resolutions {
                     self.git_ok(&path, &resolution.argv())?;
                 }
-                self.refuse_a_recorded_repository(&path)?;
                 let name = self.manifest_name(&path)?;
+                if let Some(problem) = self.problem_after_resolutions(&path, resolutions)? {
+                    return Ok(Some(problem));
+                }
                 if matches!(
                     &name,
                     ManifestName::Manifest {
@@ -334,53 +353,45 @@ impl WorkspaceManager {
                     clean.push(pathspec);
                     self.git_ok(&path, &clean)?;
                 }
-                Ok(())
+                Ok(None)
             },
         )
         .map_err(|error| self.refused_if_pruned(&path, error))
     }
 
-    /// [`Self::candidate_stage`]'s hold before its `add -A`: a Git error when
-    /// the index of the worktree at `path` records a repository of its own (an
-    /// entry of mode 160000, at any stage), naming the first such path.
+    /// [`Self::candidate_stage`]'s question after the declared resolutions
+    /// and before anything else is staged in the worktree at `path`, as a
+    /// sentence for the person who is asked; `None` when it finds nothing.
     ///
-    /// The listing is read as [`Self::resolved_conflicts`] reads it (`ls-files
-    /// --stage -z`, unfiltered), and each record is split at its first tab
-    /// into `<mode> <object> <stage>` and the path. `ls-files` reads the index
-    /// alone and starts Git inside no repository.
-    fn refuse_a_recorded_repository(&self, path: &Path) -> Result<(), UpstrokeError> {
-        let listing = self.git_ok(
+    /// With declared resolutions it asks all four of the capture's questions
+    /// again (`Workspace::capture_problem`), because staging them changed the
+    /// index those questions were answered from: a path declared deleted
+    /// leaves the index, so a directory in which it records no file any more
+    /// is a repository to Git when it holds one, and an ignore file or an
+    /// attributes file declared deleted no longer hides or unsets anything.
+    /// With none it asks only whether the index records a repository of its
+    /// own (`Workspace::recorded_repository_problem`), because the capture
+    /// has just asked the rest of the same index. None of these reads starts
+    /// Git inside a nested repository or runs a filter.
+    ///
+    /// The answer is read from the slot's index, so it is checked as it is
+    /// returned ([`Self::answered_whole`]).
+    fn problem_after_resolutions(
+        &self,
+        path: &Path,
+        resolutions: &[DeclaredResolution],
+    ) -> Result<Option<String>, UpstrokeError> {
+        let worktree = crate::workspace::Workspace::open_work_tree(path, &self.base)?;
+        let problem = if resolutions.is_empty() {
+            worktree.recorded_repository_problem()?
+        } else {
+            worktree.capture_problem()?
+        };
+        self.answered_whole(
             path,
-            &[
-                OsString::from("ls-files"),
-                OsString::from("--stage"),
-                OsString::from("-z"),
-            ],
-        )?;
-        let recorded = listing
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-            .find_map(|record| {
-                let tab = record.iter().position(|byte| *byte == b'\t')?;
-                let mode = record.split(|byte| *byte == b' ').next()?;
-                if mode == b"160000" {
-                    record.get(tab + 1..)
-                } else {
-                    None
-                }
-            });
-        match recorded {
-            None => Ok(()),
-            Some(entry) => Err(UpstrokeError::Git {
-                message: format!(
-                    "the index of {} records `{}` as a Git repository of its own (mode \
-                     160000), so nothing more is staged there: `git add` would look inside \
-                     that repository",
-                    path.display(),
-                    String::from_utf8_lossy(entry).escape_debug()
-                ),
-            }),
-        }
+            "the staging's read of the repositories and filters in its worktree",
+            problem,
+        )
     }
 
     /// `Object.CandidateWriteTree` — `git write-tree` in the task worktree.

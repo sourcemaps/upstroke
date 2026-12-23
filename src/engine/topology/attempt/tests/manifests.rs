@@ -1377,6 +1377,251 @@ fn a_repository_in_a_conflicted_files_place_is_refused_before_the_conflict() {
     }
 }
 
+/// A started repair whose one conflicted path is `path`: `commit_with` makes
+/// an ancestor holding `content` there on `parent`, and two commits on the
+/// ancestor that each add their own line to it, and `repair_from` dispatches
+/// the repair at the first with the second as its candidate. Returns the
+/// dispatched repair, its plan, its started attempt and its base. `name`
+/// names the commits' scratch files.
+fn a_repair_conflicted_at(
+    run: &mut Run,
+    process: &mut Process,
+    parent: &str,
+    path: &str,
+    content: &str,
+    name: &str,
+) -> (Dispatched, AttemptPlan, AttemptRun, String) {
+    let ancestor = run.commit_with(parent, path, content, &format!("{name}-ancestor"));
+    let base = run.commit_with(
+        &ancestor,
+        path,
+        &format!("{content}# the base's line\n"),
+        &format!("{name}-base"),
+    );
+    let candidate = run.commit_with(
+        &ancestor,
+        path,
+        &format!("{content}# the candidate's line\n"),
+        &format!("{name}-candidate"),
+    );
+    let (dispatched, plan) = repair_from(run, &base, &candidate);
+    assert_eq!(unmerged_paths(&dispatched.worktree), [path]);
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    (dispatched, plan, started, base)
+}
+
+/// Captures and assesses the started `repair` once its worker has declared
+/// `declared` deleted, and holds what a capture refused after the declared
+/// resolutions holds: the staging was reached, so the first asking passed;
+/// the capture is refused, carries the base's tree and leaves nothing
+/// unresolved; the attempt is assessed as `ReviewInputOpaque` on the
+/// refusal; and nothing but the declared deletion is staged, the manifest
+/// standing unstaged. Returns the refusal.
+fn refused_after_the_declared_deletion(
+    run: &mut Run,
+    process: &mut Process,
+    repair: &(Dispatched, AttemptPlan, AttemptRun, String),
+    declared: &str,
+) -> String {
+    use crate::ladder::FailureKind;
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let (dispatched, plan, started, base) = repair;
+    declare(&dispatched.worktree, &format!("deleted {declared}\n"));
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .unwrap_or_else(|error| {
+            panic!("a refusal after the declared resolutions is a capture, and it failed: {error}")
+        });
+    assert_eq!(
+        run.count_after(mark, STAGE, HookPhase::Before),
+        1,
+        "the first asking passed, so the staging was reached"
+    );
+    assert_eq!(
+        run.count_after(mark, WRITE_TREE, HookPhase::Before),
+        0,
+        "and no tree was written"
+    );
+    let refusal = capture
+        .refused
+        .clone()
+        .unwrap_or_else(|| panic!("the capture refuses the worktree: {capture:?}"));
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    assert_eq!(
+        capture.tree,
+        tree_of(run, base),
+        "the refused capture carries the base's tree"
+    );
+    assert_eq!(&capture.parent, base);
+    assert_eq!(
+        git(
+            &dispatched.worktree,
+            &["diff", "--cached", "--name-status", base]
+        ),
+        format!("D\t{declared}"),
+        "nothing but the declared deletion is staged"
+    );
+    assert_eq!(git(&dispatched.worktree, &["ls-files", "--unmerged"]), "");
+    assert!(
+        dispatched.worktree.join(RESOLUTION_MANIFEST).is_file()
+            && git(
+                &dispatched.worktree,
+                &["ls-files", "--", RESOLUTION_MANIFEST]
+            )
+            .is_empty(),
+        "the manifest stands, unstaged"
+    );
+    let diff = run
+        .fixture
+        .manager
+        .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+        .expect("diff");
+    let failure = context!(run, process)
+        .assess(
+            dispatched.site(),
+            plan,
+            started,
+            &capture,
+            &diff,
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed")
+        .failure
+        .expect("a refused capture fails");
+    assert_eq!(failure.kind, FailureKind::ReviewInputOpaque);
+    assert_eq!(failure.reason, refusal);
+    assert!(process.balances());
+    refusal
+}
+
+#[test]
+fn a_declared_deletion_that_uncovers_a_repository_is_refused() {
+    // A repair whose conflicted `vendored/c.txt` is the only tracked file of
+    // its directory. The worker deletes the file, leaves a repository in the
+    // directory and declares the file deleted. The capture's first asking
+    // passes, because the index still records entries there, so Git walks
+    // the directory as the worktree's own; the declared deletion leaves none,
+    // the directory is then a repository to Git, and the staging's second
+    // asking names it before its `add -A` would look inside. Held for a
+    // repository without a commit and for one with a commit.
+    for with_a_commit in [false, true] {
+        let mut run = Run::started(if with_a_commit {
+            "uncovered-repository-committed"
+        } else {
+            "uncovered-repository"
+        });
+        let mut process = Process::new();
+        let head = run.fixture.head.clone();
+        let repair = a_repair_conflicted_at(
+            &mut run,
+            &mut process,
+            &head,
+            "vendored/c.txt",
+            "vendored\n",
+            if with_a_commit {
+                "uncovered-committed"
+            } else {
+                "uncovered"
+            },
+        );
+        let directory = repair.0.worktree.join("vendored");
+        remove_file(&directory.join("c.txt"));
+        if with_a_commit {
+            leave_a_repository_with_one_commit(&directory);
+        } else {
+            git(&directory, &["init", "-q"]);
+        }
+        let refusal =
+            refused_after_the_declared_deletion(&mut run, &mut process, &repair, "vendored/c.txt");
+        assert!(
+            refusal.starts_with(&a_repository_inside_the_worktree("vendored")),
+            "with_a_commit={with_a_commit}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_deletion_of_an_ignore_file_is_asked_about_again() {
+    // A repair whose conflicted file is the `.gitignore` that hides
+    // `hidden/`, where the worker leaves a repository; the worker declares
+    // the ignore file deleted, and the engine's `git rm` deletes it. The
+    // first asking passes, because Git ignores the repository; once the
+    // declared deletion has removed the ignore file, the staging's second
+    // asking names the repository.
+    let mut run = Run::started("declared-ignore-deletion");
+    let mut process = Process::new();
+    let head = run.fixture.head.clone();
+    let repair = a_repair_conflicted_at(
+        &mut run,
+        &mut process,
+        &head,
+        ".gitignore",
+        "hidden/\n",
+        "ignore",
+    );
+    leave_a_repository_with_one_commit(&repair.0.worktree.join("hidden"));
+    let refusal =
+        refused_after_the_declared_deletion(&mut run, &mut process, &repair, ".gitignore");
+    assert!(
+        refusal.starts_with(&a_repository_inside_the_worktree("hidden")),
+        "{refusal}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_deletion_of_an_override_is_asked_about_again() {
+    // The root attributes put `overridden/` under a configured filter, and
+    // the conflicted `overridden/.gitattributes` says `* -filter`; the worker
+    // declares it deleted. The first asking passes, because the override
+    // unsets the filter for every path there; once the declared deletion has
+    // removed it `overridden/data.txt` is under the filter, and the staging's
+    // second asking names the filter before its `add -A` could run it.
+    let mut run = Run::started("declared-override-deletion");
+    let mut process = Process::new();
+    let head = run.fixture.head.clone();
+    let filtered = run.commit_with(
+        &head,
+        ".gitattributes",
+        "overridden/* filter=planted\n",
+        "override-filtered",
+    );
+    let data = run.commit_with(&filtered, "overridden/data.txt", "data\n", "override-data");
+    let repair = a_repair_conflicted_at(
+        &mut run,
+        &mut process,
+        &data,
+        "overridden/.gitattributes",
+        "* -filter\n",
+        "override",
+    );
+    let marker = run.fixture.root.join("planted-ran");
+    git(
+        &repair.0.worktree,
+        &[
+            "config",
+            "filter.planted.clean",
+            &format!("printf 'ran\\n' >> '{}'; cat", marker.display()),
+        ],
+    );
+    let refusal = refused_after_the_declared_deletion(
+        &mut run,
+        &mut process,
+        &repair,
+        "overridden/.gitattributes",
+    );
+    assert!(refusal.contains("`planted`"), "{refusal}");
+    assert!(
+        !marker.exists(),
+        "the filter never ran: {}",
+        marker.display()
+    );
+}
+
 /// The name an ordinary attempt's worker leaves an untracked repository under.
 const LEFT_REPOSITORY: &str = "left-repository";
 

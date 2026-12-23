@@ -114,16 +114,18 @@ pub enum Materialized {
 /// capture of the attempt that wrote it: a same-generation retry that revises
 /// a resolution writes the manifest again, and one that revises nothing
 /// writes nothing, its edits and deletions captured by the ordinary `add -A`
-/// like any path's. Three captures leave a manifest standing: one that
+/// like any path's. Four captures leave a manifest standing: one that
 /// refuses the worktree before it looks for the manifest — a Git repository
 /// or a path under a filter stands there (`Workspace::capture_problem`) —
 /// which stages nothing; one that refuses the manifest, which stages nothing
-/// either; and one that does not reach the removal — a Git error at the
-/// declared staging or the `add -A`, a held `index.lock`, the process killed
-/// — which leaves whatever it had staged in the index (PR #249's sixth-round
-/// manifest-contract review executed the first two causes). A further
-/// capture of that worktree would read the manifest again; the driver makes
-/// none, since neither refusal is resumable and a capture error interrupts
+/// either; one that `candidate_stage` refuses when it asks again after the
+/// declared resolutions, which stages only those resolutions; and one that
+/// does not reach the removal — a Git error at the declared staging or the
+/// `add -A`, a held `index.lock`, the process killed — which leaves whatever
+/// it had staged in the index (PR #249's sixth-round manifest-contract review
+/// executed the first two causes). A further capture of that worktree would
+/// read the manifest again; the driver makes none, since no refusal is
+/// resumable and a capture error interrupts
 /// the attempt, and each closes the generation, so the next attempt is a
 /// fresh generation and worktree (`design/26` §26.4; until that round this
 /// paragraph said only a refused manifest stays and that the next capture

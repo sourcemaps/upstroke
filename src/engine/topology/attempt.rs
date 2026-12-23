@@ -437,18 +437,34 @@ impl AttemptContext<'_> {
     }
 }
 
-/// The tree of the base the worktree started from: what a capture that stages
-/// nothing carries.
+/// The tree of the base the worktree started from: what a capture carries that
+/// stages nothing, or only the declared resolutions before it is refused.
 fn base_tree(manager: &WorkspaceManager, site: AttemptSite<'_>) -> Result<String, UpstrokeError> {
     manager
         .commit_tree_sha(site.base.as_str())?
         .ok_or_else(|| UpstrokeError::Git {
             message: format!(
-                "the recorded base {} has no tree; a capture that stages nothing cannot name \
-                 the tree the worktree started from",
+                "the recorded base {} has no tree; a capture that stages nothing, or only the \
+                 declared resolutions before it is refused, cannot name the tree the worktree \
+                 started from",
                 site.base
             ),
         })
+}
+
+/// The capture of a worktree refused with `refusal`: the base's tree, the
+/// site's parent, nothing unresolved.
+fn refused_capture(
+    manager: &WorkspaceManager,
+    site: AttemptSite<'_>,
+    refusal: String,
+) -> Result<Capture, UpstrokeError> {
+    Ok(Capture {
+        tree: base_tree(manager, site)?,
+        parent: site.base.0.clone(),
+        unresolved: Vec::new(),
+        refused: Some(refusal),
+    })
 }
 
 fn capture_tree(
@@ -464,7 +480,10 @@ fn capture_tree(
     // repository's own configuration, and runs any clean filter that covers
     // a path, on the host and after the worker is gone; the reads that open
     // the worktree and the question's own enter no nested repository and run
-    // no filter. A hit stages nothing and reads no manifest.
+    // no filter. A hit stages nothing and reads no manifest. Staging the
+    // declared resolutions changes the index the question was answered from,
+    // so the staging asks it again after them (`candidate_stage`), and a hit
+    // there is refused the same way with only those resolutions staged.
     if let Some(refusal) = super::dispatch::read_in_whole_checkout(
         manager,
         site.worktree,
@@ -472,12 +491,7 @@ fn capture_tree(
         crate::workspace::Workspace::open_work_tree(site.worktree, manager.base())
             .and_then(|worktree| worktree.capture_problem()),
     )? {
-        return Ok(Capture {
-            tree: base_tree(manager, site)?,
-            parent: site.base.0.clone(),
-            unresolved: Vec::new(),
-            refused: Some(refusal),
-        });
+        return refused_capture(manager, site, refusal);
     }
     // What the manifest governs: the index's unmerged entries, and the
     // entries a previous capture of this generation resolved (a retained
@@ -486,13 +500,15 @@ fn capture_tree(
     // — nor on a later one: the staging removes the worker's manifest
     // whether or not it was read (`candidate_stage`), so that a
     // declaration is applied once, by the capture of the attempt that
-    // wrote it. Three captures leave a manifest standing: one that refuses
+    // wrote it. Four captures leave a manifest standing: one that refuses
     // the worktree (above) before it looks for the manifest, one that
-    // refuses the manifest — neither stages anything — and one that fails
-    // before that removal; a further capture of this worktree would read the
-    // manifest again, and the driver makes none — neither refusal is
-    // resumable and a capture error interrupts the attempt, and each closes
-    // the generation (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
+    // refuses the manifest — neither stages anything — one that the staging
+    // refuses after the declared resolutions, which stages only those, and
+    // one that fails before that removal; a further capture of this worktree
+    // would read the manifest again, and the driver makes none — no refusal
+    // is resumable and a capture error interrupts the attempt, and each
+    // closes the generation (`RESOLUTION_MANIFEST`'s doc, `design/26`
+    // §26.4).
     let unmerged = manager.unresolved_conflicts(site.slot)?;
     let resolved = manager.resolved_conflicts(site.slot)?;
     let resolutions = if unmerged.is_empty() && resolved.is_empty() {
@@ -510,7 +526,9 @@ fn capture_tree(
         }
         plan.staged
     };
-    manager.candidate_stage(hooks.effects(), site.slot, &resolutions)?;
+    if let Some(refusal) = manager.candidate_stage(hooks.effects(), site.slot, &resolutions)? {
+        return refused_capture(manager, site, refusal);
+    }
     if !resolutions.is_empty() {
         let left = manager.unresolved_conflicts(site.slot)?;
         if !left.is_empty() {
@@ -575,8 +593,9 @@ impl Assessor<'_> {
         } else {
             crate::engine::attempt::evaluate_outcome(&outcome, &run.worker)
         };
-        // A worktree the capture refused staged nothing, so its diff is empty
-        // and says nothing: the refusal is reported in place of no failure or
+        // A worktree the capture refused staged nothing, or only the declared
+        // resolutions, and the capture carries the base's tree, so its diff is
+        // empty and says nothing: the refusal is reported in place of no failure or
         // of the empty diff, the worker's own end stands, and neither the
         // diff's verdicts nor the review-input read is asked of it.
         if let Some(refusal) = &capture.refused {

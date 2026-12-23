@@ -1419,8 +1419,9 @@ fn a_repository_with_the_planted_filter(dir: &Path, marker: &Path) -> String {
 /// `candidate_stage` holds after the declared resolutions: a conflicted path
 /// a repository now stands in, declared resolved, is recorded by the
 /// resolution's `git add` as one entry of mode 160000, and the staging stops
-/// there, naming the path, before any Git starts inside the repository.
-/// Called directly, because the capture's own question would answer first.
+/// there, before any Git starts inside the repository, returning
+/// `Ok(Some(sentence))` with the path in the sentence. Called directly,
+/// because the capture's own question would answer first.
 #[cfg(unix)]
 #[test]
 fn staging_stops_at_a_repository_a_declared_resolution_recorded() {
@@ -1439,8 +1440,8 @@ fn staging_stops_at_a_repository_a_declared_resolution_recorded() {
         }],
     );
     match staged {
-        Err(UpstrokeError::Git { message }) => {
-            assert!(message.contains("`a.txt`"), "{message}");
+        Ok(Some(sentence)) => {
+            assert!(sentence.contains("`a.txt`"), "{sentence}");
         }
         other => panic!("the staging stops at the recorded repository: {other:?}"),
     }
@@ -1457,8 +1458,9 @@ fn staging_stops_at_a_repository_a_declared_resolution_recorded() {
 }
 
 /// `candidate_stage` holds with no declared resolution too: an index that
-/// records an entry of mode 160000 fails the staging, naming the path, and
-/// nothing more is staged.
+/// records an entry of mode 160000 stops the staging, which returns
+/// `Ok(Some(sentence))` with the path in the sentence, and nothing more is
+/// staged.
 #[test]
 fn staging_stops_at_a_recorded_repository_without_a_resolution() {
     let fixture = Fixture::created("stage-recorded-repository");
@@ -1476,8 +1478,8 @@ fn staging_stops_at_a_recorded_repository_without_a_resolution() {
     write_file(&checkout.join("beside.txt"), b"untracked\n");
 
     match fixture.manager.candidate_stage(&mut NoHooks, &slot, &[]) {
-        Err(UpstrokeError::Git { message }) => {
-            assert!(message.contains("`vendored`"), "{message}");
+        Ok(Some(sentence)) => {
+            assert!(sentence.contains("`vendored`"), "{sentence}");
         }
         other => panic!("the staging stops at the recorded repository: {other:?}"),
     }
