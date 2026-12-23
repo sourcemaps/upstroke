@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::capacity;
-use crate::events::{self, AttemptRecord};
+use crate::events::{self, AttemptRecord, ReviewPassOutcome, ReviewRecord};
 use crate::interaction::QuestionRecord;
 use crate::ir::{Question, TaskId};
 use crate::ladder::FailureKind;
@@ -19,7 +19,7 @@ impl RunReport {
     ) -> Self {
         use crate::events::RunOutcome as Finished;
         use crate::topology::events::{
-            AttemptCharged, AttemptNumber, AttemptStarted4, GenerationId, PlanAmended,
+            AttemptCharged, AttemptNumber, AttemptStarted4, GenerationId, PlanAmended, SequenceId,
             TopologyEventBody,
         };
         use crate::topology::fold::{GenerationClass, TaskState as Topology};
@@ -32,6 +32,9 @@ impl RunReport {
             BTreeMap::new();
         let mut charges: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptCharged> =
             BTreeMap::new();
+        let mut verifying: Option<(SequenceId, TaskKey)> = None;
+        // Each cut-off pass of a charge, with the task the log charges it to.
+        let mut cut_off: Vec<(Option<TaskKey>, &ReviewRecord)> = Vec::new();
         let mut exceeded = None;
         let mut amended: Vec<&PlanAmended> = Vec::new();
         for event in events {
@@ -70,7 +73,17 @@ impl RunReport {
                         .push(with_charge(record, charges.remove(&identity)));
                 }
                 TopologyEventBody::AttemptCharged { data } => {
+                    cut_off.extend(cut_off_pass(&data.reviews).map(|pass| (Some(data.key), pass)));
                     charges.insert((data.key, data.generation, data.attempt), data);
+                }
+                TopologyEventBody::MergeVerificationStarted { data } => {
+                    verifying = Some((data.sequence, data.candidate.key));
+                }
+                TopologyEventBody::MergeVerificationCharged { data } => {
+                    let key = verifying
+                        .filter(|(sequence, _)| *sequence == data.sequence)
+                        .map(|(_, key)| key);
+                    cut_off.extend(cut_off_pass(&data.reviews).map(|pass| (key, pass)));
                 }
                 TopologyEventBody::CandidatePrepared { data } => {
                     let attempt = AttemptNumber(data.attempt.attempt);
@@ -235,7 +248,8 @@ impl RunReport {
                     .chain(integrated.iter().map(|review| review.cost_usd)),
             );
             let review_cost_incomplete = attempts.iter().any(AttemptRecord::review_cost_incomplete)
-                || integration.spend_unknown(entry.key);
+                || integration.spend_unknown(entry.key)
+                || cut_off.iter().any(|(key, _)| *key == Some(entry.key));
             tasks.push(TaskReport {
                 id: entry.display_id.as_str().to_owned(),
                 title: entry.spec.title.clone(),
@@ -324,6 +338,11 @@ impl RunReport {
                     None => spend.unpriced = spend.unpriced.saturating_add(1),
                 }
             }
+        }
+        // The drain already holds a cut-off pass at its known price; this adds only its mark.
+        for pool in cut_off.iter().filter_map(|(_, pass)| pass.pool.as_ref()) {
+            let spend = drain.entry(pool.clone()).or_default();
+            spend.unpriced = spend.unpriced.saturating_add(1);
         }
         let pool_drain = drain
             .into_iter()
@@ -456,6 +475,16 @@ pub(super) fn interrupted_record(
     started: Option<&crate::topology::events::AttemptStarted4>,
 ) -> AttemptRecord {
     unsettled_record(interrupted.attempt, interrupted.detail.clone(), started)
+}
+
+/// The last of a charge's passes, if it counts as cut off: recorded as unavailable, with a price.
+/// A pass that was still running is recorded that way, at what its processes had reported so far,
+/// and so is one that had ended without a verdict. The log does not say which it was, so either
+/// one's price is taken for a lower bound. A pass without a price is already marked as unknown.
+fn cut_off_pass(reviews: &[ReviewRecord]) -> Option<&ReviewRecord> {
+    reviews
+        .last()
+        .filter(|pass| pass.outcome == ReviewPassOutcome::Unavailable && pass.cost_usd.is_some())
 }
 
 /// `record` with the price and the review passes its attempt's charge holds. Without a charge it

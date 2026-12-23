@@ -752,6 +752,190 @@ fn a_schema_4_report_counts_a_charge_whose_interruption_is_not_written_yet() {
     assert_counts_the_charge_once_as_a_lower_bound(&settled);
 }
 
+/// The passes of the charge that ends `log`.
+fn charged_passes(
+    log: &mut [crate::topology::events::TopologyEvent],
+) -> &mut Vec<events::ReviewRecord> {
+    use crate::topology::events::TopologyEventBody;
+
+    match log.last_mut().map(|event| &mut event.body) {
+        Some(TopologyEventBody::AttemptCharged { data }) => &mut data.reviews,
+        other => panic!("the log ends in its attempt's charge: {other:?}"),
+    }
+}
+
+/// A task's review price, and whether it is incomplete.
+type ReviewPrice = (Option<f64>, bool);
+
+/// The attempts, the price and the unpriced count of a pool's row.
+type PoolDraw = (u32, Option<f64>, u32);
+
+/// Aleph's review price, and the row of the reviewer's pool.
+fn review_price_and_reviewer_pool(report: &RunReport) -> (ReviewPrice, Option<PoolDraw>) {
+    use crate::engine::topology::settle::tests::{ALEPH, label};
+
+    let task = report
+        .tasks
+        .iter()
+        .find(|task| task.id == label(ALEPH))
+        .unwrap_or_else(|| panic!("a row for aleph: {report:#?}"));
+    let pool = report
+        .pool_drain
+        .iter()
+        .find(|row| row.pool == "reviewer-pool")
+        .map(|row| (row.attempts, row.cost_usd, row.unpriced));
+    ((task.review_cost_usd, task.review_cost_incomplete), pool)
+}
+
+#[test]
+fn a_schema_4_report_marks_the_price_of_a_review_that_was_cut_off_as_a_lower_bound() {
+    use crate::engine::topology::settle::tests::{ALEPH, apply, ev, label, sha, started};
+    use crate::topology::events::{
+        CandidateRef, GenerationId, GitRef, MergeVerificationCharged, MergeVerificationInterrupted,
+        MergeVerificationStarted, SequenceId, TopologyEventBody, VerificationBasis,
+    };
+
+    let assert_marked = |report: &RunReport, case: &str| {
+        assert_eq!(
+            review_price_and_reviewer_pool(report),
+            ((Some(0.25), true), Some((1, Some(0.25), 1))),
+            "{case}: the known price stays, marked for the task and for the pool: {report:#?}"
+        );
+        assert!(report.total_is_floor(), "{case}: {report:#?}");
+        assert!(report.warnings.is_empty(), "{case}: {:?}", report.warnings);
+        let ledger = report.render_ledger();
+        let review = ledger
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(label(ALEPH)))
+            .and_then(|line| line.split_whitespace().rev().nth(1));
+        assert_eq!(
+            review,
+            Some("$0.2500?"),
+            "{case}: aleph's review column:\n{ledger}"
+        );
+        assert!(
+            ledger
+                .lines()
+                .any(|line| line.trim() == "reviewer-pool: 1 attempt(s), $0.2500?"),
+            "{case}: the pool's row:\n{ledger}"
+        );
+    };
+
+    let (mut fold, mut log, interruption) = charged_attempt();
+    for pass in charged_passes(&mut log) {
+        pass.outcome = events::ReviewPassOutcome::Unavailable;
+    }
+    let passes = charged_passes(&mut log).clone();
+    assert_marked(
+        &RunReport::from_topology(&fold, &log, Vec::new()),
+        "an attempt's charge",
+    );
+    apply(&mut fold, &interruption);
+    log.push(interruption);
+    assert_marked(
+        &RunReport::from_topology(&fold, &log, Vec::new()),
+        "an interrupted attempt's charge",
+    );
+
+    let mut log = vec![
+        ev(TopologyEventBody::MergeVerificationStarted {
+            data: MergeVerificationStarted {
+                sequence: SequenceId(1),
+                candidate: CandidateRef {
+                    key: ALEPH,
+                    generation: GenerationId(0),
+                    commit_sha: sha("candidate"),
+                    candidate_ref: GitRef("refs/upstroke/settle/candidate".to_owned()),
+                },
+                basis: VerificationBasis::StaleClean {
+                    prepared_ref: GitRef("refs/upstroke/settle/prepared/1".to_owned()),
+                },
+                expected_head: sha("head"),
+                proposed_sha: sha("proposal"),
+            },
+        }),
+        ev(TopologyEventBody::MergeVerificationCharged {
+            data: MergeVerificationCharged {
+                sequence: SequenceId(1),
+                reviews: passes,
+            },
+        }),
+    ];
+    assert_marked(
+        &RunReport::from_topology(&started(), &log, Vec::new()),
+        "a merge verification's charge",
+    );
+    log.push(ev(TopologyEventBody::MergeVerificationInterrupted {
+        data: MergeVerificationInterrupted {
+            sequence: SequenceId(1),
+            detail: "its judgement failed".to_owned(),
+        },
+    }));
+    assert_marked(
+        &RunReport::from_topology(&started(), &log, Vec::new()),
+        "an interrupted merge verification's charge",
+    );
+}
+
+#[test]
+fn a_schema_4_report_takes_only_the_priced_last_pass_of_a_charge_for_a_review_that_was_cut_off() {
+    use crate::engine::topology::settle::tests::{ALEPH, ev, record_failing};
+    use crate::topology::events::{
+        AttemptFinished4, AttemptNumber, AttemptSettlement, GenerationId, LeaseDisposition,
+        SettlementTransition, TopologyEventBody,
+    };
+
+    let (fold, mut log, _) = charged_attempt();
+    let passed = charged_passes(&mut log).remove(0);
+    let unavailable = events::ReviewRecord {
+        outcome: events::ReviewPassOutcome::Unavailable,
+        ..passed.clone()
+    };
+    let unpriced = events::ReviewRecord {
+        cost_usd: None,
+        ..unavailable.clone()
+    };
+
+    *charged_passes(&mut log) = vec![unavailable.clone(), passed];
+    assert_eq!(
+        review_price_and_reviewer_pool(&RunReport::from_topology(&fold, &log, Vec::new())),
+        ((Some(0.5), false), Some((2, Some(0.5), 0))),
+        "a pass with another after it had ended"
+    );
+
+    *charged_passes(&mut log) = vec![unpriced];
+    assert_eq!(
+        review_price_and_reviewer_pool(&RunReport::from_topology(&fold, &log, Vec::new())),
+        ((None, true), Some((1, None, 1))),
+        "a pass without a price is counted as unpriced once"
+    );
+
+    let mut record = record_failing(
+        1,
+        Some(0.5),
+        Some((FailureKind::ReviewUnavailable, FailureOrigin::Reviewer)),
+    );
+    record.reviews = vec![unavailable];
+    log.pop();
+    log.push(ev(TopologyEventBody::AttemptFinished {
+        data: Box::new(AttemptFinished4 {
+            key: ALEPH,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(1),
+            record: Box::new(record),
+            settlement: AttemptSettlement::Closed {
+                transition: SettlementTransition::Retry,
+                lease: LeaseDisposition::PredictedReleased,
+            },
+        }),
+    }));
+    assert_eq!(
+        review_price_and_reviewer_pool(&RunReport::from_topology(&fold, &log, Vec::new())),
+        ((Some(0.25), false), Some((1, Some(0.25), 0))),
+        "a settled attempt's pass had ended"
+    );
+}
+
 /// The log of aleph's attempt, still running when its repair parks on a question, the fold that
 /// applied it, and the declined answer that fails their lineage.
 fn running_attempt_beside_a_parked_sibling() -> (
