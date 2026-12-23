@@ -246,6 +246,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "engine/topology/coordinator/tests/recovery/shutdown_and_stop_resume.rs",
         "engine/topology/coordinator/tests/registry_tears.rs",
         "engine/topology/coordinator/tests/reviews.rs",
+        "engine/topology/coordinator/tests/reviews/attempt_charges.rs",
         "engine/topology/coordinator/tests/reviews/halts_declines_and_arrivals.rs",
         "engine/topology/coordinator/tests/reviews/registry_refusals.rs",
         "engine/topology/coordinator/tests/reviews/retry_wait_shutdowns.rs",

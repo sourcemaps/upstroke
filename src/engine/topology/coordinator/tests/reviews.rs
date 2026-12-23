@@ -7,6 +7,8 @@
 use super::*;
 
 #[cfg(test)]
+mod attempt_charges;
+#[cfg(test)]
 mod halts_declines_and_arrivals;
 #[cfg(test)]
 mod registry_refusals;
@@ -314,4 +316,14 @@ fn a_shutdown_answered_inside_a_retrys_wait_after_the_result_arrived_records_bot
 #[test]
 fn the_record_past_a_stop_leaves_the_run_stopped_for_what_follows() {
     retry_wait_shutdowns::the_record_past_a_stop_leaves_the_run_stopped_for_what_follows();
+}
+
+#[test]
+fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
+    attempt_charges::a_torn_candidate_append_leaves_the_live_total_with_the_log();
+}
+
+#[test]
+fn a_torn_settlement_append_leaves_the_live_total_with_the_log() {
+    attempt_charges::a_torn_settlement_append_leaves_the_live_total_with_the_log();
 }

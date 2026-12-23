@@ -572,7 +572,6 @@ impl TopologyRun {
                 },
             );
         }
-        self.spend.record(site.key, &settled.event.record);
         self.brief.record(site.key, &settled.event.record);
         crate::capacity::retire_served_pools(&mut self.exhausted_pools, &settled.event.record);
         if failure.kind == crate::ladder::FailureKind::RateLimited {
@@ -596,6 +595,7 @@ impl TopologyRun {
             settled.event.settlement,
             crate::topology::events::AttemptSettlement::Closed { .. }
         );
+        let record = settled.event.record.clone();
         self.emit(
             TopologyEventBody::AttemptFinished {
                 data: Box::new(settled.event),
@@ -603,6 +603,7 @@ impl TopologyRun {
             seams,
             hooks,
         )?;
+        self.spend.record(site.key, &record);
         Ok((closed, settled.spent_attempt))
     }
 }

@@ -364,7 +364,6 @@ impl TopologyRun {
     }
 
     pub(super) fn record_promoted(&mut self, key: TaskKey, record: &AttemptRecord) {
-        self.spend.record(key, record);
         self.brief.record(key, record);
         crate::capacity::retire_served_pools(&mut self.exhausted_pools, record);
     }
