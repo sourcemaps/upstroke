@@ -16,7 +16,7 @@ use crate::topology::fold::FoldError;
 use crate::topology::fold::{OpenQuestion, QuestionOrigin, TopologyFold};
 use crate::topology::registry::{TaskKey, TaskRegistry};
 use crate::topology::schema::{
-    MAX_READABLE_SCHEMA, ReaderSelection, probe_header, select_for_schema,
+    MAX_READABLE_SCHEMA, ReaderSelection, probe_header, select_for_schema, select_reader,
 };
 use crate::util::terminal::{TerminalLines, one_line};
 
@@ -442,14 +442,21 @@ pub struct OpenCandidates {
     pub prefixed: Vec<FoundOpen>,
     pub settled: Vec<SettledQuestion>,
     pub unread: Vec<String>,
-    /// The runs whose first line does not read as schema 4 or newer: only these keep their
-    /// questions in files.
+    /// The runs whose first line reads as schema 1 to 3: only these keep their questions in files.
     pub legacy: Vec<String>,
 }
 
 pub struct SettledQuestion {
     pub run_id: String,
     pub question_id: String,
+}
+
+/// Whether the run's first line reads as schema 1 to 3. A line that cannot be read does not say
+/// where the run keeps its questions.
+fn reads_as_legacy(repo_root: &Path, run_id: &str) -> bool {
+    let log = rundir::public_dir(repo_root, run_id).join(rundir::EVENT_LOG);
+    super::entry::read_initial_log(&log)
+        .is_ok_and(|bytes| matches!(select_reader(&bytes), Ok(ReaderSelection::Legacy { .. })))
 }
 
 pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> OpenCandidates {
@@ -465,11 +472,11 @@ pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str)
     for run_id in runs {
         let observed = match observe(repo_root, run_id) {
             Ok(Some(observed)) => observed,
-            Ok(None) => {
+            Ok(None) if reads_as_legacy(repo_root, run_id) => {
                 candidates.legacy.push(run_id.clone());
                 continue;
             }
-            Err(_) => {
+            Ok(None) | Err(_) => {
                 candidates.unread.push(run_id.clone());
                 continue;
             }

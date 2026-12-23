@@ -175,11 +175,13 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
 }
 
 fn locate(repo_root: &Path, wanted: &str) -> Result<Located, UpstrokeError> {
-    let census = census(repo_root);
+    locate_in(repo_root, wanted, &census(repo_root))
+}
+
+/// Looks only among the runs of this one census: a second look could take a run the first one did
+/// not see, and answer it from a file its log never wrote.
+fn locate_in(repo_root: &Path, wanted: &str, census: &Census) -> Result<Located, UpstrokeError> {
     let topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
-    if topology.legacy == census.committed && census.unclassified.is_empty() {
-        return rundir::find_question(repo_root, wanted).map(Located::Legacy);
-    }
     let legacy = legacy_candidates(repo_root, &topology.legacy, wanted);
     decide(
         wanted,
@@ -331,12 +333,22 @@ fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError>
     })
 }
 
-/// Publish `record`, refusing as already answered if another was published first.
+/// Publish `record` in the run's own folder, never through a link to another place, refusing as
+/// already answered if another was published first.
 fn publish(
     answers: &Path,
     id: &QuestionId,
     record: &interaction::AnswerRecord,
 ) -> Result<(), UpstrokeError> {
+    if !std::fs::symlink_metadata(answers).is_ok_and(|entry| entry.is_dir()) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "{} is a link and not the run's own folder, so an answer there could reach \
+                 another run; nothing was written",
+                answers.display()
+            ),
+        });
+    }
     match interaction::write_answer(answers, id, record)? {
         interaction::AnswerPublication::Published => Ok(()),
         interaction::AnswerPublication::AlreadyAnswered => {
@@ -416,6 +428,80 @@ mod tests {
             ],
         });
         interaction::write_question(&questions, &record).expect("write question");
+    }
+
+    #[test]
+    fn a_run_the_census_missed_answers_for_nothing() {
+        let tree = scratch("missed");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        let log = rundir::public_dir(&repo, "01RUN").join("events.jsonl");
+        let header = std::fs::read_to_string(&log).expect("header");
+        let schema_4 = header.replacen("\"schema\":3", "\"schema\":4", 1);
+        assert_ne!(schema_4, header);
+        std::fs::write(&log, schema_4).expect("a schema-4 header");
+        let missed = Census {
+            committed: Vec::new(),
+            unclassified: Vec::new(),
+        };
+        for wanted in ["q-01ABC", "q-01A"] {
+            let Err(refused) = locate_in(&repo, wanted, &missed) else {
+                panic!("`{wanted}` was answered from a run the census had not seen");
+            };
+            let message = refused.to_string();
+            assert!(message.contains("no question with that id"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_first_line_cannot_be_read_answers_for_nothing() {
+        let tree = scratch("unreadable");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        let log = rundir::public_dir(&repo, "01RUN").join("events.jsonl");
+        let header = std::fs::read_to_string(&log).expect("header");
+        let listed = header.replacen("{\"schema\":3,\"run_id\":\"01RUN\"}", "[4,\"01RUN\"]", 1);
+        assert_ne!(listed, header);
+        std::fs::write(&log, listed).expect("a first line in another form");
+        assert_eq!(census(&repo).committed, ["01RUN"]);
+        for wanted in ["q-01ABC", "q-01A"] {
+            let refused = answer(&repo, wanted, Reply::Option(1))
+                .expect_err("a run whose first line cannot be read");
+            let message = refused.to_string();
+            assert!(
+                message.contains("the log of run `01RUN` could not be read"),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_never_written_through_a_link() {
+        let tree = scratch("linked");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        seed(&repo, "02RUN", "q-02DEF");
+        let other = rundir::public_dir(&repo, "01RUN").join("answers");
+        std::fs::create_dir_all(&other).expect("the other run's answers");
+        let link = rundir::public_dir(&repo, "02RUN").join("answers");
+        std::os::unix::fs::symlink(&other, &link).expect("link");
+
+        let refused = answer(&repo, "q-02DEF", Reply::Option(1)).expect_err("a linked folder");
+        assert!(
+            refused.to_string().contains("nothing was written"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(&other).expect("the folder").count(), 0);
+
+        std::fs::remove_file(&link).expect("the link");
+        answer(&repo, "q-02DEF", Reply::Option(1)).expect("the run's own folder");
+
+        let elsewhere = tree.path().join("elsewhere");
+        seed(&elsewhere, "03RUN", "q-03GHI");
+        let whole = rundir::public_dir(&repo, "03RUN");
+        std::os::unix::fs::symlink(rundir::public_dir(&elsewhere, "03RUN"), &whole).expect("link");
+        answer(&repo, "q-03GHI", Reply::Option(1)).expect("a run whose whole folder is a link");
     }
 
     #[test]
