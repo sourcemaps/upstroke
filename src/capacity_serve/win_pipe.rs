@@ -2,8 +2,9 @@
 //! serve`: every Win32 call the transport makes is in this module.
 //!
 //! The decisions it acts on are in the pure sibling `pipe_model`, which
-//! compiles and is tested on every host. Every public item here exists on every
-//! target, and off Windows every call refuses with [`PipeError::Unsupported`].
+//! compiles and is tested on every host. The items this module offers are the
+//! crate's own: each exists on every target, and off Windows every call refuses
+//! with [`PipeError::Unsupported`].
 
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause.
