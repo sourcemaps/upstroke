@@ -455,6 +455,11 @@
 #                                deleted or renamed finding, a symlink, the archived ledger's name
 #   MUT-KEEP-MOVE-INTO-LEDGER    a source file moved into findings/ was listed by its new name only
 #   MUT-KEEP-NAME-QUOTED         a name git quotes was read as one outside the ledger, a repair
+#   MUT-KEEP-NOCASEMATCH         an inherited `nocasematch` read `Findings/` as the ledger
+#   MUT-KEEP-RELATIVE            under diff.relative a source edit was left out of the listing
+#   MUT-KEEP-HASH-NAME           a checked-out file named with a commit's hash ended the audit
+#   MUT-KEEP-BASE-MOVES          two questions about one push were answered from two bases
+#   MUT-KEEP-UNREADABLE          a commit git cannot read was judged from what it could
 set -euo pipefail
 export PATH="/usr/bin:/bin:$PATH"
 # NOTHING HERE WRITES INTO THE TREE IT JUDGES. This gate runs `scripts/pr-review-parse.py`
@@ -10351,6 +10356,67 @@ for keep_name in $'findings/P2_\xc3\xa9.md' 'findings/P2_".md' 'findings/P2_\.md
   keep_case "MUT-KEEP-NAME-QUOTED [$keep_name, quotePath=false]" ledger-rewrite \
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false
 done
+
+# Another directory whose name differs in case, under an inherited `nocasematch`.
+keep_at "$keep_reviewed"; keep_put Findings/note.md "$keep_new"; keep_commit "outside the ledger"
+keep_case MUT-KEEP-NOCASEMATCH repairs BASHOPTS=nocasematch
+
+# A source edit, audited from findings/ under diff.relative.
+keep_at "$keep_reviewed"; keep_put src/lib.rs 'pub fn four() {}'; keep_commit "edit the source"
+keep_source="$keep_head"
+keep_dir="$keep_repo/findings" keep_case MUT-KEEP-RELATIVE repairs \
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true
+
+# Files named with the full hash of an earlier commit and of the base, checked out.
+keep_at "$keep_added"; keep_put "$keep_added" x; keep_put "$keep_base" x; keep_commit "hash names"
+keep_git checkout-index -- "$keep_added" "$keep_base"
+keep_case MUT-KEEP-HASH-NAME repairs
+rm -- "$keep_repo/$keep_added" "$keep_repo/$keep_base"
+
+# The base ref moves from X to Y once the audit has looked it up, and the head merges both; then a
+# base that cannot be looked up at all.
+keep_at "$keep_reviewed"; keep_put src/y.rs y; keep_commit Y; keep_y="$keep_head"
+keep_at "$keep_reviewed"; keep_put src/x.rs x; keep_commit X; keep_x="$keep_head"
+keep_merge "$keep_x" "$keep_y"
+mkdir "$tmp/keep-wrap"
+cat > "$tmp/keep-wrap/git" <<'WRAP'
+#!/usr/bin/env bash
+if [[ "$*" != *origin/master* ]]; then exec "$KEEP_GIT" "$@"; fi
+printf '%s\n' "$*" >> "$KEEP_LOG"
+status=0; "$KEEP_GIT" "$@" || status=$?
+"$KEEP_GIT" update-ref refs/remotes/origin/master "$KEEP_NEXT" && exit "$status"
+WRAP
+chmod +x "$tmp/keep-wrap/git"
+keep_git update-ref refs/remotes/origin/master "$keep_x"
+keep_reads MUT-KEEP-BASE-MOVES "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_head" \
+  KEEP_GIT="$(command -v git)" KEEP_LOG="$tmp/keep-wrap/log" KEEP_NEXT="$keep_y" \
+  PATH="$tmp/keep-wrap:$accept_gh:$PATH")" NEEDS-ATTEST repairs
+expect "MUT-KEEP-BASE-MOVES calls naming the base" "$(< "$tmp/keep-wrap/log")" \
+  "rev-parse --verify --quiet origin/master^{commit}"
+keep_git update-ref -d refs/remotes/origin/master
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+contains "MUT-KEEP-BASE-MOVES [no base]" "$got" " NOT-READY "
+contains "MUT-KEEP-BASE-MOVES [no base]" "$got" "base-unresolved:master"
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+
+# What git cannot read ends the audit without a row: a commit whose tree is missing, alone and under a
+# merge, and the merge base's findings folder under a push that only adds a finding.
+keep_ends() {  # keep_ends CASE REVIEW HEAD
+  local got; got="$(keep_run "$2" "$tmp/no-findings-body.md" "$3")"
+  [[ "${got%%|*}" != 0 && "$got" != *"#999 "* && "$got" != *GH-UNSTUBBED* ]] \
+    || error "MUT-KEEP-UNREADABLE [$1]: judged without it: [$got]"
+}
+keep_at "$keep_source"; keep_put findings/P2_new.md "$keep_new"; keep_commit "add a finding"
+keep_alone="$keep_head"
+keep_merge "$keep_added" "$keep_source"
+keep_name="$(keep_git rev-parse "$keep_source^{tree}")"
+rm -f -- "$keep_repo/.git/objects/${keep_name:0:2}/${keep_name:2}"
+keep_ends "a commit's tree" "$tmp/keep-pass.md" "$keep_alone"
+keep_ends "a commit's tree under a merge" "$tmp/keep-pass.md" "$keep_head"
+keep_at "$keep_deleted"; keep_put findings/P2_new.md "$keep_new"; keep_commit "add a finding"
+keep_name="$(keep_git rev-parse "$keep_base:findings")"
+rm -f -- "$keep_repo/.git/objects/${keep_name:0:2}/${keep_name:2}"
+keep_ends "the merge base's folder" "$tmp/keep-vacated.md" "$keep_head"
 
 bg_wait_all
 if ((failed)); then
