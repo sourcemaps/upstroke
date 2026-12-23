@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use self::checks::check_review_efforts;
+pub(crate) use self::checks::{check_primary_effort, primary_binding};
 use self::prompt::{REASK_PROMPT, materialize_prompt};
 use crate::agent::{AgentAdapter, TaskRun};
 use crate::catalog::{self, Family};
@@ -330,10 +331,7 @@ pub fn plan_for(
         });
     }
 
-    let primary = match cfg.pins.iter().find(|p| p.tier == tier) {
-        Some(pin) => PassBinding::new(pin.agent.clone(), pin.model.clone()),
-        None => PassBinding::from_entry(catalog::example_binding(tier)),
-    };
+    let primary = primary_binding(cfg);
 
     let primary_family = catalog::lookup(&primary.agent, &primary.model).map(|e| e.family);
     let cross = |family: Family| {
@@ -379,6 +377,7 @@ pub fn plan_for(
         second_opinion.push(Some(binding));
     }
 
+    check_primary_effort(&primary, cfg.review_effort())?;
     let resolved = ReviewPlan {
         enabled: Some(true),
         alternative_available: Some(alternative.is_some()),
