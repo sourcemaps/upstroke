@@ -78,10 +78,10 @@ use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
     AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
-    MAX_PIPE_INSTANCES, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString,
-    Waited, Win32Class, accept_next, classify_win32, drive, has_part_ending_in_dot_or_space,
-    owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
-    wait_slice_ms,
+    MAX_PIPE_INSTANCES, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView,
+    SidString, Waited, Win32Class, accept_next, classify_win32, drive,
+    has_part_ending_in_dot_or_space, open_before_deadline, owner_only_dir_sddl,
+    owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -1539,27 +1539,25 @@ impl PipeConnection {
     }
 }
 
-/// The longest one wait for a busy pipe lasts, in milliseconds, so the open is
-/// tried again at least this often.
-#[cfg(windows)]
-const BUSY_WAIT_CAP_MS: u32 = 200;
-
 /// Opens the pipe `endpoint` names as a client, for overlapped reads and
-/// writes, and shares it with no one.
+/// writes, and shares it with no one, through [`open_before_deadline`].
 ///
 /// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` lets the server identify
 /// this user and never act as them, so a hostile server cannot borrow this
 /// user's rights.
 ///
 /// While every instance is busy, it waits with `WaitNamedPipeW` for at most
-/// [`BUSY_WAIT_CAP_MS`], or the time left before `deadline` when that is less,
-/// and opens again. A wait that times out or finds no pipe goes back to the
-/// open too, which then decides. The slice is never 0, which would tell
-/// `WaitNamedPipeW` to wait for the server's default time.
+/// [`BUSY_WAIT_CAP_MS`](super::pipe_model::BUSY_WAIT_CAP_MS), or the time left
+/// before `deadline` when that is less, and opens again if time is left after
+/// the wait. A wait that times out or finds no pipe goes back to the open too,
+/// which then decides. The first open is made whatever time is left, and no
+/// other is tried once the deadline has passed: the answer is then
+/// [`PipeError::Busy`]. The slice is never 0, which would tell `WaitNamedPipeW`
+/// to wait for the server's default time.
 #[cfg(windows)]
 fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle, PipeError> {
     let name = endpoint.to_wide_nul();
-    loop {
+    let open = || {
         // SAFETY: `name` is the pipe's name in UTF-16 with one trailing NUL,
         // and outlives the call, which only reads it. No security attributes
         // and no template are given, so their pointers are null, and
@@ -1583,27 +1581,25 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
         // SAFETY: `GetLastError` takes no argument and only reads the calling
         // thread's last-error value, directly after the call that failed.
         let code = unsafe { GetLastError() };
-        match classify_win32(code) {
-            Win32Class::Busy => {}
-            Win32Class::Missing => return Err(PipeError::NotFound),
+        Err(match classify_win32(code) {
+            Win32Class::Busy => OpenEnd::Busy,
+            Win32Class::Missing => OpenEnd::Failed(PipeError::NotFound),
             // This user's own server admits this user, so a pipe that refuses
             // them is served by someone else.
-            Win32Class::AccessDenied => {
-                return Err(insecure(
-                    "the pipe refused this user, so someone else serves it",
-                ));
-            }
+            Win32Class::AccessDenied => OpenEnd::Failed(insecure(
+                "the pipe refused this user, so someone else serves it",
+            )),
             Win32Class::PeerClosed | Win32Class::Other(_) => {
-                return Err(os_error("CreateFileW", code));
+                OpenEnd::Failed(os_error("CreateFileW", code))
             }
-        }
-        let slice = wait_slice_ms(deadline.remaining_ms(), BUSY_WAIT_CAP_MS);
-        if slice == 0 {
-            return Err(PipeError::Busy);
-        }
+        })
+    };
+    let remaining_ms = || deadline.remaining_ms();
+    let wait = |slice: u32| {
         // SAFETY: `name` is the pipe's name in UTF-16 with one trailing NUL,
-        // and outlives the call, which only reads it. The slice is not 0, so
-        // the wait is bounded by it and not by the server's default.
+        // and outlives the call, which only reads it. `open_before_deadline`
+        // never gives a slice of 0, so the wait is bounded by the slice and not
+        // by the server's default.
         let waited = unsafe { WaitNamedPipeW(name.as_ptr(), slice) };
         if waited == 0 {
             // SAFETY: `GetLastError` takes no argument and only reads the
@@ -1614,7 +1610,12 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
                 return Err(os_error("WaitNamedPipeW", code));
             }
         }
-    }
+        Ok(())
+    };
+    open_before_deadline(open, remaining_ms, wait).map_err(|end| match end {
+        OpenEnd::Busy => PipeError::Busy,
+        OpenEnd::Failed(error) => error,
+    })
 }
 
 /// Refuses what `handle` opened unless it is a pipe that `user` owns and whose
@@ -1663,7 +1664,8 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::NotFound`] when no pipe of that name exists,
 /// [`PipeError::Insecure`] when the pipe denies this user access,
-/// [`PipeError::Busy`] when every instance is still busy at the deadline,
+/// [`PipeError::Busy`] when the deadline passes and no open found an instance
+/// free,
 /// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner or
 /// access list is refused, or the error a Win32 call failed with.
 pub fn connect(

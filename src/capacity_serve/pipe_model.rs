@@ -3,8 +3,9 @@
 //! checked text of the owner's security identifier, the owner-only security
 //! descriptors the transport applies, the verdicts on the descriptors it reads
 //! back, the classes of the Win32 errors it meets, the slices it waits in, how
-//! it drives one overlapped operation and one accept to a safe end, and the
-//! bounded lines it splits its bytes into.
+//! it drives one overlapped operation and one accept to a safe end, how it
+//! opens a busy pipe before a deadline, and the bounded lines it splits its
+//! bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host. The transport
@@ -501,6 +502,56 @@ pub fn drive(
         (Ok(bytes), _) => Ok(bytes),
         (Err(ERROR_OPERATION_ABORTED), Some(reason)) => Err(reason),
         (Err(code), _) => Err(IoEnd::Win32(code)),
+    }
+}
+
+/// The longest one wait for a busy pipe lasts, in milliseconds, so the open is
+/// tried again at least this often.
+pub const BUSY_WAIT_CAP_MS: u32 = 200;
+
+/// Why an open gave no connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenEnd<E> {
+    /// Every instance of the pipe is taken.
+    Busy,
+    /// The open, or a wait for a free instance, failed.
+    Failed(E),
+}
+
+/// Opens a pipe as a client, and while every instance is taken waits for one to
+/// come free and opens again, until no time is left.
+///
+/// The first `open` is always made, whatever time is left. A success and an
+/// [`OpenEnd::Failed`] are returned at once. After an [`OpenEnd::Busy`],
+/// `remaining_ms` gives the time left before the deadline, and `wait` waits at
+/// most the slice it is given: [`BUSY_WAIT_CAP_MS`], or less when the deadline
+/// is nearer. The slice is never 0: with no time left the answer is
+/// [`OpenEnd::Busy`] and there is no wait. A wait that fails is returned at once
+/// as [`OpenEnd::Failed`]. `wait` answers `Ok` whenever the pipe is to be opened
+/// again, whether an instance came free or the slice passed.
+///
+/// After the wait the time left is read once more, because the wait can use up
+/// all of it, and an instance that is free by then would still connect, after
+/// the deadline. With no time left the answer is [`OpenEnd::Busy`], and the pipe
+/// is not opened again.
+pub fn open_before_deadline<H, E>(
+    mut open: impl FnMut() -> Result<H, OpenEnd<E>>,
+    mut remaining_ms: impl FnMut() -> u128,
+    mut wait: impl FnMut(u32) -> Result<(), E>,
+) -> Result<H, OpenEnd<E>> {
+    loop {
+        match open() {
+            Err(OpenEnd::Busy) => {}
+            ended => return ended,
+        }
+        let slice = wait_slice_ms(remaining_ms(), BUSY_WAIT_CAP_MS);
+        if slice == 0 {
+            return Err(OpenEnd::Busy);
+        }
+        wait(slice).map_err(OpenEnd::Failed)?;
+        if remaining_ms() == 0 {
+            return Err(OpenEnd::Busy);
+        }
     }
 }
 
@@ -2030,6 +2081,152 @@ mod tests {
         for (name, deadline, finishes_after, slices, result) in cases {
             assert_eq!(sliced(deadline, finishes_after), (slices, result), "{name}");
         }
+    }
+
+    /// What a simulated client's open gives: a connection, or why there is none.
+    type Opened = Result<&'static str, OpenEnd<u32>>;
+
+    /// What [`open_before_deadline`] did on a simulated clock.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Attempt {
+        /// What it returned.
+        result: Opened,
+        /// The moment of each open, in milliseconds from the call.
+        opened_at: Vec<u128>,
+        /// The slice each wait was given.
+        slices: Vec<u32>,
+    }
+
+    /// Runs [`open_before_deadline`] with the deadline `deadline_ms` away, on a
+    /// clock that only the waits move. `open_at` answers an open made at the
+    /// moment it is given, and `waits` says for each wait, in turn, how long it
+    /// lasts or the code it fails with.
+    fn attempt(
+        deadline_ms: u128,
+        open_at: impl Fn(u128) -> Opened,
+        waits: &[Result<u128, u32>],
+    ) -> Attempt {
+        let now = Cell::new(0_u128);
+        let mut waits = waits.iter().copied();
+        let mut opened_at = Vec::new();
+        let mut slices = Vec::new();
+        let result = open_before_deadline(
+            || {
+                opened_at.push(now.get());
+                open_at(now.get())
+            },
+            || deadline_ms.saturating_sub(now.get()),
+            |slice| {
+                slices.push(slice);
+                let lasted = waits
+                    .next()
+                    .expect("no wait is made beyond those the case expects")?;
+                now.set(now.get() + lasted);
+                Ok(())
+            },
+        );
+        Attempt {
+            result,
+            opened_at,
+            slices,
+        }
+    }
+
+    /// The opens of a pipe whose instances are all taken until `free_at_ms`.
+    fn free_from(free_at_ms: u128) -> impl Fn(u128) -> Opened {
+        move |now| {
+            if now >= free_at_ms {
+                Ok("a connection")
+            } else {
+                Err(OpenEnd::Busy)
+            }
+        }
+    }
+
+    #[test]
+    fn no_open_is_tried_after_the_deadline() {
+        // An instance comes free as the wait ends, so another open would
+        // connect.
+        for (what, wait_ends_at) in [("at", 150), ("past", 165)] {
+            assert_eq!(
+                attempt(150, free_from(wait_ends_at), &[Ok(wait_ends_at)]),
+                Attempt {
+                    result: Err(OpenEnd::Busy),
+                    opened_at: vec![0],
+                    slices: vec![150],
+                },
+                "a wait that ends {what} the deadline is followed by no open"
+            );
+        }
+
+        for (what, free_at, result) in [
+            ("a busy pipe", 1, Err(OpenEnd::Busy)),
+            ("a free pipe", 0, Ok("a connection")),
+        ] {
+            assert_eq!(
+                attempt(0, free_from(free_at), &[]),
+                Attempt {
+                    result,
+                    opened_at: vec![0],
+                    slices: Vec::new(),
+                },
+                "with no time left at the call, {what} is opened once and not waited for"
+            );
+        }
+    }
+
+    #[test]
+    fn a_busy_pipe_is_opened_once_it_is_free() {
+        let cap = u128::from(BUSY_WAIT_CAP_MS);
+        let deadline = 2 * cap + 50;
+
+        // Two waits last their whole slice. Two more end early, the first of
+        // them for an instance that another client takes.
+        assert_eq!(
+            attempt(
+                deadline,
+                free_from(2 * cap + 30),
+                &[Ok(cap), Ok(cap), Ok(20), Ok(10)]
+            ),
+            Attempt {
+                result: Ok("a connection"),
+                opened_at: vec![0, cap, 2 * cap, 2 * cap + 20, 2 * cap + 30],
+                slices: vec![BUSY_WAIT_CAP_MS, BUSY_WAIT_CAP_MS, 50, 30],
+            },
+            "each wait is given the cap, or the time left when that is less"
+        );
+
+        // Each failure comes with time left, so only the failure ends the
+        // attempt.
+        assert_eq!(
+            attempt(
+                deadline,
+                free_from(cap + 1),
+                &[Ok(cap), Err(ERROR_ACCESS_DENIED)]
+            ),
+            Attempt {
+                result: Err(OpenEnd::Failed(ERROR_ACCESS_DENIED)),
+                opened_at: vec![0, cap],
+                slices: vec![BUSY_WAIT_CAP_MS; 2],
+            },
+            "a wait that fails ends the attempt with its error"
+        );
+        let missing_at_the_cap = |now| {
+            if now == cap {
+                Err(OpenEnd::Failed(ERROR_FILE_NOT_FOUND))
+            } else {
+                free_from(cap + 1)(now)
+            }
+        };
+        assert_eq!(
+            attempt(deadline, missing_at_the_cap, &[Ok(cap)]),
+            Attempt {
+                result: Err(OpenEnd::Failed(ERROR_FILE_NOT_FOUND)),
+                opened_at: vec![0, cap],
+                slices: vec![BUSY_WAIT_CAP_MS],
+            },
+            "a later open that fails ends the attempt with its error"
+        );
     }
 
     /// The most instances a simulated pipe holds at once.
