@@ -491,12 +491,12 @@ impl Judge<'_> {
             SnapshotOf::Tree { parent, .. } => parent,
             SnapshotOf::Commit { onto, .. } => onto,
         };
-        let changed = self.manager.changed_paths_pausing(
+        let (changed, edited) = self.manager.changed_paths_pausing(
             self.hooks.effects(),
             snapshot.slot(),
             base.as_str(),
         )?;
-        let failure = links::failure(&first.name, snapshot.path(), &changed)?;
+        let failure = links::failure(&first.name, snapshot.path(), &changed, &edited)?;
         Ok(failure.as_ref().map(crate::engine::classify::gate_failure))
     }
 

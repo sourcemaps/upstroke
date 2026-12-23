@@ -1147,20 +1147,30 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     // The run's own files are in the checkout too, and belong to no commit.
     write(&[".git/info/exclude"], ".upstroke/\n");
     write(
-        &["folder/one.txt", "folder/two.txt", "old/one.txt"],
+        &[
+            "folder/one.txt",
+            "folder/two.txt",
+            "old/one.txt",
+            "turned/kept.txt",
+        ],
         "the operator's\n",
     );
+    create_dir(&base.join("switched"));
     submodule("module");
     submodule("modules/inner");
     for (name, target) in [
         ("absolute", "/no-such-folder"),
         ("by-module", "module/../../outside"),
         ("by-modules", "modules/../../outside"),
+        ("by-switched", "switched/../../outside"),
+        ("by-turned", "turned/link/../../outside"),
         ("dead", "made/../../outside"),
         ("emptied", "old/../../outside"),
         ("first", "second"),
         ("second", "chained/../../outside"),
+        ("switched/item", "../folder"),
         ("through", "folder/../../outside"),
+        ("turned/link", "../modules"),
     ] {
         link(name, target);
     }
@@ -1215,14 +1225,16 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     // The head holds this change already, so there is nothing to commit.
     check("no change at all", &head, &[]);
 
-    let through = r#""through" -> "folder/../../outside" (the change added "folder", on its way, or altered everything in it)"#;
-    let dead_by_file = r#""dead" -> "made/../../outside" (the change added "made", on its way, or altered everything in it)"#;
+    let through = r#""through" -> "folder/../../outside" (the change added "folder", on its way, or replaced or removed everything in it)"#;
+    let dead_by_file = r#""dead" -> "made/../../outside" (the change added "made", on its way, or replaced or removed everything in it)"#;
     let dead_by_module =
         r#""dead" -> "made/../../outside" (the change altered "made", on its way)"#;
-    let first = r#""first" -> "second" (the change added "chained", on its way, or altered everything in it)"#;
-    let second = r#""second" -> "chained/../../outside" (the change added "chained", on its way, or altered everything in it)"#;
-    let emptied = r#""emptied" -> "old/../../outside" (the change added "old", on its way, or altered everything in it)"#;
-    let rows: [Row<'_>; 10] = [
+    let first = r#""first" -> "second" (the change added "chained", on its way, or replaced or removed everything in it)"#;
+    let second = r#""second" -> "chained/../../outside" (the change added "chained", on its way, or replaced or removed everything in it)"#;
+    let emptied = r#""emptied" -> "old/../../outside" (the change added "old", on its way, or replaced or removed everything in it)"#;
+    let by_switched = r#""by-switched" -> "switched/../../outside" (the change added "switched", on its way, or replaced or removed everything in it)"#;
+    let by_turned = r#""by-turned" -> "turned/link/../../outside" (the change altered "turned/link", on its way)"#;
+    let rows: [Row<'_>; 14] = [
         (
             "one file of `folder` edited",
             &|| write(&["folder/one.txt"], "changed\n"),
@@ -1231,7 +1243,7 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
         (
             "both files of `folder` edited",
             &|| write(&["folder/one.txt", "folder/two.txt"], "changed\n"),
-            &[through],
+            &[],
         ),
         (
             "new files with names like the links'",
@@ -1262,6 +1274,8 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
                 r#""absolute" -> "/no-such-folder""#,
                 r#""by-module" -> "module/../../outside""#,
                 r#""by-modules" -> "modules/../../outside""#,
+                r#""by-switched" -> "switched/../../outside""#,
+                r#""by-turned" -> "turned/link/../../outside""#,
                 r#""dead" -> "made/../../outside""#,
                 r#""emptied" -> "old/../../outside""#,
                 r#""first" -> "second""#,
@@ -1289,10 +1303,50 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
             &|| link("new-link", "/no-such-folder-either"),
             &[r#""new-link" -> "/no-such-folder-either""#],
         ),
+        (
+            "both files of `folder` removed and folder/three.txt added",
+            &|| {
+                remove_file(&base.join("folder/one.txt"));
+                remove_file(&base.join("folder/two.txt"));
+                write(&["folder/three.txt"], "new\n");
+            },
+            &[through],
+        ),
+        (
+            "switched/item is a file now, not a link",
+            &|| {
+                remove_file(&base.join("switched/item"));
+                write(&["switched/item"], "new\n");
+            },
+            &[by_switched],
+        ),
+        (
+            "turned/link goes to ../folder now",
+            &|| {
+                remove_file(&base.join("turned/link"));
+                link("turned/link", "../folder");
+            },
+            &[by_turned],
+        ),
+        (
+            "a newer commit in the submodule `module`",
+            &|| {
+                git(
+                    &base.join("module"),
+                    &["commit", "-q", "--allow-empty", "-m", "a newer commit"],
+                );
+            },
+            &[],
+        ),
         // Last, because Git leaves a submodule's folder on the disk.
         (
             "a submodule at `made` that Git is told to ignore",
             &|| {
+                // Git left `module` at the commit of the row before.
+                git(
+                    &base.join("module"),
+                    &["reset", "-q", "--hard", "HEAD~1", "--"],
+                );
                 submodule("made");
                 write(
                     &[".gitmodules"],
