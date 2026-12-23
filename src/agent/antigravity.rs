@@ -9,7 +9,7 @@
 mod output;
 mod probe;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs, io};
 
@@ -35,7 +35,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALL_HINT: &str =
     "Install the Antigravity CLI (`agy`) there, or select a different agent.";
 
-const OWNED_FLAGS: [&str; 23] = [
+const OWNED_FLAGS: [&str; 29] = [
     "dangerously-skip-permissions",
     "settings",
     "mode",
@@ -43,6 +43,12 @@ const OWNED_FLAGS: [&str; 23] = [
     "add-dir",
     "agent",
     "project",
+    "new-project",
+    "remote-agent",
+    "remote-control",
+    "server",
+    "hub",
+    "hub-port",
     "model",
     "effort",
     "output-format",
@@ -68,8 +74,18 @@ const PROGRAM_FOLDERS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 /// The entries such a folder may hold: their texts reach the model, and they start nothing.
 const PASSING_ENTRIES: [&str; 2] = ["skills", "rules"];
 
-/// The CLI versions `PROGRAM_FOLDERS`, `PASSING_ENTRIES` and the effect of `SessionSettings` were
-/// measured with.
+/// The folder at the top of a checkout whose `config.json` can name one more folder with programs
+/// the CLI starts.
+const CONFIG_FOLDER: &str = ".gemini";
+
+/// The file at the top of a checkout that names its submodules and says how Git treats each. The
+/// CLI runs Git there, and Git can start what a submodule's own configuration names.
+const SUBMODULE_FILE: &str = ".gitmodules";
+
+/// The files at the top of a checkout whose text the CLI sends to the model, through a link too.
+const INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "GEMINI.md"];
+
+/// The CLI versions the constants above and the effect of `SessionSettings` were measured with.
 const MEASURED_VERSIONS: [&str; 2] = ["1.6.2", "1.6.3"];
 
 /// Why no Antigravity worker may edit where another spelling can name one of `PROGRAM_FOLDERS`.
@@ -146,10 +162,11 @@ impl AgentAdapter for AntigravityAdapter {
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
         refuse_named_programs(&run.workspace)?;
+        let args = build_args(run)?;
         if run.profile.permissions == PermissionMode::Edit {
             refuse_other_spellings(&run.workspace)?;
         }
-        cli().spec(&build_args(run)?)
+        cli().spec(&args)
     }
 
     fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
@@ -188,28 +205,65 @@ fn cli() -> Invocation {
     Invocation::named(CLI)
 }
 
-/// Refuses a checkout that holds one of `PROGRAM_FOLDERS` as anything but a folder holding only
-/// `PASSING_ENTRIES`: the CLI starts the hooks, MCP servers and plugins such a folder names, as
-/// the user, in a read-only attempt too, and no flag or setting found turns all of that off. The
-/// check is made when the command is built and again right before its process starts, so an entry
-/// that appears while the attempt waits for its slot is refused too.
+/// Refuses a checkout with an entry the CLI would act on outside the limits upstroke sets, in a
+/// read-only attempt too; no flag or setting found turns all of that off:
+/// - one of `PROGRAM_FOLDERS` that is anything but a folder holding only `PASSING_ENTRIES`: the
+///   CLI starts the hooks, MCP servers and plugins such a folder names, as the user;
+/// - a `CONFIG_FOLDER` that is not a folder or holds `config.json`, whatever the file says;
+/// - a `SUBMODULE_FILE`, whatever it is and says;
+/// - one of `INSTRUCTION_FILES` that is a link to a file outside the checkout.
+///
+/// The check is made when the command is built and again right before its process starts, so an
+/// entry that appears while the attempt waits for its slot is refused too.
 fn refuse_named_programs(checkout: &Path) -> Result<(), UpstrokeError> {
-    for name in PROGRAM_FOLDERS {
-        let found = refusing_entry(checkout, name).map_err(|cause| UpstrokeError::Refused {
+    type LookUp = fn(&Path, &str) -> io::Result<Option<PathBuf>>;
+    let folders = PROGRAM_FOLDERS.map(|name| {
+        (
+            name,
+            refusing_entry as LookUp,
+            "",
+            "starts the programs such a folder names, outside the limits upstroke sets",
+        )
+    });
+    let files: [(_, LookUp, _, _); 2] = [
+        (
+            CONFIG_FOLDER,
+            naming_config,
+            "",
+            "starts the programs of the folder such a file names, outside the limits upstroke sets",
+        ),
+        (
+            SUBMODULE_FILE,
+            entry_itself,
+            "",
+            "runs Git in a checkout, and Git can then start programs that a submodule's own \
+             configuration names, outside the limits upstroke sets",
+        ),
+    ];
+    let links = INSTRUCTION_FILES.map(|name| {
+        (
+            name,
+            outward_link as LookUp,
+            ", a link that does not lead to a file inside it",
+            "sends the model the text such a link leads to",
+        )
+    });
+    for (name, look_up, which, does) in folders.into_iter().chain(files).chain(links) {
+        let found = look_up(checkout, name).map_err(|cause| UpstrokeError::Refused {
             message: format!(
                 "A worker must not add or remove the entry named here unless its task says so. \
-                 The checkout's {name:?} cannot be read ({cause}). The Antigravity CLI starts the \
-                 programs such a folder names, outside the limits upstroke sets. The person \
-                 running upstroke can remove it from the repository, or select a different agent."
+                 The checkout's {name:?} cannot be read ({cause}). The Antigravity CLI {does}. The \
+                 person running upstroke can remove it from the repository, or select a different \
+                 agent."
             ),
         })?;
         if let Some(entry) = found {
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "A worker must not add or remove the entry named here unless its task says \
-                     so. The checkout holds {:?}. The Antigravity CLI starts the programs such a \
-                     folder names, outside the limits upstroke sets. The person running upstroke \
-                     can remove it from the repository, or select a different agent.",
+                     so. The checkout holds {:?}{which}. The Antigravity CLI {does}. The person \
+                     running upstroke can remove it from the repository, or select a different \
+                     agent.",
                     entry.as_path()
                 ),
             });
@@ -221,11 +275,10 @@ fn refuse_named_programs(checkout: &Path) -> Result<(), UpstrokeError> {
 /// The entry, relative to `checkout`, that its `name` refuses it for: `name` itself unless it is a
 /// real folder, else the first thing that folder holds other than `PASSING_ENTRIES`; `None` if no
 /// entry is found.
-fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::PathBuf>> {
+fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     let folder = checkout.join(name);
-    let metadata = match fs::symlink_metadata(&folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        looked_up => looked_up?,
+    let Some(metadata) = looked_up(&folder)? else {
+        return Ok(None);
     };
     if !metadata.is_dir() {
         return Ok(Some(Path::new(name).to_path_buf()));
@@ -239,23 +292,73 @@ fn refusing_entry(checkout: &Path, name: &str) -> io::Result<Option<std::path::P
     Ok(None)
 }
 
-/// Refuses `checkout` for an edit attempt if another spelling can name one of `PROGRAM_FOLDERS`
-/// there, because the deny rules of the settings list exact names. The checkout's own `.git` tells:
-/// the file system takes another spelling if it finds `.GIT`. Windows takes more spellings than
-/// that lookup shows, so there every checkout with a `.git` is refused.
+/// `name` itself unless it is a real folder, else the `config.json` in it; `None` without either.
+/// The file is not read: a worker's next one could say something else.
+fn naming_config(checkout: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let Some(metadata) = looked_up(&checkout.join(name))? else {
+        return Ok(None);
+    };
+    if !metadata.is_dir() {
+        return Ok(Some(Path::new(name).to_path_buf()));
+    }
+    let config = Path::new(name).join("config.json");
+    Ok(looked_up(&checkout.join(&config))?.map(|_| config))
+}
+
+/// `name` itself if the checkout has an entry of that name, whatever it is.
+fn entry_itself(checkout: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let found = looked_up(&checkout.join(name))?;
+    Ok(found.map(|_| Path::new(name).to_path_buf()))
+}
+
+/// `name` if it is a link that does not lead to something inside `checkout`; a link that leads
+/// nowhere counts, because what it names can appear later.
+fn outward_link(checkout: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let link = checkout.join(name);
+    if !looked_up(&link)?.is_some_and(|metadata| metadata.is_symlink()) {
+        return Ok(None);
+    }
+    let inside = fs::canonicalize(checkout)?;
+    let leads_in = fs::canonicalize(&link).is_ok_and(|target| target.starts_with(&inside));
+    Ok((!leads_in).then(|| Path::new(name).to_path_buf()))
+}
+
+/// What `path` itself is, without following a link; `None` if nothing is there.
+fn looked_up(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        found => found.map(Some),
+    }
+}
+
+/// Refuses `checkout` for an edit attempt unless its file system finds an entry by one spelling
+/// alone, because the deny rules of the settings list exact names. The checkout's own `.git` tells:
+/// another spelling is taken if `.GIT`, or `.git` with a full-width letter, finds it. Without a
+/// `.git` nothing tells, and Windows takes more spellings than two lookups show, so both are
+/// refused.
 fn refuse_other_spellings(checkout: &Path) -> Result<(), UpstrokeError> {
-    let name = if cfg!(windows) { ".git" } else { ".GIT" };
-    let message = match fs::symlink_metadata(checkout.join(name)) {
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(cause) => format!(
+    let unknown = |name: &str, why: &str| UpstrokeError::Refused {
+        message: format!(
             "an Antigravity worker cannot edit files here: whether this file system takes another \
              spelling for the same folder is unknown, because {name:?} could not be looked up in \
-             the checkout ({cause}). Antigravity can still review. Pin another agent for this \
-             tier (`[[pins]]`) and start a new run."
+             the checkout ({why}). Antigravity can still review. Pin another agent for this tier \
+             (`[[pins]]`) and start a new run."
         ),
-        Ok(_) => EDIT_REFUSAL.to_owned(),
     };
-    Err(UpstrokeError::Refused { message })
+    let found = |name: &str| {
+        looked_up(&checkout.join(name)).map_err(|cause| unknown(name, &cause.to_string()))
+    };
+    if !cfg!(windows) {
+        if found(".git")?.is_none() {
+            return Err(unknown(".git", "there is none"));
+        }
+        if found(".GIT")?.is_none() && found(".\u{FF47}it")?.is_none() {
+            return Ok(());
+        }
+    }
+    Err(UpstrokeError::Refused {
+        message: EDIT_REFUSAL.to_owned(),
+    })
 }
 
 /// Builds the arguments `agy` runs with for `run`; neither the program name nor the prompt is
@@ -511,5 +614,3 @@ use self::probe::REQUIRED_FLAGS;
 use super::looks_rate_limited;
 #[cfg(test)]
 use crate::ir::{OutcomeStatus, Usage};
-#[cfg(test)]
-use std::path::PathBuf;
