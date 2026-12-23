@@ -1008,6 +1008,32 @@ mod tests {
         assert!(failed.log_tail.contains(&between), "{failed:?}");
     }
 
+    // A target counts from the folder its link stands in: a correct link is not refused for a
+    // shorter path to it, and the same target in another folder can lead out.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_read_from_the_folder_it_stands_in() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-own-folder");
+        for folder in ["assets/img", "dist", "docs/versions/v2"] {
+            create_dir(&checkout.join(folder));
+        }
+        let to_img = Path::new("../../../assets/img");
+        link_directory(Path::new("versions/v2"), &checkout.join("docs/current"));
+        link_directory(to_img, &checkout.join("docs/versions/v2/img"));
+        for changed in [
+            &["docs/current", "docs/versions/v2/img"][..],
+            &["docs/versions/v2/img"],
+            &["docs/current"],
+        ] {
+            let failed = found(&checkout, &paths(changed));
+            assert!(failed.is_none(), "{changed:?}: {failed:?}");
+        }
+
+        link_directory(to_img, &checkout.join("dist/img"));
+        let failed = found(&checkout, &paths(&["dist/img"])).expect("the link in `dist` leads out");
+        assert_eq!(list_in(&failed), [r#""dist/img" -> "../../../assets/img""#]);
+    }
+
     #[test]
     fn a_name_in_another_case_counts_where_the_file_system_finds_it() {
         let (_tree, checkout, outside) = checkout_beside_a_folder("links-other-case");
