@@ -436,6 +436,29 @@ pub(super) fn run_a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_
     }
 }
 
+pub(super) fn run_a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit() {
+    use BurnEvidence::{Complete, Unknown};
+
+    // Input, cache writes, cache reads and evidence.
+    for (input, writes, reads, expected) in [
+        // The input or the writes alone are worth exactly $1,000,000 at the lowest
+        // rates, and each cache read adds 0.2 micro-dollars.
+        (250_000_000_000, 0, 4, Complete(800_000_000_000)),
+        (250_000_000_000, 0, 5, Unknown),
+        (0, 200_000_000_000, 4, Complete(800_000_000_000)),
+        (0, 200_000_000_000, 5, Unknown),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(0), tc(writes), tc(reads), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(800_000_000_000), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of("claude-opus-5-6"), &close),
+            expected,
+            "{tokens:?}"
+        );
+    }
+}
+
 pub(super) fn run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
     use BurnEvidence::{Complete, LowerBound, Unknown};
 

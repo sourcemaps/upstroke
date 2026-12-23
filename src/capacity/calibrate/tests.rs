@@ -325,6 +325,11 @@ fn a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit(
 }
 
 #[test]
+fn a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit() {
+    pricing::run_a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit();
+}
+
+#[test]
 fn reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
     pricing::run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing();
 }
