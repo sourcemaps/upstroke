@@ -1,9 +1,10 @@
 //! Pure model of the Windows named-pipe transport for `upstroke capacity serve`:
-//! the pipe's name, the checked text of the owner's security identifier, the
-//! owner-only security descriptors the transport applies, the verdicts on the
-//! descriptors it reads back, the classes of the Win32 errors it meets, the
-//! slices it waits in, how it drives one overlapped operation and one accept to
-//! a safe end, and the bounded lines it splits its bytes into.
+//! the pipe's name, the rule that finds a path with a part Windows rewrites, the
+//! checked text of the owner's security identifier, the owner-only security
+//! descriptors the transport applies, the verdicts on the descriptors it reads
+//! back, the classes of the Win32 errors it meets, the slices it waits in, how
+//! it drives one overlapped operation and one accept to a safe end, and the
+//! bounded lines it splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host. The transport
@@ -50,7 +51,10 @@ pub const PIPE_BUFFER_BYTES: u32 = 65_536;
 pub const PIPE_DEFAULT_TIMEOUT_MS: u32 = 5_000;
 
 const BACKSLASH: u16 = 0x5C;
+const SLASH: u16 = 0x2F;
 const COLON: u16 = 0x3A;
+const DOT: u16 = 0x2E;
+const SPACE: u16 = 0x20;
 const VERBATIM_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, 0x3F, BACKSLASH];
 
 /// The revision and the separator every canonical SID text begins with.
@@ -164,6 +168,22 @@ pub enum PipeNameError {
         MAX_PIPE_PATH_CHARS
     )]
     TooLong,
+}
+
+/// Whether any part of `path`, in UTF-16, ends in a dot or a space. The parts
+/// are what stands between backslashes and forward slashes, and an empty part
+/// does not count.
+///
+/// Windows resolves the parts `.` and `..`, and drops the dots and the spaces at
+/// the end of any other part, down to the whole of a part made of nothing else.
+/// A path with such a part therefore names another directory than its parts say,
+/// and the parent of the path may then not be the parent of the directory: it
+/// can be the directory itself, or lie inside it. One rule covers `.`, `..`,
+/// `...`, a part of spaces, and an ordinary name with a dot or a space at its
+/// end.
+pub fn has_part_ending_in_dot_or_space(path: &[u16]) -> bool {
+    path.split(|unit| matches!(*unit, BACKSLASH | SLASH))
+        .any(|part| matches!(part.last(), Some(&(DOT | SPACE))))
 }
 
 /// The checked text of a Windows security identifier, in its canonical form.
@@ -840,6 +860,54 @@ mod tests {
                     "{name:?} is refused for {reason:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_path_part_that_ends_in_a_dot_or_a_space_is_found() {
+        let spellings = [
+            ("a last part `..`", r"C:\work\serve\scratch\..", true),
+            ("a middle part `..`", r"C:\work\scratch\..\serve", true),
+            (
+                "a last part `..` after forward slashes",
+                "C:/work/serve/scratch/..",
+                true,
+            ),
+            (
+                "a middle part `..` between forward slashes",
+                "C:/work/scratch/../serve",
+                true,
+            ),
+            ("a last part `.`", r"C:\work\serve\.", true),
+            ("a middle part `.`", r"C:\work\.\serve", true),
+            ("a last part `...`", r"C:\work\serve\...", true),
+            ("a last part of one space", r"C:\work\serve\ ", true),
+            (
+                "a last part of a dot and a space",
+                r"C:\work\serve\. ",
+                true,
+            ),
+            ("a name that ends in a dot", r"C:\work\serve.", true),
+            ("a name that ends in a space", r"C:\work\serve ", true),
+            ("a middle part that ends in a dot", r"C:\work.\serve", true),
+            ("the device form", r"\\.\C:\work\serve", true),
+            ("an ordinary path", r"C:\work\serve", false),
+            ("a trailing backslash", r"C:\work\serve\", false),
+            ("a doubled backslash", r"C:\work\\serve", false),
+            ("a name with a dot inside", r"C:\work\serve.d", false),
+            ("a name that begins with a dot", r"C:\work\.serve", false),
+            ("a name with a space inside", r"C:\work\my serve", false),
+            ("a drive root", r"C:\", false),
+            ("the verbatim form", r"\\?\C:\work\serve", false),
+            ("a network share", r"\\host\share\serve", false),
+            ("an empty path", "", false),
+        ];
+        for (what, path, expected) in spellings {
+            assert_eq!(
+                has_part_ending_in_dot_or_space(&wide(path)),
+                expected,
+                "{what}: {path:?}"
+            );
         }
     }
 

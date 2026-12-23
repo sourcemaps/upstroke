@@ -79,8 +79,9 @@ use super::pipe_model::PipeEndpoint;
 use super::pipe_model::{
     AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
     MAX_PIPE_INSTANCES, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString,
-    Waited, Win32Class, accept_next, classify_win32, drive, owner_only_dir_sddl,
-    owner_only_pipe_sddl, verify_dir_security, verify_pipe_security, wait_slice_ms,
+    Waited, Win32Class, accept_next, classify_win32, drive, has_part_ending_in_dot_or_space,
+    owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
+    wait_slice_ms,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -922,15 +923,22 @@ fn read_security(
 }
 
 /// The path of a serve directory in UTF-16 with one trailing NUL and no NUL
-/// before it, made only from an absolute path.
+/// before it, made only from an absolute path none of whose parts ends in a dot
+/// or a space.
 #[cfg(windows)]
 struct WidePath(Vec<u16>);
 
 #[cfg(windows)]
 impl WidePath {
     /// `path` in UTF-16 with one trailing NUL, or the refusal of a path that
-    /// cannot name a serve directory safely: one that is not absolute or holds
-    /// a NUL.
+    /// cannot name a serve directory safely: one that is not absolute, holds a
+    /// NUL or has a part that ends in a dot or a space.
+    ///
+    /// Windows resolves or drops such a part, so the parent of the path may not
+    /// be the parent of the directory, and the directory could be made as one of
+    /// its own ancestors, without its descriptor. The device form, which begins
+    /// with `\\.\`, is refused by the same rule, because its dot is such a part.
+    /// The verbatim form, which begins with `\\?\`, is not.
     fn checked(path: &Path) -> Result<Self, PipeError> {
         if !path.is_absolute() {
             return Err(insecure("the serve directory's path is not absolute"));
@@ -938,6 +946,11 @@ impl WidePath {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(insecure("the serve directory's path holds a NUL"));
+        }
+        if has_part_ending_in_dot_or_space(&wide) {
+            return Err(insecure(
+                "a part of the serve directory's path ends in a dot or a space",
+            ));
         }
         wide.push(0);
         Ok(Self(wide))
@@ -1119,9 +1132,11 @@ impl ServeDir {
 /// # Errors
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
-/// [`PipeError::Insecure`] for a path that is not absolute or holds a NUL, for
-/// a link, a junction, a mount point or anything that is not a directory, and
-/// for a directory whose owner or access list the check refuses;
+/// [`PipeError::Insecure`] for a path that is not absolute, holds a NUL or has a
+/// part that ends in a dot or a space, such as `.` or `..`, which is refused
+/// before anything is made; for a link, a junction, a mount point or anything
+/// that is not a directory; and for a directory whose owner or access list the
+/// check refuses;
 /// [`PipeError::NotFound`] when the directory or its parent is missing and
 /// `make_missing` is false; or the error a Win32 call, or the creation of an
 /// ancestor, failed with.
@@ -2376,9 +2391,21 @@ mod tests {
         let mut trailing = dir.as_os_str().to_os_string();
         trailing.push(r"\");
         let trailing = PathBuf::from(trailing);
-        let dotted = tree.path().join(".").join("serve");
+        // A forward slash in place of every backslash.
+        let slashed: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .map(|unit| {
+                if unit == u16::from(b'\\') {
+                    u16::from(b'/')
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        let slashed = PathBuf::from(OsString::from_wide(&slashed));
 
-        for spelling in [upper, trailing, dotted] {
+        for spelling in [upper, trailing, slashed] {
             let opened = open_serve_dir(&spelling, false).expect("another spelling opens it");
             assert_eq!(
                 opened.endpoint(),
@@ -2395,6 +2422,79 @@ mod tests {
             served.endpoint(),
             "another directory names another pipe"
         );
+    }
+
+    /// Asks [`open_serve_dir`] to make the directory whose path is a scratch
+    /// tree tagged `tag` with `rest` after it, and checks that it refuses the
+    /// path for a part that ends in a dot or a space and has made nothing.
+    ///
+    /// `rest` is put after the tree's path as plain text, because `Path::join`
+    /// can rewrite a path. It begins with a separator and `work`, so any
+    /// directory that is made shows as `work` in the tree.
+    #[cfg(windows)]
+    fn refused_before_anything_is_made(tag: &str, rest: &str) {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), tag)
+            .expect("a scratch tree is acquired");
+        let mut path = tree.path().as_os_str().to_os_string();
+        path.push(rest);
+
+        let refusal = open_serve_dir(Path::new(&path), true)
+            .expect_err("a path with a part that Windows rewrites is refused");
+        assert!(
+            matches!(
+                &refusal,
+                PipeError::Insecure { reason }
+                    if reason == "a part of the serve directory's path ends in a dot or a space"
+            ),
+            "{rest:?} is refused for a part that ends in a dot or a space: {refusal:?}"
+        );
+        assert!(
+            crate::rundir::scratch_tree::proves_absent(&tree.path().join("work")),
+            "the refusal of {rest:?} leaves no directory `work` behind"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_parent_part_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-parent", r"\work\serve\scratch\..");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_parent_part_after_forward_slashes_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-parent-slash", "/work/serve/scratch/..");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_current_directory_part_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-dot-last", r"\work\serve\.");
+        refused_before_anything_is_made("serve-dir-dot-middle", r"\work\.\serve");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_last_part_of_dots_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-dots", r"\work\serve\...");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_last_part_of_spaces_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-spaces", r"\work\serve\ ");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_dot_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-trailing-dot", r"\work\serve.");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_space_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-trailing-space", r"\work\serve ");
     }
 
     #[cfg(windows)]
