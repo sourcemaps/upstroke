@@ -21,3 +21,12 @@ the repair is **reverted** at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the co
 
 Recorded by the PR #128 `src/workspace_manager/residue.rs` sweep; the row is carried out of `48f2af7a:reviews/FINDINGS.md` in the words it
 was written in.
+
+## The same answer in a shared store
+
+In a `git clone --shared`, making the alternate's pack unreadable gave the same answer: `object_exists` answered `false`. It was
+seen on pull request #128 and recorded as `PR128-REVIEW2-STORE-SCAN-CLAIMS-MORE-THAN-IT-READS`
+(`9bdb7b74:findings/P2_correctness_202609040512_store-scan-claims-more-than-it-reads.md`), which is closed: the scan it
+was about is gone. The lookup still takes any failure of `git cat-file -e` as absence
+(`src/workspace_manager/inspect.rs:1062-1069` at `9bdb7b74`; read, not run there), so a repair of this finding has to cover
+a store that is shared.
