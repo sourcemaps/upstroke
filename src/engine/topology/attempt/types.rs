@@ -154,6 +154,7 @@ pub struct Capture {
     pub unresolved: Vec<String>,
     /// Why the capture carries the base's tree though it is not a conflict's
     /// refusal: what it found in the worktree before its Git staged anything
-    /// there, or after it staged only the declared resolutions.
+    /// there, or after it staged only the declared resolutions and the
+    /// changes under a directory the manifest displaced.
     pub refused: Option<String>,
 }

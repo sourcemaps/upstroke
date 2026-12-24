@@ -107,12 +107,16 @@ impl WorkspaceManager {
     /// resolution already staged (PR #249's fifth-round regression review;
     /// measured on git 2.43, `-u` exits 0 in the same state). The trailing
     /// slash matches the index's entries under the name and never the regular
-    /// file at it — a pathspec longer than a name cannot match that name —
-    /// and `icase` matches the directory in another case on a checkout that
-    /// folds case, while on one that does not it restages a directory the
-    /// `add -A -- .` stages anyway. Measured on git 2.43: with nothing under
-    /// the name in the index the pathspec matches nothing and `add -u` exits
-    /// 128, which is why the command runs only in that state.
+    /// file at it — a pathspec longer than a name cannot match that name — and
+    /// `icase` matches the directory in another case on a checkout that folds
+    /// case, while on one that does not it stages what changed in a directory
+    /// beside the manifest, which the `add -A -- .` would stage anyway. The
+    /// second case can leave the index with no file under a directory that is
+    /// still there, and a repository in it is then one to Git, so the capture's
+    /// questions are asked again after this command, whatever was asked before
+    /// it ([`Self::problem_after_resolutions`]). Measured on git 2.43: with
+    /// nothing under the name in the index the pathspec matches nothing and
+    /// `add -u` exits 128, which is why the command runs only in that state.
     pub(crate) const CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV: [&str; 4] =
         ["add", "-u", "--", ":(top,literal,icase).upstroke-resolved/"];
     /// The removal of the worker's manifest [`Self::candidate_stage`] runs
@@ -209,15 +213,29 @@ impl WorkspaceManager {
     /// one; a path declared deleted leaves the index, and a directory in which
     /// the index then records no file is a repository to Git when it holds
     /// one; an ignore file or an attributes file declared deleted no longer
-    /// hides or unsets anything. So after the declared resolutions and the
-    /// read of the manifest's name ([`Self::manifest_name`], which stages
-    /// nothing), and before anything else is staged, the question is asked
-    /// again ([`Self::problem_after_resolutions`]) — all four with declared
-    /// resolutions, and with none only whether the index records a repository,
-    /// since the capture has just asked the rest. A hit is returned as the
-    /// sentence for the person, never as an error, and nothing more is
-    /// staged: neither the `add -A`, which would look inside that repository
-    /// or run that filter, nor the manifest's removal.
+    /// hides or unsets anything. The staging under a directory the manifest
+    /// displaced (below) takes that directory's removed files out of the index
+    /// the same way. So after both, and before the `add -A`, the question is
+    /// asked again ([`Self::problem_after_resolutions`]) — all four when
+    /// either changed the index, and otherwise only whether the index records
+    /// a repository, since the capture has just asked the rest. When both are
+    /// to run, all four are asked between them as well, because the displaced
+    /// staging reads each changed file of its directory, and an attributes file
+    /// declared deleted can have uncovered a filter there. Nothing of the
+    /// engine's changes the index between the last question and the `add -A`. A
+    /// hit is returned as the sentence for the person, never as an error, and
+    /// nothing more is staged: neither the `add -A`, which would look inside
+    /// that repository or store a filtered file as it stands, nor the
+    /// manifest's removal.
+    ///
+    /// No question is asked between two declared resolutions, and none can be
+    /// asked inside one command. An attributes file that leaves the index there
+    /// can uncover a filter for a file that the next resolution, or the same
+    /// command, then reads. No configured filter starts: each of these commands
+    /// runs with every filter and merge driver the configuration names switched
+    /// off by name ([`Self::program_switches`]), so the file is staged as it
+    /// stands. The question that follows then refuses the worktree, or, after
+    /// the `add -A`, the captured tree names the filter and the task parks.
     ///
     /// # The manifest stays out of the candidate
     ///
@@ -237,8 +255,9 @@ impl WorkspaceManager {
     /// manifest stands where a directory of the repository's was (`Manifest`
     /// with `displaces_directory`) what the index still holds under the name
     /// is staged first, by [`Self::CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV`],
-    /// their deletions included. So the candidate never carries the worker's
-    /// manifest, and never silently omits a path of the repository's own.
+    /// their deletions included, before the capture's questions are asked
+    /// again. So the candidate never carries the worker's manifest, and never
+    /// silently omits a path of the repository's own.
     ///
     /// # The manifest does not outlive the capture
     ///
@@ -265,13 +284,14 @@ impl WorkspaceManager {
     /// revising to a deletion; what distinguishes them is whether the
     /// declaration is the current attempt's, and the manifest's presence is
     /// that record exactly when no completed capture leaves one behind. A
-    /// capture that refuses the worktree before anything is staged, or
-    /// refuses the manifest, never reaches this funnel and leaves it
-    /// standing with nothing staged; one that this funnel refuses after the
-    /// declared resolutions leaves it standing with only those staged; one
-    /// that fails inside this funnel before the removal — the declared
-    /// staging, the displaced staging or the `add -A` returning a Git error —
-    /// leaves it standing with whatever was staged. A further capture of the
+    /// capture that refuses the worktree before anything is staged, or refuses
+    /// the manifest, never reaches this funnel and leaves it standing with
+    /// nothing staged; one that this funnel refuses after the declared
+    /// resolutions leaves it standing with only those staged, and the changes
+    /// under a directory it displaced; one that fails inside this funnel before
+    /// the removal — the declared staging, the displaced staging or the `add
+    /// -A` returning a Git error — leaves it standing with whatever was staged.
+    /// A further capture of the
     /// worktree would read it again; the driver makes none, because each
     /// outcome closes the generation
     /// ([`super::RESOLUTION_MANIFEST`]'s doc, `design/26` §26.4). Until PR #249's
@@ -281,9 +301,11 @@ impl WorkspaceManager {
     /// # Returns and errors
     ///
     /// `None` when it staged the candidate; `Some` with the sentence for the
-    /// person when the question after the declared resolutions found
-    /// something, the worktree then holding only those resolutions staged. A
-    /// stop is no error: the caller parks the attempt with the sentence.
+    /// person when a question asked again found something, the worktree then
+    /// holding only the declared resolutions staged, and, when it was the one
+    /// before the `add -A`, the changes under a directory the manifest
+    /// displaced. A stop is no error: the caller parks the attempt with the
+    /// sentence.
     ///
     /// The errors are the containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
@@ -313,21 +335,30 @@ impl WorkspaceManager {
                     self.git_ok(&path, &resolution.argv())?;
                 }
                 let name = self.manifest_name(&path)?;
-                if let Some(problem) = self.problem_after_resolutions(&path, resolutions, &name)? {
-                    return Ok(Some(problem));
-                }
-                if matches!(
+                let displaces = matches!(
                     &name,
                     ManifestName::Manifest {
                         displaces_directory: true,
                         ..
                     }
-                ) {
+                );
+                if displaces {
+                    if !resolutions.is_empty() {
+                        if let Some(problem) = self.problem_after_resolutions(&path, &name, true)? {
+                            return Ok(Some(problem));
+                        }
+                    }
                     let displaced: Vec<OsString> = Self::CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV
                         .iter()
                         .map(OsString::from)
                         .collect();
                     self.git_ok(&path, &displaced)?;
+                }
+                let index_changed = displaces || !resolutions.is_empty();
+                if let Some(problem) =
+                    self.problem_after_resolutions(&path, &name, index_changed)?
+                {
+                    return Ok(Some(problem));
                 }
                 let mut argv: Vec<OsString> = Self::CANDIDATE_STAGE_ARGV
                     .iter()
@@ -362,35 +393,38 @@ impl WorkspaceManager {
     }
 
     /// [`Self::candidate_stage`]'s question after the declared resolutions
-    /// and before anything else is staged in the worktree at `path`, as a
-    /// sentence for the person who is asked; `None` when it finds nothing.
+    /// and the staging under a directory the manifest displaced, right before
+    /// the `add -A` in the worktree at `path`, and between the two when both
+    /// are to run, as a sentence for the person who is asked; `None` when it
+    /// finds nothing.
     ///
-    /// With declared resolutions it asks all four of the capture's questions
-    /// again (`Workspace::capture_problem`), because staging them changed the
-    /// index those questions were answered from: a path declared deleted
-    /// leaves the index, so a directory in which it records no file any more
-    /// is a repository to Git when it holds one, and an ignore file or an
-    /// attributes file declared deleted no longer hides or unsets anything.
+    /// When either of the two ran (`index_changed`) it asks all four of the
+    /// capture's questions again (`Workspace::capture_problem`), because they
+    /// changed the index those questions were answered from: a path taken out
+    /// of the index leaves behind a directory that is a repository to Git when
+    /// it holds one and the index records no file in it any more, and an
+    /// ignore file or an attributes file declared deleted no longer hides or
+    /// unsets anything.
     /// `name` is what holds the manifest's name, which the filter question
-    /// leaves out exactly when the `add -A` does.
-    /// With none it asks only whether the index records a repository of its
-    /// own (`Workspace::recorded_repository_problem`), because the capture
-    /// has just asked the rest of the same index. None of these reads starts
-    /// Git inside a nested repository or runs a filter.
+    /// leaves out exactly when the `add -A` does. When neither ran it asks only
+    /// whether the index records a repository of its own
+    /// (`Workspace::recorded_repository_problem`), because the capture has just
+    /// asked the rest of the same index. None of these reads starts Git inside
+    /// a nested repository or runs a filter.
     ///
     /// The answer is read from the slot's index, so it is checked as it is
     /// returned ([`Self::answered_whole`]).
     fn problem_after_resolutions(
         &self,
         path: &Path,
-        resolutions: &[DeclaredResolution],
         name: &ManifestName,
+        index_changed: bool,
     ) -> Result<Option<String>, UpstrokeError> {
         let worktree = crate::workspace::Workspace::open_work_tree(path, &self.base)?;
-        let problem = if resolutions.is_empty() {
-            worktree.recorded_repository_problem()?
-        } else {
+        let problem = if index_changed {
             worktree.capture_problem(name)?
+        } else {
+            worktree.recorded_repository_problem()?
         };
         self.answered_whole(
             path,

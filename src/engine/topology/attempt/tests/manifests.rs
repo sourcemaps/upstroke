@@ -2468,3 +2468,195 @@ fn a_filtered_file_in_a_folder_at_a_path_declared_deleted_is_refused() {
     assert!(!marker.exists(), "the filter never ran");
     assert!(process.balances());
 }
+
+/// Where the manifest stands beside a tracked directory of its name in another
+/// case, the staging takes the files that directory lost out of the index
+/// before its `add -A`, and asks after that: a repository in the directory is
+/// refused, with a commit in it or none, and so is a `.git` file there that
+/// leads to a repository outside the worktree, in an ordinary attempt and in a
+/// repair with a declared resolution. The capture then carries the base's
+/// tree, and neither the index nor the diff names the repository's commit.
+/// Only a disk that tells the two names apart can hold both.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_repository_in_a_directory_the_manifest_displaces_is_refused() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    const DIRECTORY: &str = ".Upstroke-Resolved";
+    for (case, outside, committed, repair) in [
+        ("displaced-no-commit", false, false, false),
+        ("displaced-commit", false, true, false),
+        ("displaced-pointer-no-commit", true, false, false),
+        ("displaced-pointer-commit", true, true, false),
+        ("displaced-pointer-repair", true, true, true),
+    ] {
+        let mut run = Run::started(case);
+        let head = run.fixture.head.clone();
+        let mut base = run.commit_with(
+            &head,
+            &format!("{DIRECTORY}/a.txt"),
+            "application data\n",
+            &format!("{case}-tracks"),
+        );
+        let (dispatched, plan) = if repair {
+            base = run.commit_with(&base, "c.txt", "published\n", &format!("{case}-published"));
+            repair_at(&mut run, &base)
+        } else {
+            run.fixture.head = base.clone();
+            (run.dispatch(ALPHA, 0), run.attempt_plan(ALPHA, 1))
+        };
+        let mut process = Process::new();
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the attempt starts");
+        let place = dispatched.worktree.join(DIRECTORY);
+        remove_file(&place.join("a.txt"));
+        let repository = if outside {
+            run.fixture.root.join("outside")
+        } else {
+            place.clone()
+        };
+        if committed {
+            leave_a_repository_with_one_commit(&repository);
+        } else {
+            write_file(&repository.join("inner.txt"), b"in no commit\n");
+            git(&repository, &["init", "-q"]);
+        }
+        if outside {
+            let pointer = format!("gitdir: {}\n", repository.join(".git").display());
+            write_file(&place.join(".git"), pointer.as_bytes());
+        }
+        if repair {
+            write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+            declare(&dispatched.worktree, "resolved c.txt\n");
+        } else {
+            write_file(&dispatched.worktree.join(RESOLUTION_MANIFEST), b"");
+        }
+
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| panic!("{case}: a refusal is a capture: {error}"));
+        let refusal = capture
+            .refused
+            .clone()
+            .unwrap_or_else(|| panic!("{case}: a repository in {DIRECTORY}: {capture:?}"));
+        assert!(
+            refusal.starts_with(&a_repository_inside_the_worktree(DIRECTORY)),
+            "{case}: {refusal}"
+        );
+        assert!(capture.unresolved.is_empty(), "{case}");
+        assert_eq!(
+            capture.tree,
+            tree_of(&run, &base),
+            "{case}: the refused capture carries the base's tree"
+        );
+        let recorded = git(&dispatched.worktree, &["ls-files", "--stage"]);
+        assert!(!recorded.contains("160000"), "{case}: {recorded}");
+        let diff = run
+            .fixture
+            .manager
+            .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+            .expect("diff");
+        assert_eq!(
+            diff, "",
+            "{case}: the diff names no commit of the repository"
+        );
+        assert!(
+            dispatched.worktree.join(RESOLUTION_MANIFEST).is_file(),
+            "{case}: the refused staging removed nothing"
+        );
+        assert!(process.balances(), "{case}");
+    }
+}
+
+/// A declared deletion of a conflicted attributes file can uncover a filter
+/// for a file the staging reads next: a changed file in a tracked directory
+/// beside the manifest whose name differs from it only by case, and a path
+/// declared resolved after that deletion. For the first the question is asked
+/// again before that directory is staged. The second is staged before any
+/// question, as it stands, because the staging has the filter switched off by
+/// name. The filter starts in neither, the worktree is refused, and the
+/// capture carries the base's tree. Only a disk that tells the two names apart
+/// can hold the first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_filter_a_declared_deletion_uncovers_never_starts_in_the_staging() {
+    for (case, directory, beside) in [
+        ("uncovered-displaced", ".Upstroke-Resolved", false),
+        ("uncovered-resolution", "sub", true),
+    ] {
+        let mut run = Run::started(case);
+        let mut process = Process::new();
+        let head = run.fixture.head.clone();
+        let inner = format!("{directory}/.gitattributes");
+        let file = format!("{directory}/a.txt");
+        let rooted = format!("{file} filter=planted\n");
+        let ancestor = run.commit_changing(
+            &head,
+            &[
+                (".gitattributes", Some(rooted.as_str())),
+                (inner.as_str(), Some("a.txt -filter\n")),
+                (file.as_str(), Some("shared\n")),
+            ],
+            &format!("{case}-ancestor"),
+        );
+        let [base, candidate] = ["base", "candidate"].map(|side| {
+            let attributes = format!("a.txt -filter\n# {side}\n");
+            let content = format!("{side}\n");
+            let mut changes = vec![(inner.as_str(), Some(attributes.as_str()))];
+            if beside {
+                changes.push((file.as_str(), Some(content.as_str())));
+            }
+            run.commit_changing(&ancestor, &changes, &format!("{case}-{side}"))
+        });
+        let (dispatched, plan) = repair_from(&mut run, &base, &candidate);
+        let (conflicted, declared) = if beside {
+            (
+                vec![inner.clone(), file.clone()],
+                format!("deleted {inner}\nresolved {file}\n"),
+            )
+        } else {
+            (vec![inner.clone()], format!("deleted {inner}\n"))
+        };
+        assert_eq!(unmerged_paths(&dispatched.worktree), conflicted, "{case}");
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the repair's attempt starts");
+        let marker = run.fixture.root.join(format!("{case}-filter-ran"));
+        plant_a_filter(&dispatched.worktree, &marker);
+        write_file(&dispatched.worktree.join(&inner), b"a.txt -filter\n");
+        write_file(&dispatched.worktree.join(&file), b"the worker's bytes\n");
+        declare(&dispatched.worktree, &declared);
+
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| panic!("{case}: a refusal is a capture: {error}"));
+        assert_eq!(
+            run.count_after(mark, STAGE, HookPhase::Before),
+            1,
+            "{case}: the staging began, so its own question refuses"
+        );
+        let refusal = capture
+            .refused
+            .clone()
+            .unwrap_or_else(|| panic!("{case}: {file} is under a filter: {capture:?}"));
+        assert!(
+            refusal.contains(&file) && refusal.contains("`planted`"),
+            "{case}: {refusal}"
+        );
+        let staged = git(&dispatched.worktree, &["show", &format!(":{file}")]);
+        assert_eq!(
+            staged.contains("the worker's bytes"),
+            beside,
+            "{case}: only a declared resolution is staged before the question: {staged}"
+        );
+        assert!(!marker.exists(), "{case}: the filter never ran");
+        assert_eq!(
+            capture.tree,
+            tree_of(&run, &base),
+            "{case}: the refused capture carries the base's tree"
+        );
+        assert!(process.balances(), "{case}");
+    }
+}

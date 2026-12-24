@@ -68,7 +68,8 @@ impl Workspace {
     /// runs a filter.
     ///
     /// The limit: the answer is what the worktree held when it was asked. The
-    /// staging asks again after a repair's declared resolutions, which change
+    /// staging asks again after a repair's declared resolutions and after the
+    /// changes under a directory the manifest displaced, because both change
     /// the index the answer was read from; on the host runner a process that
     /// outlives its worker can still write there between a question and the
     /// staging.

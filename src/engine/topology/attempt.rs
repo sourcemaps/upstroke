@@ -440,15 +440,16 @@ impl AttemptContext<'_> {
 }
 
 /// The tree of the base the worktree started from: what a capture carries that
-/// stages nothing, or only the declared resolutions before it is refused.
+/// stages nothing, or only the declared resolutions and the changes under a
+/// directory the manifest displaced before it is refused.
 fn base_tree(manager: &WorkspaceManager, site: AttemptSite<'_>) -> Result<String, UpstrokeError> {
     manager
         .commit_tree_sha(site.base.as_str())?
         .ok_or_else(|| UpstrokeError::Git {
             message: format!(
                 "the recorded base {} has no tree; a capture that stages nothing, or only the \
-                 declared resolutions before it is refused, cannot name the tree the worktree \
-                 started from",
+                 declared resolutions and the changes under a directory the manifest displaced \
+                 before it is refused, cannot name the tree the worktree started from",
                 site.base
             ),
         })
@@ -526,15 +527,17 @@ fn capture_tree(
     // refusal of what the manifest says, is the answer only when no path is
     // under a filter. The staging changes the index both answers were read
     // from, so it asks again (`candidate_stage`), and a hit there is refused
-    // the same way with only the declared resolutions staged.
+    // the same way with only the declared resolutions staged, and the changes
+    // under a directory the manifest displaced.
     //
     // Four captures leave a manifest standing: one refused before anything is
     // staged, for a repository before the manifest is looked for or for a path
     // under a filter after it was read; one whose manifest is refused, which
     // stages nothing either; one the staging refuses after the declared
-    // resolutions, which stages only those; and one that fails before the
-    // manifest's removal. A further capture of this worktree would read the
-    // manifest again, and the driver makes none — no refusal is resumable and a
+    // resolutions, which stages only those and the changes under a directory
+    // the manifest displaced; and one that fails before the manifest's
+    // removal. A further capture of this worktree would read the manifest
+    // again, and the driver makes none — no refusal is resumable and a
     // capture error interrupts the attempt, and each closes the generation
     // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
     let plan = planned_resolutions(manager, site);
@@ -636,10 +639,12 @@ impl Assessor<'_> {
             crate::engine::attempt::evaluate_outcome(&outcome, &run.worker)
         };
         // A worktree the capture refused staged nothing, or only the declared
-        // resolutions, and the capture carries the base's tree, so its diff is
-        // empty and says nothing: the refusal is reported in place of no failure or
-        // of the empty diff, the worker's own end stands, and neither the
-        // diff's verdicts nor the review-input read is asked of it.
+        // resolutions and the changes under a directory the manifest
+        // displaced, and the capture carries the base's tree, so its diff is
+        // empty and says nothing: the refusal is reported in place of no
+        // failure or of the empty diff, the worker's own end stands, and
+        // neither the diff's verdicts nor the review-input read is asked of
+        // it.
         if let Some(refusal) = &capture.refused {
             if failure
                 .as_ref()
