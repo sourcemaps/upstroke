@@ -57,6 +57,21 @@ fn answer_and_show(repo: &Path, wanted: &str) -> [Result<String, UpstrokeError>;
     ]
 }
 
+thread_local! {
+    /// What happens to the runs while a person is still thinking.
+    static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Types `1` for the question it is shown, once what the test put in `MEANWHILE` has happened.
+fn the_first_option(shown: &str) -> Result<String, UpstrokeError> {
+    assert!(shown.contains("widget formats"), "{shown}");
+    if let Some(change) = MEANWHILE.take() {
+        change();
+    }
+    Ok("1\n".to_owned())
+}
+
 /// PR12-ANSWER-CROSS-SCHEMA-PREFIX (root, 7021b42d). A prefix two legacy
 /// questions share with a parked schema-4 question selects none of them:
 /// `answer` and `show` refuse it, naming all three, and write nothing; so does a
@@ -693,4 +708,48 @@ fn an_id_two_schema_4_runs_hold_is_refused() {
         }
     }
     assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+}
+
+/// A schema-4 question takes the reply typed for it only while it stands as shown.
+#[test]
+fn a_schema_4_question_takes_a_typed_reply_only_as_it_was_shown() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-shown");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let prefix = &id[..id.len() - 1];
+    let log = rundir::public_dir(&repo, &parked.run_id).join("events.jsonl");
+    let committed = fs::read(&log).expect("the committed log");
+    let (gone, other, near) = (log.clone(), repo.clone(), format!("{prefix}LEGACY"));
+    MEANWHILE.set(Some(Box::new(move || {
+        fs_remove_file(&gone).expect("the log is gone");
+        legacy_question_run(&other, "00LEGACY", &near);
+    })));
+    let ask = || crate::answer::Reply::Ask(the_first_option);
+    let refused = submit_answer(&repo, prefix, ask())
+        .expect_err("another run's question stands there now")
+        .to_string();
+    assert!(
+        refused.contains(&format!(
+            "the question you were shown, {id} of run {},",
+            parked.run_id
+        )),
+        "{refused}"
+    );
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+
+    fs_write(&log, &committed).expect("the log as it was");
+    let recorded = submit_answer(&repo, &id, ask()).expect("it stands as shown");
+    assert_eq!(recorded.run_id, parked.run_id);
+    assert_eq!(
+        recorded.answer,
+        interaction::interpret(&asked.question, "1")
+    );
 }

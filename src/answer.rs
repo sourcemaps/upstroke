@@ -15,6 +15,9 @@ pub enum Reply {
     Option(usize),
     Text(String),
     Decline,
+    /// Asks a person: called with the question as it is shown, it returns the text typed for it. The
+    /// answer is written only while that question stands as shown.
+    Ask(fn(&str) -> Result<String, UpstrokeError>),
 }
 
 #[derive(Debug)]
@@ -28,25 +31,20 @@ pub struct Answered {
 pub fn answer(repo_root: &Path, wanted: &str, reply: Reply) -> Result<Answered, UpstrokeError> {
     let found = match locate(repo_root, wanted)? {
         Located::Legacy(found) => found,
-        Located::Topology(open) => return answer_open(open, reply),
+        Located::Topology(open) => return answer_open(repo_root, open, reply),
     };
     let id = QuestionId(found.question_id.clone());
-    let questions = found.public.join("questions");
-
-    let path = questions.join(format!("{}.json", found.question_id));
-    let text = std::fs::read_to_string(&path).map_err(|source| UpstrokeError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    let record: QuestionRecord = serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
-        message: format!("{}: {e}", path.display()),
-    })?;
+    let record = question_record(&found)?;
 
     if let Some(existing) = &record.answer {
         return Err(already_answered(&found.question_id, Some(existing)));
     }
 
+    let asks = matches!(reply, Reply::Ask(_));
     let answer = reply_answer(&record.question, reply)?;
+    if asks {
+        still_as_shown(repo_root, &found.question_id, &found.run_id, &record)?;
+    }
 
     let answers = found.public.join("answers");
     std::fs::create_dir_all(&answers).map_err(|source| UpstrokeError::Io {
@@ -66,10 +64,11 @@ pub fn answer(repo_root: &Path, wanted: &str, reply: Reply) -> Result<Answered, 
 }
 
 pub fn show(repo_root: &Path, wanted: &str) -> Result<String, UpstrokeError> {
-    let found = match locate(repo_root, wanted)? {
-        Located::Legacy(found) => found,
-        Located::Topology(open) => return Ok(interaction::render_question(&open.asked.question)),
-    };
+    let (_, record) = as_shown(locate(repo_root, wanted)?)?;
+    Ok(interaction::render_question(&record.question))
+}
+
+fn question_record(found: &FoundQuestion) -> Result<QuestionRecord, UpstrokeError> {
     let path = found
         .public
         .join("questions")
@@ -78,16 +77,51 @@ pub fn show(repo_root: &Path, wanted: &str) -> Result<String, UpstrokeError> {
         path: path.clone(),
         source,
     })?;
-    let record: QuestionRecord = serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
+    serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
         message: format!("{}: {e}", path.display()),
-    })?;
-    Ok(interaction::render_question(&record.question))
+    })
+}
+
+/// The run `located` belongs to, and its question as it is shown.
+fn as_shown(located: Located) -> Result<(String, QuestionRecord), UpstrokeError> {
+    match located {
+        Located::Legacy(found) => {
+            let record = question_record(&found)?;
+            Ok((found.run_id, record))
+        }
+        Located::Topology(open) => Ok((open.run_id, QuestionRecord::open(open.asked.question))),
+    }
+}
+
+/// Refuses unless the question's full id still finds it in the same run, open and word for word as a
+/// person was shown it: while they thought, the run can have moved on, or another have come.
+fn still_as_shown(
+    repo_root: &Path,
+    id: &str,
+    run_id: &str,
+    shown: &QuestionRecord,
+) -> Result<(), UpstrokeError> {
+    let why = match locate(repo_root, id).and_then(as_shown) {
+        Ok((now_in, now)) if now_in == run_id && now == *shown => return Ok(()),
+        Ok((now_in, _)) if now_in == run_id => "it was answered or changed meanwhile".to_owned(),
+        Ok((now_in, _)) => format!("that id now finds a question of run {now_in}"),
+        Err(refused) => refused.to_string(),
+    };
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "the question you were shown, {id} of run {run_id}, is not there as shown any more, so \
+             your answer was not recorded: {why}. `upstroke answer {id}` shows what is there now"
+        ),
+    })
 }
 
 fn reply_answer(question: &Question, reply: Reply) -> Result<Answer, UpstrokeError> {
     let answer = match reply {
         Reply::Decline => Answer::Declined,
         Reply::Text(text) => interaction::interpret(question, &text),
+        Reply::Ask(ask) => {
+            interaction::interpret(question, &ask(&interaction::render_question(question))?)
+        }
         Reply::Option(choice) => {
             interaction::answer_for_option(question, choice).ok_or_else(|| {
                 UpstrokeError::Refused {
@@ -370,14 +404,19 @@ fn unread_note(unclassified: &[String], unobserved: &[String], unlisted: &[Strin
     format!("{unclassified}{unobserved}{unlisted}")
 }
 
-fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError> {
+fn answer_open(repo_root: &Path, open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError> {
     let question = &open.asked.question;
     let answers = open.paths.answers();
     if let Some(existing) = interaction::read_answer(&answers, &question.id)? {
         return Err(already_answered(question.id.as_str(), Some(&existing)));
     }
+    let asks = matches!(reply, Reply::Ask(_));
     let answer = reply_answer(question, reply)?;
     observe::check_reply(&open.asked, &answer)?;
+    if asks {
+        let shown = QuestionRecord::open(question.clone());
+        still_as_shown(repo_root, question.id.as_str(), &open.run_id, &shown)?;
+    }
     std::fs::create_dir_all(&answers).map_err(|source| UpstrokeError::Io {
         path: answers.clone(),
         source,
@@ -1077,5 +1116,107 @@ mod tests {
             );
             answer(&repo, "q-01XYZ", Reply::Option(1)).expect("by its full id");
         }
+    }
+
+    thread_local! {
+        /// What happens to the runs while a person is still thinking.
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Types `1` for the question it is shown, once what the test put in `MEANWHILE` has happened.
+    fn the_first_option(shown: &str) -> Result<String, UpstrokeError> {
+        assert!(shown.contains("question q-01ABC "), "{shown}");
+        if let Some(change) = MEANWHILE.take() {
+            change();
+        }
+        Ok("1\n".to_owned())
+    }
+
+    fn rewrite(repo: &Path, change: impl FnOnce(&mut QuestionRecord)) {
+        let questions = rundir::public_dir(repo, "01RUN").join("questions");
+        let text = std::fs::read_to_string(questions.join("q-01ABC.json")).expect("the file");
+        let mut record: QuestionRecord = serde_json::from_str(&text).expect("a question record");
+        change(&mut record);
+        interaction::write_question(&questions, &record).expect("the file, rewritten");
+    }
+
+    fn unlog(repo: &Path) {
+        let log = rundir::public_dir(repo, "01RUN").join(rundir::EVENT_LOG);
+        std::fs::remove_file(log).expect("the log");
+    }
+
+    /// The number typed at the prompt counts in the options that were shown. What comes in that
+    /// question's place while a person thinks takes no answer.
+    #[test]
+    fn a_question_that_is_not_there_as_shown_takes_no_answer() {
+        type Change = fn(&Path);
+        let cases: [(&str, Change, &str); 5] = [
+            (
+                "gone",
+                |repo| {
+                    unlog(repo);
+                    seed(repo, "02RUN", "q-01XYZ");
+                },
+                "no question with that id",
+            ),
+            (
+                "moved",
+                |repo| {
+                    unlog(repo);
+                    seed(repo, "02RUN", "q-01ABC");
+                },
+                "that id now finds a question of run 02RUN",
+            ),
+            (
+                "copied",
+                |repo| seed(repo, "02RUN", "q-01ABC"),
+                "cannot say which run it is for",
+            ),
+            (
+                "turned",
+                |repo| rewrite(repo, |record| record.question.options.reverse()),
+                "it was answered or changed meanwhile",
+            ),
+            (
+                "answered",
+                |repo| rewrite(repo, |record| record.answer = Some(Answer::Declined)),
+                "it was answered or changed meanwhile",
+            ),
+        ];
+        let asked_while = |case: &str, change: Change| {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "01RUN", "q-01ABC");
+            let changed = repo.clone();
+            MEANWHILE.set(Some(Box::new(move || change(&changed))));
+            let given = answer(&repo, "q-01", Reply::Ask(the_first_option));
+            (tree, repo, given)
+        };
+        for (case, change, why) in cases {
+            let (_tree, repo, given) = asked_while(case, change);
+            let refused = given.expect_err(case).to_string();
+            assert!(
+                refused.contains("the question you were shown, q-01ABC of run 01RUN,"),
+                "{case}: {refused}"
+            );
+            assert!(refused.contains(why), "{case}: {refused}");
+            for run in ["01RUN", "02RUN"] {
+                let answers = rundir::public_dir(&repo, run).join("answers");
+                assert!(!answers.exists(), "{case}: {run} took an answer");
+            }
+        }
+        let (_tree, _repo, given) = asked_while("stays", |repo| seed(repo, "02RUN", "q-01XYZ"));
+        let recorded = given.expect("the question shown, though its prefix now fits two");
+        assert_eq!(
+            (recorded.run_id.as_str(), recorded.question_id.as_str()),
+            ("01RUN", "q-01ABC")
+        );
+        assert_eq!(
+            recorded.answer,
+            Answer::Answered {
+                text: "retry on frontier".to_owned()
+            }
+        );
     }
 }
