@@ -77,6 +77,7 @@ fn the_task_and_sequence_are_recoverable_from_every_event_that_has_one() {
         None,
         None,
         None,
+        Some(5),
     ];
     let expected_sequences: Vec<Option<u32>> = vec![
         None,
@@ -104,6 +105,7 @@ fn the_task_and_sequence_are_recoverable_from_every_event_that_has_one() {
         None,
         None,
         Some(6),
+        None,
         None,
     ];
     assert_eq!(expected_keys.len(), TOPOLOGY_EVENT_KINDS.len());
@@ -368,8 +370,8 @@ fn an_attributed_design_defect_reads_through_the_informational_path() {
         .find(|(body, _)| body.kind() == "question_answered")
         .map(|(_, canonical)| canonical)
         .expect("the corpus has a question_answered payload");
-    assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 26);
-    assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 23);
+    assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 27);
+    assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 24);
 
     for fixture in attributed_design_defects() {
         let decoded: TopologyEvent = serde_json::from_value(fixture.payload.clone())

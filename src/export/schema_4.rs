@@ -12,7 +12,7 @@ use crate::error::UpstrokeError;
 use crate::ir::Task;
 use crate::ladder::{FailureKind, FailureOrigin};
 use crate::topology::events::{
-    Answer4, AttemptStarted4, BindingOverride, TopologyEvent, TopologyEventBody,
+    Answer4, AttemptCharged, AttemptStarted4, BindingOverride, TopologyEvent, TopologyEventBody,
 };
 use crate::topology::registry::FrozenLadder;
 
@@ -24,6 +24,14 @@ use super::schema_3::{RunContext, review};
 use super::{Chain, EXPORT_SCHEMA_VERSION, Loaded, Row, TaskFeatures};
 
 type Attempt4 = (u32, u32, u32);
+
+/// What the log holds of an attempt after its start: the event that settled it, and the charge
+/// that recorded its spend where it ended without a record. The fold refuses a record for a
+/// charged attempt, so a charge is read only where no record is.
+struct Ending<'a> {
+    settlement: Option<&'a TopologyEvent>,
+    charge: Option<&'a AttemptCharged>,
+}
 
 fn amendment_offsets(bytes: &[u8], events: &[TopologyEvent]) -> Vec<usize> {
     let lines = bytes.split_inclusive(|byte| *byte == b'\n');
@@ -80,8 +88,13 @@ pub(super) fn schema_4_rows(
     };
 
     let mut settled: BTreeMap<Attempt4, &TopologyEvent> = BTreeMap::new();
+    let mut charges: BTreeMap<Attempt4, &AttemptCharged> = BTreeMap::new();
     for event in observed.events() {
         let id = match &event.body {
+            TopologyEventBody::AttemptCharged { data } => {
+                charges.insert((data.key.0, data.generation.0, data.attempt.0), data);
+                continue;
+            }
             TopologyEventBody::AttemptFinished { data } => {
                 (data.key.0, data.generation.0, data.attempt.0)
             }
@@ -186,7 +199,10 @@ pub(super) fn schema_4_rows(
                     &entry.legacy_task(),
                     &entry.ladder,
                     origin,
-                    settlement,
+                    &Ending {
+                        settlement,
+                        charge: charges.get(&id).copied(),
+                    },
                 )?);
             }
             _ => {}
@@ -214,9 +230,10 @@ fn build_row_4(
     task: &Task,
     ladder: &FrozenLadder,
     origin: &'static str,
-    settlement: Option<&TopologyEvent>,
+    ending: &Ending<'_>,
 ) -> Result<Row, UpstrokeError> {
-    let (finished_at, record, interrupted) = match settlement.map(|done| (&done.ts, &done.body)) {
+    let settled = ending.settlement.map(|done| (&done.ts, &done.body));
+    let (finished_at, record, interrupted) = match settled {
         Some((ts, TopologyEventBody::AttemptFinished { data })) => {
             (Some(ts.clone()), Some(&*data.record), false)
         }
@@ -225,6 +242,11 @@ fn build_row_4(
         }
         Some((ts, _)) => (Some(ts.clone()), None, true),
         None => (None, None, true),
+    };
+    let (cost_usd, reviews) = match (record, ending.charge) {
+        (Some(record), _) => (record.cost_usd, record.reviews.as_slice()),
+        (None, Some(charge)) => (charge.cost_usd, charge.reviews.as_slice()),
+        (None, None) => (None, Default::default()),
     };
     let failure = record.and_then(|record| record.failure.as_ref());
     let kind = failure
@@ -294,7 +316,7 @@ fn build_row_4(
         pool: data.pool.clone(),
         session_resumed: data.resume_session.is_some(),
         duration_ms,
-        cost_usd: record.and_then(|record| record.cost_usd),
+        cost_usd,
         usage: record
             .and_then(|record| record.usage.as_ref())
             .map(export_usage),
@@ -310,8 +332,6 @@ fn build_row_4(
         failure_category: category,
         work_evidence: evidence,
         failure_reason: failure.map(|f| f.reason.clone()),
-        reviews: record
-            .map(|record| record.reviews.iter().map(review).collect())
-            .unwrap_or_default(),
+        reviews: reviews.iter().map(review).collect(),
     })
 }

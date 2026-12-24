@@ -316,7 +316,39 @@ fn ask_scripted_on(
         noun: "review",
         pass: "review pass",
         accept,
+        spent: None,
     };
+    ask_for_a_yes(&ask, helper)
+}
+
+/// [`ask_scripted`] for a pass that takes each reply as returned, writes its transcripts where the
+/// caller says and tells `spent` its cost.
+fn ask_scripted_watched(
+    helper: &Scripted,
+    root: &Path,
+    transcripts: [&Path; 2],
+    spent: &dyn Fn(Option<f64>),
+) -> (Result<AskOutcome<()>, AskError>, u32) {
+    let profile = profile_for("scripted", "test-model", "review", Effort::High);
+    let ask = Ask {
+        adapter: helper,
+        profile: &profile,
+        workspace: root,
+        settings_dir: root,
+        settings_stem: "scripted-review",
+        transcripts,
+        timeout: Duration::from_secs(60),
+        clock: &|| Duration::ZERO,
+        noun: "review",
+        pass: "review pass",
+        accept: Acceptance::AsReturned,
+        spent: Some(spent),
+    };
+    ask_for_a_yes(&ask, helper)
+}
+
+/// Asks with a judge that accepts `yes` and nothing else, and counts the replies it read.
+fn ask_for_a_yes(ask: &Ask<'_>, helper: &Scripted) -> (Result<AskOutcome<()>, AskError>, u32) {
     let mut judged = 0;
     let mut judge = |answer: &str| {
         judged += 1;
@@ -326,7 +358,7 @@ fn ask_scripted_on(
             Judged::Reask("answer yes".to_owned())
         }
     };
-    let asked = ask_twice(&ask, helper, &review_ids(), "first prompt", &mut judge);
+    let asked = ask_twice(ask, helper, &review_ids(), "first prompt", &mut judge);
     (asked, judged)
 }
 

@@ -199,6 +199,19 @@
   the file at the error's position, and a run that holds a backtick and cannot be matched is
   withheld whole. The names such a refusal lists as expected are the schema's own and are printed
   whole; a long one was given by its length.
+- A schema-4 run that stopped in the middle of an attempt used to forget what that attempt had
+  already cost, so resuming it could go past `--budget` or `[budgets] run_usd` and `task_usd`. When
+  an error or a halt ends an attempt, the run now records the price its worker reported and
+  what its review passes had cost so far, in a new `attempt_charged` event (`DESIGN.md` §26), and
+  counts them against those ceilings, after a resume too. `upstroke status` and
+  `upstroke export-decisions` show them. What a worker or reviewer process that had not returned
+  cost is still unknown, and so is the cost of one that had returned when its runner then failed, for
+  example while removing its container, and so is what an attempt cost when `upstroke` itself was
+  interrupted (Ctrl-C) or killed during it, even if its agents had already reported a price, so such
+  a run's total is a lower bound. A review price that is negative or not finite is no longer added to
+  a review's cost, in a run of any schema. In the library, `review::ReviewCx` has a new field,
+  `spent` (`None` if the caller does not need prices during a pass), and is no longer `Send` or
+  `Sync`. An older build refuses to open a run that holds the new event.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
