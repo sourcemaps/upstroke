@@ -502,6 +502,33 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
     "core.fsync=committed,reference",
 ];
 
+/// The `-c` switches that keep the hooks Git's configuration names from
+/// running, one for each event a command of the engine can reach. Git 2.54 and
+/// later take hooks from the configuration (`hook.<name>.command`,
+/// `hook.<name>.event`), and `core.hooksPath` has no say over those.
+///
+/// From Git 2.55 on, `hook.<event>.enabled=false` switches every configured
+/// hook of that event off, whatever its name. Git 2.54 takes the setting and
+/// does nothing with it, so there a hook is off by its name alone
+/// ([`configured_program_switches`](super::configured_program_switches)), and
+/// one whose name the engine did not read still runs: a hook that is
+/// configured between the read of the names and the command, and a hook that
+/// only the configuration of a worktree names while `git worktree add` is
+/// making that worktree. Before 2.54 Git runs no configured hook and reads
+/// these keys like any other. Measured on Git 2.43.0, 2.54.0 and 2.55.0.
+pub(super) const HOOK_EVENTS_SWITCHED_OFF: [&str; 10] = [
+    "-c",
+    "hook.post-checkout.enabled=false",
+    "-c",
+    "hook.post-index-change.enabled=false",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+    "-c",
+    "hook.prepare-commit-msg.enabled=false",
+    "-c",
+    "hook.post-commit.enabled=false",
+];
+
 /// The environment bindings every Git child the manager starts is given, in
 /// both builders, after [`NO_REPLACEMENT_OBJECTS`] (the follow-up C record,
 /// §2.2):

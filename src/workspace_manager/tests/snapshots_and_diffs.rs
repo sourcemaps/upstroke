@@ -1727,8 +1727,8 @@ fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
     }
 }
 
-/// The switches a command in a slot runs with, from the names the
-/// configuration lists there ([`configured_program_switches`]): a filter's
+/// The switches for the filters and the merge drivers, from the names the
+/// configuration lists ([`configured_program_switches`]): a filter's
 /// four and a merge driver's one, once for each program whatever keys name it
 /// and in a stable order, its name read whole between the key's first and last
 /// dot; nothing for a key with one dot or of another section; and a refusal
@@ -1752,7 +1752,7 @@ fn the_switches_name_each_filter_and_driver_once_and_refuse_an_equals_sign() {
         ]
     };
     let switches = |names: &[u8]| -> Vec<String> {
-        configured_program_switches(names)
+        configured_program_switches(names, &["filter", "merge"])
             .expect("every name here can be switched off")
             .into_iter()
             .map(|switch| switch.into_string().expect("a UTF-8 switch"))
@@ -1787,7 +1787,7 @@ fn the_switches_name_each_filter_and_driver_once_and_refuse_an_equals_sign() {
         (&b"core.bare\0filter.a=b.clean\0"[..], "filter.a=b.clean"),
         (&b"merge.=.driver\0"[..], "merge.=.driver"),
     ] {
-        match configured_program_switches(names) {
+        match configured_program_switches(names, &["filter", "merge"]) {
             Err(UpstrokeError::Refused { message }) => {
                 assert!(
                     message.contains(&format!("`{key}`")),
@@ -1801,6 +1801,333 @@ fn the_switches_name_each_filter_and_driver_once_and_refuse_an_equals_sign() {
             other => panic!("a name with an equals sign is refused: {other:?}"),
         }
     }
+}
+
+/// The five hook events a command of the engine can reach, in the order the
+/// switches name them.
+const HOOK_EVENTS: [&str; 5] = [
+    "post-checkout",
+    "post-index-change",
+    "reference-transaction",
+    "prepare-commit-msg",
+    "post-commit",
+];
+
+/// The arguments an answer about configured hooks begins with, whatever the
+/// configuration names: each of [`HOOK_EVENTS`] switched off.
+fn events_switched_off() -> Vec<String> {
+    HOOK_EVENTS
+        .iter()
+        .flat_map(|event| ["-c".to_owned(), format!("hook.{event}.enabled=false")])
+        .collect()
+}
+
+/// The switches for the hooks the configuration names
+/// ([`configured_program_switches`] asked for `hook`): the five events first,
+/// also where nothing is named, and then one switch for each hook, once
+/// whatever keys name it, its name read whole between the key's first and last
+/// dot. A key with one dot, a key of another section and a key of a section
+/// that was not asked for give nothing, an equals sign in the name included;
+/// a hook's own name with an equals sign is refused by its key. Pure, so
+/// pinned on every platform.
+#[test]
+fn the_switches_name_each_configured_hook_once() {
+    let hook =
+        |name: &str| -> Vec<String> { vec!["-c".to_owned(), format!("hook.{name}.enabled=false")] };
+    let answer = |names: &[u8], sections: &[&'static str]| -> Vec<String> {
+        configured_program_switches(names, sections)
+            .expect("every name asked about here can be switched off")
+            .into_iter()
+            .map(|switch| switch.into_string().expect("a UTF-8 switch"))
+            .collect()
+    };
+
+    assert_eq!(
+        answer(b"", &["hook"]),
+        events_switched_off(),
+        "the events are switched off where the configuration names nothing"
+    );
+    assert_eq!(
+        answer(
+            b"hook.lint.command\0hook.My Hook.event\0hook.lint.event\0hook.a.b.c.command\0\
+              hook..command\0",
+            &["hook"]
+        ),
+        [
+            events_switched_off(),
+            hook(""),
+            hook("My Hook"),
+            hook("a.b.c"),
+            hook("lint")
+        ]
+        .concat(),
+        "an empty name, a name with a space and capitals and a name with dots are each read \
+         whole, and a hook two keys name is switched off once"
+    );
+    assert_eq!(
+        answer(
+            b"hook.jobs\0hooks.lint.command\0filter.lfs.clean\0filter.a=b.clean\0\
+              merge.ours.driver\0merge.=.driver\0core.hookspath\0\0",
+            &["hook"]
+        ),
+        events_switched_off(),
+        "a key with one dot and a key of another section name no hook"
+    );
+    match configured_program_switches(b"core.bare\0hook.a=b.command\0", &["hook"]) {
+        Err(UpstrokeError::Refused { message }) => assert!(
+            message.contains("`hook.a=b.command`")
+                && message.contains("a hook whose name contains an equals sign")
+                && message.contains("rename the hook"),
+            "the refusal names the key, says why the hook cannot be switched off and to \
+             rename it: {message}"
+        ),
+        other => panic!("a hook's name with an equals sign is refused: {other:?}"),
+    }
+
+    let one_of_each = b"merge.ours.driver\0hook.lint.command\0filter.lfs.clean\0";
+    let filters_and_drivers = answer(one_of_each, &["filter", "merge"]);
+    let (filter, driver) = filters_and_drivers.split_at(8);
+    assert_eq!(
+        answer(one_of_each, &["filter", "hook", "merge"]),
+        [
+            events_switched_off(),
+            filter.to_vec(),
+            hook("lint"),
+            driver.to_vec()
+        ]
+        .concat(),
+        "asked for all three, a filter, a hook and a merge driver each give theirs"
+    );
+    assert_eq!(
+        answer(
+            b"hook.lint.command\0hook.a=b.command\0",
+            &["filter", "merge"]
+        ),
+        Vec::<String>::new(),
+        "asked for filters and merge drivers alone, a hook's key gives nothing"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut wanted: Vec<OsString> = events_switched_off()
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        wanted.push(OsString::from("-c"));
+        wanted.push(OsString::from_vec(b"hook.\xff.enabled=false".to_vec()));
+        assert_eq!(
+            configured_program_switches(b"hook.\xff.command\0", &["hook"])
+                .expect("a name that is no UTF-8 can be switched off on Unix"),
+            wanted,
+            "a name's bytes are kept as they are"
+        );
+    }
+}
+
+/// Every command of the manager that can reach a hook has the configured
+/// hooks switched off, and no other command is changed. With one hook in the
+/// managed base's configuration, set after the manager was derived, the
+/// arguments [`WorkspaceManager::command`] gives a command are what it is
+/// started with, and between those every command has and its own stand: for
+/// `add -A` in a slot and for `update-ref` and `worktree add` at the base, the
+/// five events and then the hook by its name; for `rev-parse` in the slot and
+/// for `worktree list` and `for-each-ref` at the base, nothing. The names a
+/// machine's own configuration gives may stand there too, so the hook's switch
+/// is looked for among them; at the base they are hooks alone. `worktree` is
+/// still seen as the command behind the switches: its environment goes without
+/// [`INDEX_SELECTOR`], and that of `update-ref` does not.
+#[test]
+fn every_command_that_can_reach_a_hook_switches_the_configured_ones_off() {
+    let fixture = Fixture::created("hook-switches-by-command");
+    let base = &fixture.base;
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    git(base, &["config", "hook.mine.command", "true"]);
+    git(base, &["config", "hook.mine.event", "post-commit"]);
+
+    let argv = |args: &[&str]| -> Vec<OsString> { args.iter().map(OsString::from).collect() };
+    let put_between = |cwd: &Path, args: &[&str]| -> Vec<String> {
+        let plain = fixture.manager.command(cwd, &argv(args));
+        let plain: Vec<&OsStr> = plain.get_args().collect();
+        let prepared = fixture
+            .manager
+            .prepared(cwd, &argv(args))
+            .expect("no name here stops a command");
+        let prepared: Vec<&OsStr> = prepared.get_args().collect();
+        let (every_commands, own) = plain.split_at(plain.len() - args.len());
+        assert!(
+            prepared.starts_with(every_commands) && prepared.ends_with(own),
+            "`git {}` is started with {prepared:?}, and every command has {every_commands:?}",
+            args.join(" ")
+        );
+        prepared[every_commands.len()..prepared.len() - own.len()]
+            .iter()
+            .map(|switch| switch.to_str().expect("a UTF-8 switch").to_owned())
+            .collect()
+    };
+
+    for (cwd, args) in [
+        (checkout.as_path(), &["add", "-A"][..]),
+        (base, &["update-ref", "refs/heads/moved", "HEAD"][..]),
+        (base, &["worktree", "add", "--detach", "beside"][..]),
+    ] {
+        let what = args.join(" ");
+        let switches = put_between(cwd, args);
+        assert!(
+            switches.starts_with(&events_switched_off()),
+            "`git {what}`: the events come first: {switches:?}"
+        );
+        let named: Vec<&[String]> = switches[2 * HOOK_EVENTS.len()..].chunks(2).collect();
+        assert!(
+            named.contains(&&["-c".to_owned(), "hook.mine.enabled=false".to_owned()][..]),
+            "`git {what}`: the hook is switched off by its name: {switches:?}"
+        );
+        assert!(
+            cwd != base.as_path()
+                || named
+                    .iter()
+                    .all(|switch| switch.len() == 2 && switch[1].starts_with("hook.")),
+            "`git {what}`: at the base hooks alone are switched off: {switches:?}"
+        );
+    }
+    for (cwd, args) in [
+        (checkout.as_path(), &["rev-parse", "HEAD"][..]),
+        (base, &["worktree", "list", "--porcelain"][..]),
+        (base, &["for-each-ref", "refs/heads"][..]),
+    ] {
+        assert_eq!(
+            put_between(cwd, args),
+            Vec::<String>::new(),
+            "`git {}` reaches no hook and is started as it is",
+            args.join(" ")
+        );
+    }
+
+    let goes_without_the_selector = |args: &[&str]| -> bool {
+        fixture
+            .manager
+            .prepared(base, &argv(args))
+            .expect("no name here stops a command")
+            .get_envs()
+            .any(|(name, value)| name == OsStr::new(INDEX_SELECTOR) && value.is_none())
+    };
+    assert!(
+        goes_without_the_selector(&["worktree", "add", "--detach", "beside"]),
+        "a `git worktree` command at the base goes without {INDEX_SELECTOR}"
+    );
+    assert!(
+        !goes_without_the_selector(&["update-ref", "refs/heads/moved", "HEAD"]),
+        "and `git update-ref` keeps the one it inherits"
+    );
+}
+
+/// A hook whose name holds an equals sign, which no switch can carry, stops
+/// each command that could run it before Git does anything, on every version
+/// of Git, and stops no other. With a hook `a=b` in the managed base's
+/// configuration: a ref's move is refused and the ref stands where it stood; a
+/// slot's add is refused, after the tries a failed add is given, and nothing
+/// stands at its path; in a slot made before, the staging is refused and the
+/// index holds the bytes it held, and so is a proposal's pick, and the slot's
+/// head stands. Each refusal names the key. The read of the refs succeeds, and
+/// with a filter `a=b` in the hook's place so does the ref's move, because at
+/// the base a filter's name is not asked about.
+#[test]
+fn a_hook_named_with_an_equals_sign_stops_the_commands_that_could_run_it() {
+    let fixture = Fixture::created("hook-equals-sign");
+    let manager = &fixture.manager;
+    let base = &fixture.base;
+    let made = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = manager.slot_path(&made);
+    write_file(&checkout.join("beside.txt"), b"untracked\n");
+    let index = PathBuf::from(git(
+        &checkout,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ));
+    let index_before = fs::read(&index).expect("the slot's index");
+    let slot_head = git(&checkout, &["rev-parse", "HEAD"]);
+    let namespace = format!("{RUN_REF_ROOT}/run-1/integration");
+    let moved = format!("{namespace}/head");
+    git(base, &["update-ref", &moved, &fixture.seed]);
+    let unmade = fixture.task("bravo", 1);
+    manager
+        .write_intent(&mut NoHooks, &unmade)
+        .expect("the intent");
+
+    git(base, &["config", "hook.a=b.command", "true"]);
+    let move_the_ref = || {
+        manager.compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &moved,
+            &fixture.seed,
+            &fixture.head,
+        )
+    };
+    let refused = |what: &str, outcome: Result<(), UpstrokeError>| {
+        let message = match outcome {
+            Err(
+                UpstrokeError::Refused { message } | UpstrokeError::RegistryRefused { message },
+            ) => message,
+            other => panic!("{what} is refused: {other:?}"),
+        };
+        assert!(
+            message.contains("`hook.a=b.command`") && message.contains("rename the hook"),
+            "{what}: the refusal names the key: {message}"
+        );
+    };
+
+    refused("the ref's move", move_the_ref());
+    assert_eq!(
+        manager
+            .refs_under(&namespace)
+            .expect("the read of the refs"),
+        vec![(moved.clone(), fixture.seed.clone())],
+        "the ref stands where it stood, and the read of the refs is not stopped"
+    );
+    refused(
+        "the slot's add",
+        manager
+            .add_worktree(&mut NoHooks, &unmade, &fixture.head)
+            .map(|_| ()),
+    );
+    assert!(
+        !manager.slot_path(&unmade).exists(),
+        "nothing stands at the path of the slot that was not made"
+    );
+    refused(
+        "the staging",
+        manager
+            .candidate_stage(&mut NoHooks, &made, &[])
+            .map(|_| ()),
+    );
+    assert_eq!(
+        fs::read(&index).expect("the slot's index"),
+        index_before,
+        "the slot's index holds the bytes it held"
+    );
+    refused(
+        "the proposal's pick",
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &made, &fixture.side)
+            .map(|_| ()),
+    );
+    assert_eq!(
+        git(&checkout, &["rev-parse", "HEAD"]),
+        slot_head,
+        "the slot's head stands where it stood"
+    );
+
+    git(base, &["config", "--unset", "hook.a=b.command"]);
+    git(base, &["config", "filter.a=b.clean", "cat"]);
+    move_the_ref().expect("a filter's name stops no command at the managed base");
+    assert_eq!(
+        manager
+            .refs_under(&namespace)
+            .expect("the read of the refs"),
+        vec![(moved, fixture.head.clone())],
+        "the ref has moved"
+    );
 }
 
 /// One input [`a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver`]
@@ -1881,7 +2208,7 @@ fn pick_inputs(fixture: &Fixture) -> Vec<(&'static str, String, String)> {
 /// shows Git's three-way markers. Each planted program appends a line to a
 /// marker outside the slots, and none stands after any pick. Every commit and
 /// every slot is made first: `git worktree add` runs at the managed base,
-/// where nothing is switched off.
+/// where no filter and no merge driver is switched off.
 #[cfg(unix)]
 #[test]
 fn a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver() {
