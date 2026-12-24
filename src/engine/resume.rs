@@ -207,6 +207,22 @@ pub(super) fn resume_harness_inner_on(
                 .to_owned(),
         ));
     }
+    // The log lies in the checkout, and this reading under the locks is the one the resume goes
+    // on with.
+    if let Some(root) = &opts.private_root {
+        let recorded = Path::new(&started.private_dir);
+        let private = RunPaths::with_private_root(&opts.repo_root, &run_id, root).private;
+        if recorded != private {
+            return Err(refuse(format!(
+                "this run's opening record names `{}` as its private folder, and this resume was \
+                 to go on in `{}`. Either the record changed while the resume was waiting for the \
+                 worktree lease, or the caller named another private root. No agent was started \
+                 and no event was written. Preserve this log for recovery and start a new run.",
+                recorded.display(),
+                private.display()
+            )));
+        }
+    }
     let analysis = validated.confirm_under_lease(
         &run_opts,
         config::EngineLimits::for_resume(

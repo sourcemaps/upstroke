@@ -84,6 +84,81 @@ pub(super) fn run_resume_writes_where_the_run_recorded_not_where_defaults_point(
     );
 }
 
+pub(super) fn run_an_older_run_goes_on_only_in_the_private_folder_its_log_records() {
+    let (tree, repo) = temp_engine_repo("recordeddir");
+    seed(
+        &repo,
+        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n"),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let report = run_with(&opts, &fake(Effect::EditFile)).expect("run");
+    let run_id = report.run_id.clone();
+    until_released(&repo, &run_id);
+    let recorded = paths_of(&repo, &run_id);
+
+    truncate_log_before(&recorded, "attempt_finished");
+    git_in(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert!(
+        recorded.transcripts().join("00-t1-1.json").is_file(),
+        "the premise: the unfinished run left files under {}",
+        recorded.private.display()
+    );
+
+    let other = tree.path().join("other");
+    fs_create_dir(&other).expect("another folder of the scratch tree");
+    let private_before = private_snapshot(&recorded.private);
+    let log_before = fs::read(recorded.events()).expect("the log before the resume");
+    let source = fake(Effect::EditFile);
+
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = Some(other.clone());
+    let refused = resume_with(&resume, &source)
+        .expect_err("the log records another private folder than the one given");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "cannot resume run `{run_id}`: this run's opening record names `{}` as its private \
+             folder, and this resume was to go on in `{}`. Either the record changed while the \
+             resume was waiting for the worktree lease, or the caller named another private root. \
+             No agent was started and no event was written. Preserve this log for recovery and \
+             start a new run.",
+            recorded.private.display(),
+            other.join("runs").join(&run_id).display()
+        )
+    );
+    assert_eq!(
+        (source.adapter.runs().len(), source.adapter.reviews_run()),
+        (0, 0),
+        "the refused resume asked an adapter to build a command"
+    );
+    let moved = moved_entries(&private_before, &private_snapshot(&recorded.private));
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote in the recorded private folder: {moved:?}"
+    );
+    assert!(
+        fs::read(recorded.events()).expect("the log after the resume") == log_before,
+        "the refused resume wrote in the log"
+    );
+
+    // The control: the same resume, given the recorded root.
+    resume.private_root = Some(private_root_for(&repo));
+    let resumed = resume_with(&resume, &source).expect("the resume under the recorded root");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert_eq!(
+        source.adapter.runs().len(),
+        1,
+        "the control asked the adapter for the one attempt that was left"
+    );
+    assert!(
+        recorded.transcripts().join("00-t1-2.json").is_file(),
+        "the resumed attempt wrote under {}",
+        recorded.transcripts().display()
+    );
+}
+
 pub(super) fn run_a_private_run_collision_refuses_before_early_error_cleanup() {
     let root =
         rundir::scratch_tree::acquire(&std::env::temp_dir(), "coordinator-private-collision")
