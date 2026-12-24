@@ -307,6 +307,11 @@
 - `[runner] mounts` now takes effect on Unix and Windows, as part of the run's recorded execution
   identity; a config accepted while mounts were inert may now be refused. On Windows a source must
   be on a drive letter, and a link, junction or other reparse point is refused.
+- If your own `~/.upstroke/upstroke.toml` sets up a container, a repository's `upstroke.toml` can no
+  longer add a mount or a credential volume to it, or change one: a new run is refused, and the
+  message names both files and the key. Before, the repository's mounts simply took the place of
+  yours. The repository may still repeat or drop your mounts and name another image. If a repository
+  of yours needs a mount, add it to your own file. A resumed run keeps what it started with.
 - A decline, or a lineage member's failed settlement, meeting an open verification of its lineage
   now cancels it instead of releasing it, ending in `merge_verification_interrupted` (INV-07, L13).
 - A schema-4 integration verification that ends with no terminal carrying the review passes it paid
