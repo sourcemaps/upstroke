@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::case_policy::{
     CaseObservation, IgnoreCase, case_policy_holds, observe_case_at, resolve_case_fold,
 };
-use super::checks::effective_common_dir;
+use super::checks::{effective_common_dir, spelled_git_paths};
 use super::*;
 use crate::rundir::scratch_tree::{ScratchTree, acquire};
 use crate::runner::container::FakeRuntime;
@@ -578,4 +578,455 @@ fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
         [is, lies_inside, contains, None, contains_removed],
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Asks the mount context of `checkout` about each source and returns what is wrong with the
+/// answers. A source is to be refused because it contains the given place, in the given words, or
+/// accepted where it comes with none.
+fn misjudged(
+    case: &str,
+    checkout: &Path,
+    private_root: &Path,
+    sources: &[(&Path, Option<(&Path, &str)>)],
+) -> Vec<String> {
+    use crate::runner::container::resolve::refuse_excluded;
+
+    let selection = config::RunnerSelection {
+        kind: RunnerKind::Container,
+        image: Some("ghcr.io/example/upstroke-runner:entry".to_owned()),
+        credential_volumes: BTreeMap::new(),
+        mounts: sources
+            .iter()
+            .enumerate()
+            .map(|(index, (source, _))| config::RunnerMount {
+                source: source.to_path_buf(),
+                target: format!("/data-{index}"),
+                read_only: false,
+            })
+            .collect(),
+        from_config: true,
+    };
+    let context = match mount_context(&selection, checkout, private_root) {
+        Ok(context) => context,
+        Err(error) => return vec![format!("{case}: the mount context does not bind: {error}")],
+    };
+    let mut wrong = Vec::new();
+    for (source, refusal) in sources {
+        let expected = refusal
+            .map(|(place, words)| format!("its source contains `{}`, {words}", place.display()));
+        let got = refuse_excluded(source, context.excluded());
+        let right = match (&got, &expected) {
+            (Ok(()), None) => true,
+            (Err(reason), Some(expected)) => reason.contains(expected),
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!(
+                "{case}: `{}` was to get {expected:?} and got {got:?}",
+                source.display()
+            ));
+        }
+    }
+    wrong
+}
+
+const GIT_WORDS: &str = "authoritative Git, which never crosses the boundary";
+
+/// Makes the repository `main` with one commit in `root`, and has Git add the linked worktree
+/// `checkout` beside it. Returns both.
+fn linked_worktree(root: &Path) -> (PathBuf, PathBuf) {
+    use crate::workspace_manager::fixture::{create_dir, git};
+
+    let main = root.join("main");
+    create_dir(&main);
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["config", "user.email", "tests@upstroke.local"]);
+    git(&main, &["config", "user.name", "upstroke tests"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(&main, &["worktree", "add", "-q", "--detach", "../checkout"]);
+    (main, root.join("checkout"))
+}
+
+/// Git's answer for its directory has every link resolved. Who can write a folder that holds a
+/// link on the way there can replace the link, so a mount of that folder is refused. The link is
+/// there before the path goes through it, and by itself it refuses nothing.
+#[test]
+fn a_mount_that_holds_a_link_on_the_way_to_gits_folder_is_refused() {
+    use crate::runner::container::resolve::canonical_spelling;
+    use crate::workspace_manager::fixture::{
+        as_git_writes_it, create_dir, link_directory, remove_file,
+    };
+
+    let case_root = |tree: &ScratchTree| {
+        let root = canonical_spelling(tree.path());
+        for name in ["way", "beside", "private"] {
+            create_dir(&root.join(name));
+        }
+        root
+    };
+    let mut wrong = Vec::new();
+    let mut ask = |case: &str, root: &Path, checkout: &Path, place: Option<&Path>| {
+        let stage = if place.is_some() { "with" } else { "without" };
+        wrong.extend(misjudged(
+            &format!("{case}, {stage} the link in the path"),
+            checkout,
+            &root.join("private"),
+            &[
+                (&root.join("way"), place.map(|place| (place, GIT_WORDS))),
+                (&root.join("beside"), None),
+            ],
+        ));
+    };
+
+    for (case, below, relative) in [
+        ("a. a .git file", None, false),
+        ("b. a .git file above the folder", Some("below"), false),
+        ("c. a .git file with a relative text", None, true),
+    ] {
+        let tree = scratch("entry-way-git-file");
+        let root = case_root(&tree);
+        let (main, checkout) = linked_worktree(&root);
+        let asked = below.map_or_else(|| checkout.clone(), |name| checkout.join(name));
+        create_dir(&asked);
+        let step = root.join("way").join("step");
+        link_directory(&main, &step);
+        ask(case, &root, &asked, None);
+
+        let spelled = if relative {
+            Path::new("..").join("way").join("step")
+        } else {
+            step.clone()
+        };
+        let admin = spelled.join(".git").join("worktrees").join("checkout");
+        let pointer = checkout.join(".git");
+        // Removed first, because Git for Windows hides the file, and a hidden file may refuse to be
+        // created anew.
+        remove_file(&pointer);
+        write_file(
+            &pointer,
+            format!("gitdir: {}\n", as_git_writes_it(&admin)).as_bytes(),
+        );
+        ask(case, &root, &asked, Some(&step));
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::workspace_manager::fixture::git;
+
+        let kept_elsewhere = |root: &Path| {
+            let checkout = root.join("checkout");
+            create_dir(&checkout);
+            git(
+                &checkout,
+                &["init", "-q", "-b", "main", "--separate-git-dir", "../kept"],
+            );
+            checkout
+        };
+
+        let case = "d. .git is a link to a link";
+        let tree = scratch("entry-way-git-link");
+        let root = case_root(&tree);
+        let checkout = kept_elsewhere(&root);
+        let step = root.join("way").join("step");
+        link_directory(&root.join("kept"), &step);
+        ask(case, &root, &checkout, None);
+        remove_file(&checkout.join(".git"));
+        link_directory(&step, &checkout.join(".git"));
+        ask(case, &root, &checkout, Some(&step));
+
+        let case = "e. .git is a link to a file";
+        let tree = scratch("entry-way-git-file-link");
+        let root = case_root(&tree);
+        let checkout = kept_elsewhere(&root);
+        let file = root.join("way").join("down").join("file");
+        write_file(&file, b"gitdir: ../kept\n");
+        ask(case, &root, &checkout, None);
+        remove_file(&checkout.join(".git"));
+        link_directory(&file, &checkout.join(".git"));
+        ask(case, &root, &checkout, Some(&file));
+
+        let case = "f. commondir";
+        let tree = scratch("entry-way-commondir");
+        let root = case_root(&tree);
+        let (main, checkout) = linked_worktree(&root);
+        let step = root.join("way").join("step");
+        link_directory(&main, &step);
+        ask(case, &root, &checkout, None);
+        let record = main.join(".git/worktrees/checkout/commondir");
+        write_file(
+            &record,
+            format!("{}\n", as_git_writes_it(&step.join(".git"))).as_bytes(),
+        );
+        ask(case, &root, &checkout, Some(&step));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pointer and the path it gives come back as they are spelled, and only when that path leads
+/// to Git's answer. Anything else is refused: a wrong spelling would leave its links unlisted.
+#[test]
+fn gits_folder_is_found_as_the_checkout_spells_it_or_the_check_refuses() {
+    use crate::runner::container::resolve::canonical_spelling;
+    use crate::workspace_manager::fixture::create_dir;
+    use std::ffi::OsStr;
+
+    let mut wrong = Vec::new();
+    // The expected paths, or what a refusal has to name.
+    let mut ask = |case: &str,
+                   start: &Path,
+                   answer: &Path,
+                   inherited: Option<&OsStr>,
+                   expected: Result<[&Path; 2], &[&Path]>| {
+        let got = spelled_git_paths(start, answer, inherited);
+        let right = match (&got, &expected) {
+            // As text, because equal paths may be spelled differently.
+            (Ok(got), Ok(expected)) => {
+                got.each_ref().map(|path| path.as_os_str()) == expected.map(Path::as_os_str)
+            }
+            (Err(error), Err(named)) => {
+                let said = error.to_string();
+                named
+                    .iter()
+                    .all(|path| said.contains(&path.display().to_string()))
+            }
+            _ => false,
+        };
+        if !right {
+            wrong.push(format!("{case}: was to get {expected:?} and got {got:?}"));
+        }
+    };
+
+    let tree = scratch("entry-spelled-relative");
+    let root = canonical_spelling(tree.path());
+    let (start, kept) = (root.join("start"), root.join("kept"));
+    create_dir(&start);
+    create_dir(&kept);
+    let spelled = start.join("../kept");
+    ask(
+        "a relative GIT_DIR",
+        &start,
+        &kept,
+        Some(OsStr::new("../kept")),
+        Ok([&spelled, &spelled]),
+    );
+
+    let tree = scratch("entry-spelled-file");
+    let root = canonical_spelling(tree.path());
+    let start = root.join("start");
+    let folder = root.join("place").join("down");
+    let kept = root.join("place").join("kept");
+    create_dir(&start);
+    create_dir(&kept);
+    let file = folder.join("pointer");
+    write_file(&file, b"gitdir: ../kept\r\n");
+    ask(
+        "a GIT_DIR that names a file",
+        &start,
+        &kept,
+        Some(file.as_os_str()),
+        Ok([&file, &folder.join("../kept")]),
+    );
+
+    let tree = scratch("entry-spelled-above");
+    let root = canonical_spelling(tree.path());
+    let start = root.join("start");
+    let above = root.join(".git");
+    create_dir(&start.join(".git"));
+    create_dir(&above);
+    ask(
+        "an empty .git folder in the start folder",
+        &start,
+        &above,
+        None,
+        Ok([&above, &above]),
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tree = scratch("entry-spelled-bytes");
+        let root = canonical_spelling(tree.path());
+        let start = root.join("start");
+        let kept = root.join(OsStr::from_bytes(b"kept-\xff"));
+        create_dir(&kept);
+        let pointer = start.join(".git");
+        write_file(&pointer, b"gitdir: ../kept-\xff\n");
+        ask(
+            "a text that is not valid Unicode",
+            &start,
+            &kept,
+            None,
+            Ok([&pointer, &start.join(OsStr::from_bytes(b"../kept-\xff"))]),
+        );
+    }
+
+    let tree = scratch("entry-spelled-no-pointer");
+    let root = canonical_spelling(tree.path());
+    let (start, kept) = (root.join("start"), root.join("kept"));
+    create_dir(&kept);
+    let pointer = start.join(".git");
+    write_file(&pointer, b"../kept\n");
+    ask(
+        "a .git file without \"gitdir: \"",
+        &start,
+        &kept,
+        None,
+        Err(&[&pointer]),
+    );
+
+    let tree = scratch("entry-spelled-nothing");
+    let root = canonical_spelling(tree.path());
+    let (start, kept) = (root.join("start"), root.join("kept"));
+    create_dir(&start.join(".git"));
+    create_dir(&kept);
+    ask(
+        "a .git that leads elsewhere",
+        &start,
+        &kept,
+        None,
+        Err(&[&start, &kept]),
+    );
+    ask(
+        "a GIT_DIR that leads elsewhere, beside a .git that is Git's answer",
+        &start,
+        &start.join(".git"),
+        Some(kept.as_os_str()),
+        Err(&[&start, &start.join(".git")]),
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Names the scratch root to the child of the test below.
+#[cfg(unix)]
+const TODAYS_LINKS_ROOT: &str = "UPSTROKE_TODAYS_LINKS_ROOT";
+
+/// A resumed run holds its private root resolved, and Git answers with every link resolved, while
+/// the program still reaches both by today's `HOME` and `GIT_DIR`. A mount that holds a link on
+/// either way is refused. The variables are a child's alone, because they are the whole process's.
+#[cfg(unix)]
+#[test]
+fn the_links_on_the_way_to_todays_private_root_and_git_dir_are_withheld() {
+    use crate::runner::container::resolve::canonical_spelling;
+    use crate::workspace_manager::fixture::{create_dir, git, link_directory};
+
+    let tree = scratch("entry-todays-links");
+    let root = canonical_spelling(tree.path());
+    let [home, home_way, git_way, repo, private_root, beside] =
+        ["home", "home-way", "git-way", "repo", "private", "beside"].map(|name| root.join(name));
+    for directory in [&home, &home_way, &git_way, &repo, &private_root, &beside] {
+        create_dir(directory);
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    link_directory(&private_root, &home_way.join("step"));
+    // Behind `.upstroke` and not on the way to `home`, where the credential locations below a
+    // linked home would be withheld with it.
+    link_directory(&home_way.join("step"), &home.join(".upstroke"));
+    link_directory(&repo, &git_way.join("step"));
+
+    let wrong = misjudged(
+        "without the variables",
+        &repo,
+        &private_root,
+        &[(&home_way, None), (&git_way, None), (&beside, None)],
+    );
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::topology::entry::tests::todays_links_child",
+        &[
+            ("HOME", home.as_os_str()),
+            ("GIT_DIR", git_way.join("step").join(".git").as_os_str()),
+            (TODAYS_LINKS_ROOT, root.as_os_str()),
+        ],
+        std::time::Duration::from_secs(180),
+    );
+    assert!(
+        wrong.is_empty()
+            && ended.status.is_some_and(|status| status.success())
+            && ended.stdout.contains("1 passed"),
+        "{}\nthe child with the variables: {ended}",
+        wrong.join("\n")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn todays_links_child() {
+    let Some(root) = std::env::var_os(TODAYS_LINKS_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let [home_way, git_way] = ["home-way", "git-way"].map(|name| root.join(name));
+    let private_words = "the private root, which holds every run's private artifacts";
+    let wrong = misjudged(
+        "with the variables",
+        &root.join("repo"),
+        &root.join("private"),
+        &[
+            (&home_way, Some((&home_way.join("step"), private_words))),
+            (&git_way, Some((&git_way.join("step"), GIT_WORDS))),
+            (&root.join("beside"), None),
+        ],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A run's folder in the checkout's `.upstroke/runs` may be a link to storage elsewhere, and the
+/// program reads that run's event log through it: a mount that reaches the log is refused.
+#[test]
+fn a_mount_of_an_event_log_kept_elsewhere_through_a_link_in_the_checkout_is_refused() {
+    use crate::runner::container::resolve::{canonical_spelling, refuse_excluded};
+    use crate::workspace_manager::fixture::{create_dir, git, link_directory};
+
+    let tree = scratch("entry-linked-public-run-folder");
+    let root = canonical_spelling(tree.path());
+    let repo = root.join("repo");
+    let private_root = root.join("private");
+    let elsewhere = root.join("elsewhere");
+    let kept = elsewhere.join("kept");
+    let inside = kept.join("inside");
+    let beside = elsewhere.join("beside");
+    for directory in [&repo, &private_root, &inside, &beside] {
+        create_dir(directory);
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let runs = crate::rundir::runs_root(&repo);
+    create_dir(&runs);
+    let selection = config::RunnerSelection {
+        kind: RunnerKind::Container,
+        image: Some("ghcr.io/example/upstroke-runner:entry".to_owned()),
+        credential_volumes: BTreeMap::new(),
+        mounts: vec![config::RunnerMount {
+            source: kept.clone(),
+            target: "/data".to_owned(),
+            read_only: false,
+        }],
+        from_config: true,
+    };
+    let answers = || {
+        let context =
+            mount_context(&selection, &repo, &private_root).expect("the mount context binds");
+        [&kept, &inside, &elsewhere, &beside]
+            .map(|source| refuse_excluded(source, context.excluded()).err())
+    };
+
+    assert_eq!(answers(), [None, None, None, None], "without the link");
+    link_directory(&kept, &runs.join("01LINKEDRUN"));
+    let [is, lies_inside, contains, neighbour] = answers();
+    for (relation, got) in [
+        ("is", is),
+        ("lies inside", lies_inside),
+        ("contains", contains),
+    ] {
+        let expected = format!(
+            "its source {relation} `{}`, a run's event log, which a link in the checkout's \
+             `.upstroke/runs` names",
+            kept.display()
+        );
+        assert!(
+            got.as_ref()
+                .is_some_and(|reason| reason.contains(&expected)),
+            "expected {expected:?}, got {got:?}"
+        );
+    }
+    assert_eq!(neighbour, None, "a folder beside it stays free");
 }
