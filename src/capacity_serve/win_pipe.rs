@@ -24,6 +24,8 @@ use std::os::windows::ffi::OsStrExt as _;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 #[cfg(windows)]
+use std::path::{Component, Prefix};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(windows)]
 use std::time::Instant;
@@ -82,9 +84,10 @@ use super::pipe_model::PipeEndpoint;
 use super::pipe_model::{
     AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
     MAX_PIPE_INSTANCES, MakeEnd, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView,
-    SidString, Waited, Win32Class, accept_next, classify_win32, drive,
+    SidString, Waited, Win32Class, accept_next, classify_win32, drive, has_colon_after_prefix,
     has_part_ending_in_dot_or_space, make_where_acls_persist, open_before_deadline,
     owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
+    without_trailing_separators,
 };
 
 /// Why a call of the Windows named-pipe transport failed.
@@ -965,23 +968,55 @@ fn read_security(
     })
 }
 
+/// Whether `path` holds a colon other than the one of its drive letter.
+///
+/// Only the prefix of a drive, `C:` or `\\?\C:`, is left out of the search. A
+/// colon in the name of a network share, a device or a volume is therefore found
+/// too. So is the one in the verbatim form of a drive's path that is written
+/// with forward slashes, which the standard library reads as a network share.
+#[cfg(windows)]
+fn has_colon_beside_its_drive(path: &Path) -> bool {
+    let drive = match path.components().next() {
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            prefix.as_os_str().encode_wide().count()
+        }
+        _ => 0,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    has_colon_after_prefix(&wide, drive)
+}
+
 /// The path of a serve directory, or of the folder that holds it, in UTF-16 with
 /// one trailing NUL and no NUL before it, made only from an absolute path none
-/// of whose parts ends in a dot or a space.
+/// of whose parts ends in a dot or a space and whose only colon, if it has one,
+/// is the one of its drive letter. It ends in a separator only when it is a
+/// root.
 #[cfg(windows)]
 struct WidePath(Vec<u16>);
 
 #[cfg(windows)]
 impl WidePath {
-    /// `path` in UTF-16 with one trailing NUL, or the refusal of a path that
-    /// cannot name a serve directory safely: one that is not absolute, holds a
-    /// NUL or has a part that ends in a dot or a space.
+    /// `path` in UTF-16 with one trailing NUL and without the separators at its
+    /// end, or the refusal of a path that cannot name a serve directory safely:
+    /// one that is not absolute, holds a NUL, has a part that ends in a dot or a
+    /// space, or holds a colon other than the one of its drive letter.
     ///
-    /// Windows resolves or drops such a part, so the parent of the path may not
-    /// be the parent of the directory, and the directory could be made as one of
-    /// its own ancestors, without its descriptor. The device form, which begins
-    /// with `\\.\`, is refused by the same rule, because its dot is such a part.
-    /// The verbatim form, which begins with `\\?\`, is not.
+    /// Windows resolves or drops a part that ends in a dot or a space, so the
+    /// parent of the path may not be the parent of the directory, and the
+    /// directory could be made as one of its own ancestors, without its
+    /// descriptor. The device form, which begins with `\\.\`, is refused by the
+    /// same rule, because its dot is such a part. The verbatim form, which
+    /// begins with `\\?\`, is not.
+    ///
+    /// A part that holds a colon names a stream of a file or a directory, and
+    /// `::$INDEX_ALLOCATION` behind a directory's name is the directory once
+    /// more. With that, or with a separator at the end of the path, the last
+    /// part is no longer a link itself, and Windows may open what the link leads
+    /// to. So the colon is refused and the separators are left out. A root has
+    /// no last name and is kept as it is, because its separator is what makes it
+    /// the root.
     fn checked(path: &Path) -> Result<Self, PipeError> {
         if !path.is_absolute() {
             return Err(insecure("the serve directory's path is not absolute"));
@@ -994,6 +1029,15 @@ impl WidePath {
             return Err(insecure(
                 "a part of the serve directory's path ends in a dot or a space",
             ));
+        }
+        if has_colon_beside_its_drive(path) {
+            return Err(insecure(
+                "a part of the serve directory's path holds a colon",
+            ));
+        }
+        if path.file_name().is_some() {
+            let kept = without_trailing_separators(&wide).len();
+            wide.truncate(kept);
         }
         wide.push(0);
         Ok(Self(wide))
@@ -1246,6 +1290,10 @@ impl ServeDir {
 /// alone, which it has from the moment it exists. Whatever is already at the
 /// path is left as it is, its access list too.
 ///
+/// Windows is given the path without the separators at its end, unless the path
+/// is a root: behind the name of a link, a separator can make Windows open what
+/// the link leads to. The value keeps the path as it was given.
+///
 /// Created or not, the directory is then opened once, without following a link
 /// at its end, and every check reads that handle and not the path again: it
 /// must be a directory and not a reparse point, the current user must own it
@@ -1259,13 +1307,14 @@ impl ServeDir {
 /// # Errors
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
-/// [`PipeError::Insecure`] for a path that is not absolute, holds a NUL or has a
-/// part that ends in a dot or a space, such as `.` or `..`, which is refused
-/// before anything is made; with `make_missing`, for a volume that keeps no
-/// access lists, which is refused before the directory is made but after its
-/// missing ancestors are; for a link, a junction, a mount point or anything
-/// that is not a directory; and for a directory whose owner, access list or
-/// integrity label the check refuses;
+/// [`PipeError::Insecure`] for a path that is not absolute, holds a NUL, has a
+/// part that ends in a dot or a space, such as `.` or `..`, or holds a colon
+/// other than the one of its drive letter, which is refused before anything is
+/// made; with `make_missing`, for a volume that keeps no access lists, which is
+/// refused before the directory is made but after its missing ancestors are;
+/// for a link, a junction, a mount point or anything that is not a directory;
+/// and for a directory whose owner, access list or integrity label the check
+/// refuses;
 /// [`PipeError::NotFound`] when the directory or its parent is missing and
 /// `make_missing` is false; or the error a Win32 call, or the creation of an
 /// ancestor, failed with.
@@ -2555,6 +2604,66 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_link_is_refused_however_its_path_ends() {
+        let tree =
+            crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-link-ends")
+                .expect("a scratch tree is acquired");
+        let present = tree.path().join("present");
+        let missing = tree.path().join("missing");
+        let to_present = tree.path().join("to-present");
+        let to_missing = tree.path().join("to-missing");
+        for (target, link) in [(&present, &to_present), (&missing, &to_missing)] {
+            std::fs::create_dir(target).expect("the link's target is created");
+            crate::workspace_manager::fixture::link_directory(target, link);
+        }
+        std::fs::remove_dir(&missing).expect("the second link's target is removed");
+
+        // Every answer is kept until both links are gone, so that a check that
+        // fails leaves no link in the tree.
+        let mut answers = Vec::new();
+        for (target, link) in [
+            ("a target that is there", &to_present),
+            ("a missing target", &to_missing),
+        ] {
+            for ending in ["", r"\", "/", r"\\"] {
+                // Plain text, because `Path::join` can rewrite a path.
+                let mut path = link.as_os_str().to_os_string();
+                path.push(ending);
+                for make_missing in [false, true] {
+                    let answer = open_serve_dir(Path::new(&path), make_missing);
+                    answers.push((target, ending, make_missing, answer));
+                }
+            }
+        }
+        crate::workspace_manager::fixture::unlink_directory(&to_present);
+        crate::workspace_manager::fixture::unlink_directory(&to_missing);
+
+        for (target, ending, make_missing, answer) in answers {
+            assert!(
+                matches!(
+                    &answer,
+                    Err(PipeError::Insecure { reason })
+                        if reason == "the serve directory is a link, a junction or a mount point"
+                ),
+                "a link to {target}, spelled with {ending:?} after its path, is refused because \
+                 it is a link, with make_missing {make_missing}: {answer:?}"
+            );
+        }
+        assert!(
+            crate::rundir::scratch_tree::proves_absent(&missing),
+            "the missing target is still missing"
+        );
+        assert_eq!(
+            std::fs::read_dir(&present)
+                .expect("the other target is still a directory")
+                .count(),
+            0,
+            "the other target is still empty"
+        );
+    }
+
     /// The owner, the access list and the integrity labels of the directory at
     /// `path`, read through a handle of its own.
     #[cfg(windows)]
@@ -2713,9 +2822,12 @@ mod tests {
             })
             .collect();
         let upper = PathBuf::from(OsString::from_wide(&upper));
-        let mut trailing = dir.as_os_str().to_os_string();
-        trailing.push(r"\");
-        let trailing = PathBuf::from(trailing);
+        // The path with `ending` after it as plain text.
+        let ending_in = |ending: &str| {
+            let mut path = dir.as_os_str().to_os_string();
+            path.push(ending);
+            PathBuf::from(path)
+        };
         // A forward slash in place of every backslash.
         let slashed: Vec<u16> = dir
             .as_os_str()
@@ -2730,7 +2842,13 @@ mod tests {
             .collect();
         let slashed = PathBuf::from(OsString::from_wide(&slashed));
 
-        for spelling in [upper, trailing, slashed] {
+        for spelling in [
+            upper,
+            ending_in(r"\"),
+            ending_in("/"),
+            ending_in(r"\\"),
+            slashed,
+        ] {
             let opened = open_serve_dir(&spelling, false).expect("another spelling opens it");
             assert_eq!(
                 opened.endpoint(),
@@ -2749,29 +2867,40 @@ mod tests {
         );
     }
 
+    /// The whole reason a path is refused for when a part of it ends in a dot or
+    /// a space.
+    #[cfg(windows)]
+    const DOT_OR_SPACE_REASON: &str =
+        "a part of the serve directory's path ends in a dot or a space";
+
+    /// The whole reason a path is refused for when it holds a colon other than
+    /// the one of its drive letter.
+    #[cfg(windows)]
+    const COLON_REASON: &str = "a part of the serve directory's path holds a colon";
+
     /// Asks [`open_serve_dir`] to make the directory whose path is a scratch
     /// tree tagged `tag` with `rest` after it, and checks that it refuses the
-    /// path for a part that ends in a dot or a space and has made nothing.
+    /// path as insecure, for exactly the reason `expected`, and has made
+    /// nothing.
     ///
     /// `rest` is put after the tree's path as plain text, because `Path::join`
     /// can rewrite a path. It begins with a separator and `work`, so any
     /// directory that is made shows as `work` in the tree.
     #[cfg(windows)]
-    fn refused_before_anything_is_made(tag: &str, rest: &str) {
+    fn refused_before_anything_is_made(tag: &str, rest: &str, expected: &str) {
         let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), tag)
             .expect("a scratch tree is acquired");
         let mut path = tree.path().as_os_str().to_os_string();
         path.push(rest);
 
         let refusal = open_serve_dir(Path::new(&path), true)
-            .expect_err("a path with a part that Windows rewrites is refused");
+            .expect_err("a path that cannot name a serve directory safely is refused");
         assert!(
             matches!(
                 &refusal,
-                PipeError::Insecure { reason }
-                    if reason == "a part of the serve directory's path ends in a dot or a space"
+                PipeError::Insecure { reason } if reason == expected
             ),
-            "{rest:?} is refused for a part that ends in a dot or a space: {refusal:?}"
+            "{rest:?} is refused because {expected}: {refusal:?}"
         );
         assert!(
             crate::rundir::scratch_tree::proves_absent(&tree.path().join("work")),
@@ -2782,44 +2911,186 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_parent_part_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-parent", r"\work\serve\scratch\..");
+        refused_before_anything_is_made(
+            "serve-dir-parent",
+            r"\work\serve\scratch\..",
+            DOT_OR_SPACE_REASON,
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_parent_part_after_forward_slashes_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-parent-slash", "/work/serve/scratch/..");
+        refused_before_anything_is_made(
+            "serve-dir-parent-slash",
+            "/work/serve/scratch/..",
+            DOT_OR_SPACE_REASON,
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_current_directory_part_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-dot-last", r"\work\serve\.");
-        refused_before_anything_is_made("serve-dir-dot-middle", r"\work\.\serve");
+        refused_before_anything_is_made(
+            "serve-dir-dot-last",
+            r"\work\serve\.",
+            DOT_OR_SPACE_REASON,
+        );
+        refused_before_anything_is_made(
+            "serve-dir-dot-middle",
+            r"\work\.\serve",
+            DOT_OR_SPACE_REASON,
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_last_part_of_dots_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-dots", r"\work\serve\...");
+        refused_before_anything_is_made("serve-dir-dots", r"\work\serve\...", DOT_OR_SPACE_REASON);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_last_part_of_spaces_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-spaces", r"\work\serve\ ");
+        refused_before_anything_is_made("serve-dir-spaces", r"\work\serve\ ", DOT_OR_SPACE_REASON);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_trailing_dot_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-trailing-dot", r"\work\serve.");
+        refused_before_anything_is_made(
+            "serve-dir-trailing-dot",
+            r"\work\serve.",
+            DOT_OR_SPACE_REASON,
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn a_trailing_space_is_refused_before_anything_is_made() {
-        refused_before_anything_is_made("serve-dir-trailing-space", r"\work\serve ");
+        refused_before_anything_is_made(
+            "serve-dir-trailing-space",
+            r"\work\serve ",
+            DOT_OR_SPACE_REASON,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_part_with_a_colon_is_refused_before_anything_is_made() {
+        refused_before_anything_is_made("serve-dir-stream", r"\work\serve:stream", COLON_REASON);
+        refused_before_anything_is_made(
+            "serve-dir-index",
+            r"\work\serve::$INDEX_ALLOCATION",
+            COLON_REASON,
+        );
+        refused_before_anything_is_made(
+            "serve-dir-stream-middle",
+            r"\work\mid:stream\serve",
+            COLON_REASON,
+        );
+    }
+
+    /// Checks that [`WidePath::checked`] accepts `path` and holds exactly the
+    /// UTF-16 text `expected` before its one NUL. No file is opened.
+    ///
+    /// The text is compared and never two `Path` values, whose comparison does
+    /// not see the separator of a network share's root.
+    #[cfg(windows)]
+    #[track_caller]
+    fn assert_held_as(path: &Path, expected: &str) {
+        let held = WidePath::checked(path).expect("the path is accepted").0;
+        let ended: Vec<u16> = expected.encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(
+            held,
+            ended,
+            "{} is held as {expected:?} and a NUL, not as {:?}",
+            path.display(),
+            String::from_utf16_lossy(&held)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_separator_of_a_root_is_kept() {
+        let held = [
+            (r"C:\", r"C:\"),
+            (r"\\host\share\", r"\\host\share\"),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\",
+            ),
+            (r"C:\work\", r"C:\work"),
+            (r"\\host\share\work\", r"\\host\share\work"),
+            (r"\\?\C:\work\", r"\\?\C:\work"),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\work\",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\work",
+            ),
+        ];
+        for (path, expected) in held {
+            assert_held_as(Path::new(path), expected);
+        }
+
+        let parents = [
+            (r"C:\work\", r"C:\"),
+            (r"\\host\share\work\", r"\\host\share\"),
+            (r"\\?\C:\work\", r"\\?\C:\"),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\work\",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\",
+            ),
+        ];
+        for (folder, root) in parents {
+            let parent = Path::new(folder)
+                .parent()
+                .expect("a folder below a root has a parent");
+            assert_held_as(parent, root);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_colon_of_a_drive_is_the_only_one_a_path_may_have() {
+        // Each path, whether it holds a colon beside its drive letter's, and the
+        // reason `WidePath::checked` refuses it for, if it does.
+        let paths = [
+            (r"C:\dir", false, None),
+            (r"\\?\C:\dir", false, None),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+                false,
+                None,
+            ),
+            (r"\\host\share:stream\dir", true, Some(COLON_REASON)),
+            (r"\\?\UNC\host\share:stream\dir", true, Some(COLON_REASON)),
+            // The dot of the device form is found before the colon.
+            (r"\\.\pipe:x\dir", true, Some(DOT_OR_SPACE_REASON)),
+            (r"C:\dir\name:stream", true, Some(COLON_REASON)),
+            // `\\?\C:\dir` with a forward slash for each backslash.
+            ("//?/C:/dir", true, Some(COLON_REASON)),
+        ];
+        for (path, another_colon, expected) in paths {
+            let path = Path::new(path);
+            assert_eq!(
+                has_colon_beside_its_drive(path),
+                another_colon,
+                "whether {} holds a colon beside its drive letter's",
+                path.display()
+            );
+            let refusal = match WidePath::checked(path) {
+                Ok(_) => None,
+                Err(PipeError::Insecure { reason }) => Some(reason),
+                Err(error) => panic!("{} is refused as insecure: {error:?}", path.display()),
+            };
+            assert_eq!(
+                refusal.as_deref(),
+                expected,
+                "the reason {} is refused for, if it is",
+                path.display()
+            );
+        }
     }
 
     #[cfg(windows)]

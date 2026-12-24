@@ -1,12 +1,13 @@
 //! Pure model of the Windows named-pipe transport for `upstroke capacity serve`:
 //! the pipe's name, the rule that finds a path with a part Windows rewrites, the
-//! checked text of the owner's security identifier, the owner-only security
-//! descriptors the transport applies, the verdicts on the descriptors it reads
-//! back, the rule that the serve directory is made only on a volume that says it
-//! keeps access lists, the classes of the Win32 errors it meets, the slices it
-//! waits in, how it drives one overlapped operation and one accept to a safe
-//! end, how it opens a busy pipe before a deadline, and the bounded lines it
-//! splits its bytes into.
+//! rule that finds a path with a colon after its prefix, the path without the
+//! separators at its end, the checked text of the owner's security identifier,
+//! the owner-only security descriptors the transport applies, the verdicts on
+//! the descriptors it reads back, the rule that the serve directory is made only
+//! on a volume that says it keeps access lists, the classes of the Win32 errors
+//! it meets, the slices it waits in, how it drives one overlapped operation and
+//! one accept to a safe end, how it opens a busy pipe before a deadline, and the
+//! bounded lines it splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host. The transport
@@ -186,6 +187,46 @@ pub enum PipeNameError {
 pub fn has_part_ending_in_dot_or_space(path: &[u16]) -> bool {
     path.split(|unit| matches!(*unit, BACKSLASH | SLASH))
         .any(|part| matches!(part.last(), Some(&(DOT | SPACE))))
+}
+
+/// `path`, in UTF-16, without the separators at its end, however many there are
+/// and however backslashes and forward slashes are mixed. In the verbatim form,
+/// which begins with `\\?\`, only a backslash separates and a forward slash is
+/// an ordinary character, so there only backslashes are left out.
+///
+/// With a separator at its end, the last part of a path is no longer a link
+/// itself: Windows may open what the link leads to.
+///
+/// The caller asks only for a path that has a last name. The separator of a root
+/// belongs to the root: `C:` alone names another folder than `C:\`, and a volume
+/// without its separator names the device and not its root folder.
+pub fn without_trailing_separators(path: &[u16]) -> &[u16] {
+    let verbatim = path.starts_with(&VERBATIM_PREFIX);
+    let mut kept = path;
+    while let [rest @ .., last] = kept {
+        let separates = *last == BACKSLASH || (*last == SLASH && !verbatim);
+        if !separates {
+            break;
+        }
+        kept = rest;
+    }
+    kept
+}
+
+/// Whether a colon stands anywhere after the first `prefix` units of `path`, in
+/// UTF-16. A prefix longer than the path leaves nothing to search.
+///
+/// A part of a path that holds a colon names a stream of a file or a directory,
+/// and `::$INDEX_ALLOCATION` behind a directory's name is the directory once
+/// more. Behind the name of a link, Windows may open with it what the link leads
+/// to.
+///
+/// A path may have one colon only, the one of its drive letter. So the caller
+/// leaves out the prefix of a drive, such as `C:` or `\\?\C:`, and no other
+/// prefix: for every other path `prefix` is 0, and a colon in the name of a
+/// network share, a device or a volume is found too.
+pub fn has_colon_after_prefix(path: &[u16], prefix: usize) -> bool {
+    path.iter().skip(prefix).any(|unit| *unit == COLON)
 }
 
 /// The checked text of a Windows security identifier, in its canonical form.
@@ -1078,6 +1119,79 @@ mod tests {
                 has_part_ending_in_dot_or_space(&wide(path)),
                 expected,
                 "{what}: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_separators_are_left_out_of_a_path() {
+        let spellings = [
+            (r"C:\work\serve", r"C:\work\serve"),
+            (r"C:\work\serve\", r"C:\work\serve"),
+            (r"C:\work\serve/", r"C:\work\serve"),
+            (r"C:\work\serve\\", r"C:\work\serve"),
+            (r"C:\work\serve\\\", r"C:\work\serve"),
+            (r"C:\work\serve\/", r"C:\work\serve"),
+            (r"C:\work\serve/\", r"C:\work\serve"),
+            // The doubled separator in the middle stays.
+            (r"C:\work\\serve\", r"C:\work\\serve"),
+            (r"\\host\share\serve\", r"\\host\share\serve"),
+            // In the verbatim form a forward slash is an ordinary character.
+            (r"\\?\C:\work\serve\", r"\\?\C:\work\serve"),
+            (r"\\?\C:\work\serve\\", r"\\?\C:\work\serve"),
+            (r"\\?\C:\work\serve/", r"\\?\C:\work\serve/"),
+            (r"\\?\C:\work\serve/\", r"\\?\C:\work\serve/"),
+            ("", ""),
+        ];
+        for (path, expected) in spellings {
+            let path_units = wide(path);
+            let kept = without_trailing_separators(&path_units);
+            assert_eq!(
+                kept,
+                wide(expected).as_slice(),
+                "{path:?} becomes {expected:?}, not {:?}",
+                String::from_utf16_lossy(kept)
+            );
+        }
+    }
+
+    #[test]
+    fn a_colon_after_the_prefix_is_found() {
+        let spellings = [
+            (r"C:\work\serve:stream", 2, true),
+            (r"C:\work\serve::$INDEX_ALLOCATION", 2, true),
+            (r"C:\work:stream\serve", 2, true),
+            (r"C:\work\C:\serve", 2, true),
+            // The last unit is the colon.
+            (r"C:\work\serve:", 2, true),
+            (r"\\?\C:\work\serve:stream", 6, true),
+            (r"\\?\C:\work:stream\serve", 6, true),
+            (r"C:\work", 0, true),
+            (r"\\host\share:stream\serve", 0, true),
+            (r"\\?\UNC\host\share:stream\serve", 0, true),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}:stream\serve",
+                0,
+                true,
+            ),
+            (r"C:\work\serve", 2, false),
+            (r"C:\", 2, false),
+            (r"\\?\C:\work\serve", 6, false),
+            (r"\\host\share\serve", 0, false),
+            (
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\serve",
+                0,
+                false,
+            ),
+            ("", 0, false),
+            // The prefix is longer than the path.
+            (r"C:\", 10, false),
+        ];
+        for (path, prefix, expected) in spellings {
+            assert_eq!(
+                has_colon_after_prefix(&wide(path), prefix),
+                expected,
+                "{path:?} with a prefix of {prefix} units"
             );
         }
     }
