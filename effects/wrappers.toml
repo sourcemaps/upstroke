@@ -2363,19 +2363,26 @@ funnel = []
 # The Win32 half of the Windows named-pipe transport for `upstroke capacity
 # serve`, which holds every Win32 call the transport makes. Creating the stop
 # signal creates a kernel event object, and stopping it sets that event for
-# every holder; both are denied by path in `clippy.toml`, as the serve entry
-# points above are, so only the transport and the serve loop reach them.
-# `install_console_stop` registers a process-wide console handler that makes
-# Ctrl-C, Ctrl-Break, a console close and a shutdown stop that signal, and is
-# denied by path the same way. `is_stopped` waits 0 ms on the event, which only
-# reads its state. `open_serve_dir` opens the serve directory, and with
-# `make_missing` set first creates the ancestors it is missing, with ordinary
-# inherited rights, and then the serve directory itself when nothing is at its
-# path. That directory is owned by the user and has a protected access list that
-# admits the user alone, so only the user can open it; the volume of the folder
+# every holder; both are denied by path in `clippy.toml` for modules without an
+# allowance, and held for the rest by the source test
+# `capacity_serve::win_pipe::tests::only_capacity_serve_reaches_win_pipe`, which
+# fails when production code outside the parent module names this one.
+# `install_console_stop` registers a process-wide console handler that stops
+# that signal on each Ctrl-C, Ctrl-Break, console close or shutdown event that
+# reaches it, and is denied by path the same way. `is_stopped` waits 0 ms on the
+# event, which only reads its state. `open_serve_dir` opens the serve directory,
+# and with `make_missing` set first creates the ancestors it is missing, with
+# ordinary inherited rights, and then the serve directory itself when nothing is
+# at its path. That directory is made with the user as its owner and with a
+# protected access list that admits the user alone. The volume of the folder
 # that will hold it is asked first, and where the volume keeps no access lists
-# the directory is not made. The call then reads the directory's attributes, its
-# owner, its access list and its integrity label through one handle and the
+# the directory is not made. That the directory has its access list from the
+# moment it exists needs that folder to stay in its place between the question
+# and the creation, and nothing proves that it did. If another folder has taken
+# the place, the directory is made in that one: on a volume that keeps access
+# lists it is accepted like any other, and on a volume without them it is
+# refused, but it stays behind. The call then reads the directory's attributes,
+# its owner, its access list and its integrity label through one handle and the
 # process token, and keeps the handle open in the `ServeDir` it returns; it is
 # denied by path the same way. `ServeDir::path` and `ServeDir::endpoint` only
 # return what the open stored.

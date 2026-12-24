@@ -4,10 +4,10 @@
 //! separators at its end, the checked text of the owner's security identifier,
 //! the owner-only security descriptors the transport applies, the verdicts on
 //! the descriptors it reads back, the rule that the serve directory is made only
-//! on a volume that says it keeps access lists, the classes of the Win32 errors
-//! it meets, the slices it waits in, how it drives one overlapped operation and
-//! one accept to a safe end, how it opens a busy pipe before a deadline, and the
-//! bounded lines it splits its bytes into.
+//! after a volume has said that it keeps access lists, the classes of the Win32
+//! errors it meets, the slices it waits in, how it drives one overlapped
+//! operation and one accept to a safe end, how it opens a busy pipe before a
+//! deadline, and the bounded lines it splits its bytes into.
 //!
 //! Performs no input or output, reads no clock and no environment, and compiles
 //! on every target, so every rule here is tested on every host. The transport
@@ -43,8 +43,11 @@ pub const MAX_PIPE_PATH_CHARS: usize = 256;
 /// The most connections the server serves at once.
 pub const MAX_ACTIVE_CONNECTIONS: u32 = 64;
 
-/// The pipe's instance limit: one for each active connection, and one more,
-/// which is always the instance that listens.
+/// The pipe's instance limit: one for each active connection, and one more, the
+/// anchor, so that the pipe's name never lacks an instance. The anchor listens
+/// until a client connects to it. From then until the next instance is made no
+/// instance listens, and none can be made while [`MAX_ACTIVE_CONNECTIONS`]
+/// connections are open.
 pub const MAX_PIPE_INSTANCES: u32 = MAX_ACTIVE_CONNECTIONS + 1;
 
 /// The in-bound and out-bound buffer size requested for each pipe instance.
@@ -455,7 +458,8 @@ pub enum MakeEnd<E> {
 }
 
 /// Makes a directory that needs its access list from the moment it exists, and
-/// only on a volume that says it keeps access lists.
+/// only after a volume has said that it keeps access lists. Nothing here checks
+/// that the directory is made on that volume.
 ///
 /// A volume that keeps none drops the descriptor a directory is made with, and
 /// reports no error, so the directory would admit everyone. `volume_flags`

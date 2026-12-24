@@ -396,18 +396,21 @@ impl Drop for Release {
 
 /// The signal the console handler stops, `Some` while a [`ConsoleStopGuard`]
 /// lives, which makes it the claim that admits one guard at a time. It holds a
-/// clone, so the event cannot close while the handler can still run.
+/// clone, and the handler keeps the slot locked while it stops the signal, so
+/// the event cannot close while the handler uses it. A handler that comes after
+/// the guard finds the slot empty.
 #[cfg(windows)]
 static ACTIVE_STOP: Mutex<Option<StopSignal>> = Mutex::new(None);
 
 /// The console handler that [`install_console_stop`] registers. Windows runs it
-/// on a thread of its own for each console event.
+/// on a thread of its own for each console event that reaches the process. Not
+/// every one does: [`install_console_stop`] names two cases.
 ///
-/// For Ctrl-C, Ctrl-Break, a console close and a shutdown it stops the signal
-/// in [`ACTIVE_STOP`] and returns 1, which tells Windows the event is handled.
-/// With no signal in the slot, for a signal that cannot be stopped and for any
-/// other event it returns 0, so that the next handler, and in the end the
-/// default one, acts.
+/// On each Ctrl-C, Ctrl-Break, console close or shutdown event that reaches it,
+/// it stops the signal in [`ACTIVE_STOP`] and returns 1, which tells Windows
+/// the event is handled. With no signal in the slot, for a signal that cannot
+/// be stopped and for any other event it returns 0, so that the next handler,
+/// and in the end the default one, acts.
 #[cfg(windows)]
 extern "system" fn console_handler(event: u32) -> i32 {
     if !matches!(
@@ -423,9 +426,10 @@ extern "system" fn console_handler(event: u32) -> i32 {
     }
 }
 
-/// While it lives, Ctrl-C, Ctrl-Break, a console close and a shutdown stop the
-/// [`StopSignal`] given to [`install_console_stop`]. Dropping it unregisters
-/// the handler and then lets go of the signal.
+/// While it lives, each Ctrl-C, Ctrl-Break, console close or shutdown event
+/// that reaches the console handler stops the [`StopSignal`] given to
+/// [`install_console_stop`], which names two cases in which one does not.
+/// Dropping it unregisters the handler and then lets go of the signal.
 #[derive(Debug)]
 pub struct ConsoleStopGuard {
     /// The teardown that runs when the guard is dropped, held for that alone.
@@ -433,13 +437,20 @@ pub struct ConsoleStopGuard {
     _release: Release,
 }
 
-/// Makes the console's Ctrl-C, Ctrl-Break, close and shutdown events stop
-/// `signal`, as `SIGINT` and `SIGTERM` stop the Unix server, until the guard it
-/// returns is dropped. One guard can live in a process at a time.
+/// Registers a console handler that stops `signal` on each Ctrl-C, Ctrl-Break,
+/// console close or shutdown event that reaches it, as `SIGINT` and `SIGTERM`
+/// stop the Unix server, until the guard this call returns is dropped. One
+/// guard can live in a process at a time.
+///
+/// In two cases such an event does not reach the handler. Windows sends the
+/// shutdown event to services alone, because it has ended interactive programs
+/// before it sends it. And a process that ignores Ctrl-C, which it can inherit
+/// from the one that started it, gets no Ctrl-C event.
 ///
 /// After a close or a shutdown event Windows may end the process soon after the
 /// handler returns, whatever the server is doing then. Anything that must
-/// survive the stop has to be on disk before then.
+/// survive the stop has to be on disk before then. That holds for the two cases
+/// above too, in which the process can end with the signal never stopped.
 ///
 /// # Errors
 ///
@@ -1173,21 +1184,26 @@ fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeE
 }
 
 /// Creates the serve directory at `path` unless something is there already, and
-/// only on a volume that says it keeps access lists.
+/// only after the volume of the folder that will hold it has said that it keeps
+/// access lists.
 ///
 /// The ancestors the path is missing are made first, with
 /// `std::fs::create_dir_all` and ordinary inherited rights. Then the volume of
 /// the folder that will hold the directory is asked, through
 /// [`make_where_acls_persist`], whether it keeps access lists. Where it does,
-/// the directory is made, owned by `user` and with a protected access list that
-/// admits `user` alone, from the moment it exists. Where it does not, or where
+/// the directory is made with a descriptor that names `user` as its owner and
+/// whose protected access list admits `user` alone. Where it does not, or where
 /// it cannot be asked, the directory is not made, and the ancestors made on the
 /// way are left behind.
 ///
-/// The question cannot promise that the directory is made on the volume that
-/// answered: the folder is asked through a handle, but the directory is made by
-/// its path. A folder that another program exchanges between the two is found
-/// only by the checks that follow, which then refuse the directory.
+/// That the directory has that access list from the moment it exists needs the
+/// folder to stay in its place between the question and the creation, and
+/// nothing proves that it did: the folder is asked through a handle, the
+/// directory is made by its path, and nothing compares the two folders. If
+/// another folder has taken the place, the directory is made in that one. On a
+/// volume that keeps access lists it has the descriptor and is accepted like
+/// any other. On a volume without access lists it has none, and the checks that
+/// follow refuse it, but it stays behind.
 ///
 /// A path without a parent is the root of a volume, and no folder can hold it.
 /// Nothing is asked or made for it: the open that follows decides.
@@ -1389,8 +1405,14 @@ impl ServeDir {
 /// the directory is not made and the call is refused, which can leave some of
 /// those ancestors behind. Where it does, the directory itself is created, owned
 /// by the current user and with a protected access list that admits the user
-/// alone, which it has from the moment it exists. Whatever is already at the
-/// path is left as it is, its access list too.
+/// alone. That it has this list from the moment it exists needs the folder to
+/// stay in its place between the question and the creation, and nothing proves
+/// that it did. If another folder has taken the place, the directory is made in
+/// that one. On a volume that keeps access lists it has this list and is
+/// accepted like any other. On a volume without access lists it is refused by
+/// the checks below, but it stays behind. Whatever is already at the path is
+/// left as it is, its access list too. A path that is the root of a volume has
+/// no folder above it, so nothing is asked or made for it.
 ///
 /// Windows is given the path without the separators at its end, unless the path
 /// is a root: behind the name of a link, a separator can make Windows open what
@@ -1406,17 +1428,24 @@ impl ServeDir {
 /// named from the final path Windows gives for the same handle, which stays
 /// open as long as the value lives.
 ///
+/// So the checks prove that what was opened is a directory, that it is the
+/// user's and that it admits no one but those named here. Nothing proves that
+/// its parent is the folder whose volume was asked: the directory that was
+/// opened and checked is the one that is trusted, wherever it stands.
+///
 /// # Errors
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::Insecure`] for a path that is not absolute, holds a NUL, has a
 /// part that ends in a dot or a space, such as `.` or `..`, or holds a colon
 /// other than the one of its drive letter, which is refused before anything is
-/// made; with `make_missing`, for a volume that keeps no access lists, which is
-/// refused before the directory is made but after its missing ancestors are;
-/// for a link, a junction, a mount point or anything that is not a directory;
-/// and for a directory whose owner, access list or integrity label the check
-/// refuses;
+/// made; with `make_missing`, for a volume that was asked and keeps no access
+/// lists, which is refused before the directory is made but after its missing
+/// ancestors are; for a link, a junction, a mount point or anything that is not
+/// a directory; and for a directory whose owner, access list or integrity label
+/// the check refuses, which stays behind even when this call made it, in a
+/// folder that had taken the place of the one that was asked, on a volume
+/// without access lists;
 /// [`PipeError::NotFound`] when a part of the path is missing that the call does
 /// not make: without `make_missing` the directory or any folder above it, and
 /// with `make_missing` a drive that is not there; or the error a Win32 call, or
@@ -1996,8 +2025,9 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 /// owner and the access list read through it must be the user's alone: the
 /// user owns it and its protected access list holds only entries that allow
 /// the user. The integrity label read with them, when the pipe has one, must be
-/// at medium or above, so that a less trusted program of the same user cannot
-/// pass for the server. A refusal closes the handle.
+/// at medium or above. That holds off only a program of the same user that runs
+/// below medium integrity: the user of an elevated server has programs at
+/// medium, and they can pass for the server. A refusal closes the handle.
 ///
 /// # Errors
 ///
@@ -2189,8 +2219,11 @@ impl PipeListener {
     /// one that connected and has left already, count as connected; the
     /// reader of the latter sees the end of the stream. It then creates the
     /// next instance, which takes the anchor's place, before it returns the
-    /// old one as the connection, so the name never lacks an instance that
-    /// listens.
+    /// old one as the connection, so the name never lacks an instance. The
+    /// anchor listens until a client connects to it. From then until the next
+    /// instance is made no instance listens, and none can be made while
+    /// [`MAX_ACTIVE_CONNECTIONS`](super::pipe_model::MAX_ACTIVE_CONNECTIONS)
+    /// connections are open.
     ///
     /// After an error the listener stays usable. A client that has connected
     /// keeps its place, and the next call creates the instance to take the
@@ -3747,8 +3780,8 @@ mod tests {
     /// owner-only text with one more entry, which lets everyone read; the
     /// owner-only text without its protected flag `P`; the owner with no access
     /// list at all, which admits everyone to everything; and the owner-only
-    /// text with the integrity label of low, as a pipe has that a less trusted
-    /// program of the same user made.
+    /// text with the integrity label of low, as a pipe has when it was made by
+    /// a program of the same user that runs at low integrity.
     #[cfg(windows)]
     fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 4] {
         let owner_only = owner_only_pipe_sddl(sid);

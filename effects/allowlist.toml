@@ -1292,18 +1292,25 @@ of each overlapped operation are manual-reset events created with no name and \
 a handle no child inherits, so no other process can open them. The serve \
 directory and every instance of the pipe are owned by the user and have a \
 protected access list that admits the user alone, from the moment they exist; \
-for the directory that holds because the volume of the folder that will hold \
-it is asked first, and the directory is not made where the volume keeps no \
-access lists. A folder that another program exchanges between that question \
-and the creation is found only by the checks of the open that follows, which \
-then refuse the directory. The ancestors that the directory's path is missing \
+for the directory that holds on one condition. The volume of the folder that \
+will hold it is asked first, and the directory is not made where the volume \
+keeps no access lists; but the folder has to stay in its place between that \
+question and the creation, and nothing proves that it did. If another folder \
+has taken the place, the directory is made in that one. On a volume that \
+keeps access lists it has the descriptor and is accepted like any other; on \
+a volume without access lists the checks of the open that follows refuse it, \
+but it stays behind. Those checks prove that what was opened is a directory, \
+is the user's and admits no one but the user, the system and the \
+administrators. Nothing proves that the directory's parent is the folder \
+whose volume was asked. The ancestors that the directory's path is missing \
 are made before the question with `std::fs::create_dir_all` and get ordinary \
 inherited rights, so others may be able to open them. Every pipe instance \
 asks for the same instance limit and refuses clients on other machines, and \
 the first one is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a name \
 another server or a squatter holds is refused. A pipe or a directory whose \
-integrity label is below medium is refused, so a less trusted program of the \
-same user cannot pass for this one. \
+integrity label is below medium is refused, which holds off only a program of \
+the same user that runs below medium integrity: the user of an elevated \
+server has programs at medium, and they can pass for the server. \
 THE WIN32 FUNCTIONS IT CALLS, BY PURPOSE. Errors: `GetLastError`, read \
 directly after the call that failed. Events and the stop signal: \
 `CreateEventW`, `SetEvent`, `WaitForSingleObject`, `WaitForMultipleObjects`. \
