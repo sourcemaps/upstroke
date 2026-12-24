@@ -11,13 +11,10 @@ use super::*;
 /// `markers` is the evidence two workers ran at once. Each attempt writes a
 /// different file, so two candidates never conflict at the merge.
 ///
-/// Five seconds, not one: in V139's full suite, beside a guest VM, two
-/// dispatches at `max_parallel = 2` started more than a second apart, and the
-/// premise that two workers ran at once failed, while the test alone passed
-/// (V140). A longer look makes the premise robust to load, and it gives the
-/// bounded arms (`max_per_agent = 1`, a one-slot pool) longer in which a
-/// forbidden overlap would be seen, so their zero-overlap assertions are only
-/// stronger for it.
+/// This is the worker of the bounded arms (`max_per_agent = 1`, a one-slot
+/// pool): the five seconds are the time in which a forbidden overlap would be
+/// seen. An arm that must overlap uses `overlap_awaiting_worker`: on a loaded
+/// machine the second dispatch can come later than any fixed look.
 #[cfg(unix)]
 fn overlap_observing_worker(markers: &Path) -> String {
     format!(
@@ -25,6 +22,38 @@ fn overlap_observing_worker(markers: &Path) -> String {
          n=$(ls \"$d\" | grep -c '^run\\.'); if [ \"$n\" -gt 1 ]; then : > \"$d/overlap.$me\"; fi; \
          i=$((i+1)); sleep 0.1; done; printf 'edited by the topology stub\\n' > \"out.$me.txt\"; \
          rm -f \"$d/run.$me\"",
+        markers.display()
+    )
+}
+
+/// A worker that stays until two workers have been there at once, then writes a
+/// file of its own and leaves: the worker of the arms that must overlap.
+///
+/// A second `run.*` marker alone does not prove a second worker: one killed at
+/// the `attempt_timeout` leaves its marker behind, and the task's next attempt
+/// would count it. So each worker answers every other `run.*` marker it sees with
+/// a note, `seen.<that worker>.<itself>`, and writes `overlap.*` only when
+/// another worker has answered its own marker. A dead worker answers nobody who
+/// came after it. A worker first removes the notes for its own process id, which
+/// an earlier worker may have had.
+///
+/// A waiting worker also leaves at the sight of an `overlap.*` marker, because the
+/// worker that wrote it may be gone before this one has looked. Without a second
+/// worker it gives up after 45 seconds by the clock, and the caller's assertion
+/// reports the lost parallelism. The deadline is under the 60 second
+/// `attempt_timeout` these runs have, so that a worker leaves by itself and its
+/// attempt is not tried again.
+#[cfg(unix)]
+fn overlap_awaiting_worker(markers: &Path) -> String {
+    format!(
+        "d='{}'; me=$$; for s in $(ls \"$d\" | grep \"^seen\\.$me\\.\"); do rm -f \"$d/$s\"; done; \
+         : > \"$d/run.$me\"; end=$(($(date +%s) + 45)); \
+         while [ \"$(date +%s)\" -lt \"$end\" ]; do \
+         for r in $(ls \"$d\" | grep '^run\\.' | grep -vx \"run\\.$me\"); do \
+         : > \"$d/seen.${{r#run.}}.$me\"; done; \
+         if ls \"$d\" | grep -q \"^seen\\.$me\\.\"; then : > \"$d/overlap.$me\"; fi; \
+         if ls \"$d\" | grep -q '^overlap\\.'; then break; fi; sleep 0.1; done; \
+         printf 'edited by the topology stub\\n' > \"out.$me.txt\"; rm -f \"$d/run.$me\"",
         markers.display()
     )
 }
@@ -42,9 +71,15 @@ fn overlaps_in(markers: &Path) -> usize {
 }
 
 /// A fresh run at `max_parallel = 2` over two independent tasks, under `[engine]`
-/// `extra`: whether two workers overlapped.
+/// `extra`: whether two workers overlapped. `worker` writes the stub worker's
+/// script.
 #[cfg(unix)]
-fn fresh_overlap(tag: &str, extra: &str, pools: Option<&str>) -> usize {
+fn fresh_overlap(
+    tag: &str,
+    extra: &str,
+    pools: Option<&str>,
+    worker: fn(&Path) -> String,
+) -> usize {
     let (tree, repo) = temp_engine_repo(tag);
     seed(
         &repo,
@@ -59,10 +94,7 @@ fn fresh_overlap(tag: &str, extra: &str, pools: Option<&str>) -> usize {
         fs_write(&path, pools).expect("the pools file");
         opts.pools_path = Some(path);
     }
-    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
-        &overlap_observing_worker(&markers),
-        0,
-    )));
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(&worker(&markers), 0)));
     let report = run_with(&opts, &source).expect("the run completes");
     assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
     assert!(
@@ -76,12 +108,17 @@ fn fresh_overlap(tag: &str, extra: &str, pools: Option<&str>) -> usize {
 pub(super) fn run_a_schema_4_run_runs_two_workers_at_once_and_the_configured_slot_limits_bound_them()
  {
     assert!(
-        fresh_overlap("topology-overlap", "", None) > 0,
+        fresh_overlap("topology-overlap", "", None, overlap_awaiting_worker) > 0,
         "two independent tasks at `max_parallel = 2` never ran at once, so the bounds below \
          would prove nothing"
     );
     assert_eq!(
-        fresh_overlap("topology-agent-bound", "max_per_agent = 1\n", None),
+        fresh_overlap(
+            "topology-agent-bound",
+            "max_per_agent = 1\n",
+            None,
+            overlap_observing_worker,
+        ),
         0,
         "`max_per_agent = 1` let two invocations of one agent run at once"
     );
@@ -90,6 +127,7 @@ pub(super) fn run_a_schema_4_run_runs_two_workers_at_once_and_the_configured_slo
             "topology-pool-bound",
             "max_per_pool = 1\n",
             Some("[pools.claude-max]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n"),
+            overlap_observing_worker,
         ),
         0,
         "`max_per_pool = 1` let two invocations in one pool run at once"
@@ -102,7 +140,7 @@ pub(super) fn run_a_schema_4_run_runs_two_workers_at_once_and_the_configured_slo
 /// source polls for them before every selection, so both tasks are ready
 /// together when the resumed loop starts.
 #[cfg(unix)]
-fn resumed_overlap(tag: &str, extra: &str) -> usize {
+fn resumed_overlap(tag: &str, extra: &str, worker: fn(&Path) -> String) -> usize {
     let (tree, repo) = temp_engine_repo(tag);
     seed(
         &repo,
@@ -111,10 +149,7 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
     );
     let markers = tree.path().join("markers");
     fs_create_dir(&markers).expect("the marker directory");
-    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
-        &overlap_observing_worker(&markers),
-        2,
-    )));
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(&worker(&markers), 2)));
     let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
     assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
     for entry in fs::read_dir(&markers).expect("the marker directory") {
@@ -157,12 +192,16 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
 #[cfg(unix)]
 pub(super) fn run_a_resumed_schema_4_run_acts_on_todays_slot_limits() {
     assert!(
-        resumed_overlap("topology-resume-overlap", "") > 0,
+        resumed_overlap("topology-resume-overlap", "", overlap_awaiting_worker) > 0,
         "the resumed workers never ran at once at the recorded `max_parallel = 2`, so the bound \
          below would prove nothing"
     );
     assert_eq!(
-        resumed_overlap("topology-resume-agent-bound", "max_per_agent = 1\n"),
+        resumed_overlap(
+            "topology-resume-agent-bound",
+            "max_per_agent = 1\n",
+            overlap_observing_worker,
+        ),
         0,
         "the resume dropped today's `max_per_agent = 1`"
     );

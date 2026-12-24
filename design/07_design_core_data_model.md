@@ -1,60 +1,13 @@
 ## 7. Core data model
 
-```rust
-struct Plan {
-    source: PlanSource,               // adapter id + original hash
-    tasks: Vec<Task>,
-    artifacts: Vec<Artifact>,         // conventions brief, decisions record, contracts
-}
+The types are `Plan`, `Task`, `WorkerProfile`, `Outcome`, `Question` and `Verdict` in `src/ir.rs`. What they promise:
 
-struct Task {
-    id: TaskId,
-    kind: TaskKind,                   // Design | Implement | Fix | Refactor | Test | Docs | Chore
-    title: String,
-    body: String,
-    depends_on: Vec<TaskId>,
-    acceptance: Vec<String>,
-    path_hints: Vec<String>,          // globs — blast-radius routing + v0.2 overlap prediction
-    suggested_tier: Option<Tier>,     // from the designer (advisory)
-    min_tier: Option<Tier>,           // clips the chain start (binding)
-    artifacts_in: Vec<ArtifactId>,
-    artifacts_out: Vec<ArtifactId>,
-}
-
-struct WorkerProfile {                // v2.1: an optional PIN — tiers bind late by default;
-                                      // a pin forces a fixed binding for one tier
-    name: String,
-    agent: AgentId,                   // claude-code | copilot | aider
-    model: String,
-    pool: PoolId,                     // which capacity pool this profile drains
-    permissions: PermissionMode,      // Edit | ReadOnly
-    effort: Option<Effort>,           // low | medium | high | xhigh | max — role policy, then pin,
-                                      // then tier default; each built-in adapter states it explicitly
-    max_turns: Option<u32>,
-    extra_args: Vec<String>,
-}
-
-struct Outcome {
-    status: OutcomeStatus,            // Completed | AgentError | Timeout | RateLimited
-    diff: String,                     // engine-captured
-    session_id: Option<String>,
-    usage: Option<Usage>,
-    cost_usd: Option<f64>,            // API-equivalent, as reported
-    pool_drain: Option<PoolDrain>,    // pool units consumed (tokens / credits / $)
-    transcript_path: PathBuf,
-    duration: Duration,
-}
-
-struct Question {
-    id: QuestionId,
-    kind: QuestionKind,               // Unblock | ApproveSpend | Continue | Clarify
-    affected_tasks: Vec<TaskId>,      // exactly these park
-    context: String,                  // includes architect pre-filter result
-    options: Vec<String>,
-}
-
-struct Verdict { pass: bool, reasons: Vec<String>, required_changes: Vec<String> }
-```
+- A **plan** records its source: the adapter's id and the hash of the original text. It carries its tasks and the artifacts that pass between them, such as the conventions brief, the decisions record and contracts.
+- A **task** has an id, a kind (design, implement, fix, refactor, test, docs or chore), a title, a body, dependencies, acceptance criteria and path hints. Path hints are globs, for blast-radius routing and to predict overlap. The designer's suggested tier is advisory; the minimum tier (`min_tier`) clips the chain start (binding).
+- A **worker profile** is an optional pin. Tiers bind late by default; a pin forces one agent, model and pool for a tier. Its permissions are `Edit` or `ReadOnly`. Effort comes from the role policy, then the pin, then the tier's default, and every built-in adapter states it explicitly.
+- An **outcome** ends as `Completed`, `AgentError`, `Timeout` or `RateLimited`. The engine captures the diff itself. Cost is API-equivalent, as the agent reported it.
+- A **question** is `Unblock`, `ApproveSpend`, `Continue` or `Clarify`. Exactly the tasks it names park.
+- A **verdict** passes or fails with its reasons and the changes it requires, and can say that a person is needed.
 
 ### Task state machine
 

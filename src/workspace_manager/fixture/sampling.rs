@@ -140,6 +140,36 @@ impl KillableGitChild {
     /// one-millisecond sleep.
     const SPIN_WITHIN: std::time::Duration = std::time::Duration::from_millis(4);
 
+    /// Leave the child running until `path` exists or it exits on its own,
+    /// and say which the parent saw, as [`Self::run_until`] does: `Some` with
+    /// how long it ran if a poll found it gone first; `None` if none did, and
+    /// then the kill has been attempted, straight after the poll that found
+    /// `path` there. `path` must not exist before the spawn. The samplers
+    /// name a worktree's `index.lock`. Git takes it before it reads the index
+    /// and can let it go without writing, so a kill that finds it has found a
+    /// pick under way, not proof that the pick had written: what the kill
+    /// left behind is for the caller to classify. A look at `path` that fails
+    /// counts as not there, which can cost a sample and never credits one. A
+    /// child still running at [`Self::WATCH_LIMIT`] is killed too, and was
+    /// not seen holding the lock.
+    pub(crate) fn run_until_exists(&mut self, path: &Path) -> Option<std::time::Duration> {
+        loop {
+            if let Some(ran) = self.exited() {
+                return Some(ran);
+            }
+            if path.exists() || std::time::Instant::now() >= self.origin + Self::WATCH_LIMIT {
+                self.kill();
+                return None;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// How long [`Self::run_until_exists`] watches before it kills anyway:
+    /// [`Self::exited`] answers `None` to a wait error as well, so the
+    /// child's own exit alone does not bound the loop.
+    const WATCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// The clock once `Command::spawn` had returned, from the origin read
     /// before it: the spawn's own latency, which [`Self::fired`],
     /// [`Self::exited`] and [`Self::reaped`] all include. The two samplers

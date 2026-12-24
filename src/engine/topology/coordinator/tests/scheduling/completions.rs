@@ -56,21 +56,25 @@ pub(super) fn stale_duplicate_and_mismatched_completions_are_discarded_with_a_wa
                             attempt: AttemptNumber(1),
                         },
                         outcome: Ok(forged()),
+                        charged: super::forged_charge(),
                     },
                     ToCoordinator::Judged {
                         pipeline: alpha,
                         identity: superseded,
                         outcome: Ok(forged()),
+                        charged: super::forged_charge(),
                     },
                     ToCoordinator::Judged {
                         pipeline: PipelineId(999),
                         identity: alpha_identity.clone(),
                         outcome: Ok(forged()),
+                        charged: super::forged_charge(),
                     },
                     ToCoordinator::Judged {
                         pipeline: beta,
                         identity: beta_identity,
                         outcome: Ok(forged()),
+                        charged: super::forged_charge(),
                     },
                     ToCoordinator::Ended {
                         pipeline: alpha,
@@ -126,6 +130,7 @@ pub(super) fn stale_duplicate_and_mismatched_completions_are_discarded_with_a_wa
                             pipeline,
                             identity,
                             outcome: Ok(forged()),
+                            charged: super::forged_charge(),
                         }));
                         assert!(view.injector.inject(ToCoordinator::Ended {
                             pipeline,
@@ -328,6 +333,7 @@ fn completion_on_the_pipeline_channel(
                 pipeline: from,
                 identity,
                 outcome: Ok(forged()),
+                charged: super::forged_charge(),
             }),
             "the coordinator's inbox is open"
         );

@@ -94,19 +94,6 @@ impl ReviewPasses for CostedReview {
     }
 }
 
-#[derive(Default)]
-pub(super) struct SpendingAccount {
-    pub(super) spend: crate::engine::topology::select::Spend,
-    pub(super) charged: Vec<ReviewRecord>,
-}
-
-impl ReviewAccount for SpendingAccount {
-    fn charge(&mut self, review: &ReviewRecord) {
-        self.spend.record_review_cost(ALPHA, review.cost_usd);
-        self.charged.push(review.clone());
-    }
-}
-
 pub(super) struct ContendingReview<'r> {
     pub(super) recording: &'r crate::engine::topology::scaffold::RecordingRunner,
     pub(super) refusal: std::sync::Mutex<Option<String>>,

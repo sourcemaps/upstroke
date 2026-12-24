@@ -165,7 +165,10 @@ pub(super) fn finish(
     mut warnings: Vec<String>,
     amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunReport, UpstrokeError> {
-    let outcome = drive(&mut run, driving, harness, amendment)?;
+    let outcome = match drive(&mut run, driving, harness, amendment) {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(error_with_warnings(error, warnings, run.warnings())),
+    };
     warnings.extend(run.warnings().iter().cloned());
     let mut report = RunReport::from_topology(run.fold(), run.events(), warnings);
     let reported = reported_outcome(&outcome);
@@ -177,6 +180,17 @@ pub(super) fn finish(
         ));
     }
     Ok(report)
+}
+
+/// A command's error with the entry's warnings and then the run's. A command that ends in an
+/// error has no report, so its error is what shows them.
+pub(super) fn error_with_warnings(
+    error: UpstrokeError,
+    mut entry: Vec<String>,
+    run: &[String],
+) -> UpstrokeError {
+    entry.extend(run.iter().cloned());
+    error.with_warnings(entry)
 }
 
 fn drive(

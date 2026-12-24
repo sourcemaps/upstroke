@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -747,9 +749,34 @@ pub(in crate::engine::topology) struct AnsweringAdapter {
     status: crate::ir::OutcomeStatus,
     echo: bool,
     probes: bool,
+    worker_usd: Option<f64>,
+    review_usd: Option<f64>,
+    /// Whether this adapter has parsed a review's reply, where its `id()` panics from then on.
+    /// `None` for an adapter that can always name itself.
+    unnamed_after_a_review: Option<AtomicBool>,
 }
 
 impl AnsweringAdapter {
+    /// A reviewer's reply that holds no verdict. The review is asked again for it, where the
+    /// adapter hands back what its process printed.
+    pub(in crate::engine::topology) const NO_VERDICT: &'static str =
+        "the scaffold's reviewer read the diff and gave no verdict";
+
+    /// This adapter with other prices: `review_usd` for the output of a process that answered as
+    /// the scaffold's reviewers do, with the verdict or with [`Self::NO_VERDICT`], and
+    /// `worker_usd` for any other.
+    pub(in crate::engine::topology) const fn pricing(
+        self,
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            worker_usd,
+            review_usd,
+            ..self
+        }
+    }
+
     pub(in crate::engine::topology) const fn erroring(id: &'static str) -> Self {
         Self {
             status: crate::ir::OutcomeStatus::AgentError,
@@ -779,6 +806,9 @@ impl AnsweringAdapter {
             status: crate::ir::OutcomeStatus::Completed,
             echo: false,
             probes: false,
+            worker_usd: Some(0.25),
+            review_usd: Some(0.25),
+            unnamed_after_a_review: None,
         }
     }
 
@@ -799,6 +829,13 @@ impl AnsweringAdapter {
 
 impl crate::agent::AgentAdapter for AnsweringAdapter {
     fn id(&self) -> &'static str {
+        if let Some(reviewed) = &self.unnamed_after_a_review {
+            assert!(
+                !reviewed.load(Ordering::SeqCst),
+                "the scaffold's `{}` adapter cannot name itself after a review",
+                self.id
+            );
+        }
         self.id
     }
 
@@ -844,6 +881,10 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
         &self,
         out: &crate::agent::ProcessOutput,
     ) -> Result<crate::ir::Outcome, UpstrokeError> {
+        let review = out.stdout == PASSING_VERDICT || out.stdout == Self::NO_VERDICT;
+        if let (true, Some(reviewed)) = (review, &self.unnamed_after_a_review) {
+            reviewed.store(true, Ordering::SeqCst);
+        }
         Ok(crate::ir::Outcome {
             status: self.status,
             diff: String::new(),
@@ -854,7 +895,11 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
             }),
             session_id: Some(format!("{}-session", self.id)),
             usage: None,
-            cost_usd: Some(0.25),
+            cost_usd: if review {
+                self.review_usd
+            } else {
+                self.worker_usd
+            },
             transcript_path: PathBuf::new(),
             duration: out.duration,
         })
@@ -911,6 +956,45 @@ impl ScaffoldAdapters {
     pub(in crate::engine::topology) const fn new() -> Self {
         Self {
             primary: AnsweringAdapter::passing(AGENT),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// Adapters that pass everything. The primary, which runs the workers and the first review of
+    /// each judgement, reports these prices.
+    pub(in crate::engine::topology) const fn pricing(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter::passing(AGENT).pricing(worker_usd, review_usd),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// [`Self::pricing`] with a primary that hands back what its process printed, so what a
+    /// test's responder prints for a review decides whether the reply holds a verdict.
+    pub(in crate::engine::topology) const fn pricing_what_is_printed(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter::echoing(AGENT).pricing(worker_usd, review_usd),
+            second: AnsweringAdapter::passing(REVIEW_AGENT),
+        }
+    }
+
+    /// [`Self::pricing_what_is_printed`] with a primary whose `id()` panics once it has parsed a
+    /// review's reply.
+    pub(in crate::engine::topology) const fn unnamed_after_a_review(
+        worker_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            primary: AnsweringAdapter {
+                unnamed_after_a_review: Some(AtomicBool::new(false)),
+                ..AnsweringAdapter::echoing(AGENT).pricing(worker_usd, review_usd)
+            },
             second: AnsweringAdapter::passing(REVIEW_AGENT),
         }
     }

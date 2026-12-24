@@ -16,6 +16,9 @@ upstroke capacity serve [--pools <path>] [--dir <path>] # Unix, stage 1 built: l
 upstroke capacity ask --work <token> --class <token> ((--candidate <agent:model> | --candidate-sha256 <agent:hex>)... | --agent <agent> (--model <model> | --model-sha256 <hex>)) [--expected-usd-micros <u64>] [--session <name> | --session-sha256 <hex>] [--socket <path> | --dir <path>] # Unix: request a capacity permit
 upstroke capacity close --grant <token> --outcome held|not-held|limited|not-started|unknown [--cost-usd-micros <u64>] [--input-tokens <u64>] [--output-tokens <u64>] [--cache-creation-input-tokens <u64>] [--cache-read-input-tokens <u64>] [--reasoning-output-tokens <u64>] [--session <name> | --session-sha256 <hex>] [--resets-at <rfc3339|epoch>] [--socket <path> | --dir <path>] # Unix: close a capacity grant
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
+upstroke skill status                                 # where the skill that ships with upstroke is installed, for each agent; writes nothing
+upstroke skill install --agent <agent> [--force]      # opt-in: write it into that agent's skill folder
+upstroke skill uninstall --agent <agent> [--force]    # delete it from there
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
@@ -138,6 +141,55 @@ lines; each physical note line is prefixed separately and control characters bec
 note cannot create an unprefixed warning record. A skipped agent's error is reported once. Warnings
 follow the agent summaries, then `wrote <path>`, `unchanged: <path>`, or the refusal with the proposed
 file and what `--force` keeps. §17 describes that file and its rewrite rules.
+
+`upstroke skill` manages the skill that ships with upstroke (`skills/upstroke/SKILL.md`, compiled
+into the binary), which shows an agent you talk to how to plan and supervise runs. It is opt-in: no
+other command writes, updates or deletes it. The three forms need no repository and no configuration
+file, make no network request and start no process, so they are classed `CommandClass::ReadOnly`.
+
+| `--agent` | Folder under the home directory | Agents that read it |
+|---|---|---|
+| `claude-code` | `.claude/skills` | Claude Code |
+| `codex`, `copilot` | `.agents/skills` | Codex, GitHub Copilot, Antigravity (app and CLI) |
+| `antigravity` | `.gemini/config/skills` | Antigravity |
+
+The home directory is the one that holds `~/.upstroke`. It must be an absolute path to an existing
+directory. A setting that moves an agent's own folder, such as `CLAUDE_CONFIG_DIR`, is not followed,
+which is why the full path is always printed. The agent itself does not have to be installed.
+
+In each folder upstroke owns two names, the directory `upstroke` and the file `SKILL.md` inside it,
+and only as an ordinary directory and an ordinary file. A symbolic link, a junction or anything else
+at either name is reported and left alone, with or without `--force`. Everything above those names
+is the user's and is followed as the operating system follows it, links included; missing
+directories are made. Through such a link two of these folders can be one folder, and a change to
+one is then a change to both; upstroke does not look for that, so its report names only the agents
+the table gives for the folder you asked for. `upstroke skill status` afterwards shows every folder
+as it is.
+
+`status` prints one entry per folder: `not installed`, `installed`, `differs` (edited, or written by
+another version of upstroke), `not managed` with the reason, or `cannot be read` with the error.
+Line endings are not compared, and at most one byte more of a file is read than the skill itself
+could fill, which is enough to see that a longer file differs.
+
+`install` writes the file when it is missing and does nothing when it is installed. `uninstall`
+deletes the file, leaves the directory, and does nothing when there is no file. Both refuse a file
+that differs unless `--force` is given, which replaces or deletes it without a backup. Uninstalling
+from a folder that several agents read takes the skill from all of them, and the report names the
+ones in the table above.
+
+`install` writes the text to a new file beside `SKILL.md`, syncs it and renames it over that name,
+so the name holds the old file, no file, or the whole new one. It promises no more than that. It
+takes no lock and looks at the file once: a change another program makes while the command runs can
+be lost, and of two installs at once the last rename stays. If `upstroke` itself is replaced by a
+link during that time, the change lands where the link points. The home directory is taken to be
+writable only by its user, so anything that could interfere could also change `SKILL.md` itself. The
+rename is not synced, so after a power cut the old state may be back. The old file's permissions are
+not carried over. An install that is killed can leave a hidden `.staged-*.tmp` file beside
+`SKILL.md`, which is safe to delete.
+
+Each form exits `0` when it is done or there was nothing to do, `1` when it refused or failed, with
+the reason on stderr, and `2` on a usage error. A failure leaves `SKILL.md` as it was, except when
+only the report could not be printed; the error then says that the change was made.
 
 `capacity` reports every pool from what is on disk: the signals and the self-metered draw folded
 from every run on the machine (§13), or from this repository's alone with `--scope repo` or

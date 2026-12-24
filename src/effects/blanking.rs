@@ -4,7 +4,104 @@
     clippy::disallowed_macros
 )]
 
-pub(super) fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
+use std::ops::Range;
+
+use super::RUSTC_WHITESPACE;
+use super::module_scan::{block_comment_end, is_ident_byte, past_comments_and_whitespace};
+
+// The compiler drops a byte-order mark and then a `#!` line before it reads any
+// token, so a quote or a `/*` in that line opens nothing. With `[` as the next
+// token after `#!` the line is an attribute, and an attribute is code.
+pub(super) fn start_of_code(source: &str) -> usize {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mark = source.len() - text.len();
+    let next = || past_comments_and_whitespace(text, "#!".len(), false);
+    if !text.starts_with("#!") || text.as_bytes().get(next()) == Some(&b'[') {
+        return mark;
+    }
+    mark + text.find('\n').unwrap_or(text.len())
+}
+
+pub(super) fn comment_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let rest = bytes.get(from..)?;
+    if rest.starts_with(b"//") {
+        let length = rest.iter().position(|byte| *byte == b'\n');
+        return Some(from + length.unwrap_or(rest.len()));
+    }
+    rest.starts_with(b"/*")
+        .then(|| block_comment_end(bytes, from))
+}
+
+pub(super) struct Token {
+    pub(super) literal: Option<usize>,
+    pub(super) end: usize,
+}
+
+// Whether a letter opens a literal depends on the token it is in, and the byte
+// before it cannot tell: `#r"\"` holds a raw string and `r#r"\""` does not. So
+// every reader goes from `end` to `end` and never looks inside a token.
+pub(super) fn token_at(bytes: &[u8], from: usize) -> Token {
+    let quote = bytes.get(from) == Some(&b'\'');
+    let literal = if quote {
+        char_literal_end(bytes, from)
+    } else {
+        literal_end(bytes, from)
+    };
+    let end = if let Some(end) = literal {
+        name_end(bytes, end)
+    } else if quote {
+        word_end(bytes, from + 1)
+    } else if starts_raw_c_string(bytes, from) {
+        from + 1
+    } else {
+        word_end(bytes, from).max(character_end(bytes, from))
+    };
+    Token { literal, end }
+}
+
+fn starts_raw_c_string(bytes: &[u8], from: usize) -> bool {
+    bytes.get(from) == Some(&b'c')
+        && bytes.get(from + 1) == Some(&b'r')
+        && literal_end(bytes, from + 1).is_some()
+}
+
+fn word_end(bytes: &[u8], from: usize) -> usize {
+    let name = from + 2;
+    if bytes.get(from..name).is_some_and(|prefix| prefix == b"r#") {
+        let end = name_end(bytes, name);
+        if end > name {
+            return end;
+        }
+    }
+    name_end(bytes, from)
+}
+
+fn name_end(bytes: &[u8], from: usize) -> usize {
+    let mut at = from;
+    while bytes.get(at).is_some_and(|byte| {
+        is_ident_byte(*byte) || (!byte.is_ascii() && !starts_with_whitespace(bytes, at))
+    }) {
+        at += 1;
+    }
+    at
+}
+
+fn starts_with_whitespace(bytes: &[u8], from: usize) -> bool {
+    let rest = bytes.get(from..).unwrap_or_default();
+    RUSTC_WHITESPACE
+        .iter()
+        .any(|space| rest.starts_with(space.encode_utf8(&mut [0; 4]).as_bytes()))
+}
+
+fn character_end(bytes: &[u8], from: usize) -> usize {
+    let mut at = from + 1;
+    while bytes.get(at).is_some_and(|byte| byte & 0xC0 == 0x80) {
+        at += 1;
+    }
+    at
+}
+
+fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     if bytes.get(from) != Some(&b'\'') {
         return None;
     }
@@ -31,7 +128,7 @@ pub(super) fn char_literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     (bytes.get(at) == Some(&b'\'')).then_some(at + 1)
 }
 
-pub(super) fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
+fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     let mut j = from;
     if bytes.get(j) == Some(&b'b') {
         j += 1;
@@ -41,11 +138,11 @@ pub(super) fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
         j += 1;
     }
     let hash_start = j;
-    while bytes.get(j) == Some(&b'#') {
+    while raw && bytes.get(j) == Some(&b'#') {
         j += 1;
     }
     let hashes = j - hash_start;
-    if bytes.get(j) != Some(&b'"') || (!raw && hashes > 0) {
+    if bytes.get(j) != Some(&b'"') {
         return None;
     }
     j += 1;
@@ -53,115 +150,33 @@ pub(super) fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
         let close: Vec<u8> = std::iter::once(b'"')
             .chain(std::iter::repeat_n(b'#', hashes))
             .collect();
-        while j < bytes.len() && !bytes[j..].starts_with(&close) {
-            j += 1;
-        }
-        return Some((j + close.len()).min(bytes.len()));
+        let mut runs = bytes.get(j..)?.windows(close.len());
+        let length = runs.position(|run| run == close);
+        return Some(length.map_or(bytes.len(), |length| j + length + close.len()));
     }
-    while j < bytes.len() && bytes[j] != b'"' {
-        j += if bytes[j] == b'\\' { 2 } else { 1 };
+    while let Some(byte) = bytes.get(j).filter(|byte| **byte != b'"') {
+        j += if *byte == b'\\' { 2 } else { 1 };
     }
     Some((j + 1).min(bytes.len()))
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn code_bytes_only(source: &str) -> String {
     let bytes = source.as_bytes();
-    let mut out = vec![b' '; bytes.len()];
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'\n' {
-            out[index] = b'\n';
-        }
+    let part = |range: Range<usize>| bytes.get(range).unwrap_or_default().iter();
+    let blank = |byte: &u8| if *byte == b'\n' { b'\n' } else { b' ' };
+    let mut at = start_of_code(source);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    out.extend(std::iter::repeat_n(b' ', at));
+    while at < bytes.len() {
+        let (code_start, end) = if let Some(end) = comment_end(bytes, at) {
+            (end, end)
+        } else {
+            let token = token_at(bytes, at);
+            (token.literal.unwrap_or(at), token.end)
+        };
+        out.extend(part(at..code_start).map(blank));
+        out.extend(part(code_start..end));
+        at = end;
     }
-    let keep = |out: &mut Vec<u8>, from: usize, to: usize| {
-        out[from..to].copy_from_slice(&bytes[from..to]);
-    };
-
-    let mut i = 0;
-    let mut code_start = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                keep(&mut out, code_start, i);
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                code_start = i;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                keep(&mut out, code_start, i);
-                let mut depth = 1;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                code_start = i;
-            }
-            b'r' | b'b' => {
-                let mut j = i;
-                if bytes[j] == b'b' {
-                    j += 1;
-                }
-                let raw = j < bytes.len() && bytes[j] == b'r';
-                if raw {
-                    j += 1;
-                }
-                let hash_start = j;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    j += 1;
-                }
-                let hashes = j - hash_start;
-                if j < bytes.len() && bytes[j] == b'"' && (raw || hashes == 0) {
-                    keep(&mut out, code_start, i);
-                    j += 1;
-                    if raw {
-                        let close: Vec<u8> = std::iter::once(b'"')
-                            .chain(std::iter::repeat_n(b'#', hashes))
-                            .collect();
-                        while j < bytes.len() && !bytes[j..].starts_with(&close) {
-                            j += 1;
-                        }
-                        j = (j + close.len()).min(bytes.len());
-                    } else {
-                        while j < bytes.len() && bytes[j] != b'"' {
-                            j += if bytes[j] == b'\\' { 2 } else { 1 };
-                        }
-                        j = (j + 1).min(bytes.len());
-                    }
-                    i = j;
-                    code_start = i;
-                } else {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                keep(&mut out, code_start, i);
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i = (i + 1).min(bytes.len());
-                code_start = i;
-            }
-            b'\'' => match char_literal_end(bytes, i) {
-                Some(end) => {
-                    keep(&mut out, code_start, i);
-                    i = end;
-                    code_start = i;
-                }
-                None => i += 1,
-            },
-            _ => i += 1,
-        }
-    }
-    keep(&mut out, code_start, bytes.len());
     String::from_utf8_lossy(&out).into_owned()
 }

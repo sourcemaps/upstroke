@@ -23,6 +23,7 @@ impl TopologyRun {
     pub(super) fn judge_inline(
         &mut self,
         job: &AttemptJob,
+        spend: &mut AttemptSpend,
         seams: &RunSeams<'_>,
         hooks: &mut dyn TopologyHooks,
     ) -> Result<Judged, UpstrokeError> {
@@ -43,7 +44,35 @@ impl TopologyRun {
             reviews: seams.reviews,
             input_policy: seams.input_policy,
         };
-        attempt_body(&mut work, job)
+        attempt_body(&mut work, job, spend)
+    }
+
+    /// Ends the width-one attempt that came to `settled`. The event that settled an attempt
+    /// carries its spend; one that ended in an error has its charge recorded before the step
+    /// returns that error. A failed append of the charge ends the step instead, and the
+    /// attempt's error is kept as a warning.
+    pub(super) fn attempt_ended(
+        &mut self,
+        job: &AttemptJob,
+        spend: &AttemptSpend,
+        settled: Result<Progress, UpstrokeError>,
+        seams: &RunSeams<'_>,
+        hooks: &mut dyn TopologyHooks,
+    ) -> Result<Progress, UpstrokeError> {
+        let ended = match settled {
+            Err(ended) => ended,
+            settled => return settled,
+        };
+        let Some(charged) = spend.charge(job.key, job.generation, job.plan.attempt) else {
+            return Err(ended);
+        };
+        match self.record_attempt_charged_past_the_stop(charged, seams, hooks) {
+            Ok(()) => Err(ended),
+            Err(append) => {
+                self.warn(superseded_attempt(&ended.to_string()));
+                Err(append)
+            }
+        }
     }
 
     pub(super) fn dispatch_inputs(
@@ -364,7 +393,6 @@ impl TopologyRun {
     }
 
     pub(super) fn record_promoted(&mut self, key: TaskKey, record: &AttemptRecord) {
-        self.spend.record(key, record);
         self.brief.record(key, record);
         crate::capacity::retire_served_pools(&mut self.exhausted_pools, record);
     }

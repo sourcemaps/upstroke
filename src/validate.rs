@@ -256,10 +256,44 @@ impl Report {
         render::report(self)
     }
 
+    /// Writes the normalized plan as pretty JSON to `path`, over a file that is there.
+    ///
+    /// A link at `path` is refused and stays as it is, because a repository can commit one and the
+    /// write would replace what it leads to. A link put there between the look and the write is not
+    /// noticed.
+    ///
+    /// # Errors
+    ///
+    /// - `UpstrokeError::Parse` when the plan cannot be made into JSON.
+    /// - `UpstrokeError::Refused` when `path` is a link.
+    /// - `UpstrokeError::Filesystem` when the look at `path` fails for any reason but a missing
+    ///   file.
+    /// - `UpstrokeError::Io` when the write fails.
     pub fn write_normalized_json(&self, path: &Path) -> Result<(), UpstrokeError> {
         let json = serde_json::to_string_pretty(&self.plan).map_err(|e| UpstrokeError::Parse {
             message: format!("serializing normalized plan: {e}"),
         })?;
+        match fs::symlink_metadata(path) {
+            Ok(found) if found.is_symlink() => {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "`{}` is a link, and upstroke never writes the normalized plan through a \
+                         link, because that would replace what it leads to. Remove the link, then \
+                         run the command again. Nothing was written.",
+                        path.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpstrokeError::Filesystem {
+                    operation: "look at",
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
         fs::write(path, json + "\n").map_err(|source| UpstrokeError::Io {
             path: path.to_path_buf(),
             source,
@@ -1679,6 +1713,120 @@ mod tests {
         o.plan_path = plan;
         let err = run(&o).expect_err("json must not sniff as markdown");
         assert!(err.to_string().contains("no plan adapter recognizes"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emit_json_refuses_a_link_and_leaves_its_target_alone() {
+        let report = run(&opts("fixtures/sample-plan.md")).expect("sample plan validates");
+        let dir = scratch_root("emitlink");
+        let checkout = dir.path().join("checkout");
+        fs::create_dir(&checkout).expect("the checkout");
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "the user's own text\n").expect("the file outside the checkout");
+        let json_path = checkout.join("plan.normalized.json");
+        let target = Path::new("../outside");
+        std::os::unix::fs::symlink(target, &json_path).expect("the link to the file outside");
+
+        let refusal = report
+            .write_normalized_json(&json_path)
+            .expect_err("a link at the plan's name must be refused");
+
+        assert!(
+            matches!(refusal, UpstrokeError::Refused { .. }),
+            "got: {refusal:?}"
+        );
+        let message = refusal.to_string();
+        assert!(
+            message.contains(&json_path.display().to_string()),
+            "got: {message}"
+        );
+        assert!(message.contains("is a link"), "got: {message}");
+        assert_eq!(
+            fs::read(&outside).expect("read the file outside"),
+            b"the user's own text\n"
+        );
+        assert_eq!(
+            fs::read_link(&json_path).expect("the name is still a link"),
+            target
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emit_json_refuses_a_dangling_link_and_creates_nothing() {
+        let report = run(&opts("fixtures/sample-plan.md")).expect("sample plan validates");
+        let dir = scratch_root("emitdangling");
+        let checkout = dir.path().join("checkout");
+        fs::create_dir(&checkout).expect("the checkout");
+        let missing = dir.path().join("missing");
+        let json_path = checkout.join("plan.normalized.json");
+        let target = Path::new("../missing");
+        std::os::unix::fs::symlink(target, &json_path).expect("the dangling link");
+
+        let refusal = report
+            .write_normalized_json(&json_path)
+            .expect_err("a dangling link at the plan's name must be refused");
+
+        assert!(
+            matches!(refusal, UpstrokeError::Refused { .. }),
+            "got: {refusal:?}"
+        );
+        let absent = fs::symlink_metadata(&missing)
+            .expect_err("the refused write made a file where the link leads");
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound, "got: {absent:?}");
+        assert_eq!(
+            fs::read_link(&json_path).expect("the name is still a link"),
+            target
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emit_json_returns_a_failed_look_at_the_name() {
+        let report = run(&opts("fixtures/sample-plan.md")).expect("sample plan validates");
+        let dir = scratch_root("emitlook");
+        let checkout = dir.path().join("checkout");
+        fs::write(&checkout, "not a folder\n").expect("the plain file in the checkout's place");
+        let json_path = checkout.join("plan.normalized.json");
+
+        let failure = report
+            .write_normalized_json(&json_path)
+            .expect_err("a name inside a plain file cannot be looked at");
+
+        assert!(
+            matches!(&failure, UpstrokeError::Filesystem { path, .. } if *path == json_path),
+            "got: {failure:?}"
+        );
+        assert_eq!(
+            fs::read(&checkout).expect("read the plain file"),
+            b"not a folder\n"
+        );
+    }
+
+    #[test]
+    fn emit_json_replaces_an_existing_plan_whole() {
+        let report = run(&opts("fixtures/sample-plan.md")).expect("sample plan validates");
+        let dir = scratch_root("emitreplace");
+        let checkout = dir.path().join("checkout");
+        fs::create_dir(&checkout).expect("the checkout");
+        let json_path = checkout.join("plan.normalized.json");
+        let older = "an older plan\n".repeat(4096);
+        fs::write(&json_path, &older).expect("the older plan");
+
+        report
+            .write_normalized_json(&json_path)
+            .expect("write json over the older plan");
+
+        let text = fs::read_to_string(&json_path).expect("read back");
+        assert!(
+            text.len() < older.len(),
+            "the older text must be the longer one: {} against {}",
+            older.len(),
+            text.len()
+        );
+        let plan: Plan = serde_json::from_str(&text).expect("the whole text is the plan");
+        assert_eq!(plan.tasks.len(), 4);
     }
 
     #[test]

@@ -264,6 +264,11 @@ fn a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_
 }
 
 #[test]
+fn a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings() {
+    resume_refusals_and_proofs::run_a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings();
+}
+
+#[test]
 fn a_schema_4_resume_refuses_a_retitled_frozen_plan_by_its_digest_before_any_lock_or_write() {
     resume_refusals_and_proofs::run_a_schema_4_resume_refuses_a_retitled_frozen_plan_by_its_digest_before_any_lock_or_write();
 }

@@ -778,6 +778,14 @@ fn an_observation_about_an_attempt_is_classified_in_one_production_place() {
              follow-up)",
         ),
         (
+            "src/engine/report/topology.rs",
+            0,
+            1,
+            "reads an outcome to mark the price of a review pass that was \
+             cut off as a lower bound in the report. A reader, like \
+             `src/export.rs`: it decides nothing about the attempt",
+        ),
+        (
             "src/export.rs",
             0,
             3,
