@@ -10,7 +10,7 @@ use crate::gates::{self, ShellGate, ShellKind};
 use crate::ir::Plan;
 use crate::rundir::RunPaths;
 use crate::runner::container::resolve::{
-    MountContext, MountExclusion, RepositoryGit, canonical_spelling, mount_label, refuse_excluded,
+    MountContext, MountExclusion, RepositoryGit, mount_label, refuse_excluded,
     refuse_recorded_targets,
 };
 use crate::topology::events::RunStarted4;
@@ -290,11 +290,8 @@ fn checkout_mount_context(
     )?;
     // The program follows a link in `runs`, so what it leads to is a run's private half that lies
     // outside every entry the context has.
-    let linked_runs = linked_entries(&private_root.join("runs"))?
-        .iter()
-        .map(|link| canonical_spelling(link))
-        .collect();
-    Ok(context.withholding(LINKED_RUN, linked_runs))
+    let linked_runs = linked_entries(&private_root.join("runs"))?;
+    Ok(context.withholding(LINKED_RUN, &linked_runs))
 }
 
 const LINKED_RUN: MountExclusion = MountExclusion::PrivateEntry(

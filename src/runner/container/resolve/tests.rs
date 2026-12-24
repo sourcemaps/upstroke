@@ -468,6 +468,186 @@ fn a_mount_that_reaches_what_a_link_in_the_private_root_names_is_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The host follows every link on a withheld path, so a container that can replace one of them, or
+/// create the file where they end, chooses what the host reads.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_mount_that_holds_a_link_on_the_way_or_its_missing_end_is_refused() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    /// What lies around the link at the withheld path.
+    struct Layout {
+        folders: Vec<PathBuf>,
+        /// Each other link's target and own path, in the order they are made.
+        links: Vec<(PathBuf, PathBuf)>,
+        /// The text of the link at the withheld path, which is made last.
+        leads_to: PathBuf,
+        /// A folder that is there while the links are made, as a junction needs, and then removed.
+        removed: Option<PathBuf>,
+        /// Each mount source, accepted until the last link is there, and the place inside it that
+        /// it is refused for afterwards.
+        refused: Vec<(PathBuf, PathBuf)>,
+    }
+
+    const SETTINGS: &str = "the file the private root's `upstroke.toml` names";
+    const CREDENTIALS: &str = "a host credential location";
+
+    let mut failures = Vec::new();
+    let mut check = |case: &str, words: &str, lay_out: fn(&Path, &Path) -> Layout| {
+        let world = mount_world(&format!("mount-way-{case}"));
+        // On Windows the world's paths are verbatim (`\\?\`); `link_directory` hands these to
+        // `cmd`, so they are spelled plainly.
+        let root = canonical_spelling(&world.root);
+        let withheld = if words == CREDENTIALS {
+            canonical_spelling(&world.credentials)
+        } else {
+            canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS)
+        };
+        let way = root.join("way");
+        let elsewhere = root.join("elsewhere");
+        let layout = lay_out(&way, &elsewhere);
+        for folder in [&way, &elsewhere]
+            .into_iter()
+            .chain(&layout.folders)
+            .chain(&layout.removed)
+        {
+            fs::create_dir_all(folder).expect("a folder outside every withheld path");
+        }
+        for (target, link) in &layout.links {
+            link_directory(target, link);
+        }
+
+        let mut ask = |stage: &str, context: &MountContext, source: &Path, place: Option<&Path>| {
+            let (runtime, trace) = ready_runtime();
+            let mounted = mounted_selection(vec![configured(source, "/data", false)]);
+            let expected =
+                place.map(|place| format!("its source contains `{}`, {words}", place.display()));
+            let got = resolve_container(&runtime, &mounted, context).map(|_| ());
+            let right = match (&got, &expected) {
+                (Ok(()), None) => true,
+                (Err(InspectionRefusal::MountRefused { reason, .. }), Some(expected)) => {
+                    reason.contains(expected) && trace.ops().is_empty()
+                }
+                _ => false,
+            };
+            if !right {
+                failures.push(format!(
+                    "`{case}`, {stage}: `{}` was to get {expected:?} and got {got:?}; the runtime \
+                     was asked {:?}",
+                    source.display(),
+                    trace.rendered()
+                ));
+            }
+        };
+
+        let before = world.context();
+        for (source, _) in &layout.refused {
+            ask("before the last link", &before, source, None);
+        }
+        ask("before the last link", &before, &world.shared, None);
+
+        if withheld.exists() {
+            fs::remove_dir(&withheld).expect("the credential location makes room for the link");
+        }
+        link_directory(&layout.leads_to, &withheld);
+        if let Some(removed) = &layout.removed {
+            fs::remove_dir(removed).expect("the folder that is to be missing");
+        }
+        let after = world.context();
+        for (source, place) in &layout.refused {
+            ask("after the last link", &after, source, Some(place));
+        }
+        ask("after the last link", &after, &world.shared, None);
+    };
+
+    check("missing-end", SETTINGS, |way, _| Layout {
+        folders: Vec::new(),
+        links: Vec::new(),
+        leads_to: way.join("gone"),
+        removed: Some(way.join("gone")),
+        refused: vec![(way.to_path_buf(), way.join("gone"))],
+    });
+    check("step", SETTINGS, |way, elsewhere| Layout {
+        folders: vec![elsewhere.join("store")],
+        links: vec![(elsewhere.join("store"), way.join("step"))],
+        leads_to: way.join("step"),
+        removed: None,
+        refused: vec![(way.to_path_buf(), way.join("step"))],
+    });
+    check("step-to-missing-end", SETTINGS, |way, elsewhere| Layout {
+        folders: Vec::new(),
+        links: vec![(elsewhere.join("store"), way.join("step"))],
+        leads_to: way.join("step"),
+        removed: Some(elsewhere.join("store")),
+        refused: vec![
+            (way.to_path_buf(), way.join("step")),
+            (elsewhere.to_path_buf(), elsewhere.join("store")),
+        ],
+    });
+    check("linked-folder", SETTINGS, |way, elsewhere| Layout {
+        folders: vec![elsewhere.join("settings")],
+        links: vec![(elsewhere.to_path_buf(), way.join("folder"))],
+        leads_to: way.join("folder").join("settings"),
+        removed: None,
+        refused: vec![(way.to_path_buf(), way.join("folder"))],
+    });
+    // The path goes through `home` twice, and only behind the second time lies its end.
+    check("linked-home-twice", SETTINGS, |way, elsewhere| {
+        let home = way.join("home");
+        let inner = elsewhere.join("inner");
+        Layout {
+            folders: vec![inner.clone()],
+            links: vec![
+                (elsewhere.to_path_buf(), home.clone()),
+                (home.join("inner").join("gone"), elsewhere.join("step")),
+            ],
+            leads_to: home.join("step"),
+            removed: Some(inner.join("gone")),
+            refused: vec![
+                (way.to_path_buf(), home),
+                (inner.clone(), inner.join("gone")),
+            ],
+        }
+    });
+    check("credential-missing-end", CREDENTIALS, |way, _| Layout {
+        folders: Vec::new(),
+        links: Vec::new(),
+        leads_to: way.join("gone"),
+        removed: Some(way.join("gone")),
+        refused: vec![(way.to_path_buf(), way.join("gone"))],
+    });
+    // On Unix only: a junction holds no relative text and is made only to a folder that is there.
+    #[cfg(unix)]
+    check("relative-text", SETTINGS, |way, _| Layout {
+        folders: Vec::new(),
+        links: Vec::new(),
+        // From the private root, `state/private` in the world's root.
+        leads_to: PathBuf::from("../../way/gone"),
+        removed: Some(way.join("gone")),
+        refused: vec![(way.to_path_buf(), way.join("gone"))],
+    });
+    #[cfg(unix)]
+    check("loop", SETTINGS, |way, _| Layout {
+        folders: Vec::new(),
+        links: vec![
+            (way.join("second"), way.join("first")),
+            (way.join("first"), way.join("second")),
+        ],
+        leads_to: way.join("first"),
+        removed: None,
+        refused: vec![(way.to_path_buf(), way.join("first"))],
+    });
+    // Where the links end today stays the first place, before the link on the way there.
+    check("step-to-end-beside-it", SETTINGS, |way, _| Layout {
+        folders: vec![way.join("end")],
+        links: vec![(way.join("end"), way.join("step"))],
+        leads_to: way.join("step"),
+        removed: None,
+        refused: vec![(way.to_path_buf(), way.join("end"))],
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[cfg(windows)]
 #[test]
 fn a_mount_above_a_withheld_path_that_is_not_unicode_is_refused() {

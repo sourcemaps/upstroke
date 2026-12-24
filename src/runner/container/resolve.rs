@@ -251,44 +251,35 @@ impl MountContext {
                 ),
             });
         }
-        let mut excluded = vec![
-            (MountExclusion::RepositoryRoot, root),
-            (
-                MountExclusion::AuthoritativeGit,
-                canonical_spelling(git.git_dir),
-            ),
-            (
-                MountExclusion::AuthoritativeGit,
-                canonical_spelling(git.common_dir),
-            ),
-            (
-                MountExclusion::PrivateRoot,
-                canonical_spelling(private_root),
-            ),
-        ];
+        let mut context = Self {
+            excluded: Some(vec![(MountExclusion::RepositoryRoot, root)]),
+        }
+        .withholding(
+            MountExclusion::AuthoritativeGit,
+            &[git.git_dir, git.common_dir],
+        )
+        .withholding(MountExclusion::PrivateRoot, &[private_root]);
         for &(name, text) in PRIVATE_ENTRIES {
-            excluded.push((
+            context = context.withholding(
                 MountExclusion::PrivateEntry(text),
-                canonical_spelling(&private_root.join(name)),
-            ));
+                &[private_root.join(name)],
+            );
         }
-        for location in credential_locations {
-            excluded.push((
-                MountExclusion::CredentialLocation,
-                canonical_spelling(location),
-            ));
-        }
-        Ok(Self {
-            excluded: Some(excluded),
-        })
+        Ok(context.withholding(MountExclusion::CredentialLocation, credential_locations))
     }
 
-    /// Adds an entry of `exclusion` for each of `paths` to a bound context, after the entries it
-    /// has. A context that is not bound stays so: it accepts no mount at all.
+    /// Adds an entry of `exclusion` for each place of each of `paths` ([`places_of`]) to a bound
+    /// context, after the entries it has. A context that is not bound stays so: it accepts no
+    /// mount at all.
     #[must_use]
-    pub(crate) fn withholding(mut self, exclusion: MountExclusion, paths: Vec<PathBuf>) -> Self {
+    pub(crate) fn withholding(
+        mut self,
+        exclusion: MountExclusion,
+        paths: &[impl AsRef<Path>],
+    ) -> Self {
         if let Some(excluded) = &mut self.excluded {
-            excluded.extend(paths.into_iter().map(|path| (exclusion, path)));
+            let places = paths.iter().flat_map(|path| places_of(path.as_ref()));
+            excluded.extend(places.map(|place| (exclusion, place)));
         }
         self
     }
@@ -324,6 +315,56 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
         locations.extend(DEFAULT_CREDENTIAL_HOMES.iter().map(|name| home.join(name)));
     }
     locations
+}
+
+/// How many links [`places_of`] follows for one path, which also ends a loop. It is more than
+/// Linux, macOS or Windows follows, so a path with more links opens on none of them.
+const FOLLOWED_LINKS: usize = 64;
+
+/// Every place of one withheld path, each once: where the path resolves to today, then each link
+/// on the way there, then where the links end, whether or not anything is there.
+///
+/// Whoever can replace one of those links, or create the file at a missing end, chooses what the
+/// host reads at `path`.
+fn places_of(path: &Path) -> Vec<PathBuf> {
+    let mut places = vec![canonical_spelling(path)];
+    let mut give = |place: PathBuf| {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    };
+    let mut reached = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for followed in 0..=FOLLOWED_LINKS {
+        match follow_first_link(&reached) {
+            None => {
+                give(canonical_spelling(&reached));
+                break;
+            }
+            Some(_) if followed == FOLLOWED_LINKS => break,
+            Some((link, next)) => {
+                give(link);
+                reached = next;
+            }
+        }
+    }
+    places
+}
+
+/// The own place of the first link on `path`, from the root down, and `path` with that link
+/// replaced by what it leads to. `None` when no prefix of `path` is a link that can be read.
+fn follow_first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    // Without a trailing separator, which would have the system follow a link at the end of the
+    // path instead of reading it.
+    let path = path.components().as_path();
+    let prefixes: Vec<&Path> = path.ancestors().collect();
+    prefixes.into_iter().rev().find_map(|prefix| {
+        // Only the root and `..` have no name, and neither is a link.
+        let (parent, name) = (prefix.parent()?, prefix.file_name()?);
+        let text = prefix.read_link().ok()?;
+        let mut next = parent.join(text);
+        next.extend(path.strip_prefix(prefix).ok()?);
+        Some((canonical_spelling(parent).join(name), next))
+    })
 }
 
 #[must_use]

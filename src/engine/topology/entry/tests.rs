@@ -493,11 +493,12 @@ const _: () = {
 
 /// A run's folder in the private root's `runs` may be a link to storage elsewhere, and what it
 /// leads to is that run's private half: a mount that is it, lies inside it or contains it is
-/// refused, and one beside it is not.
+/// refused, and one beside it is not. That holds while nothing is where the link leads, because a
+/// mount around that place could create it.
 #[test]
 fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
     use crate::runner::container::resolve::{canonical_spelling, refuse_excluded};
-    use crate::workspace_manager::fixture::{create_dir, git, link_directory};
+    use crate::workspace_manager::fixture::{create_dir, git, link_directory, remove_dir};
 
     let tree = scratch("entry-linked-run-folder");
     // On Windows the canonical spelling leaves out the verbatim prefix, which the command behind
@@ -510,7 +511,9 @@ fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
     let kept = elsewhere.join("kept");
     let inside = kept.join("inside");
     let beside = elsewhere.join("beside");
-    for directory in [&repo, &private_root, &inside, &beside] {
+    let around = root.join("around");
+    let removed = around.join("removed");
+    for directory in [&repo, &private_root, &inside, &beside, &removed] {
         create_dir(directory);
     }
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -527,18 +530,18 @@ fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
     };
 
     let mut wrong = Vec::new();
-    let mut ask = |stage: &str, relations: [Option<&str>; 4]| {
+    let mut ask = |stage: &str, refusals: [Option<(&str, &Path)>; 5]| {
         let context = mount_context(&selection, &repo, &private_root)
             .unwrap_or_else(|error| panic!("{stage}: the mount context binds: {error}"));
-        for (source, relation) in [&kept, &inside, &elsewhere, &beside]
+        for (source, refusal) in [&kept, &inside, &elsewhere, &beside, &around]
             .into_iter()
-            .zip(relations)
+            .zip(refusals)
         {
-            let expected = relation.map(|relation| {
+            let expected = refusal.map(|(relation, place)| {
                 format!(
                     "its source {relation} `{}`, a run's private half, which a link in the \
                      private root's `runs` names",
-                    canonical_spelling(&kept).display()
+                    canonical_spelling(place).display()
                 )
             });
             let got = refuse_excluded(source, context.excluded());
@@ -556,13 +559,23 @@ fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
         }
     };
 
-    ask("no `runs`", [None; 4]);
+    ask("no `runs`", [None; 5]);
     create_dir(&runs.join("01ORDINARYRUN"));
-    ask("an ordinary run folder", [None; 4]);
+    ask("an ordinary run folder", [None; 5]);
     link_directory(&kept, &runs.join("01LINKEDRUN"));
+    let is = Some(("is", kept.as_path()));
+    let lies_inside = Some(("lies inside", kept.as_path()));
+    let contains = Some(("contains", kept.as_path()));
     ask(
         "a linked run folder",
-        [Some("is"), Some("lies inside"), Some("contains"), None],
+        [is, lies_inside, contains, None, None],
+    );
+    link_directory(&removed, &runs.join("01REMOVEDRUN"));
+    remove_dir(&removed);
+    let contains_removed = Some(("contains", removed.as_path()));
+    ask(
+        "a linked run folder that was removed",
+        [is, lies_inside, contains, None, contains_removed],
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
