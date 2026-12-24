@@ -333,22 +333,13 @@ fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError>
     })
 }
 
-/// Publish `record` in the run's own folder, never through a link to another place, refusing as
-/// already answered if another was published first.
+/// Publish `record` in the run's own folder, refusing as already answered if another was published
+/// first. `stage_answer` refuses a folder that is a link, for every caller.
 fn publish(
     answers: &Path,
     id: &QuestionId,
     record: &interaction::AnswerRecord,
 ) -> Result<(), UpstrokeError> {
-    if !std::fs::symlink_metadata(answers).is_ok_and(|entry| entry.is_dir()) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "{} is a link and not the run's own folder, so an answer there could reach \
-                 another run; nothing was written",
-                answers.display()
-            ),
-        });
-    }
     match interaction::write_answer(answers, id, record)? {
         interaction::AnswerPublication::Published => Ok(()),
         interaction::AnswerPublication::AlreadyAnswered => {
@@ -489,7 +480,9 @@ mod tests {
 
         let refused = answer(&repo, "q-02DEF", Reply::Option(1)).expect_err("a linked folder");
         assert!(
-            refused.to_string().contains("nothing was written"),
+            refused
+                .to_string()
+                .contains("no answer was read or written"),
             "{refused}"
         );
         assert_eq!(std::fs::read_dir(&other).expect("the folder").count(), 0);

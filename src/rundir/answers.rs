@@ -49,6 +49,10 @@ impl StagedAnswer {
 ///
 /// # Errors
 ///
+/// A link, or anything else that is not a folder, is refused where the answers
+/// folder should be, and nothing is staged: an answer put there could reach
+/// another run. A folder that is not there is an I/O error.
+///
 /// A serialization failure stages nothing. An I/O error creating the file
 /// leaves nothing; one writing it removes the staged file, or leaves it,
 /// partly written, as `.partial` residue only if that removal fails too. The
@@ -60,6 +64,8 @@ pub fn stage_answer<T: Serialize>(
     hooks: &mut dyn RunDirHooks,
 ) -> Result<StagedAnswer, UpstrokeError> {
     funnel(hooks, EffectSiteId::Answer(AnswerSite::StageWrite), || {
+        // A folder that is not there yet fails at the open below, as an I/O error.
+        own_entry(answers, fs::Metadata::is_dir)?;
         let staged = answers.join(format!(
             "{component}.json.{}-{}.partial",
             std::process::id(),

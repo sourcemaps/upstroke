@@ -1464,6 +1464,31 @@ mod tests {
             .collect()
     }
 
+    /// The writer a library caller has refuses a linked folder, as `upstroke answer` does.
+    #[cfg(unix)]
+    #[test]
+    fn the_answer_writer_refuses_a_linked_folder_for_every_caller() {
+        let tree = scratch("linked-answers");
+        let (other, linked) = (tree.path().join("other"), tree.path().join("linked"));
+        std::fs::create_dir(&other).expect("another run's answers");
+        std::os::unix::fs::symlink(&other, &linked).expect("link");
+        let id = QuestionId::from("q-LINKED");
+        let record = AnswerRecord::unattributed(Answer::Declined);
+        let refused = write_answer(&linked, &id, &record).expect_err("a linked folder");
+        assert!(
+            matches!(&refused, UpstrokeError::Refused { message }
+                if message.contains("no answer was read or written")),
+            "{refused}"
+        );
+        assert!(residue_of(&other).is_empty(), "{:?}", residue_of(&other));
+        assert_eq!(
+            write_answer(&other, &id, &record).expect("a folder of its own"),
+            AnswerPublication::Published
+        );
+        let missing = write_answer(&tree.path().join("none"), &id, &record).expect_err("no folder");
+        assert!(matches!(missing, UpstrokeError::Io { .. }), "{missing}");
+    }
+
     #[test]
     fn an_attributed_answer_file_is_read_back_with_its_ruling() {
         let tree = scratch("ruling");
