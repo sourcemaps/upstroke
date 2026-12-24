@@ -2240,6 +2240,13 @@ if isinstance(gh_rel_job, dict):
             str(dl_with.get("merge-multiple", "")).lower() == "true",
             f"github-release actions/download-artifact must set merge-multiple: true, got {dl_with.get('merge-multiple')!r}",
         )
+        wanted_pattern = (
+            "upstroke-{" + ",".join(asset[len("upstroke-"):] for asset in canonical_assets) + "}"
+        )
+        check(
+            dl_with.get("pattern") == wanted_pattern,
+            f"github-release actions/download-artifact must set pattern to '{wanted_pattern}', got {dl_with.get('pattern')!r}",
+        )
     action_indices = [
         i for i, s in enumerate(gh_steps)
         if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
@@ -4249,150 +4256,165 @@ def run_d2c_maintaining_negative_controls(maint_text):
     return nc_errors
 
 
-# A job whose whole name matches only tests. Every other job counts as one that
-# ships, also a job that is added later.
-TEST_JOB_RE = re.compile(r"verify|test-.+|build-tests-.+")
+# The actions the release workflow may use. Whoever adds one first reads whether it restores a cache.
+RELEASE_ACTIONS = {
+    "actions/checkout",
+    "actions/download-artifact",
+    "actions/setup-node",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "dtolnay/rust-toolchain",
+    "rust-lang/crates-io-auth-action",
+    "softprops/action-gh-release",
+}
 
 
-def check_shipping_jobs_restore_no_cache(rel_dict):
-    """No job that ships may restore a cache.
+def check_release_restores_no_cache(rel_raw_text):
+    """No job of the release workflow may restore a cache. A tag's run can read one that a run on `master` saved, and nothing
+    verifies it. That includes the test jobs, whose code runs in the same workflow run as the jobs that publish.
 
-    A tag's run can read a cache that a run on `master` saved, and nothing
-    verifies it. A bad entry in a test job could falsify a test, not a shipped
-    file. This reads each action's name and its `cache` input, not what an
-    action or a script does by itself.
+    This reads the file's text, so the YAML form doesn't matter. It is aimed at mistakes made in good faith. It doesn't see what
+    a listed action or a script does by itself, or a word hidden on purpose, for example by a YAML escape.
     """
+    uses_key_re = re.compile(r"""(?<![\w-])uses["']?\s*:""", re.IGNORECASE)
+    uses_line_re = re.compile(r"(?:- )?uses: ([^\s@]+)@[0-9a-f]{40}(?: +#.*)?")
+    cache_off_line = "package-manager-cache: false"
+
     cache_errors = []
-    cache_jobs = rel_dict.get("jobs") if isinstance(rel_dict, dict) else None
-    if not isinstance(cache_jobs, dict):
-        return cache_errors
-    for job_id, job in cache_jobs.items():
-        if TEST_JOB_RE.fullmatch(job_id) or not isinstance(job, dict):
+    setup_node_count = 0
+    cache_off_count = 0
+    for raw_ln in rel_raw_text.splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith("#"):
             continue
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            continue
-        for step in steps:
-            if not isinstance(step, dict):
-                continue
-            action = step.get("uses")
-            if isinstance(action, str) and "cache" in action.split("@", 1)[0].lower():
+        if uses_key_re.search(ln):
+            m = uses_line_re.fullmatch(ln)
+            if m is None or m.group(1) not in RELEASE_ACTIONS:
                 cache_errors.append(
-                    f"{job_id} job must not restore a cache into a shipped file, found {action!r}"
+                    f"release.yml may only use a listed action, as `uses: NAME@<40 hex>`, found {ln!r}"
                 )
-            inputs = step.get("with")
-            cache_input = inputs.get("cache") if isinstance(inputs, dict) else None
-            if cache_input is not None and str(cache_input).lower() not in ("", "false"):
-                cache_errors.append(
-                    f"{job_id} job must not restore a cache into a shipped file, found the input cache: {cache_input!r}"
-                )
+            elif m.group(1) == "actions/setup-node":
+                setup_node_count += 1
+        if ln == cache_off_line:
+            cache_off_count += 1
+        elif "cache" in ln.lower():
+            cache_errors.append(f"release.yml must not restore a cache, found {ln!r}")
+    if cache_off_count != setup_node_count:
+        cache_errors.append(
+            "release.yml must set `package-manager-cache: false` once for each actions/setup-node step, "
+            f"found {cache_off_count} for {setup_node_count}"
+        )
     return cache_errors
 
 
-def run_shipping_jobs_cache_negative_controls(rel_raw_text):
-    """Deterministic in-memory mutation tests for check_shipping_jobs_restore_no_cache."""
+def run_release_cache_negative_controls(rel_raw_text):
+    """Deterministic in-memory mutation tests for check_release_restores_no_cache."""
+    # The controls need a clean workflow to add to.
+    if check_release_restores_no_cache(rel_raw_text):
+        return []
     nc_errors = []
 
-    # (case, text in the workflow, text that replaces it, message it must cause)
+    verify_step = "      - run: cargo fmt --check\n"
+    binaries_step = "      - name: Record toolchain version\n"
+    new_job = "  verify:\n"
+    actions_rule = "may only use a listed action"
+    word_rule = "must not restore a cache"
+    setup_node_rule = "once for each actions/setup-node step"
+
+    # (case, line in front of which the text is added, added text, rules that must speak)
     cases = [
         (
+            "verify-rust-cache",
+            verify_step,
+            "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n",
+            (actions_rule, word_rule),
+        ),
+        (
             "binaries-rust-cache",
-            "      - name: Record toolchain version\n",
-            (
-                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
-                "      - name: Record toolchain version\n"
-            ),
-            "binaries job must not restore a cache into a shipped file, "
-            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+            binaries_step,
+            "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n",
+            (actions_rule, word_rule),
         ),
         (
-            "crates-io-rust-cache",
-            "      - name: Authenticate to crates.io\n",
-            (
-                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
-                "      - name: Authenticate to crates.io\n"
-            ),
-            "crates-io job must not restore a cache into a shipped file, "
-            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+            "step-in-braces",
+            binaries_step,
+            "      - { uses: actions/checkout@0000000000000000000000000000000000000000 }\n",
+            (actions_rule,),
         ),
         (
-            "github-release-actions-cache",
-            "      - name: Verify all release archives before publication\n",
+            "reusable-workflow",
+            new_job,
             (
-                "      - uses: actions/cache@0000000000000000000000000000000000000000\n"
-                "        with:\n"
-                "          path: target\n"
-                "          key: release\n"
-                "      - name: Verify all release archives before publication\n"
+                "  another-archive:\n"
+                "    uses: ./.github/workflows/another-archive.yml\n"
             ),
-            "github-release job must not restore a cache into a shipped file, "
-            "found 'actions/cache@0000000000000000000000000000000000000000'",
+            (actions_rule,),
         ),
         (
-            "npm-actions-cache-restore",
-            "      - name: Setup Node.js\n",
-            (
-                "      - uses: actions/cache/restore@0000000000000000000000000000000000000000\n"
-                "        with:\n"
-                "          path: ~/.npm\n"
-                "          key: npm\n"
-                "      - name: Setup Node.js\n"
-            ),
-            "npm job must not restore a cache into a shipped file, "
-            "found 'actions/cache/restore@0000000000000000000000000000000000000000'",
+            "unlisted-action",
+            binaries_step,
+            "      - uses: actions/setup-go@0000000000000000000000000000000000000000\n",
+            (actions_rule,),
         ),
         (
-            "binaries-setup-python-cache-input",
-            "      - name: Record toolchain version\n",
+            "cache-input-in-braces",
+            binaries_step,
+            (
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with: { cache: pip }\n"
+            ),
+            (word_rule,),
+        ),
+        (
+            "cache-input-capital",
+            binaries_step,
             (
                 "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
                 "        with:\n"
-                "          cache: pip\n"
-                "      - name: Record toolchain version\n"
+                "          Cache: pip\n"
             ),
-            "binaries job must not restore a cache into a shipped file, found the input cache: 'pip'",
+            (word_rule,),
         ),
         (
-            "new-job-rust-cache",
-            "jobs:\n",
+            "package-manager-cache-true",
+            binaries_step,
             (
-                "jobs:\n"
-                "  another-archive:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    steps:\n"
-                "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n"
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          package-manager-cache: true\n"
             ),
-            "another-archive job must not restore a cache into a shipped file, "
-            "found 'Swatinem/rust-cache@0000000000000000000000000000000000000000'",
+            (word_rule,),
+        ),
+        (
+            "setup-node-without-its-line",
+            binaries_step,
+            "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n",
+            (setup_node_rule,),
         ),
     ]
-    for case_name, old, new, wanted in cases:
-        count = rel_raw_text.count(old)
+    lines = rel_raw_text.splitlines(keepends=True)
+    for case_name, anchor, added, rules in cases:
+        count = lines.count(anchor)
         if count != 1:
             nc_errors.append(
-                f"negative control {case_name!r}: expected exactly 1 occurrence of target anchor, found {count}"
+                f"negative control {case_name!r}: expected exactly 1 line {anchor!r}, found {count}"
             )
             continue
-        try:
-            mut_rel, _ = parse_workflow_yaml_text(
-                rel_raw_text.replace(old, new, 1), f"<negative-control:{case_name}>"
-            )
-        except Exception as exc:
+        at = lines.index(anchor)
+        got_errors = check_release_restores_no_cache("".join([*lines[:at], added, *lines[at:]]))
+        if len(got_errors) != len(rules) or any(
+            sum(rule in got for got in got_errors) != 1 for rule in rules
+        ):
             nc_errors.append(
-                f"negative control {case_name!r}: mutated workflow failed to parse: {exc}"
-            )
-            continue
-        got_errors = check_shipping_jobs_restore_no_cache(mut_rel)
-        if not any(wanted in got for got in got_errors):
-            nc_errors.append(
-                f"negative control {case_name!r}: expected diagnostic containing {wanted!r}, got {got_errors!r}"
+                f"negative control {case_name!r}: expected exactly 1 message from each of {rules!r} "
+                f"and no other, got {got_errors!r}"
             )
 
     return nc_errors
 
 
-errors.extend(check_shipping_jobs_restore_no_cache(rel))
-errors.extend(run_shipping_jobs_cache_negative_controls(rel_raw))
+errors.extend(check_release_restores_no_cache(rel_raw))
+errors.extend(run_release_cache_negative_controls(rel_raw))
 errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
 errors.extend(check_d2c_release_invariants(rel, rel_raw))

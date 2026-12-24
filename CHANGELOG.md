@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- Release archives and the crate are now built from scratch. The jobs that make them used to start
-  from a build cache kept between runs.
 - `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
   `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
   change that pool's `kind` to `api-key` and restart the capacity handler.
+- A release run now builds everything from scratch instead of starting from a build cache kept
+  between runs. It publishes only the five archives it built for that release.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
