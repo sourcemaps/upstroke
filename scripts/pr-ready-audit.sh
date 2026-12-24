@@ -75,10 +75,13 @@
 #   - the newest `upstroke-ci` and `upstroke-pr-policy` check runs on the head succeeded
 #   - the latest review comment by the trusted reviewer above (the `Reviewed head:` workflow form
 #     with its fenced JSON verdict, or the `<!-- upstroke-frontier-review -->` prose form) reviewed
-#     the head itself, or a commit the head differs from only by clean merge commits (git's own
+#     the head itself, or a commit the head differs from only by clean merges of its base (git's own
 #     merge of the two parents, the branch diff byte-identical before and after, and no gate
-#     edited by the pull request) and pushes confined to findings/ or reviews/FINDINGS.md
-#     (MAINTAINING step 5 keeps the review across both)
+#     edited by the pull request) and pushes that only add finding files: each branch commit adds
+#     regular .md files under findings/ with plain ASCII names it did not hold at the merge base,
+#     upper and lower case aside, and changes nothing else (MAINTAINING step 5 keeps the review
+#     across both). The ledger is findings/ without README.md and PROCESS.md, the old
+#     reviews/FINDINGS.md, and the old reviews/findings/
 #   - the review is against the pull request's own base: the workflow form must record its base
 #     commit, which must lie on the current base branch (and, for a base other than master, not
 #     on master); no base change may be recorded on the pull request after the review was
@@ -131,7 +134,8 @@
 # unreadable as `body-policy-failed:127`, a body the parser refused or that did not arrive whole
 # as `ledger-parse-failed` and `ledger-parse-incomplete`, a review that records no reviewed commit as
 # `review-records-no-reviewed-sha`, a finding-file listing that errored as
-# `finding-file-lookup-failed`, and a gate-edit check that could not run as
+# `finding-file-lookup-failed`, a base and a head with no commit in common as `no-merge-base`,
+# and a gate-edit check that could not run as
 # `gate-edit-check-failed`; an unreadable ruleset list or open-pull-request list refuses the whole
 # run before the first pull request is judged. Every list request is paginated, because a first
 # page is not a list and 30 rows of nothing hid an active ruleset on page two.
@@ -181,8 +185,10 @@
 # `printf`, and a read that needs a file gets a real one whose write is checked.
 #
 # Other states: NEEDS-ATTEST (the head moved past the reviewed commit by more than clean merges
-# and ledger pushes: a repair-only push the owner reads and attests under step 5, a merge commit
-# that is not git's own merge of its parents, or a new change that needs another pass), MANUAL
+# and added findings: a repair-only push the owner reads and attests under step 5; any other change
+# to the ledger, `ledger-rewrite`, which step 5 has read too and which repairs no `fixed` row; a
+# merge commit that is not git's own merge of the base; or a new change that needs another
+# pass), MANUAL
 # (the review is prose the audit cannot judge: findings without ids, or a severity token outside
 # the numbered findings, so a person reads it), and NOT-READY with the blockers listed. MANUAL is
 # decided from the blocker array itself, by expansion, with no command in the condition: written
@@ -215,7 +221,7 @@
 # that exists only in prose does not reach the audit, and the deferring implementor's row asserts
 # there is none (MAINTAINING step 5 binds them). A merge-in is checked on step 5's terms: git's
 # own merge of its parents, the branch diff byte-identical before and after, no gate edited by the
-# pull request, and no branch commit outside the ledger. Of the policy validators the
+# pull request, and no branch commit that does more than add findings. Of the policy validators the
 # `upstroke-pr-policy` check runs, the audit runs validate-pr-body.sh and, as before, no other:
 # validate-pr-ledger-evidence.sh and validate-pr-branch.sh reach READY only through that check's
 # conclusion. And it samples the checks before it fetches the body, as before, so a body edited
@@ -235,6 +241,7 @@
 # request blocks as `body-policy-failed:127`.
 
 set -euo pipefail
+shopt -u nocasematch   # inherited through BASHOPTS, it reads `Findings/` as the ledger below
 
 # ---- the lane table -------------------------------------------------------------------------
 
@@ -554,7 +561,7 @@ audit_state() {
   done
   if ((hard)); then
     state=NOT-READY
-  elif [[ "$moved" == repairs || "$moved" == merge-edits:* ]]; then
+  elif [[ "$moved" == repairs || "$moved" == ledger-rewrite || "$moved" == merge-edits:* ]]; then
     state=NEEDS-ATTEST
   elif ((manual)); then
     state=MANUAL
@@ -868,6 +875,17 @@ main() {
     exit 2
   fi
 
+  # Neither the folder, the locale nor a Git setting of whoever starts this may decide an answer.
+  # Git reads paths and `diff.relative` from the current folder, and bash folds case by the locale,
+  # so everything below runs at the checkout's top and in C. A replace ref or a graft shows git a
+  # history nobody pushed, so neither is read; a graft file that cannot exist draws no hint.
+  local top
+  local -x LC_ALL=C
+  local -x GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null/none
+  if ! top="$(git rev-parse --show-toplevel)" || [[ -z "$top" ]] || ! cd -- "$top"; then
+    echo "refusing: this folder is in no git checkout, so there are no commits to judge." >&2
+    exit 2
+  fi
   repo="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
   local owner_login owner_type
   owner_login="$(gh api "repos/$repo" --jq .owner.login)"
@@ -1164,19 +1182,30 @@ audit_one() {
     # refs/pull/N/head is the head whatever repository it lives in; a fork's branch is not on
     # origin, so fetching by branch name would leave the head and the reviewed commit unknown.
     git fetch -q origin "refs/pull/$pr/head" "$base" master 2>/dev/null || true
+    # One base for every question below: the name can move between two of them, the commit cannot. It
+    # is spelt out, or a tag or a local branch called `origin/master` answers for it. A shortened SHA
+    # is a name too, so a review's commits count only as full hashes.
+    local base_sha
+    base_sha="$(git rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}")" || base_sha=""
     if [[ "$kind" == json && "$review_base" == "-" ]]; then
       blockers+=("review-records-no-base")          # the workflow form always records base_sha; one without it is not judged
     elif [[ "$review_base" != "-" ]]; then
-      if ! git cat-file -e "$review_base^{commit}" 2>/dev/null \
-        || ! git merge-base --is-ancestor "$review_base" "origin/$base"; then
+      if ((${#review_base} != 40)) || ! git cat-file -e "$review_base^{commit}" 2>/dev/null \
+        || ! git merge-base --is-ancestor "$review_base" "$base_sha"; then
         blockers+=("review-base-not-on-$base:${review_base:0:7}")
-      elif [[ "$base" != master ]] && git merge-base --is-ancestor "$review_base" origin/master; then
-        blockers+=("review-base-on-master-not-$base:${review_base:0:7}")
+      elif [[ "$base" != master ]]; then
+        # Only git's own "no", a status of 1, clears this: with no `origin/master` to ask it is 128.
+        local on_master=0
+        git merge-base --is-ancestor "$review_base" refs/remotes/origin/master || on_master=$?
+        ((on_master != 0)) || blockers+=("review-base-on-master-not-$base:${review_base:0:7}")
+        ((on_master <= 1)) || blockers+=("base-unresolved:master")
       fi
     elif [[ "$base" != master ]]; then
       blockers+=("manual:prose-review-records-no-base-and-base-is-$base")
     fi
-    if ! git cat-file -e "$reviewed^{commit}" 2>/dev/null; then
+    if [[ -z "$base_sha" ]]; then
+      blockers+=("base-unresolved:$base")
+    elif ((${#reviewed} != 40)) || ! git cat-file -e "$reviewed^{commit}" 2>/dev/null; then
       blockers+=("reviewed-sha-unknown:${reviewed:0:7}")
     elif ! git merge-base --is-ancestor "$reviewed" "$head"; then
       blockers+=("reviewed-not-ancestor:${reviewed:0:7}")
@@ -1186,11 +1215,16 @@ audit_one() {
       # resolution or a third parent is a new change that `--no-merges` below would hide), the
       # branch's diff against its base is byte-identical before and after the merge, and the pull
       # request edits no gate. Anything wider is reviewed again.
-      local merge_edits="" merges m expected before after touched t rest outside
-      merges="$(git rev-list --merges "$reviewed..$head" --not "origin/$base")"
+      local merge_edits="" merges m expected before after touched t rest held="" bases name own other
+      local -a whole=(--no-ext-diff --no-textconv --ignore-submodules=none)   # whatever the settings
+      # Step 5's gates: step 7's list, the files that configure cargo, clippy and the test runner, and
+      # the scratch tree the CI-contract tests build in.
+      local -a gates=(.github .config .cargo rust-toolchain rust-toolchain.toml clippy.toml Cargo.toml
+        scripts effects src/effects src/effects.rs src/rundir/scratch_tree.rs)
+      merges="$(git rev-list --merges "$reviewed..$head" --not "$base_sha" --)"
       for m in $merges; do
         local parents
-        if ! parents="$(git rev-list --parents -n 1 "$m")"; then merge_edits="$m"; break; fi
+        if ! parents="$(git rev-list --parents -n 1 "$m" --)"; then merge_edits="$m"; break; fi
         # Exactly a commit and two parents, matched by expansion: `wc -w <<< "$parents"` is a
         # here-string bash may not be able to spill, and an empty substitution in an arithmetic
         # test is a syntax error rather than an answer.
@@ -1200,24 +1234,38 @@ audit_one() {
         fi
         [[ "$(git rev-parse "$m^{tree}")" == "$expected" ]] || { merge_edits="$m"; break; }
         # Byte-identical branch diff: the branch side against its base before the merge, and the
-        # merge against the side it merged in, must be the same patch.
-        before="$(git diff "$(git merge-base "$m^1" "$m^2")" "$m^1" | git hash-object --stdin)"
-        after="$(git diff "$m^2" "$m" | git hash-object --stdin)"
+        # merge against the side it merged in, must be the same patch. The side merged in is the one
+        # the base has; a merge made on master has it as its first parent. With neither parent in the
+        # base, nothing says whose patch is whose, so the merge is not judged clean.
+        own="$m^1" other="$m^2"
+        if git merge-base --is-ancestor "$m^1" "$base_sha"; then own="$m^2"; other="$m^1"; fi
+        git merge-base --is-ancestor "$other" "$base_sha" || { merge_edits="$m"; break; }
+        before="$(git diff "${whole[@]}" "$(git merge-base "$own" "$other")" "$own" -- | git hash-object --stdin)"
+        after="$(git diff "${whole[@]}" "$other" "$m" -- | git hash-object --stdin)"
         [[ "$before" == "$after" ]] || { merge_edits="$m"; break; }
       done
+      # Each branch commit's own changes, one record per path with its modes and status; what the
+      # base already has arrived through a merge-in. Read before the verdict above is used, so a
+      # commit git cannot read ends the audit instead of standing behind that verdict.
+      touched="$(git rev-list --no-merges "$reviewed..$head" --not "$base_sha" -- \
+        | git -c core.quotePath=true diff-tree --stdin -r --root --raw --no-abbrev --no-renames \
+          --no-commit-id --ignore-submodules=none)"
+      # Names the ledger held at the merge base: adding one again edits that finding, and the merge
+      # applies the edit even where the base has renamed the file since.
+      bases="$(git merge-base --all "$base_sha" "$head")" || blockers+=("no-merge-base")
+      for m in $bases; do held+=$'\n'"$(git ls-tree -r --full-tree --name-only "$m" -- findings/)"; done
+      held="${held,,}"$'\n'
       if [[ -n "$merges" && -z "$merge_edits" ]]; then
         # Read into a variable first: as a pipeline inside the condition, a `git diff` that failed
         # made the condition false, which is the same as "this pull request edits no gate" -- the
         # exemption granted by a read that did not happen.
         local gate_edits
-        if ! gate_edits="$(git diff --name-only "origin/$base...$head" -- .github/workflows .github/scripts)"; then
+        if ! gate_edits="$(git diff "${whole[@]}" --name-only "$base_sha...$head" -- "${gates[@]}")"; then
           blockers+=("gate-edit-check-failed")
         elif [[ -n "$gate_edits" ]]; then
           blockers+=("review-stale:gate-edit-with-merge-in")   # step 5: no exemption for a gate-editing pull request
         fi
       fi
-      # Commits the base already has arrived through a merge-in; only the branch's own count.
-      touched="$(git log --no-merges --name-only --format= "$reviewed..$head" --not "origin/$base" | sort -u)"
       if [[ -n "$merge_edits" ]]; then
         moved="merge-edits:${merge_edits:0:7}"
       elif [[ -z "$touched" ]]; then
@@ -1229,25 +1277,23 @@ audit_one() {
         # push, and a here-string bash could not spill to a temporary file returns that same 1
         # with grep never run -- so a head moved by repairs, which is NEEDS-ATTEST, would have
         # audited as ledger-only, which is READY.
-        outside=0
+        moved="ledger-only"
         rest="$touched"
         while [[ -n "$rest" ]]; do
           t="${rest%%$'\n'*}"
           if [[ "$rest" == *$'\n'* ]]; then rest="${rest#*$'\n'}"; else rest=""; fi
-          # An empty path is not a ledger path. `grep -v` returned a blank line as a line outside
-          # the ledger and this must agree with it: the rewrite is here to stop a failed read
-          # granting the exemption, not to widen who gets it.
-          # Either ledger prefix, for the reason finding_file_count gives: `$reviewed..$head` is
-          # the caller's range and a head cut before 2026-09-12 carries the ledger at
-          # reviews/findings/. Unwidened, a ledger-only push on such a head read as `repairs`,
-          # which is NEEDS-ATTEST -- the conservative direction, unlike the count above, but wrong
-          # about the same tree. reviews/FINDINGS.md is the closed ledger FILE and is a separate
-          # name, differing from the moved directory only in case.
-          [[ "$t" == findings/* || "$t" == reviews/findings/* || "$t" == reviews/FINDINGS.md ]] && continue
-          outside=1
-          break
+          # Only a regular .md file added under findings/ keeps the review; git quotes a name that is
+          # not plain ASCII, so such a name is no addition here. Anything else in the ledger is a
+          # rewrite; the two documents, like every other path, are repairs.
+          name="${t##*$'\t'}"
+          case "$name" in
+            findings/README.md | findings/PROCESS.md) moved="repairs"; break ;;
+            findings/* | reviews/FINDINGS.md | reviews/findings/* | '"findings/'* | '"reviews/findings/'*)
+              [[ "$t" == :000000\ 100644\ *\ A$'\t'findings/*.md \
+                && "$held" != *$'\n'"${name,,}"$'\n'* ]] || moved="ledger-rewrite" ;;
+            *) moved="repairs"; break ;;
+          esac
         done
-        if ((outside)); then moved="repairs"; else moved="ledger-only"; fi
       fi
     fi
   fi

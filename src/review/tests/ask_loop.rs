@@ -206,6 +206,7 @@ fn a_second_judge_drives_the_same_two_invocations_with_its_own_reask_text() {
             noun: "review",
             pass: "review pass",
             accept,
+            spent: None,
         };
         let mut judge = |answer: &str| match answer {
             "yes" => Judged::Accepted(()),
@@ -319,6 +320,7 @@ fn the_budget_is_measured_from_the_callers_instant() {
         noun: "review",
         pass: "review pass",
         accept: Acceptance::AsReturned,
+        spent: None,
     };
     let mut judged = 0;
     let mut judge = |answer: &str| {
@@ -450,4 +452,129 @@ fn completed_within_budget_refuses_a_timeout_before_a_failed_status_and_a_failed
     }
     assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
     assert_eq!(judged, 0, "the judge was not asked about the failure");
+}
+
+fn priced(detail: &'static str, cost_usd: Option<f64>) -> Call {
+    Call::Reply(Reply {
+        cost_usd,
+        ..reply(OutcomeStatus::Completed, detail)
+    })
+}
+
+#[test]
+fn an_unusable_price_counts_as_unknown_in_either_call() {
+    let tree = review_tree("review-unusable-price");
+    let root = tree.path().to_path_buf();
+    let first = root.join("price-review.json");
+    let reask = root.join("price-review-reask.json");
+    let unwritable = root.join("absent").join("price-review.json");
+    let ask = |prices: [f64; 2], transcripts: [&Path; 2]| {
+        let [asked_first, re_asked] = prices.map(Some);
+        let helper = scripted(vec![priced("no", asked_first), priced("yes", re_asked)]);
+        let (asked, judged) = ask_scripted_watched(&helper, &root, transcripts, &|_| {});
+        let outcome = asked.expect("a price is not an error");
+        let answer = (format!("{:?}", outcome.result), outcome.invocations, judged);
+        ((outcome.cost_usd, outcome.cost_reports), answer)
+    };
+    let good = 0.25;
+
+    let both_written = [first.as_path(), reask.as_path()];
+    let (_, (accepted, ..)) = ask([good, good], both_written);
+    assert_eq!(accepted, "Accepted(())", "the re-ask's yes is accepted");
+    let reask_unwritable = [first.as_path(), unwritable.as_path()];
+    let (_, (failed, ..)) = ask([good, good], reask_unwritable);
+    assert!(failed.contains("transcript write failed"), "{failed}");
+
+    for unusable in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.25] {
+        for transcripts in [both_written, reask_unwritable] {
+            let context = format!("{unusable} with {transcripts:?}");
+            let (cost, answer) = ask([good, good], transcripts);
+            assert_eq!(cost, (Some(0.5), 2), "{context}: two good prices");
+            for (prices, expected) in [
+                ([unusable, good], (Some(0.25), 1)),
+                ([good, unusable], (Some(0.25), 1)),
+                ([unusable, unusable], (None, 0)),
+            ] {
+                let (cost, same) = ask(prices, transcripts);
+                assert_eq!(cost, expected, "{context}: {prices:?}");
+                assert_eq!(same, answer, "{context}: {prices:?} changes nothing else");
+            }
+        }
+
+        let first_unwritable = [unwritable.as_path(), reask.as_path()];
+        let (cost, answer) = ask([good, good], first_unwritable);
+        assert_eq!(cost, (Some(0.25), 1), "only the first call ran");
+        let (cost, same) = ask([unusable, good], first_unwritable);
+        assert_eq!(cost, (None, 0), "{unusable} in a first call not written");
+        assert_eq!(same, answer, "{unusable} changes nothing else");
+    }
+}
+
+#[test]
+fn a_caller_that_is_told_no_cost_leaves_out_an_unusable_price_too() {
+    let tree = review_tree("review-untold-cost");
+    let root = tree.path().to_path_buf();
+    let helper = scripted(vec![priced("no", Some(0.25)), priced("yes", Some(-0.25))]);
+    let budget = Duration::from_secs(60);
+    let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+    let outcome = asked.expect("a price is not an error");
+    assert!(
+        matches!(outcome.result, Asked::Accepted(())),
+        "the re-ask's yes is accepted: {outcome:?}"
+    );
+    assert_eq!((outcome.invocations, judged), (2, 2), "both replies count");
+    assert_eq!(
+        (outcome.cost_usd, outcome.cost_reports),
+        (Some(0.25), 1),
+        "the re-ask's price is no amount, so the first reply's is the only one"
+    );
+}
+
+#[test]
+fn a_pass_tells_its_cost_after_each_reply_and_before_a_re_ask_that_never_returns() {
+    use crate::error::ProcessFate;
+
+    let tree = review_tree("review-told-cost");
+    let root = tree.path().to_path_buf();
+    let first = root.join("told-review.json");
+    let reask = root.join("told-review-reask.json");
+    let unwritable = root.join("absent").join("told-review.json");
+    let written = [first.as_path(), reask.as_path()];
+    // Each total the pass told, with the number of calls that had run by then.
+    let watch = |calls: Vec<Call>, transcripts: [&Path; 2]| {
+        let helper = scripted(calls);
+        let told = std::cell::RefCell::new(Vec::new());
+        let spent = |total: Option<f64>| {
+            let ran = helper.ran.lock().expect("the calls run").len();
+            told.borrow_mut().push((ran, total));
+        };
+        let (asked, _) = ask_scripted_watched(&helper, &root, transcripts, &spent);
+        (asked, told.take())
+    };
+
+    let never_returns = || Call::Fails(ProcessFate::Unresolved);
+    let (asked, told) = watch(vec![priced("no", Some(0.25)), never_returns()], written);
+    let failed = asked.expect_err("a re-ask that may still run is the caller's error");
+    assert_eq!(told, [(1, Some(0.25))], "told once, before the re-ask ran");
+    assert_eq!(failed.cost_usd, Some(0.25), "the error carries it too");
+
+    for transcripts in [written, [first.as_path(), unwritable.as_path()]] {
+        let two = vec![priced("no", Some(0.25)), priced("yes", Some(0.25))];
+        let (asked, told) = watch(two, transcripts);
+        let outcome = asked.expect("two priced replies are not an error");
+        assert_eq!(told, [(1, Some(0.25)), (2, Some(0.5))], "{transcripts:?}");
+        assert_eq!(outcome.cost_usd, Some(0.5), "{transcripts:?}");
+    }
+
+    let (asked, told) = watch(vec![priced("no", None), never_returns()], written);
+    let failed = asked.expect_err("without a price, the re-ask is the caller's error still");
+    assert_eq!(told, [(1, None)], "a reply without a price is told as well");
+    assert_eq!(failed.cost_usd, None);
+
+    let unpriced_first = vec![priced("no", None), priced("yes", Some(0.25))];
+    let (_, told) = watch(unpriced_first, written);
+    assert_eq!(told, [(1, None), (2, Some(0.25))]);
+
+    let (_, told) = watch(vec![Call::Fails(ProcessFate::Gone)], written);
+    assert!(told.is_empty(), "no reply, nothing to tell: {told:?}");
 }

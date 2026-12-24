@@ -13,6 +13,8 @@ mod binding_overrides;
 #[cfg(test)]
 mod candidate_records;
 #[cfg(test)]
+mod charges;
+#[cfg(test)]
 mod preparation_and_promotion;
 #[cfg(test)]
 mod settlements_and_closes;

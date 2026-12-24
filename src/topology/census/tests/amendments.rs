@@ -747,6 +747,268 @@ fn a_carrying_terminal_after_a_charged_record_is_refused_and_the_interrupted_one
     assert!(interrupted > 100, "{interrupted}");
 }
 
+/// Every attempt running in `fold` whose spend no `attempt_charged` has recorded: its task,
+/// generation and number.
+fn uncharged_attempts(fold: &TopologyFold) -> Vec<(TaskKey, GenerationId, AttemptNumber)> {
+    let mut running = Vec::new();
+    for key in every_key(fold) {
+        for held in fold.task(key).map_or(&[][..], |task| &task.generations) {
+            if let GenerationClass::InFlight { attempt } = held.class {
+                if held.spend_recorded != Some(attempt) {
+                    running.push((key, held.id, attempt));
+                }
+            }
+        }
+    }
+    running
+}
+
+fn counts_the_attempt_twice(detail: &str) -> bool {
+    detail.contains("an `attempt_charged` already records") && detail.contains("count it twice")
+}
+
+fn attempt_spend_already_recorded(error: &FoldError, kind: &str) -> bool {
+    matches!(error,
+        FoldError::InconsistentRecord { kind: refused, detail }
+            if *refused == kind && counts_the_attempt_twice(detail))
+}
+
+#[test]
+fn an_attempt_charge_is_admitted_for_every_running_attempt_and_moves_only_its_record() {
+    let mut admitted = 0_usize;
+    for member in family() {
+        let mut here = 0_usize;
+        for state in member.census.states() {
+            for (key, generation, attempt) in uncharged_attempts(&state.fold) {
+                let charge = attempt_charged(key, generation.0, attempt, Some(0.25));
+                let after =
+                    applied(&state.fold, std::slice::from_ref(&charge)).unwrap_or_else(|| {
+                        panic!(
+                            "{}: state {}: the charge for {} g{} a{} is admitted",
+                            member.name,
+                            state.id,
+                            label(key),
+                            generation.0,
+                            attempt.0
+                        )
+                    });
+                let before: Vec<_> = every_key(&state.fold)
+                    .into_iter()
+                    .filter_map(|other| state.fold.task(other).cloned())
+                    .collect();
+                let mut expected = before.clone();
+                expected
+                    .get_mut(key.index())
+                    .and_then(|task| {
+                        task.generations
+                            .iter_mut()
+                            .find(|held| held.id == generation)
+                    })
+                    .expect("the running attempt has a generation")
+                    .spend_recorded = Some(attempt);
+                assert_eq!(
+                    format!("{:?}", after.state()),
+                    format!("{:?}", state.fold.state()).replacen(
+                        &format!("tasks: {before:?}"),
+                        &format!("tasks: {expected:?}"),
+                        1
+                    ),
+                    "{}: state {}: the charge for {} moves `spend_recorded` of its generation \
+                     and nothing else",
+                    member.name,
+                    state.id,
+                    label(key)
+                );
+                here += 1;
+            }
+        }
+        assert!(here > 0, "{}: no attempt was charged", member.name);
+        admitted += here;
+    }
+    assert!(admitted > 1_000, "the sweep was not vacuous: {admitted}");
+}
+
+#[test]
+fn a_carrying_settlement_or_a_second_charge_after_an_attempt_charge_is_refused_and_the_interruption_admitted()
+ {
+    let mut covered: BTreeSet<(&'static str, &'static str)> = BTreeSet::new();
+    let mut charged = 0_usize;
+    let mut interrupted = 0_usize;
+    for member in family() {
+        let mut here = 0_usize;
+        for state in member.census.states() {
+            let running = uncharged_attempts(&state.fold);
+            if running.is_empty() {
+                continue;
+            }
+            let offered = classes(&state.fold);
+            for (key, generation, attempt) in running {
+                let mut carrying = Vec::new();
+                let mut interruptions = Vec::new();
+                for candidate in &offered {
+                    let (settles, of) = match &candidate.event.body {
+                        TopologyEventBody::AttemptFinished { data } => {
+                            (false, (data.key, data.generation, data.attempt))
+                        }
+                        TopologyEventBody::CandidatePrepared { data } => (
+                            false,
+                            (
+                                data.key,
+                                data.generation,
+                                AttemptNumber(data.attempt.attempt),
+                            ),
+                        ),
+                        TopologyEventBody::AttemptCharged { data } => {
+                            (false, (data.key, data.generation, data.attempt))
+                        }
+                        TopologyEventBody::AttemptInterrupted { data } => {
+                            (true, (data.key, data.generation, data.attempt))
+                        }
+                        _ => continue,
+                    };
+                    if of != (key, generation, attempt) {
+                        continue;
+                    }
+                    if settles {
+                        interruptions.push(candidate);
+                    } else if state.fold.plan_transition(&candidate.event).is_ok() {
+                        carrying.push(candidate);
+                    }
+                }
+
+                let charge = attempt_charged(key, generation.0, attempt, Some(0.25));
+                let resume = run_resumed(run_started_unauthenticated().runner);
+                for (case, prefix) in [
+                    ("open", vec![charge.clone()]),
+                    ("resumed", vec![charge, resume]),
+                ] {
+                    let at = format!("{}: state {} {case}", member.name, state.id);
+                    let fold = applied(&state.fold, &prefix)
+                        .unwrap_or_else(|| panic!("{at}: the charge and the resume are admitted"));
+                    let mut trace = state.trace.clone();
+                    trace.extend(prefix);
+                    // Replayed once for all the offers: each is then refused by a fold that
+                    // read the whole log, as it is when the log ends in the offer.
+                    let replayed = TopologyFold::replay(inputs_for(member.shape), &trace)
+                        .unwrap_or_else(|error| panic!("{at}: the log replays: {error}"));
+                    for candidate in &carrying {
+                        let kind = candidate.event.body.kind();
+                        let live = refusal_of(&fold, &candidate.event);
+                        assert!(
+                            attempt_spend_already_recorded(&live, kind),
+                            "{at}: `{}`: {live}",
+                            candidate.label
+                        );
+                        assert_eq!(
+                            refusal_of(&replayed, &candidate.event),
+                            live,
+                            "{at}: `{}` on replay",
+                            candidate.label
+                        );
+                        covered.insert((case, kind));
+                    }
+                    for candidate in &interruptions {
+                        for (how, fold) in [("live", &fold), ("on replay", &replayed)] {
+                            if let Err(error) = fold.plan_transition(&candidate.event) {
+                                panic!("{at}: `{}` {how}: {error}", candidate.label);
+                            }
+                        }
+                        interrupted += 1;
+                    }
+                }
+                here += 1;
+            }
+        }
+        assert!(here > 0, "{}: no attempt was charged", member.name);
+        charged += here;
+    }
+    assert!(charged > 1_000, "the sweep was not vacuous: {charged}");
+    assert_eq!(
+        interrupted,
+        2 * charged,
+        "each charged attempt is offered one interruption, before a resume and after it"
+    );
+    assert_eq!(
+        covered.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("open", "attempt_charged"),
+            ("open", "attempt_finished"),
+            ("open", "candidate_prepared"),
+            ("resumed", "attempt_charged"),
+            ("resumed", "attempt_finished"),
+            ("resumed", "candidate_prepared"),
+        ]
+    );
+}
+
+#[test]
+fn the_census_refuses_every_empty_charge_and_takes_a_priced_one_once() {
+    let (mut empty, mut taken, mut truncated, mut again) = (0_usize, 0_usize, 0_usize, 0_usize);
+    for member in family() {
+        let name = member.name;
+        let census = member.census;
+        for transition in census.transitions() {
+            let label = &*transition.label;
+            let from = transition.from;
+            if label.starts_with("attempt_charged/empty/") {
+                assert!(
+                    matches!(&transition.outcome,
+                        TransitionOutcome::Refused { reason }
+                            if reason.contains("a charge with nothing in it")),
+                    "{name}: state {from}: `{label}`: {:?}",
+                    transition.outcome
+                );
+                empty += 1;
+            }
+            if !label.starts_with("attempt_charged/priced/") {
+                continue;
+            }
+            match &transition.outcome {
+                TransitionOutcome::Accepted { to } => {
+                    let repeats: Vec<_> = census
+                        .outgoing(*to)
+                        .filter(|next| &*next.label == label)
+                        .collect();
+                    assert!(
+                        matches!(repeats.as_slice(),
+                            [repeat] if matches!(&repeat.outcome,
+                                TransitionOutcome::Refused { reason }
+                                    if counts_the_attempt_twice(reason))),
+                        "{name}: state {to}, reached through `{label}`, offers it once more and \
+                         refuses it: {repeats:?}"
+                    );
+                    taken += 1;
+                }
+                // The fold took the charge, and the ceiling on states kept what it led to out.
+                TransitionOutcome::Truncated => truncated += 1,
+                TransitionOutcome::Refused { reason } => {
+                    assert!(
+                        counts_the_attempt_twice(reason),
+                        "{name}: state {from}: `{label}`: {reason}"
+                    );
+                    assert!(
+                        census.states()[from]
+                            .trace
+                            .iter()
+                            .any(|event| event.body.kind() == "attempt_charged"),
+                        "{name}: state {from} refused `{label}` with no charge in its log"
+                    );
+                    again += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        taken > 100 && again > 100,
+        "the sweep was not vacuous: taken {taken}, refused again {again}"
+    );
+    assert_eq!(
+        empty,
+        taken + truncated + again,
+        "every running attempt is offered an empty charge and a priced one"
+    );
+}
+
 fn census_mount(target: &str, read_only: bool, object: u64) -> RecordedMount {
     RecordedMount {
         source: format!("/srv/census{target}"),

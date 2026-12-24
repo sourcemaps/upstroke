@@ -732,8 +732,8 @@ fn estimate_one(
                     notes.push(format!("a ceiling, not a measurement: {}", basis.unseen()));
                     if spend.unpriced > 0 {
                         notes.push(format!(
-                            "{} attempt(s) on this pool reported no spend, so even the draw behind that \
-                             ceiling is a floor (§13)",
+                            "{} attempt(s) on this pool reported no spend, or only part of it, so \
+                             even the draw behind that ceiling is a floor (§13)",
                             spend.unpriced
                         ));
                     }
@@ -882,8 +882,8 @@ pub fn strategy_preview(mode: &str, estimates: &[PoolEstimate]) -> Vec<String> {
         lines.push(format!(
             "exhausted now: {} — under a capacity-driven binder these would demote or defer \
              (§13); today a rate limit only defers the task that hit it, except that a schema-4 \
-             run runs a worker's task again at once on another pool of the same agent it does \
-             not hold exhausted (§19)",
+             run runs a worker's task again at once on another candidate pool of the same agent \
+             it does not hold exhausted (§19)",
             exhausted.join(", ")
         ));
     }

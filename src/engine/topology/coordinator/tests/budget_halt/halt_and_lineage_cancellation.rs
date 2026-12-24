@@ -277,6 +277,34 @@ pub(super) fn a_declined_embedded_question_stops_a_running_sibling_attempt() {
         kinds_of(&events)
     );
     assert_eq!(count(&events, "task_merged"), 1, "{:?}", kinds_of(&events));
+    let report =
+        crate::engine::RunReport::from_topology(wide.run.fold(), wide.run.events(), Vec::new());
+    let unpriced: Vec<_> = report
+        .tasks
+        .iter()
+        .filter(|task| task.cost_incomplete() || task.review_cost_incomplete)
+        .collect();
+    let [task] = unpriced.as_slice() else {
+        panic!("beta alone has a cost nobody knows: {report:#?}");
+    };
+    assert_eq!(task.id, "beta");
+    let [record] = task.attempts.as_slice() else {
+        panic!("beta's cancelled attempt has one row: {report:#?}");
+    };
+    assert_eq!(
+        (
+            record.attempt,
+            record.cost_usd,
+            record.reviews.len(),
+            record.failure.as_ref().map(|failure| failure.kind),
+        ),
+        (1, None, 0, Some(crate::ladder::FailureKind::Interrupted)),
+        "{report:#?}"
+    );
+    assert!(
+        report.total_is_floor(),
+        "beta's worker had started, so the total is a lower bound: {report:#?}"
+    );
     assert!(wide.run.invocations_balance(), "{:?}", wide.run.warnings());
     replay_equals_live(&wide);
 }

@@ -56,6 +56,9 @@ name and `SHA256SUMS` identify the commit.
 | Command | What it does |
 |---|---|
 | `upstroke connect` | Discovers agent CLIs and writes `~/.upstroke/pools.toml`. |
+| `upstroke skill status` | Shows where the skill that ships with Upstroke is installed, for each agent. |
+| `upstroke skill install --agent claude-code` | Opt-in: writes that skill to `~/.claude/skills/upstroke/SKILL.md`, so the agent you talk to knows how to plan and supervise runs. Also `codex`, `copilot` and `antigravity`. |
+| `upstroke skill uninstall --agent claude-code` | Deletes it again. |
 | `upstroke validate plan.md` | Prints the task graph, model chains, gates and reviewers, at zero spend. |
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
 | `upstroke plan --out plan.md --brief brief.md --dry-run` | Checks what drafting a plan from a brief would use: the output path, the brief, the settings and the model it would ask. Asks no model, writes nothing, spends nothing. Drafting is not built yet. A run may still refuse the pool named: its profile and sign-in are not checked. |
@@ -99,8 +102,8 @@ while you are present.
 Pools are user-level, in `~/.upstroke/pools.toml`, written by `upstroke connect`; routing, gates and
 budgets are repo-level, in `upstroke.toml`. Any of those settings can also be written once for the
 whole machine, in `~/.upstroke/upstroke.toml`: the repository's file is laid over it and wins
-wherever both speak. Zero config works; the configuration reference is
-[design/17](design/17_design_configuration_reference.md).
+wherever both speak, except that it can't widen a container you set up there. Zero config works;
+the configuration reference is [design/17](design/17_design_configuration_reference.md).
 ```toml
 [routing]
 fix = { chain = ["small", "mid", "frontier"], attempts_per = 2 }

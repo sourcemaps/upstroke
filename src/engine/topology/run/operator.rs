@@ -346,6 +346,7 @@ fn promote_candidate<O: Operator + ?Sized>(
             append_candidate_prepared(journal, pinned)
         })?
     };
+    operator.parts().0.spend.record(site.key, &record);
     let referenced = create_candidates_ref(manager, operator.registry(), promoting)?;
     let created = {
         let (run, seams, hooks) = operator.parts();

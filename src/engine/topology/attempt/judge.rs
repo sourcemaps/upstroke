@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::agent::AdapterSource;
 use crate::agent::proc::ProcessOutput;
 use crate::engine::attempt::review_failure;
@@ -18,8 +20,7 @@ use super::super::preflight::{Carried, Registering, Registrar, Slots};
 use super::super::seams::TopologyHooks;
 use super::super::select::Standing;
 use super::types::{
-    AttemptPlan, AttemptRun, GatePlan, NoReviewAccount, ReviewAccount, ReviewInputs, ReviewPasses,
-    ReviewerPlan,
+    AttemptPlan, AttemptRun, GatePlan, ReviewAccount, ReviewInputs, ReviewPasses, ReviewerPlan,
 };
 use super::{AttemptSite, Judgement, Judging, Verdict, captured_object_id};
 
@@ -203,6 +204,7 @@ impl Judge<'_> {
         judging: Judging<'_>,
         inputs: &ReviewInputs,
         invocations: &dyn Fn(u32) -> review::ReviewInvocations,
+        account: &mut dyn ReviewAccount,
     ) -> Result<Judgement, UpstrokeError> {
         let Judging {
             run,
@@ -246,7 +248,7 @@ impl Judge<'_> {
                 ));
             }
         }
-        Ok(self.judge(&subject, &mut NoReviewAccount)?)
+        Ok(self.judge(&subject, account)?)
     }
 
     pub fn judge(
@@ -375,8 +377,33 @@ impl Judge<'_> {
                     ),
                 })
             })?;
+            // Read before the pass starts. `record_of` runs between a reply's price and its charge,
+            // where a panic in the adapter would lose the price, so it does not call the adapter.
+            let adapter_id = adapter.id();
             let inputs = subject.inputs;
+            let record_of = |cost_usd: Option<f64>, unavailable: bool, failed: bool| {
+                super::super::super::classify::ReviewPassFacts {
+                    pass: reviewer.lens.name(),
+                    agent: &reviewer.profile.agent,
+                    model: &reviewer.profile.model,
+                    adapter: adapter_id,
+                    preflight_cli_version: reviewer.preflight_cli_version.clone(),
+                    effort: reviewer.profile.effort,
+                    pool: crate::engine::attempt::pool_option(&reviewer.profile.pool),
+                    cost_usd,
+                    unavailable,
+                    failed,
+                }
+                .record()
+            };
             let (outcome, through_the_pair, composed) = {
+                // While the pass runs, it is charged as one without a verdict, so the account
+                // has what its replies cost also when it ends in an error or a panic.
+                let running = RefCell::new(&mut *account);
+                let spent = |so_far: Option<f64>| {
+                    let record = record_of(so_far, true, true);
+                    running.borrow_mut().charge_so_far(&record);
+                };
                 let registering = Registering::new(
                     self.runner,
                     self.registrar,
@@ -404,6 +431,7 @@ impl Judge<'_> {
                         reviews_dir: &self.paths.reviews(),
                         stem: subject.stem.clone(),
                         timeout: reviewer.timeout,
+                        spent: Some(&spent),
                     },
                     &registering,
                     &(subject.invocations)(pass),
@@ -417,19 +445,7 @@ impl Judge<'_> {
             let cost_usd = outcome.cost_usd;
             let invocations = outcome.invocations;
             failure = review_failure(outcome.result, outcome.never_started);
-            let record = super::super::super::classify::ReviewPassFacts {
-                pass: reviewer.lens.name(),
-                agent: &reviewer.profile.agent,
-                model: &reviewer.profile.model,
-                adapter: adapter.id(),
-                preflight_cli_version: reviewer.preflight_cli_version.clone(),
-                effort: reviewer.profile.effort,
-                pool: crate::engine::attempt::pool_option(&reviewer.profile.pool),
-                cost_usd,
-                unavailable,
-                failed: failure.is_some(),
-            }
-            .record();
+            let record = record_of(cost_usd, unavailable, failure.is_some());
             account.charge(&record);
             reviews.push(record);
 

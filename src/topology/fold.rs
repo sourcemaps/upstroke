@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::events::RunOutcome;
 use crate::ir::{Plan, QuestionId, Tier};
-use crate::topology::events::{AmendOp, AmendmentId, PlanAmended};
+use crate::topology::events::{AmendOp, AmendmentId, AttemptCharged, PlanAmended};
 use crate::topology::events::{
     Answer4, AttemptFinished4, AttemptInterrupted4, AttemptNumber, AttemptSettlement,
     AttemptStarted4, BindingOverride, BudgetExceeded4, BudgetStop, CandidateLeaseEffect,
@@ -389,6 +389,11 @@ pub struct GenerationFold {
     pub lease: GenerationLease,
     pub attempts: u32,
     pub candidate: Option<PreparedCandidate>,
+    /// The attempt of this generation whose spend an `attempt_charged` has recorded, if any.
+    /// Only the attempt in flight can be charged, and the interruption that settles a charged
+    /// attempt closes its generation, so a generation has at most one charge and it is its last
+    /// attempt's.
+    pub spend_recorded: Option<AttemptNumber>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,6 +730,7 @@ mod parent_tests {
             lease: GenerationLease::Own,
             attempts: 0,
             candidate: None,
+            spend_recorded: None,
         }
     }
 

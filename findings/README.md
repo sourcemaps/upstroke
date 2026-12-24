@@ -141,6 +141,7 @@ findable.
   did move is its open rows: every one is a file here now, under the same `id`, so this directory
   is the tracked open-finding queue and that file is the history
   behind it. It is closed to new sections; new tracked findings come here.
-- **The review-preservation rule still applies.** `MAINTAINING.md` lets a push confined to the
-  ledger keep its frontier review; that exemption names this directory, so recording a
-  finding, or deleting a resolved one, does not cost a pass.
+- **The review-preservation rule still applies.** `MAINTAINING.md` step 5 lets a push that only adds
+  finding files keep its frontier review, so recording a finding does not cost a pass. Any other
+  change to the ledger after the review, deleting a resolved finding included, needs the recorded
+  read that step names. This file and `PROCESS.md` are not part of the ledger there.

@@ -7,6 +7,8 @@
 use super::*;
 
 #[cfg(test)]
+mod attempt_charges;
+#[cfg(test)]
 mod halts_declines_and_arrivals;
 #[cfg(test)]
 mod registry_refusals;
@@ -314,4 +316,135 @@ fn a_shutdown_answered_inside_a_retrys_wait_after_the_result_arrived_records_bot
 #[test]
 fn the_record_past_a_stop_leaves_the_run_stopped_for_what_follows() {
     retry_wait_shutdowns::the_record_past_a_stop_leaves_the_run_stopped_for_what_follows();
+}
+
+#[test]
+fn a_torn_candidate_append_leaves_the_live_total_with_the_log() {
+    attempt_charges::a_torn_candidate_append_leaves_the_live_total_with_the_log();
+}
+
+#[test]
+fn a_torn_settlement_append_leaves_the_live_total_with_the_log() {
+    attempt_charges::a_torn_settlement_append_leaves_the_live_total_with_the_log();
+}
+
+#[test]
+fn four_paid_workers_whose_snapshots_fail_use_up_the_ceiling_and_no_fifth_starts() {
+    attempt_charges::four_paid_workers_whose_snapshots_fail_use_up_the_ceiling_and_no_fifth_starts(
+    );
+}
+
+#[test]
+fn a_promotion_that_fails_before_its_append_charges_the_attempt_once() {
+    attempt_charges::a_promotion_that_fails_before_its_append_charges_the_attempt_once();
+}
+
+#[test]
+fn a_promotion_that_fails_after_its_append_records_no_charge() {
+    attempt_charges::a_promotion_that_fails_after_its_append_records_no_charge();
+}
+
+#[test]
+fn a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker() {
+    attempt_charges::a_paid_review_before_a_later_snapshot_failure_is_charged_with_its_worker();
+}
+
+#[test]
+fn a_sum_the_log_rounds_is_the_same_live_and_after_a_resume() {
+    attempt_charges::a_sum_the_log_rounds_is_the_same_live_and_after_a_resume();
+}
+
+#[test]
+fn a_worker_price_that_is_unusable_is_recorded_as_unknown() {
+    attempt_charges::a_worker_price_that_is_unusable_is_recorded_as_unknown();
+}
+
+#[test]
+fn a_settled_attempts_unusable_worker_price_is_unknown() {
+    attempt_charges::a_settled_attempts_unusable_worker_price_is_unknown();
+}
+
+#[test]
+fn a_promotion_that_fails_after_candidate_prepared_adds_no_charge() {
+    attempt_charges::a_promotion_that_fails_after_candidate_prepared_adds_no_charge();
+}
+
+#[test]
+fn a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned() {
+    attempt_charges::a_second_charge_of_an_attempt_is_refused_before_its_line_and_warned();
+}
+
+#[test]
+fn a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning() {
+    attempt_charges::a_failed_charge_append_is_the_commands_error_and_keeps_the_attempts_own_as_a_warning();
+}
+
+#[test]
+fn a_first_call_whose_re_ask_ends_unresolved_is_charged_and_counts_against_the_ceiling() {
+    attempt_charges::a_first_call_whose_re_ask_ends_unresolved_is_charged_and_counts_against_the_ceiling();
+}
+
+#[test]
+fn a_re_ask_that_answers_is_charged_once() {
+    attempt_charges::a_re_ask_that_answers_is_charged_once();
+}
+
+#[test]
+fn a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once() {
+    attempt_charges::a_verifications_first_call_whose_re_ask_ends_unresolved_is_charged_once();
+}
+
+#[test]
+fn a_verifications_first_call_is_recorded_when_its_re_ask_ends_unresolved() {
+    attempt_charges::a_verifications_first_call_is_recorded_when_its_re_ask_ends_unresolved();
+}
+
+#[test]
+fn a_verifications_first_call_is_recorded_when_its_re_ask_panics() {
+    attempt_charges::a_verifications_first_call_is_recorded_when_its_re_ask_panics();
+}
+
+#[test]
+fn a_panic_after_the_worker_returned_keeps_its_price() {
+    attempt_charges::a_panic_after_the_worker_returned_keeps_its_price();
+}
+
+#[test]
+fn a_panic_in_a_re_ask_keeps_the_price_of_the_first_call() {
+    attempt_charges::a_panic_in_a_re_ask_keeps_the_price_of_the_first_call();
+}
+
+#[test]
+fn an_adapter_that_fails_to_name_itself_after_a_reply_keeps_the_replys_price() {
+    attempt_charges::an_adapter_that_fails_to_name_itself_after_a_reply_keeps_the_replys_price();
+}
+
+#[test]
+fn a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt() {
+    attempt_charges::a_failed_charge_append_after_a_panic_is_the_commands_error_and_names_the_attempt();
+}
+
+#[test]
+fn a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption() {
+    attempt_charges::a_halt_records_what_a_cancelled_attempt_had_reported_before_its_interruption();
+}
+
+#[test]
+fn a_shutdown_records_what_a_running_attempt_had_reported() {
+    attempt_charges::a_shutdown_records_what_a_running_attempt_had_reported();
+}
+
+#[test]
+fn another_pipelines_error_records_what_every_other_attempt_had_reported() {
+    attempt_charges::another_pipelines_error_records_what_every_other_attempt_had_reported();
+}
+
+#[test]
+fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
+    attempt_charges::a_late_or_duplicate_completion_of_an_attempt_charges_nothing();
+}
+
+#[test]
+fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
+    attempt_charges::a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded();
 }

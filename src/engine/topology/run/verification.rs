@@ -14,9 +14,11 @@ use super::super::identity::SequenceIdentities;
 use super::super::integrate::{IntegrationJournal, Verification, Verified, VerifyRequest};
 use super::super::preflight::Carried;
 use super::super::seams::TopologyHooks;
-use super::super::select::{Spend, Standing};
+use super::super::select::Standing;
 use super::emitter::IntegrationCx;
 use super::operator::Driver;
+
+pub use super::super::attempt::SpendAccount;
 
 pub(in crate::engine::topology) struct DrivenJournal<'d, D: ?Sized>(pub &'d mut D);
 
@@ -78,7 +80,7 @@ impl Verification for IntegrationCx<'_, '_> {
     fn verify(&mut self, request: &VerifyRequest<'_>) -> Result<Verified, UpstrokeError> {
         let decisions = self.brief.decisions(request.candidate.key);
         let job = VerificationJob::of(self.emitter.state.fold, request, decisions)?;
-        let mut charged = Vec::new();
+        let mut account = SpendAccount::default();
         let outcome = {
             let ledger = std::sync::Mutex::new(&mut *self.invocations);
             let carried = Carried::default();
@@ -99,13 +101,10 @@ impl Verification for IntegrationCx<'_, '_> {
                 reviews: self.seams.reviews,
                 input_policy: self.seams.input_policy,
             };
-            let mut account = SpendAccount {
-                spend: Some(&mut *self.spend),
-                key: request.candidate.key,
-                charged: &mut charged,
-            };
             verification_body(&mut work, &job, &mut account)
         };
+        let charged = account.into_passes();
+        self.spend.record_reviews(request.candidate.key, &charged);
         self.charged.clone_from(&charged);
         verified(outcome, charged, request.sequence)
     }
@@ -148,7 +147,9 @@ pub fn verified(
         // registration still in the way refuses as `UpstrokeError::RegistryRefused`,
         // so the command ends resumably, with the transaction open and nothing
         // appended for the transaction itself (any already-charged review passes
-        // are still recorded via `merge_verification_charged` before returning;
+        // are still recorded via `merge_verification_charged` before returning, and
+        // what each attempt the ending command cancels had reported as charged via
+        // `attempt_charged`;
         // `PR11-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`). A genuine
         // checkout failure after takeover also refuses
         // (`PR329-A-GENUINE-CHECKOUT-FAILURE-AFTER-THE-TAKEOVER-REFUSES`). What still
@@ -157,7 +158,8 @@ pub fn verified(
         // add (`PR329-AN-EXTERNAL-PRUNE-DELETES-AN-ENGINE-WORKTREES-REGISTRATION`,
         // e.g. `PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD`). An attempt's judgement
         // is not mapped here: its Git error is the pipeline's, and the command ends
-        // resumably.
+        // resumably, after an `attempt_charged` for whatever the attempt had
+        // reported as charged.
         Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {
             kind: InfrastructureKind::Other {
                 detail: format!(
@@ -338,21 +340,6 @@ pub fn verification_body(
     )
 }
 
-pub struct SpendAccount<'a> {
-    pub spend: Option<&'a mut Spend>,
-    pub key: TaskKey,
-    pub charged: &'a mut Vec<crate::events::ReviewRecord>,
-}
-
-impl ReviewAccount for SpendAccount<'_> {
-    fn charge(&mut self, review: &crate::events::ReviewRecord) {
-        if let Some(spend) = self.spend.as_deref_mut() {
-            spend.record_review_cost(self.key, review.cost_usd);
-        }
-        self.charged.push(review.clone());
-    }
-}
-
 pub(in crate::engine::topology) struct Charged {
     pub(in crate::engine::topology) sequence: SequenceId,
     pub(in crate::engine::topology) reviews: Vec<crate::events::ReviewRecord>,
@@ -362,5 +349,13 @@ pub(in crate::engine::topology) fn superseded(cause: &str) -> String {
     format!(
         "the append recording the review passes a verification charged failed, so its error \
          ends the command in place of what had ended the verification: {cause}"
+    )
+}
+
+/// [`superseded`] for an attempt.
+pub(in crate::engine::topology) fn superseded_attempt(cause: &str) -> String {
+    format!(
+        "the append recording what an attempt was charged failed, so its error ends the command \
+         in place of what had ended the attempt: {cause}"
     )
 }

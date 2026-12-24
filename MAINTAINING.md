@@ -166,12 +166,24 @@ source, documentation, workflows, release machinery and this file.
    A repair-only push after a pass that found no serious P1 and no `security-trust` P2 or P3 needs
    no second pass: the owner reads `git diff <reviewed> <head>`, confirms it contains those repairs
    and nothing else — never a workflow, gate script or validator edit — and says so in the body. A
-   push confined to the finding ledger (`findings/`, or `reviews/FINDINGS.md` on a branch cut before
-   that ledger left master), or a conflict-free merge of `master` that leaves
-   `git diff master...HEAD` byte-identical with CI green on the merged head and no gate edited by the
-   pull request, keeps the review as well; record both SHAs, and for the merge-in both base SHAs and
-   the diff hash before and after. Anything wider is a new change and is reviewed again. A
-   panel-reviewed checkpoint candidate is the exception: any head movement re-runs every seat.
+   push that only adds findings keeps the review: each of its commits, merges aside, adds regular,
+   non-executable `.md` files under `findings/` with plain ASCII names and changes nothing else, and
+   no added name, upper and lower case aside, is in `findings/` at the branch's merge base. Any
+   other change to the ledger needs no new pass after a pass that found no serious P1 and no
+   `security-trust` P2 or P3, but it needs a read: the owner, or the agent the merge is delegated to
+   under step 7, reads `git diff --word-diff <reviewed> <head>`, and the merge base's version of any
+   name used again, confirms what changed, and records it in the body. The ledger is everything
+   under `findings/` except `README.md` and `PROCESS.md`, plus the old `reviews/FINDINGS.md` and
+   `reviews/findings/`. Neither push repairs a finding recorded `fixed`, except as the next
+   paragraph allows. A conflict-free merge of `master` that leaves `git diff master...HEAD`
+   byte-identical with CI green on the merged head and no gate edited by the pull request keeps the
+   review as well. A gate here is any instrument step 7 describes. An edit to a path on step 7's
+   list, or to `.github/`, `.config/`, `Cargo.toml`, `clippy.toml`, `src/effects.rs` or
+   `src/rundir/scratch_tree.rs`, always counts, and the audit checks for it; whoever merges answers
+   step 7's question for every other path. Record both SHAs, and for the merge-in both base SHAs and
+   the diff hash before and after. Anything wider, those two documents and the rest of `reviews/`
+   included, is a new change and is reviewed again. A panel-reviewed checkpoint candidate is the
+   exception: any head movement re-runs every seat.
 
    **A fix confined to the pull request's own text needs no further pass.** After a pass that found
    no serious P1 and no `security-trust` P2 or P3, a P3 whose review names no category — or, on a
@@ -611,16 +623,20 @@ and the loosest fix set with nothing said. Thirteen prefixes, eleven lanes, elev
 | `findings/` | `findings` | `frontier` | low | P0–P1 (+ `security-trust` P2, P3) |
 | `fix-P0/`, `fix-P1/` | `fix-p0p1` | `frontier` | max | P0–P1 (+ `security-trust` P2, P3) |
 | `fix-P2/` | `fix-p2` | `frontier` | high | P0–P2 (+ `security-trust` P3) |
-| `bulk-fix-P2/` | `bulk-fix-p2` | `frontier` | max | P0–P2 (+ `security-trust` P3) |
-| `fix-P3/`, `bulk-fix-P3/` | `fix-p3` | `frontier` | `docs-contract` low, every other category max | P0–P2 (+ `security-trust` P3) |
+| `bulk-fix-P2/` | `bulk-fix-p2` | `frontier` | high | P0–P2 (+ `security-trust` P3) |
+| `fix-P3/`, `bulk-fix-P3/` | `fix-p3` | `frontier` | `docs-contract` low, every other category high | P0–P2 (+ `security-trust` P3) |
 
 `fix-P0/` and `fix-P1/` share a row and so share a lane, as `fix-P3/` and `bulk-fix-P3/` do. The
 `fix-p3` row is the one whose effort is a function of the **name** rather than of the lane: the
 category is the one the name **begins with** — before the `_` in a `fix-P3/<category>_<desc>` name,
 and at the front of a `bulk-fix-P3/` slug, so `bulk-fix-P3/docs-contract-sweep` is a `docs-contract`
 batch. It ends at a word boundary, so `docs-contractual-review` begins with `docs` and not with a
-category. A name that carries none — or that is not passed at all — is reviewed at max. Fail
-expensive, never cheap. The review of a `findings/` branch asks one question: whether any finding it files
+category. A P3 name that carries none is reviewed at high, like any other code fix. `lane_for` puts
+no branch without a P3 prefix in this lane. Should `effort_for` still be asked for this lane with
+one, it answers low where the part after the first slash (the whole name, if it has none) begins
+with the `docs-contract` category. With any other such branch, or with no branch, it answers max.
+Fail expensive, never cheap.
+The review of a `findings/` branch asks one question: whether any finding it files
 duplicates one already filed. There is one exception: a `findings/` pull request that records a
 red, where each pass also checks every fact the record gives against the logs and the source
 (`findings/PROCESS.md` §10). **A branch outside the vocabulary has no lane**: `lane_for` refuses it

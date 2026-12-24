@@ -551,8 +551,9 @@ is not a pull request head: its diff is not what lands.
 `lenses_for`, `feature/` pull requests run two default passes (`frontier` + `regression`), while
 all other ten lanes — including fix, batch, refactor, CI, gate, standards, docs, and findings
 branches — default to a single `frontier` pass on `claude-opus-5-5` at the effort `effort_for` in
-`scripts/lane.sh` sets (`max` on code lanes, `high` on `standards` and `fix-p2`, `low` on `docs`,
-`findings`, and `docs-contract` P3 fixes; the current box driver `review-three.sh` runs every
+`scripts/lane.sh` sets (`max` on `feature`, `refactor`, `ci`, `gate` and `fix-p0p1`; `high` on
+`standards`, `fix-p2`, `bulk-fix-p2` and P3 code fixes; `low` on `docs`, `findings`, and
+`docs-contract` P3 fixes; the current box driver `review-three.sh` runs every
 Claude pass at `max`, which meets or exceeds every lane's floor). Additional lenses supported by
 `review-three.sh` (`fix-check`, `regression`, `replay`, `adversarial`) remain opt-in via
 `REVIEW_EXTRA_LENSES` for high-risk or multi-finding sweep batches; portability's
@@ -972,6 +973,6 @@ platform. The repair:
 - adds a pointer, under the rule above, for each finding a pass names;
 - adds nothing else.
 
-The repair gets a word-diff read, recorded in the body. It keeps the review under `MAINTAINING.md`
-step 5's rule for a push confined to the ledger. A P2 or worse that such a repair cannot settle
-goes to a ruling.
+The repair gets a word-diff read, recorded in the body. That is the read `MAINTAINING.md` step 5
+asks for after a change to the ledger, and on that step's terms it needs no new pass. A P2 or worse
+that such a repair cannot settle goes to a ruling.
