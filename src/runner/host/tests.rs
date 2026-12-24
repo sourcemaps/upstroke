@@ -5216,3 +5216,212 @@ fn hook_started_slot_worker_helper() {
     );
     assert_eq!(added.code, Some(0), "{added:?}");
 }
+
+/// The shell text of a measured gate, with `COMMAND` replaced. The shell traps the signals and so
+/// outlives a hang-up of its group; the commands it starts do not inherit the traps.
+#[cfg(unix)]
+const RECORDED_GATE: &str = r#"caught=
+for signal in HUP INT TERM QUIT USR1 USR2 ALRM; do
+  trap "caught=\"\$caught $signal\"" "$signal"
+done
+group=$(ps -o pgid= -p $$ | tr -d ' ')
+members() {
+  ps -A -o pgid= -o pid= -o ppid= -o stat= -o comm= |
+    awk -v g="$group" -v at="$1" '$1 == g { print "member", at, $2, $3, $4, $5 }'
+}
+members before
+COMMAND
+status=$?
+sleep 0.2
+members after
+echo "ended $status"
+echo "caught$caught"
+exit "$status"
+"#;
+
+#[cfg(unix)]
+const GATE_KINDS: [&str; 4] = ["hung up", "another signal", "failed otherwise", "unharmed"];
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct MeasuredGate {
+    kind: &'static str,
+    line: String,
+    text: String,
+}
+
+/// Runs `command` as a gate in the new folder `workspace`, under the recorder. An error is a gate
+/// that failed otherwise and never a panic, so both arms always have the same number of gates.
+#[cfg(unix)]
+fn measured_gate(runner: &HostRunner, workspace: &Path, command: &str) -> MeasuredGate {
+    let spec = ShellKind::Sh.spec(&RECORDED_GATE.replace("COMMAND", command));
+    let (folder, limit) = (workspace.to_path_buf(), Duration::from_secs(30));
+    let request = crate::runner::gate_request(spec, folder, limit, gate_invocation());
+    let made = std::fs::create_dir(workspace).map_err(|error| error.to_string());
+    let ran = made.and_then(|()| {
+        let ran = runner.run_blocking(&request);
+        ran.map_err(|error| error.to_string())
+    });
+    let (code, stdout, stderr, spent) = match ran {
+        Ok(ran) => (ran.code, ran.stdout, ran.stderr, ran.duration),
+        Err(error) => (None, String::new(), error, Duration::ZERO),
+    };
+    let rows = stdout.lines().map(|line| line.split_whitespace());
+    let rows: Vec<Vec<&str>> = rows.map(Iterator::collect).collect();
+    let last = |first: &str| rows.iter().rfind(|row| row.first() == Some(&first));
+    let status = last("ended").and_then(|row| row.get(1)?.parse::<i32>().ok());
+    let caught = last("caught").and_then(|row| row.get(1..));
+    let caught = caught.unwrap_or_default().join(" ");
+    let listed = |at: &str| -> Vec<[&str; 3]> {
+        let rows = rows.iter().filter(|row| row.starts_with(&["member", at]));
+        let members = rows.map(|row| Some([*row.get(2)?, *row.get(3)?, *row.get(4)?]));
+        members.flatten().collect()
+    };
+    // The shell leads the group and is the parent of the `ps` that lists it, so the helper is the
+    // member that is no other's child and no other's parent. `after` looks for the same process.
+    let (before, after) = (listed("before"), listed("after"));
+    let helper = before.iter().find(|[pid, parent, _]| {
+        let mut members = before.iter();
+        members.all(|[other, its_parent, _]| other != parent && its_parent != pid)
+    });
+    let later = helper.and_then(|[pid, ..]| after.iter().find(|[other, ..]| other == pid));
+    let [from, to] = [helper, later].map(|found| found.map_or("gone", |[.., state]| *state));
+    let [hung_up, another_signal, failed, unharmed] = GATE_KINDS;
+    // A gate that timed out has no exit code.
+    let kind = match status {
+        _ if status == Some(129) || caught.contains("HUP") => hung_up,
+        _ if status > Some(129) || !caught.is_empty() => another_signal,
+        Some(0) if code == status => unharmed,
+        _ => failed,
+    };
+    let shown = |code: Option<i32>| code.map_or("none".to_owned(), |code| code.to_string());
+    let (status, code, spent) = (shown(status), shown(code), spent.as_millis());
+    let caught = if caught.is_empty() { "none" } else { &caught };
+    let shell = format!("ended {status} caught {caught}");
+    MeasuredGate {
+        kind,
+        line: format!("{shell} helper {from} to {to} gate {code} {spent} ms"),
+        text: format!("{stdout}{stderr}"),
+    }
+}
+
+/// The runner of one arm, whose home folder holds an author and, in `setting`, the setting.
+#[cfg(unix)]
+fn measured_arm(root: &Path, name: &str) -> HostRunner {
+    let home = root.join(format!("home-{name}"));
+    std::fs::create_dir(&home).expect("the arm's home folder");
+    let mut base = HostEnvironment::from_process().base().to_vec();
+    base.retain(|(key, _)| {
+        let of_git = key.as_encoded_bytes().starts_with(b"GIT_");
+        !of_git && key != "HOME" && key != "XDG_CONFIG_HOME"
+    });
+    base.push((os("HOME"), home.into_os_string()));
+    let mut settings = vec!["user.name probe", "user.email probe@upstroke.local"];
+    if name == "setting" {
+        settings.push("maintenance.autoDetach false");
+    }
+    for setting in settings {
+        let mut git = Command::new("git");
+        git.args(["config", "--global"]).args(setting.split(' '));
+        git.env_clear().envs(base.clone());
+        let set = proc::test_support::run_with_timeout(git, "", Duration::from_secs(30));
+        let set = set.unwrap_or_else(|error| panic!("{name}: {setting}: {error}"));
+        assert_eq!(set.code, Some(0), "{name}: {setting}: {set:?}");
+    }
+    HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
+}
+
+/// Counts how often a gate that runs `git commit` is hung up, with and without
+/// `git config --global maintenance.autoDetach false`. On macOS this test always fails, and its
+/// message is the report. That is on purpose, because hosted CI prints the output of a failing test
+/// only. On every other system it fails with the same report unless all pairs were completed and
+/// every gate was unharmed. When it passes it prints the report, for a run with `--nocapture`.
+#[cfg(unix)]
+#[test]
+fn a_gate_that_commits_is_measured_with_and_without_detached_maintenance() {
+    let began = std::time::Instant::now();
+    let root = scratch("detached-maintenance");
+    let arms = ["control", "setting"].map(|name| (name, measured_arm(&root, name)));
+    let run = |(name, runner): &(&str, HostRunner), gate: &str, command: &str| {
+        measured_gate(runner, &root.join(format!("{name}-{gate}")), command)
+    };
+    let [control, setting] = &arms;
+    let [hung_up, _, failed, unharmed] = GATE_KINDS;
+    let macos = cfg!(target_os = "macos");
+
+    let told = run(control, "told", "sh -c 'exit 129'");
+    assert!(told.kind == hung_up, "THE RECORDER IS BLIND: {told:?}");
+    let hang_up = "sh -c 'kill -s HUP 0; echo hang-ups are ignored here'";
+    let sent = run(control, "sent", hang_up);
+    let ignored = "hang-ups are ignored here";
+    let is_ignored = sent.text.lines().any(|line| line == ignored);
+    let is_seen = sent.kind == hung_up && sent.line.contains("HUP");
+    let sighted = if is_ignored { !macos } else { is_seen };
+    assert!(sighted, "THE RECORDER IS BLIND: {sent:?}");
+
+    let title = "MEASUREMENT, not a fault of this commit: a gate with git commit, with and without \
+                 maintenance.autoDetach=false";
+    let mut report = vec![title.to_owned()];
+    let opening_commit = r#"git --version; command -v git; uname -sr
+echo "setting: $(git config --show-origin --get-all maintenance.autoDetach)"
+git init -q fixture && GIT_TRACE2_EVENT="$PWD/trace" git -C fixture commit -q --allow-empty -m opening"#;
+    for arm in &arms {
+        let (name, text) = (arm.0, run(arm, "opening", opening_commit).text);
+        let found = text.lines().find_map(|line| line.strip_prefix("setting:"));
+        let holds = found.map(str::trim).is_some_and(|found| match name {
+            "setting" => found.contains("home-setting") && found.ends_with("false"),
+            _ => found.is_empty(),
+        });
+        assert!(holds, "THE ARMS ARE NOT WHAT THEY SAY: {name}\n{text}");
+        report.push(format!("{name}: the uncounted gate printed"));
+        let printed = text.lines().filter(|line| !line.starts_with("member "));
+        report.extend(printed.map(str::to_owned));
+        let trace = root.join(format!("{name}-opening")).join("trace");
+        let trace = std::fs::read(trace).unwrap_or_default();
+        let trace = String::from_utf8_lossy(&trace);
+        let asked = |line: &&str| line.contains("child_start") && line.contains("maintenance");
+        let mut asked: Vec<&str> = trace.lines().filter(asked).collect();
+        if asked.is_empty() {
+            asked.push("no maintenance line");
+        }
+        report.push(asked.join("\n"));
+    }
+
+    let counted_commit = "git init -q fixture && echo recorded > fixture/recorded &&
+  git -C fixture add recorded && git -C fixture commit -q -m recorded";
+    let wanted = if macos { 100 } else { 3 };
+    let mut pairs = Vec::new();
+    while pairs.len() < wanted && began.elapsed() < Duration::from_secs(480) {
+        let number = format!("{:03}", pairs.len() + 1);
+        // In every second pair the arms change places, and their gates change back.
+        let mut order = [control, setting];
+        order.rotate_left(pairs.len() % 2);
+        let mut pair = order.map(|arm| run(arm, &number, counted_commit));
+        pair.rotate_left(pairs.len() % 2);
+        pairs.push(pair);
+    }
+    let seen = "the recorder saw the hang-up of the first check";
+    report.push(if is_ignored { ignored } else { seen }.to_owned());
+    let (done, spent) = (pairs.len(), began.elapsed().as_secs());
+    report.push(format!("completed {done} of {wanted} pairs in {spent} s"));
+    for (at, (name, _)) in arms.iter().enumerate() {
+        let gates = pairs.iter().filter_map(|pair| pair.get(at));
+        let count = |kind| gates.clone().filter(|gate| gate.kind == kind).count();
+        let counts = GATE_KINDS.map(|kind| format!("{kind} {}", count(kind)));
+        report.push(format!("{name}: {}", counts.join(", ")));
+    }
+    for (at, [left, right]) in pairs.iter().enumerate() {
+        let (at, one, other) = (at + 1, &left.line, &right.line);
+        report.push(format!("pair {at:03}: control {one}; setting {other}"));
+        for (name, gate) in [("control", left), ("setting", right)] {
+            if gate.kind == failed {
+                report.push(format!("the whole output of {name}:\n{}", gate.text));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let report = report.join("\n");
+    let unhurt = pairs.iter().flatten().all(|gate| gate.kind == unharmed);
+    assert!(!macos && done == wanted && unhurt, "{report}");
+    println!("{report}");
+}
