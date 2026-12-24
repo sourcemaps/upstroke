@@ -165,10 +165,6 @@ pub(super) fn finish(
     mut warnings: Vec<String>,
     amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunReport, UpstrokeError> {
-    for (agent, caps) in &driving.caps {
-        let adapter = harness.adapters.get(agent);
-        warnings.extend(adapter.and_then(|adapter| adapter.version_warning(caps)));
-    }
     let outcome = drive(&mut run, driving, harness, amendment)?;
     warnings.extend(run.warnings().iter().cloned());
     let mut report = RunReport::from_topology(run.fold(), run.events(), warnings);

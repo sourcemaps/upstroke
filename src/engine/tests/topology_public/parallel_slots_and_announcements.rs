@@ -115,35 +115,9 @@ fn resumed_overlap(tag: &str, extra: &str) -> usize {
         &overlap_observing_worker(&markers),
         2,
     )));
-    let run_id = parked_on_two_questions(&repo, &markers, &source, tag);
-    let today = tree.path().join("today.toml");
-    fs_write(&today, format!("[engine]\nmax_parallel = 2\n{extra}")).expect("today's config");
-    let mut resume = resume_options(&repo, &run_id);
-    resume.private_root = None;
-    resume.config_path = Some(today);
-    let report = resume_with(&resume, &source).expect("the resume completes the run");
-    assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
-    assert!(
-        committed(&report, "t1") && committed(&report, "t2"),
-        "{tag}: {report:#?}"
-    );
-    overlaps_in(&markers)
-}
-
-/// Runs the seeded plan until both its tasks are parked on a question, answers both where the
-/// resumed run's own answer source polls for them, and leaves the marker directory empty.
-#[cfg(unix)]
-fn parked_on_two_questions(
-    repo: &Path,
-    markers: &Path,
-    source: &dyn AdapterSource,
-    tag: &str,
-) -> String {
-    let mut opts = topology_options(repo);
-    opts.interaction = Some(interaction::InteractionMode::Never);
-    let parked = run_with(&opts, source).expect("the run parks");
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
     assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
-    for entry in fs::read_dir(markers).expect("the marker directory") {
+    for entry in fs::read_dir(&markers).expect("the marker directory") {
         fs_remove_file(entry.expect("a marker").path()).expect("a clean marker directory");
     }
 
@@ -152,7 +126,7 @@ fn parked_on_two_questions(
         2,
         "{tag}: both tasks asked: {parked:#?}"
     );
-    let answers = rundir::public_dir(repo, &parked.run_id).join("answers");
+    let answers = rundir::public_dir(&repo, &parked.run_id).join("answers");
     fs_create_dir_all(&answers).expect("the run's answers directory");
     for asked in &parked.questions {
         write_answer_file(
@@ -164,8 +138,20 @@ fn parked_on_two_questions(
         )
         .expect("the answer is delivered");
     }
-    until_released(repo, &parked.run_id);
-    parked.run_id
+
+    let today = tree.path().join("today.toml");
+    fs_write(&today, format!("[engine]\nmax_parallel = 2\n{extra}")).expect("today's config");
+    until_released(&repo, &parked.run_id);
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    resume.config_path = Some(today);
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
+    assert!(
+        committed(&report, "t1") && committed(&report, "t2"),
+        "{tag}: {report:#?}"
+    );
+    overlaps_in(&markers)
 }
 
 #[cfg(unix)]
@@ -803,4 +789,42 @@ pub(super) fn run_a_run_reports_the_version_warning_of_an_agent_that_only_review
             "{tag}: {report:#?}"
         );
     }
+}
+
+/// Runs the seeded plan until both its tasks are parked on a question, answers both where the
+/// resumed run's own answer source polls for them, and leaves the marker directory empty.
+#[cfg(unix)]
+fn parked_on_two_questions(
+    repo: &Path,
+    markers: &Path,
+    source: &dyn AdapterSource,
+    tag: &str,
+) -> String {
+    let mut opts = topology_options(repo);
+    opts.interaction = Some(interaction::InteractionMode::Never);
+    let parked = run_with(&opts, source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
+    for entry in fs::read_dir(markers).expect("the marker directory") {
+        fs_remove_file(entry.expect("a marker").path()).expect("a clean marker directory");
+    }
+
+    assert_eq!(
+        parked.questions.len(),
+        2,
+        "{tag}: both tasks asked: {parked:#?}"
+    );
+    let answers = rundir::public_dir(repo, &parked.run_id).join("answers");
+    fs_create_dir_all(&answers).expect("the run's answers directory");
+    for asked in &parked.questions {
+        write_answer_file(
+            &answers,
+            &asked.question.id,
+            &interaction::AnswerRecord::unattributed(Answer::Answered {
+                text: "the first".to_owned(),
+            }),
+        )
+        .expect("the answer is delivered");
+    }
+    until_released(repo, &parked.run_id);
+    parked.run_id
 }
