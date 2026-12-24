@@ -509,7 +509,10 @@ Unix; on Windows the volume serial number and the full 128-bit file id, read fro
 object itself, a reparse point refused), as the `mounts` of the run's `RunnerPolicy`; each target is a container path in normal form, never `/`, never at
 or under `/upstroke` or `/tmp`, and no two targets are the same or nested. A source
 that is, contains or lies inside the repository root, its Git or common directory,
-the private root (and so every run's worktrees and private artifacts) or a host
+the private root (and so every run's worktrees and private artifacts), what a link at
+one of the names the program keeps directly in it leads to (`runs`, `workspaces`,
+`containers`, `views`, `git`, `pools.toml`, `upstroke.toml`, `capacity`), what a link
+directly in `runs` leads to, or a host
 credential location (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `CODEX_HOME`, and
 `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.copilot`, `~/.gemini`, compared as
 paths, never opened) is refused, as is a path the runtime's `--mount` option cannot
