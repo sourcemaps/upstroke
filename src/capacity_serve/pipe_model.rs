@@ -502,8 +502,9 @@ pub const ERROR_IO_PENDING: u32 = 997;
 /// What a Win32 error code means to the transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Win32Class {
-    /// No pipe of that name exists: [`ERROR_FILE_NOT_FOUND`] or
-    /// [`ERROR_PATH_NOT_FOUND`].
+    /// A file or a path is missing: [`ERROR_FILE_NOT_FOUND`] or
+    /// [`ERROR_PATH_NOT_FOUND`]. Only from a call that looks up a name, a
+    /// pipe's or a directory's, does it say that nothing has that name.
     Missing,
     /// [`ERROR_ACCESS_DENIED`].
     AccessDenied,
@@ -576,6 +577,9 @@ pub enum IoEnd {
     Stopped,
     /// Waiting for it failed, for this Win32 error code, and it was cancelled.
     WaitFailed(u32),
+    /// The event that the operation would signal could not be made, for this
+    /// Win32 error code, so the operation was not started.
+    EventFailed(u32),
     /// The operation itself failed, for this Win32 error code.
     Win32(u32),
 }

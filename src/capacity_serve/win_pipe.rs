@@ -34,8 +34,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_ARITHMETIC_OVERFLOW, ERROR_BAD_LENGTH, ERROR_CANNOT_MAKE,
     ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_ACL, ERROR_INVALID_NAME, ERROR_INVALID_SECURITY_DESCR,
-    ERROR_INVALID_SID, ERROR_IO_PENDING, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, GetLastError, HLOCAL,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INVALID_SID, ERROR_IO_PENDING, ERROR_SUCCESS, GetLastError, HLOCAL, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
@@ -82,15 +82,16 @@ use windows_sys::Win32::System::Threading::{
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AcceptEnd, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES, MAX_PIPE_INSTANCES,
-    MakeEnd, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString, Waited,
-    Win32Class, accept_next, classify_win32, drive, has_colon_after_prefix,
-    has_part_ending_in_dot_or_space, make_where_acls_persist, open_before_deadline,
-    owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
-    without_trailing_separators,
+    AcceptEnd, Anchor, Frame, Issued, LineAccumulator, MAX_FRAME_BYTES, MAX_PIPE_INSTANCES,
+    MakeEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString, Waited,
+    accept_next, drive, has_colon_after_prefix, has_part_ending_in_dot_or_space,
+    make_where_acls_persist, open_before_deadline, owner_only_dir_sddl, owner_only_pipe_sddl,
+    verify_dir_security, verify_pipe_security, without_trailing_separators,
 };
 #[cfg(any(windows, test))]
-use super::pipe_model::{AceKind, AceView};
+use super::pipe_model::{
+    AceKind, AceView, ERROR_SEM_TIMEOUT, IoEnd, OpenEnd, Win32Class, classify_win32,
+};
 
 /// Why a call of the Windows named-pipe transport failed.
 #[derive(Debug, Error)]
@@ -98,10 +99,12 @@ pub enum PipeError {
     /// The transport exists only on Windows, and this is another target.
     #[error("the named-pipe transport is available only on Windows")]
     Unsupported,
-    /// No pipe of that name exists.
+    /// Windows looked up a name, a pipe's or a directory's, and it or a part of
+    /// its path is missing.
     #[error("no pipe of that name exists")]
     NotFound,
-    /// Windows refused the access asked for.
+    /// Windows refused to look up or make a directory, or to make an instance
+    /// of a pipe.
     #[error("access was denied")]
     AccessDenied,
     /// An object the transport checked admits someone other than the user.
@@ -131,31 +134,62 @@ pub enum PipeError {
     /// What the transport installs once in a process is installed already.
     #[error("it is already installed in this process")]
     AlreadyInstalled,
-    /// Any other failure of a Win32 call.
+    /// Any other failure of a Win32 call or of `std::fs::create_dir_all`.
     #[error("{operation} failed with Windows error {code}")]
     Os {
-        /// The Win32 call that failed.
+        /// The call that failed: one of Win32, or `create_dir_all`.
         operation: &'static str,
-        /// The Win32 error code it failed with.
+        /// The Win32 error code the call failed with, or the one this module
+        /// gives: when it refuses the argument or the answer of the call
+        /// itself, and when `create_dir_all` fails with an error that has no
+        /// Win32 code.
         code: u32,
     },
 }
 
-/// The error for `code`, the Win32 error the call `operation` failed with.
-#[cfg(windows)]
+/// The error for `code`, the Win32 error the call `operation` failed with:
+/// always [`PipeError::Os`] with that call and that code.
+///
+/// A failed call on an open handle, a token, an event, a security descriptor or
+/// an identifier takes this function or [`last_error`]. Such a call asks about
+/// something that exists, so none of its codes says that a name is missing:
+/// `GetFinalPathNameByHandleW` can give the code for a missing path for a
+/// directory that is open, when its volume has no drive letter.
+///
+/// A call that names a directory or a pipe takes [`name_error`],
+/// [`instance_error`], [`open_error`] or [`wait_end`] instead, and an overlapped
+/// operation takes [`io_end_error`]. Each of them gives some codes a meaning and
+/// hands every other one to this function.
+#[cfg(any(windows, test))]
 fn os_error(operation: &'static str, code: u32) -> PipeError {
+    PipeError::Os { operation, code }
+}
+
+/// The error for `code`, the Win32 error the call `operation` failed with, when
+/// that call gives Windows a name to look up.
+///
+/// A missing file or path is [`PipeError::NotFound`], a refused access is
+/// [`PipeError::AccessDenied`], and every other code goes to [`os_error`].
+///
+/// Three calls take this function, and no other: `CreateDirectoryW`,
+/// `CreateFileW` in [`open_existing`], and `std::fs::create_dir_all` in
+/// [`create_serve_dir`]. The calls that name a pipe take [`instance_error`],
+/// [`open_error`] and [`wait_end`].
+#[cfg(any(windows, test))]
+fn name_error(operation: &'static str, code: u32) -> PipeError {
     match classify_win32(code) {
         Win32Class::Missing => PipeError::NotFound,
         Win32Class::AccessDenied => PipeError::AccessDenied,
-        Win32Class::Busy => PipeError::Busy,
-        Win32Class::PeerClosed => PipeError::BrokenPipe,
-        Win32Class::Other(code) => PipeError::Os { operation, code },
+        Win32Class::Busy | Win32Class::PeerClosed | Win32Class::Other(_) => {
+            os_error(operation, code)
+        }
     }
 }
 
 /// The error the Win32 call `operation` failed with, read from the calling
-/// thread's last error. Call it directly after the call that failed, before
-/// anything else can set that value again.
+/// thread's last error and given by [`os_error`], for the calls that take that
+/// function. Call it directly after the call that failed, before anything else
+/// can set that value again.
 #[cfg(windows)]
 fn last_error(operation: &'static str) -> PipeError {
     // SAFETY: `GetLastError` takes no argument and only reads the calling
@@ -177,7 +211,7 @@ fn narrow(operation: &'static str, value: usize) -> Result<u32, PipeError> {
 }
 
 /// The refusal of a serve directory or a pipe, for `reason`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn insecure(reason: &str) -> PipeError {
     PipeError::Insecure {
         reason: reason.to_owned(),
@@ -1130,7 +1164,7 @@ fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeE
         // thread's last-error value, directly after the call that failed.
         let code = unsafe { GetLastError() };
         if code != ERROR_ALREADY_EXISTS {
-            return Err(os_error("CreateDirectoryW", code));
+            return Err(name_error("CreateDirectoryW", code));
         }
     }
     Ok(())
@@ -1170,7 +1204,7 @@ fn create_serve_dir(path: &Path, wide: &WidePath, user: &CurrentUser) -> Result<
             .raw_os_error()
             .and_then(|code| u32::try_from(code).ok())
             .unwrap_or(ERROR_CANNOT_MAKE);
-        os_error("create_dir_all", code)
+        name_error("create_dir_all", code)
     })?;
     // A link at the end of the parent's path is followed, because it leads to
     // the volume that will hold the directory.
@@ -1236,7 +1270,10 @@ fn open_existing(path: &WidePath, access: u32, flags: u32) -> Result<OwnedHandle
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        return Err(last_error("CreateFileW"));
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        let code = unsafe { GetLastError() };
+        return Err(name_error("CreateFileW", code));
     }
     // SAFETY: `CreateFileW` succeeded, so `raw` is a valid handle that nothing
     // else owns, and it is wrapped exactly once, here.
@@ -1278,6 +1315,11 @@ fn check_plain_directory(directory: &OwnedHandle) -> Result<(), PipeError> {
 
 /// The final path of what `directory` refers to, normalised and with its drive
 /// letter, in UTF-16 without a trailing NUL.
+///
+/// Where Windows has no drive letter for the volume, the error of the call is
+/// the answer, and no other form of the path is asked for: the directory would
+/// get another pipe name from it than from the path with the letter, once its
+/// volume gets one.
 #[cfg(windows)]
 fn final_path(directory: &OwnedHandle) -> Result<Vec<u16>, PipeError> {
     const OPERATION: &str = "GetFinalPathNameByHandleW";
@@ -1373,9 +1415,14 @@ impl ServeDir {
 /// for a link, a junction, a mount point or anything that is not a directory;
 /// and for a directory whose owner, access list or integrity label the check
 /// refuses;
-/// [`PipeError::NotFound`] when the directory or its parent is missing and
-/// `make_missing` is false; or the error a Win32 call, or the creation of an
-/// ancestor, failed with.
+/// [`PipeError::NotFound`] when a part of the path is missing that the call does
+/// not make: without `make_missing` the directory or any folder above it, and
+/// with `make_missing` a drive that is not there; or the error a Win32 call, or
+/// the creation of an ancestor, failed with.
+///
+/// The pipe takes its name from the path with the drive letter. So a directory
+/// on a volume for which Windows has no drive letter can end in the error of
+/// `GetFinalPathNameByHandleW`, although it was opened and checked.
 pub fn open_serve_dir(path: &Path, make_missing: bool) -> Result<ServeDir, PipeError> {
     #[cfg(windows)]
     {
@@ -1471,7 +1518,9 @@ enum Transfer<'a> {
 /// wait for the peer, and not this one.
 ///
 /// An event that cannot be created ends the call before anything is issued, as
-/// [`IoEnd::Win32`] with the code `CreateEventW` failed with.
+/// [`IoEnd::EventFailed`] with the code `CreateEventW` failed with. So that code
+/// is never read as one of the operation, which could say that the stream has
+/// ended or that a client is connected.
 #[cfg(windows)]
 fn run_overlapped(
     handle: &OwnedHandle,
@@ -1483,7 +1532,7 @@ fn run_overlapped(
     // object, is the first one signalled.
     const STOP_OBJECT: u32 = WAIT_OBJECT_0 + 1;
 
-    let event = manual_reset_event().map_err(IoEnd::Win32)?;
+    let event = manual_reset_event().map_err(IoEnd::EventFailed)?;
     let pipe = handle.as_raw_handle();
     let mut record = OVERLAPPED {
         hEvent: event.as_raw_handle(),
@@ -1596,16 +1645,26 @@ fn run_overlapped(
 
 /// The error for `end`, the way an overlapped run of the Win32 call
 /// `operation` ended without moving bytes.
-#[cfg(windows)]
+///
+/// A failed wait and a failed event are [`PipeError::Os`] with the call that
+/// failed, `WaitForMultipleObjects` or `CreateEventW`, and its code. When the
+/// operation itself failed, the codes of a closed peer are
+/// [`PipeError::BrokenPipe`], because the pipe was open and had another end, and
+/// every other code goes to [`os_error`] with `operation`.
+#[cfg(any(windows, test))]
 fn io_end_error(operation: &'static str, end: IoEnd) -> PipeError {
     match end {
         IoEnd::TimedOut => PipeError::TimedOut,
         IoEnd::Stopped => PipeError::Stopped,
-        IoEnd::WaitFailed(code) => PipeError::Os {
-            operation: "WaitForMultipleObjects",
-            code,
+        IoEnd::WaitFailed(code) => os_error("WaitForMultipleObjects", code),
+        IoEnd::EventFailed(code) => os_error("CreateEventW", code),
+        IoEnd::Win32(code) => match classify_win32(code) {
+            Win32Class::PeerClosed => PipeError::BrokenPipe,
+            Win32Class::Missing
+            | Win32Class::AccessDenied
+            | Win32Class::Busy
+            | Win32Class::Other(_) => os_error(operation, code),
         },
-        IoEnd::Win32(code) => os_error(operation, code),
     }
 }
 
@@ -1790,6 +1849,43 @@ impl PipeConnection {
 const CLIENT_OPEN_FLAGS: u32 =
     FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
 
+/// Why the `CreateFileW` in [`open_pipe`], which opens a pipe by its name,
+/// failed with the Win32 error `code`.
+///
+/// No free instance is [`OpenEnd::Busy`]. Every other end is an
+/// [`OpenEnd::Failed`]: a missing pipe with [`PipeError::NotFound`], a refused
+/// access with [`PipeError::Insecure`], and any other code with what
+/// [`os_error`] gives. The codes of a closed peer are among those others,
+/// because nothing was open, so there is no other end that could have closed.
+#[cfg(any(windows, test))]
+fn open_error(code: u32) -> OpenEnd<PipeError> {
+    match classify_win32(code) {
+        Win32Class::Busy => OpenEnd::Busy,
+        Win32Class::Missing => OpenEnd::Failed(PipeError::NotFound),
+        // This user's own server admits this user, so a pipe that refuses them
+        // is served by someone else.
+        Win32Class::AccessDenied => OpenEnd::Failed(insecure(
+            "the pipe refused this user, so someone else serves it",
+        )),
+        Win32Class::PeerClosed | Win32Class::Other(_) => {
+            OpenEnd::Failed(os_error("CreateFileW", code))
+        }
+    }
+}
+
+/// What a `WaitNamedPipeW` that failed with the Win32 error `code` means for the
+/// wait in [`open_pipe`].
+///
+/// A time-out and a missing pipe are `Ok`, because the next open decides. Every
+/// other code goes to [`os_error`], a refused access too.
+#[cfg(any(windows, test))]
+fn wait_end(code: u32) -> Result<(), PipeError> {
+    if code == ERROR_SEM_TIMEOUT || classify_win32(code) == Win32Class::Missing {
+        return Ok(());
+    }
+    Err(os_error("WaitNamedPipeW", code))
+}
+
 /// Opens the pipe `endpoint` names as a client, for overlapped reads and
 /// writes, and shares it with no one, through [`open_before_deadline`].
 ///
@@ -1831,18 +1927,7 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
         // SAFETY: `GetLastError` takes no argument and only reads the calling
         // thread's last-error value, directly after the call that failed.
         let code = unsafe { GetLastError() };
-        Err(match classify_win32(code) {
-            Win32Class::Busy => OpenEnd::Busy,
-            Win32Class::Missing => OpenEnd::Failed(PipeError::NotFound),
-            // This user's own server admits this user, so a pipe that refuses
-            // them is served by someone else.
-            Win32Class::AccessDenied => OpenEnd::Failed(insecure(
-                "the pipe refused this user, so someone else serves it",
-            )),
-            Win32Class::PeerClosed | Win32Class::Other(_) => {
-                OpenEnd::Failed(os_error("CreateFileW", code))
-            }
-        })
+        Err(open_error(code))
     };
     let remaining_ms = || deadline.remaining_ms();
     let wait = |slice: u32| {
@@ -1856,9 +1941,7 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
             // calling thread's last-error value, directly after the call that
             // failed.
             let code = unsafe { GetLastError() };
-            if code != ERROR_SEM_TIMEOUT && classify_win32(code) != Win32Class::Missing {
-                return Err(os_error("WaitNamedPipeW", code));
-            }
+            return wait_end(code);
         }
         Ok(())
     };
@@ -1916,12 +1999,13 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::NotFound`] when no pipe of that name exists,
-/// [`PipeError::Insecure`] when the pipe denies this user access,
+/// [`PipeError::Insecure`] when the open of the pipe is refused,
 /// [`PipeError::Busy`] when the deadline passes and no open found an instance
 /// free,
 /// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner,
 /// access list or integrity label is refused, or the error a Win32 call failed
-/// with.
+/// with. A refused wait for a free instance ends in such an error, that of
+/// `WaitNamedPipeW`.
 pub fn connect(
     endpoint: &PipeEndpoint,
     deadline: std::time::Duration,
@@ -1954,6 +2038,23 @@ pub fn connect(
 const INSTANCE_MODE: u32 =
     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
+/// The error for `code`, the Win32 error `CreateNamedPipeW` failed with.
+///
+/// That call alone takes this function, because it makes a name and looks none
+/// up, so none of its codes says that a pipe is missing. A refused access is
+/// [`PipeError::AccessDenied`], no free instance is [`PipeError::Busy`], and
+/// every other code goes to [`os_error`].
+#[cfg(any(windows, test))]
+fn instance_error(code: u32) -> PipeError {
+    match classify_win32(code) {
+        Win32Class::AccessDenied => PipeError::AccessDenied,
+        Win32Class::Busy => PipeError::Busy,
+        Win32Class::Missing | Win32Class::PeerClosed | Win32Class::Other(_) => {
+            os_error("CreateNamedPipeW", code)
+        }
+    }
+}
+
 /// Creates one server instance of the pipe `name` names, in UTF-16 with one
 /// trailing NUL, with the descriptor that `sddl` describes, so that the
 /// instance has it from the moment it exists.
@@ -1965,13 +2066,13 @@ const INSTANCE_MODE: u32 =
 ///
 /// With `first`, the call fails unless it creates the name's first instance,
 /// so a name that another server or a squatter holds is refused with
-/// [`PipeError::AccessDenied`]. Once the limit is reached the call fails with
-/// [`PipeError::Busy`].
+/// [`PipeError::AccessDenied`]. A later instance that Windows refuses is
+/// [`PipeError::AccessDenied`] too. Once the limit is reached the call fails
+/// with [`PipeError::Busy`].
 #[cfg(windows)]
 fn create_instance(name: &[u16], sddl: &str, first: bool) -> Result<OwnedHandle, PipeError> {
-    const OPERATION: &str = "CreateNamedPipeW";
     if name.last() != Some(&0) {
-        return Err(os_error(OPERATION, ERROR_INVALID_NAME));
+        return Err(os_error("CreateNamedPipeW", ERROR_INVALID_NAME));
     }
     let descriptor = OwnerOnly::from_sddl(sddl)?;
     let first_instance = if first {
@@ -1995,7 +2096,10 @@ fn create_instance(name: &[u16], sddl: &str, first: bool) -> Result<OwnedHandle,
         )
     };
     if raw == INVALID_HANDLE_VALUE {
-        return Err(last_error(OPERATION));
+        // SAFETY: `GetLastError` takes no argument and only reads the calling
+        // thread's last-error value, directly after the call that failed.
+        let code = unsafe { GetLastError() };
+        return Err(instance_error(code));
     }
     // SAFETY: `CreateNamedPipeW` succeeded, so `raw` is a valid handle that
     // nothing else owns, and it is wrapped exactly once, here.
@@ -2095,7 +2199,11 @@ impl PipeListener {
     /// [`PipeError::Busy`] when the instance limit leaves no room for the next
     /// instance because
     /// [`MAX_ACTIVE_CONNECTIONS`](super::pipe_model::MAX_ACTIVE_CONNECTIONS)
-    /// connections are open, or the error a Win32 call failed with.
+    /// connections are open,
+    /// [`PipeError::AccessDenied`] when Windows refuses the next instance,
+    /// [`PipeError::BrokenPipe`] when the wait for a client ends with one of the
+    /// codes of a closed peer, apart from `ERROR_NO_DATA`, which is that of a
+    /// client that has left already, or the error a Win32 call failed with.
     pub fn accept(&mut self) -> Result<PipeConnection, PipeError> {
         #[cfg(windows)]
         {
@@ -2153,7 +2261,6 @@ mod tests {
     #[cfg(windows)]
     use windows_sys::Win32::System::Threading::GetThreadIOPendingFlag;
 
-    #[cfg(windows)]
     use crate::capacity_serve::pipe_model;
 
     #[cfg(not(windows))]
@@ -2291,6 +2398,185 @@ mod tests {
                 format!("{answer:?}"),
                 format!("{expected:?}"),
                 "the labels, or the error: {what}"
+            );
+        }
+    }
+
+    /// Checks that `answer`, which `what` gave, is the whole of `expected`.
+    ///
+    /// `PipeError` has no equality, so the text of the two is compared.
+    #[track_caller]
+    fn assert_whole_answer<T: std::fmt::Debug>(what: &str, answer: &T, expected: &T) {
+        assert_eq!(format!("{answer:?}"), format!("{expected:?}"), "{what}");
+    }
+
+    #[test]
+    fn only_a_name_that_was_looked_up_can_be_not_found() {
+        // A call on an open handle, and a call that looks up a name.
+        const ON_A_HANDLE: &str = "GetFinalPathNameByHandleW";
+        const ON_A_NAME: &str = "CreateDirectoryW";
+
+        let os = |operation: &'static str, code: u32| PipeError::Os { operation, code };
+        let not_made = |code: u32| os("CreateNamedPipeW", code);
+        let not_opened = |code: u32| OpenEnd::Failed(os("CreateFileW", code));
+        let not_waited = |code: u32| Err(os("WaitNamedPipeW", code));
+
+        // Each code, and the whole answer of `os_error`, `name_error`,
+        // `instance_error`, `open_error` and `wait_end` for it.
+        let rows = [
+            (
+                pipe_model::ERROR_FILE_NOT_FOUND,
+                os(ON_A_HANDLE, pipe_model::ERROR_FILE_NOT_FOUND),
+                PipeError::NotFound,
+                not_made(pipe_model::ERROR_FILE_NOT_FOUND),
+                OpenEnd::Failed(PipeError::NotFound),
+                Ok(()),
+            ),
+            (
+                pipe_model::ERROR_PATH_NOT_FOUND,
+                os(ON_A_HANDLE, pipe_model::ERROR_PATH_NOT_FOUND),
+                PipeError::NotFound,
+                not_made(pipe_model::ERROR_PATH_NOT_FOUND),
+                OpenEnd::Failed(PipeError::NotFound),
+                Ok(()),
+            ),
+            (
+                pipe_model::ERROR_ACCESS_DENIED,
+                os(ON_A_HANDLE, pipe_model::ERROR_ACCESS_DENIED),
+                PipeError::AccessDenied,
+                PipeError::AccessDenied,
+                OpenEnd::Failed(PipeError::Insecure {
+                    reason: "the pipe refused this user, so someone else serves it".to_owned(),
+                }),
+                not_waited(pipe_model::ERROR_ACCESS_DENIED),
+            ),
+            (
+                pipe_model::ERROR_BROKEN_PIPE,
+                os(ON_A_HANDLE, pipe_model::ERROR_BROKEN_PIPE),
+                os(ON_A_NAME, pipe_model::ERROR_BROKEN_PIPE),
+                not_made(pipe_model::ERROR_BROKEN_PIPE),
+                not_opened(pipe_model::ERROR_BROKEN_PIPE),
+                not_waited(pipe_model::ERROR_BROKEN_PIPE),
+            ),
+            (
+                pipe_model::ERROR_SEM_TIMEOUT,
+                os(ON_A_HANDLE, pipe_model::ERROR_SEM_TIMEOUT),
+                os(ON_A_NAME, pipe_model::ERROR_SEM_TIMEOUT),
+                not_made(pipe_model::ERROR_SEM_TIMEOUT),
+                not_opened(pipe_model::ERROR_SEM_TIMEOUT),
+                Ok(()),
+            ),
+            (
+                pipe_model::ERROR_PIPE_BUSY,
+                os(ON_A_HANDLE, pipe_model::ERROR_PIPE_BUSY),
+                os(ON_A_NAME, pipe_model::ERROR_PIPE_BUSY),
+                PipeError::Busy,
+                OpenEnd::Busy,
+                not_waited(pipe_model::ERROR_PIPE_BUSY),
+            ),
+            (
+                pipe_model::ERROR_NO_DATA,
+                os(ON_A_HANDLE, pipe_model::ERROR_NO_DATA),
+                os(ON_A_NAME, pipe_model::ERROR_NO_DATA),
+                not_made(pipe_model::ERROR_NO_DATA),
+                not_opened(pipe_model::ERROR_NO_DATA),
+                not_waited(pipe_model::ERROR_NO_DATA),
+            ),
+            (
+                pipe_model::ERROR_PIPE_NOT_CONNECTED,
+                os(ON_A_HANDLE, pipe_model::ERROR_PIPE_NOT_CONNECTED),
+                os(ON_A_NAME, pipe_model::ERROR_PIPE_NOT_CONNECTED),
+                not_made(pipe_model::ERROR_PIPE_NOT_CONNECTED),
+                not_opened(pipe_model::ERROR_PIPE_NOT_CONNECTED),
+                not_waited(pipe_model::ERROR_PIPE_NOT_CONNECTED),
+            ),
+        ];
+        for (code, on_a_handle, on_a_name, instance, open, wait) in rows {
+            assert_whole_answer(
+                &format!("a call on an open handle that fails with {code}"),
+                &os_error(ON_A_HANDLE, code),
+                &on_a_handle,
+            );
+            assert_whole_answer(
+                &format!("a call that looks up a name and fails with {code}"),
+                &name_error(ON_A_NAME, code),
+                &on_a_name,
+            );
+            assert_whole_answer(
+                &format!("the making of a pipe instance that fails with {code}"),
+                &instance_error(code),
+                &instance,
+            );
+            assert_whole_answer(
+                &format!("the open of a pipe that fails with {code}"),
+                &open_error(code),
+                &open,
+            );
+            assert_whole_answer(
+                &format!("the wait for a free instance that fails with {code}"),
+                &wait_end(code),
+                &wait,
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_that_ended_keeps_its_call_and_its_code() {
+        const OPERATION: &str = "ReadFile";
+
+        let os = |operation: &'static str, code: u32| PipeError::Os { operation, code };
+
+        // Each way an overlapped read ends without bytes, and the whole answer
+        // for it.
+        let rows = [
+            (
+                IoEnd::Win32(pipe_model::ERROR_FILE_NOT_FOUND),
+                os(OPERATION, pipe_model::ERROR_FILE_NOT_FOUND),
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_PATH_NOT_FOUND),
+                os(OPERATION, pipe_model::ERROR_PATH_NOT_FOUND),
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_ACCESS_DENIED),
+                os(OPERATION, pipe_model::ERROR_ACCESS_DENIED),
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_BROKEN_PIPE),
+                PipeError::BrokenPipe,
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_SEM_TIMEOUT),
+                os(OPERATION, pipe_model::ERROR_SEM_TIMEOUT),
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_PIPE_BUSY),
+                os(OPERATION, pipe_model::ERROR_PIPE_BUSY),
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_NO_DATA),
+                PipeError::BrokenPipe,
+            ),
+            (
+                IoEnd::Win32(pipe_model::ERROR_PIPE_NOT_CONNECTED),
+                PipeError::BrokenPipe,
+            ),
+            (IoEnd::TimedOut, PipeError::TimedOut),
+            (IoEnd::Stopped, PipeError::Stopped),
+            (
+                IoEnd::WaitFailed(pipe_model::ERROR_ACCESS_DENIED),
+                os("WaitForMultipleObjects", pipe_model::ERROR_ACCESS_DENIED),
+            ),
+            (
+                IoEnd::EventFailed(pipe_model::ERROR_ACCESS_DENIED),
+                os("CreateEventW", pipe_model::ERROR_ACCESS_DENIED),
+            ),
+        ];
+        for (end, expected) in rows {
+            assert_whole_answer(
+                &format!("a read that ended as {end:?}"),
+                &io_end_error(OPERATION, end),
+                &expected,
             );
         }
     }
