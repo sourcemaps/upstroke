@@ -124,7 +124,7 @@ and subsequent check-to-use intervals stated explicitly. They do not provide
 continuous isolation against an active same-user writer or protect every child
 path from such a writer.
 
-**The run's ignore file is made, never replaced.** `.upstroke/.gitignore` holds `*` and keeps a run's files out of Git. `run` and `resume` write it when it is missing or empty. They refuse a link, anything else that is not a plain file, and a file without `*`. A file exchanged between that look and the write is not noticed. `.upstroke` and `.upstroke/runs` may themselves be links, and a repository can commit one: the run's public files then lie where it leads. This paragraph was added on 2026-12-23.
+**The run's ignore file is made, never replaced.** `.upstroke/.gitignore` holds `*` and keeps a run's files out of Git. `run` and `resume` write it when it is missing or empty. They refuse a link, anything else that is not a plain file, and a file without `*`. A file exchanged between that look and the write is not noticed. `run` and `resume` also refuse a link at `.upstroke`, at `.upstroke/runs` or among the run folders there or directly in one of them, and a resume refuses one at or inside the run's own folder: a repository can commit a link, and the run's files, and what the startup census removes, would lie where it leads. A resume also refuses a private folder that lies in the checkout, because a repository can commit that folder and the log that names it. A link put there after the look is not noticed. `run` looks before it takes its lock on the checkout, because taking it opens the lock files in every run folder, and on Unix a process that opens and closes the file of its own lock loses that lock. For the same reason `run` refuses a plan or settings file that leads to that file. This paragraph was added on 2026-12-23.
 
 The split keeps transcripts and reviewer records out of ordinary workspace reads, but the shipped host runner does **not** make the public half authoritative against hostile candidate code. Adapter deny rules reduce direct agent-tool access; they are defence in depth, not an OS boundary. Repository-controlled gates execute candidate build/test code as the Upstroke user and can discover the source worktree and modify `.upstroke`. A host-run event log is therefore an operational recovery record for trusted repositories and plans, not a tamper-resistant attestation. Moving coordinator authority outside every role mount and enforcing that with the external/container runner is a blocking backlog item before any stronger claim; use a dedicated OS account or VM for untrusted input.
 
@@ -551,6 +551,13 @@ Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data
 
 `upstroke resume <run-id>` replays, verifies the run branch HEAD matches the last committed event (mismatch = refuse with an explanation), re-probes agents, re-snapshots capacity, and continues — parked questions intact. Git and the log cannot be updated atomically, so schema 3 makes the successful settlement itself carry the exact prepared identity: captured full run-branch ref, parent and tree feed hook-free `commit-tree`; the resulting commit, message, and deterministic private pin are verified before `attempt_finished` is appended. Publication compare-and-swaps the **recorded full branch ref**, never mutable symbolic `HEAD`, from the recorded parent to that commit, removes the pin with a non-dereferencing compare-and-swap, and then appends `task_committed`. Resume accepts only the resulting exact crash prefixes: parent plus matching pin means publish that object; commit plus matching pin means remove the pin; commit with the pin already gone means append the missing `task_committed`. A pin without a successful settlement is orphan residue and is removed without dereferencing symbolic refs. Any substituted or symbolic pin, third branch SHA, changed branch identity, or mismatched commit object refuses while preserving evidence. Schema-1/2 success has no prepared identity, so it is **never** adopted from parent plus subject alone; even a matching message can name an arbitrary tree. It also refuses when the frozen plan's digest moved, when the recorded chain structure no longer matches (a rung is an index into that chain), when the branch is gone, and when another process owns either the run or its physical worktree.
 
+**Retired with the sequential engine (v0.2).** What this section says about a schema 1–3 run being
+executed or resumed — its snapshots, kept pins and copies, its transition to schema 3, its settlements — describes the
+builds that made those runs. This build writes no such run and refuses to resume one from its log's opening record,
+before a lock or a write; `upstroke status` still reads the log. The text stays as the record of what
+those logs mean, and goes when the reader does. What other sections say about such a resume is meant
+the same way.
+
 **A legacy attempt the worktree registry refused.** *ADOPTED on 2026-10-11, with decision O8 (decision B) to
 unfreeze the PR5-frozen legacy modules it changes and with ruling B-W924-R1-S, as an agent decision by
 `pr11_decide_d` under the owner's delegation of 2026-10-11 (babysit's `0194a1e4…`) — follow-up D
@@ -644,7 +651,8 @@ checks the existing settlement contract without adding fields or changing the sc
 The v0.2 execution topology consequently begins at event schema 4 because its
 task states and transactions change execution meaning. Fresh topology runs write
 schema 4 in `run_started`; older binaries reject them before folding. Existing
-schema-1 through schema-3 runs finish through the sequential path, including the
-review-contract upgrade when needed. No in-flight run appends a 3 → 4 upgrade:
-starting a new run is the compatibility boundary for adopting worktrees,
-candidates, and the merge queue.
+schema-1 through schema-3 runs are refused fail-closed on `upstroke resume`
+before locks or writes — there is no sequential resume and no 3 → 4 upgrade;
+finish them with a pre-v0.2 build that supports their schema. Starting a new run
+is the compatibility boundary for adopting worktrees, candidates, and the merge
+queue.

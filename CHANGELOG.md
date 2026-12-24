@@ -176,7 +176,17 @@
   the path's length, not the kind's.
 - `upstroke run` and `upstroke resume` no longer overwrite what they find at `.upstroke/.gitignore`.
   A repository could commit a link there, or at `.upstroke`, and have a file of yours replaced by a
-  single `*`. Both now refuse a link there, and a file without `*`.
+  single `*`. Both now refuse a link there, and a file without `*`. They also refuse a link at
+  `.upstroke`, at `.upstroke/runs` or among the run folders there or directly in one of them, and a
+  resume refuses one in the run's own folder: through it upstroke could write or remove files
+  elsewhere, or lose its lock on the checkout, so that a second `run` there was not refused. If you
+  keep one of these folders elsewhere through a link, put the real folder in its place. A resume
+  also refuses a run whose private folder lies in the checkout. `run` also refuses a plan or
+  settings file that leads to that lock's file.
+- `upstroke resume` now refuses a run of event schema 1 to 3 before it takes a lock or writes a
+  file. A repository can commit such a run, and its resume wrote and deleted files where the run's
+  log and links led. Start a new run, or finish one of your own with the build that wrote it.
+  `status`, `answer` and `export-decisions` still work on such a run.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
