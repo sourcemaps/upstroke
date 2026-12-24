@@ -430,8 +430,12 @@ parks because the next question or the captured tree names the filter. A path un
 gets Git's three-way merge. A name that holds `=` cannot be switched off, and the command fails
 before Git runs. `git worktree add` runs at the managed base and is not covered: no run starts over
 a path under a filter, and no capture or verification accepts one, so the commits it checks out have
-none. The engine's cherry-picks use the `ort` strategy and are not signed, whatever the
-configuration says.
+none. Git prints `unspecified` or `unset` for a path without a filter, and the same word for a path
+under a filter of that name. So while the configuration names a filter `unspecified` or `unset`, a
+path with that answer counts as one under a filter, at a run's start, in a capture and in a
+verification. The configuration is that of the checkout the question is asked in: a filter that only
+another worktree's configuration names is not seen. The engine's cherry-picks use the `ort` strategy
+and are not signed, whatever the configuration says.
 
 A container is given a copy of the index (§26) and is gone before the capture starts, so a worker
 there cannot change the answers. On the host runner a process that outlives its worker can still

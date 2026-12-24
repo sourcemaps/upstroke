@@ -20,7 +20,8 @@ use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
 use crate::workspace_manager::{
     Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, RegistryHold, WORK_TREE_SELECTORS,
-    configured_hook_switches, keeps_common_dir, strip_verbatim, tolerant_registry_access,
+    configuration_names_filter, configured_hook_switches, keeps_common_dir, strip_verbatim,
+    tolerant_registry_access,
 };
 
 pub struct Workspace {
@@ -768,6 +769,15 @@ impl Workspace {
         self.filter_problem_for_paths(paths, Some(tree_oid), "")
     }
 
+    /// The first of `paths` that is under a filter, as a sentence, asked of the
+    /// attributes of `tree_oid`, or of the worktree's with none.
+    ///
+    /// `git check-attr` prints `unspecified` for a path without the attribute
+    /// and `unset` for one that has it taken away, and prints the same bytes
+    /// for a filter of that name. So where the configuration names such a
+    /// filter, a path with that answer is refused too. The names are read where
+    /// the question is asked, so a filter that only another worktree's
+    /// configuration names is not seen.
     fn filter_problem_for_paths(
         &self,
         paths: Vec<u8>,
@@ -791,6 +801,7 @@ impl Workspace {
                 message: "git check-attr returned malformed NUL-delimited output".to_owned(),
             });
         }
+        let mut names_a_filter = [("unspecified", None), ("unset", None)];
         for record in fields.chunks_exact(3) {
             let path = record[0];
             let attribute = record[1];
@@ -800,7 +811,26 @@ impl Workspace {
                     message: "git check-attr returned an unexpected attribute".to_owned(),
                 });
             }
-            if !matches!(value, b"unspecified" | b"unset") {
+            if let Some((name, known)) = names_a_filter
+                .iter_mut()
+                .find(|(name, _)| name.as_bytes() == value)
+            {
+                let named = match *known {
+                    Some(named) => named,
+                    None => *known.insert(configuration_names_filter(
+                        &self.root,
+                        self.checkout.as_deref(),
+                        name,
+                    )?),
+                };
+                if named {
+                    return Ok(Some(format!(
+                        "the Git configuration names a clean/smudge filter `{name}`, and Git \
+                         prints that word for a path without a filter too, so Upstroke cannot \
+                         tell which paths the filter covers; rename the filter"
+                    )));
+                }
+            } else {
                 let path = String::from_utf8_lossy(path);
                 let value = String::from_utf8_lossy(value);
                 return Ok(Some(if tree_oid.is_some() {

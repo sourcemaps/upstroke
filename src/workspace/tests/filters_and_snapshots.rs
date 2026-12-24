@@ -2055,3 +2055,102 @@ fn a_hook_named_with_an_equals_sign_stops_a_command_that_runs_without_hooks() {
         head
     );
 }
+
+/// A filter the configuration names `unset` or `unspecified` is no way past
+/// the filter question: `git check-attr` prints the same bytes for a path under
+/// it as for a path under none, so the capture and the read of the captured
+/// tree each refuse a path with that answer and start no program, also where an
+/// attribute macro gives the answer or the attributes take the filter away.
+/// Without such a filter the same attributes pass, also beside one whose name
+/// only begins with the word and a dot, and a filter `unset` refuses no path
+/// whose answer is `unspecified`.
+#[test]
+fn a_filter_named_like_an_answer_of_check_attr_is_refused() {
+    for name in ["unset", "unspecified"] {
+        let (tree, repo) = temp_repo(&format!("filter-named-{name}"));
+        test_fixture::write_file(
+            repo.join(".gitattributes"),
+            format!("covered.txt filter={name}\n"),
+        )
+        .expect("the attribute");
+        test_fixture::write_file(repo.join("covered.txt"), "covered\n").expect("a covered file");
+        let ws = Workspace::open(&repo).expect("open");
+        let asked = |what: &str| {
+            ws.capture_problem(&ManifestName::Absent)
+                .unwrap_or_else(|error| panic!("{name}, {what}: {error}"))
+        };
+        assert_eq!(asked("no such filter"), None);
+        run_git(&repo, &["add", "-A"]);
+        let captured = ws.staged_tree_oid().expect("the captured tree");
+        assert_eq!(
+            ws.review_input_problem_for_tree(&captured)
+                .expect("the review-input read"),
+            None
+        );
+
+        run_git(
+            &repo,
+            &["config", &format!("filter.{name}.other.clean"), "cat"],
+        );
+        assert_eq!(asked("a filter with a longer name"), None);
+
+        let marker = tree.path().join("filter-ran");
+        #[cfg(unix)]
+        let command = "printf 'ran\\n' > ../filter-ran; cat";
+        #[cfg(not(unix))]
+        let command = "cat";
+        run_git(&repo, &["config", &format!("filter.{name}.clean"), command]);
+        // As long as the recorded content, so that Git has to read the file
+        // through the filter to tell whether it changed.
+        test_fixture::write_file(repo.join("covered.txt"), "altered\n")
+            .expect("the covered file changed");
+        let names_it = format!("names a clean/smudge filter `{name}`");
+        let refused = asked("the filter is named").expect("the capture refuses");
+        assert!(refused.contains(&names_it), "{refused}");
+        let refused = ws
+            .review_input_problem_for_tree(&captured)
+            .expect("the review-input read")
+            .expect("the read refuses");
+        assert!(refused.contains(&names_it), "{refused}");
+        let refused = ws
+            .tree_input_problem(&captured)
+            .expect("the captured tree's question")
+            .expect("the tree is refused");
+        assert!(refused.contains(&names_it), "{refused}");
+
+        let mut spellings = vec![format!("[attr]under filter={name}\ncovered.txt under\n")];
+        if name == "unset" {
+            spellings.push("covered.txt -filter\n".to_owned());
+        }
+        for spelling in spellings {
+            test_fixture::write_file(repo.join(".gitattributes"), &spelling)
+                .expect("the attributes");
+            let refused = asked(&spelling).expect("the capture refuses this spelling");
+            assert!(refused.contains(&names_it), "{spelling}: {refused}");
+        }
+
+        test_fixture::write_file(repo.join(".gitattributes"), "").expect("no attribute");
+        assert_eq!(
+            asked("no attribute").is_some(),
+            name == "unspecified",
+            "only the filter `unspecified` stands for a path without the attribute"
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(!marker.exists(), "no question starts the filter `{name}`");
+            test_fixture::write_file(
+                repo.join(".gitattributes"),
+                format!("covered.txt filter={name}\n"),
+            )
+            .expect("the attribute");
+            run_git(&repo, &["status"]);
+            assert!(
+                marker.exists(),
+                "Git's own `status` starts it, so the marker measures something"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = marker;
+    }
+}

@@ -79,8 +79,8 @@ mod env;
 )]
 pub(crate) use self::env::{ALTERNATE_OBJECT_DIRECTORIES, REPOSITORY_WIDE_PATHS};
 pub(crate) use self::env::{
-    COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, configured_hook_switches, keeps_common_dir,
-    refuse_relative_repository_wide_names,
+    COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, configuration_names_filter,
+    configured_hook_switches, keeps_common_dir, refuse_relative_repository_wide_names,
 };
 pub use self::env::{ComposedCommonDir, NO_REPLACEMENT_OBJECTS, RUN_REF_ROOT};
 use self::env::{

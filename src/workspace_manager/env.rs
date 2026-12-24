@@ -29,7 +29,7 @@ use super::containment::strip_verbatim;
 use super::refusal::{NotAbsolute, Refusal};
 
 mod configured_hooks;
-pub(crate) use self::configured_hooks::configured_hook_switches;
+pub(crate) use self::configured_hooks::{configuration_names_filter, configured_hook_switches};
 
 /// The environment pair that makes Git read the objects the repository holds.
 ///

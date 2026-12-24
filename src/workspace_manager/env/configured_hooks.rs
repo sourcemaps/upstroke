@@ -1,6 +1,8 @@
-//! The switches that keep configured hooks from running, for a Git command
-//! another module of the crate builds. The names are read by a command of the
-//! parent's parent, [`configured_names`]; nothing here starts one itself.
+//! What another module of the crate asks of the names Git's configuration
+//! gives: the switches that keep configured hooks from running in a command it
+//! builds, and whether a filter has a given name. The names are read by a
+//! command of the parent's parent, [`configured_names`]; nothing here starts
+//! one itself.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -43,4 +45,27 @@ pub(crate) fn configured_hook_switches(
 ) -> Result<Vec<OsString>, UpstrokeError> {
     let at = checkout.map_or(ReadAt::Base, |checkout| ReadAt::WorkTree { checkout });
     configured_program_switches(&configured_names(at, directory)?, &["hook"])
+}
+
+/// Whether the configuration Git reads in `directory` names a filter called
+/// `name`: a key `filter.<name>.<variable>`, whatever the variable. The names
+/// are read by this call, with the Git context [`configured_hook_switches`]
+/// describes.
+///
+/// # Errors
+///
+/// The read's own Git error.
+pub(crate) fn configuration_names_filter(
+    directory: &Path,
+    checkout: Option<&Path>,
+    name: &str,
+) -> Result<bool, UpstrokeError> {
+    let at = checkout.map_or(ReadAt::Base, |checkout| ReadAt::WorkTree { checkout });
+    let names = configured_names(at, directory)?;
+    Ok(names.split(|byte| *byte == 0).any(|key| {
+        key.strip_prefix(b"filter.")
+            .and_then(|rest| rest.strip_prefix(name.as_bytes()))
+            .and_then(|rest| rest.strip_prefix(b"."))
+            .is_some_and(|variable| !variable.contains(&b'.'))
+    }))
 }
