@@ -512,14 +512,22 @@ that is, contains or lies inside the repository root, its Git or common director
 the private root (and so every run's worktrees and private artifacts), what a link at
 one of the names the program keeps directly in it leads to (`runs`, `workspaces`,
 `containers`, `views`, `git`, `pools.toml`, `upstroke.toml`, `capacity`), what a link
-directly in `runs` leads to, or a host
+directly in `runs` leads to, what `upstroke.toml`, `.upstroke/runs` and a link directly
+in `.upstroke/runs` of the folder the command is started in lead to, or a host
 credential location (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `CODEX_HOME`, and
 `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.copilot`, `~/.gemini`, compared as
 paths, never opened) is refused, as is a path the runtime's `--mount` option cannot
 carry exactly.
-Such links may be used. Where a withheld path goes through links, a source that holds one
-of them is refused as well, and so is one that reaches the place where they end, also when
-nothing is there yet.
+The links on the way to any of these places are withheld too: a source that is or holds
+one is refused, and so is one that is, contains or lies inside the place where they end,
+also when nothing is there yet. Git's directories are taken as the checkout spells them
+(its `.git`, what a `.git` file, `GIT_DIR` or `GIT_COMMON_DIR` names, and `commondir`); if
+none of these leads to the directory Git reports, the run is refused. The private root is
+taken as recorded and as `~/.upstroke` names it today. The check itself refuses no link,
+but the program does elsewhere: for example, `workspaces` must be a real directory, and a
+schema-4 run whose own folder in `runs` is a link can't be resumed. A link by which the
+operator came to the checkout is seen only when the system's name for the current
+directory shows it.
 A build for a platform that is neither Unix nor Windows refuses configured mounts.
 The record is digested (a separate v2
 domain, so a record without mounts keeps its v1 digest and its exact bytes), written
