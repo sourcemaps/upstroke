@@ -461,19 +461,14 @@ pub(in crate::engine::topology) fn close_run<O: Operator + ?Sized>(
     })
 }
 
-// Only these two outcomes are final. A parked run and one stopped by its budget go on through a
-// resume, and the resume compares.
 fn confirm_branch(
     run: &TopologyRun,
     manager: &WorkspaceManager,
     outcome: &RunOutcome,
 ) -> Result<(), UpstrokeError> {
-    if !matches!(outcome, RunOutcome::Complete | RunOutcome::Halted) {
-        return Ok(());
-    }
     let started = run.fold().started().ok_or_else(|| UpstrokeError::Refused {
         message: "the run has no started record, so its integration branch cannot be compared \
-                  with its log; no end is recorded and nothing is deleted"
+                  with its log; no end is recorded and every candidate ref is kept"
             .to_owned(),
     })?;
     let authorized = integrate::authorized_head(started, run.events());
@@ -483,11 +478,17 @@ fn confirm_branch(
         Some(found) => format!("is at {found}"),
         None => "names nothing".to_owned(),
     };
+    let ending = match outcome {
+        RunOutcome::Complete => "complete",
+        RunOutcome::Halted => "halted",
+        RunOutcome::Parked => "parked, with questions still open",
+        RunOutcome::BudgetExceeded => "stopped at its budget",
+    };
     Err(UpstrokeError::Refused {
         message: format!(
-            "the run is over, but its integration ref `{refname}` {found} and the log authorizes \
-             {head}: {authority}. No end is recorded and nothing is deleted. Put `{refname}` back \
-             at {head} and resume the run, which then ends",
+            "this run was about to end as {ending}, but its integration ref `{refname}` {found} \
+             and the log authorizes {head}: {authority}. No end is recorded and every candidate \
+             ref is kept. Put `{refname}` back at {head} and resume the run",
             head = authorized.head.0,
             authority = authorized.describe(),
         ),

@@ -482,6 +482,45 @@ pub(super) fn a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_
     let late = submit_answer(&repo, &id, crate::answer::Reply::Text("late".to_owned()))
         .expect_err("the settled question takes no answer");
     assert!(late.to_string().contains("no longer open"), "{late}");
+    a_parked_run_without_a_recorded_end_takes_its_answer();
+}
+
+/// A parked run whose end is refused leaves a log without a `run_finished`. This test makes that
+/// log by cutting the last line of a parked run's log, not by a real refusal. The run's question
+/// still takes its answer, and the resume completes the run.
+fn a_parked_run_without_a_recorded_end_takes_its_answer() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-no-end");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+
+    let log = rundir::public_dir(&repo, &parked.run_id).join("events.jsonl");
+    let text = fs::read_to_string(&log).expect("the log");
+    let committed = text.strip_suffix('\n').expect("the last line is committed");
+    let end = committed.rfind('\n').expect("an event before the last") + 1;
+    let last: serde_json::Value =
+        serde_json::from_str(&committed[end..]).expect("a committed event");
+    assert_eq!(last["event"], "run_finished", "{last}");
+    fs_write(&log, &text[..end]).expect("the log without its end");
+
+    submit_answer(
+        &repo,
+        &id,
+        crate::answer::Reply::Text("the first".to_owned()),
+    )
+    .expect("the answer is recorded");
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
 }
 
 pub(super) fn upstroke_answer_shows_a_plans_control_characters_as_text() {
