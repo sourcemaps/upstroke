@@ -25,8 +25,11 @@ shipped host runner's boundary ("defence in depth, not an OS boundary"; untruste
 belongs on "a dedicated OS account or VM"). Such a writer can already write wherever that
 user can, so the redirect adds no capability. The two routes that would reach it from
 *outside* that boundary are closed and were measured: a repository's own hooks do not run
-(`core.hooksPath` at an empty directory, proven real, link-free and empty adjacent to every
-spawn), and a repository's own content cannot plant the path (`git worktree add` of a tree
+(`core.hooksPath` at an empty directory, proven real, link-free and empty adjacent to
+every spawn; from Git 2.54, which also takes hooks from the configuration,
+`hook.<name>.enabled=false` for each hook the configuration names right before the
+command, and from 2.55 `hook.<event>.enabled=false` for each event the engine's commands
+reach), and a repository's own content cannot plant the path (`git worktree add` of a tree
 carrying a top-level `.git` fails with `error: invalid path '.git'`, exit 128).
 
 This row is here so that deleting the P1 does not delete the residue. The durable fix is

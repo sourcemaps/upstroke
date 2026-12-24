@@ -387,7 +387,15 @@ format; and a command that needs an object a partial clone lacks fails, naming i
 operator fetches it. Git is told to sync the objects and refs an engine command writes before it
 returns, and so before any event the engine appends after it; on Git for Windows, a user's
 `core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
-syncs (`core.fsyncMethod`) stays the user's setting (§19).
+syncs (`core.fsyncMethod`) stays the user's setting (§19). The commands that can reach a hook run
+without any. `core.hooksPath` points at an empty directory, which keeps out the hooks of a hooks
+directory. Git 2.54 and later also take hooks from the configuration, so the engine reads their
+names right before each such command, at the managed base too, and switches each one off
+(`hook.<name>.enabled=false`), and with them the five events its commands can reach
+(`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names count: a
+hook that is configured between the read and the command, or that only the configuration of a
+worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
+switched off by name, and the command fails before Git runs, on every version of Git.
 
 **Repositories and configured programs in a slot.** The engine's own Git runs on the host under
 either runner, over the files a role left behind and over merged candidates. A repository among

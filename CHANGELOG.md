@@ -183,11 +183,16 @@
   a lock file for instance, the change gets Git's three-way merge: it conflicts and is repaired, or
   merges and is judged by your gates. The merge strategy is `ort` and the new commit is unsigned,
   whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge driver whose name contains `=`
-  stops the run with a message; rename it. On Windows, a configuration with so many filters and
-  merge drivers that the command line grows too long (about a hundred filters with 64-character
+  stops the run with a message; rename it. On Windows, a configuration with so many filters, merge
+  drivers and hooks that the command line grows too long (about a hundred filters with 64-character
   names) stops the run too.
 - The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
   `diff.ignoreSubmodules` or `diff.submodule` says.
+- Upstroke's own Git commands no longer run hooks from Git's configuration (`hook.<name>.command`,
+  new in Git 2.54). Hooks from a hooks directory were already off. Your own Git commands are
+  unchanged. A hook whose name contains `=` stops the run with a message, whatever your version of
+  Git; rename it. On Git 2.54 a hook that only a conditional include for new worktrees names can
+  still run when Upstroke makes a worktree; from Git 2.55 on none does.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool

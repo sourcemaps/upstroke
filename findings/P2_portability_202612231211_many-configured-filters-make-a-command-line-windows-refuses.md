@@ -17,10 +17,11 @@ Found by the frontier review pass on #801 at `949e45ea`, by reading the code.
 
 1. On Windows, the user's Git configuration names many filters. Every command the workspace
    manager runs in a slot, except the few that need no switch, gets four `-c` settings for each
-   of them (`process=`, `clean=`, `smudge=` and `required=false`) and one for each merge driver
-   (`src/workspace_manager.rs:1160`), also when no path of the repository uses them.
+   of them (`process=`, `clean=`, `smudge=` and `required=false`), one for each merge driver
+   (`src/workspace_manager.rs:1160`) and one for each hook the configuration names, also when no
+   path of the repository uses them.
 2. A hundred filters with names of 64 characters need 33,900 characters for these settings.
-   Windows takes a command line of at most 32,767.
+   Windows takes a command line of at most 32,767. Many merge drivers or hooks do the same.
 3. Git does not start. The command fails and the run stops, whichever task was being captured.
 
 ## Note
@@ -37,7 +38,7 @@ because an attribute can appear between the look and the command. Settings passe
 
 ## What the change that takes this up should do
 
-Keep every configured filter and merge driver switched off by name on every command that gets
-the switches today, and keep the settings above any that are inherited. Bring the length below
-the limit, or refuse with a message that names the number of configured filters before Git is
-started. Show it on Windows with a hundred filters.
+Keep every configured filter, merge driver and hook switched off by name on every command that
+gets the switches today, and keep the settings above any that are inherited. Bring the length
+below the limit, or refuse with a message that names the number of configured filters before Git
+is started. Show it on Windows with a hundred filters.
