@@ -269,7 +269,7 @@ pub(super) fn refuse_withheld_recorded_mounts(
     Ok(())
 }
 
-fn checkout_mount_context(
+pub(super) fn checkout_mount_context(
     repo_root: &Path,
     private_root: &Path,
 ) -> Result<MountContext, UpstrokeError> {

@@ -5,10 +5,10 @@ mod drive;
 use self::case_policy::hold_recorded_case_policy;
 pub(super) use self::checks::frozen_inputs;
 use self::checks::{
-    ceiling_of, compare_recorded_gates, compare_recorded_limits, confirm_unchanged, gate_summary,
-    hold_recorded_execution_root, mount_context, one_spelling, recorded_shell,
-    refuse_recorded_mount_targets, refuse_unshareable_width, refuse_withheld_recorded_mounts,
-    resumed_slot_limits,
+    ceiling_of, checkout_mount_context, compare_recorded_gates, compare_recorded_limits,
+    confirm_unchanged, gate_summary, hold_recorded_execution_root, mount_context, one_spelling,
+    recorded_shell, refuse_recorded_mount_targets, refuse_unshareable_width,
+    refuse_withheld_recorded_mounts, resumed_slot_limits,
 };
 use self::drive::{Driving, FreshRecord, finish, fresh_record};
 
@@ -328,6 +328,9 @@ impl FreshLeased {
                     repo_key: repo_key.as_str().to_owned(),
                 },
                 &opts.repo_root,
+                opts.private_root
+                    .as_deref()
+                    .unwrap_or(&rundir::default_private_root()),
                 RepositoryGit {
                     git_dir: &worktree_git_dir,
                     common_dir: repository.common_dir(),
@@ -677,6 +680,7 @@ impl ResumeVerified {
                     repo_key: repo_key.as_str().to_owned(),
                 },
                 &opts.repo_root,
+                root.private_root(),
                 RepositoryGit {
                     git_dir: &worktree_git_dir,
                     common_dir: repository.common_dir(),
@@ -796,22 +800,29 @@ fn recorded_image_environment(
     Ok(environment)
 }
 
+/// The runner of a run's containers. It repeats the start's check of the configured mounts for each
+/// one, so `private_root` is the one that check was given.
 fn container_runner(
     policy: &RunnerPolicy,
     identity: RunIdentity,
     repo_root: &Path,
+    private_root: &Path,
     git: RepositoryGit<'_>,
     base: Vec<(String, String)>,
 ) -> Result<ContainerRunner, UpstrokeError> {
     let runtime = container_runtime::for_runner(&identity);
-    ContainerRunner::new(
+    let runner = ContainerRunner::new(
         policy.clone(),
         identity,
         repo_root,
         git,
         ContainerEnvironment::from_image(base),
         runtime,
-    )
+    )?;
+    let (checkout, private_root) = (repo_root.to_path_buf(), private_root.to_path_buf());
+    Ok(runner.with_mount_check(Box::new(move || {
+        checkout_mount_context(&checkout, &private_root)
+    })))
 }
 
 #[cfg(not(test))]

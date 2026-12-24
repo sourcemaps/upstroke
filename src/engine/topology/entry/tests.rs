@@ -1162,3 +1162,228 @@ fn a_mount_of_an_event_log_kept_elsewhere_through_a_link_in_the_checkout_is_refu
     ));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A container can be created long after the run started, so each one gets the start's whole check
+/// again: a change on the host that makes a mount reach a withheld path refuses the next container,
+/// whether it came before the runner was made or between two containers of one runner.
+#[test]
+fn every_container_repeats_the_mount_check_of_the_start() {
+    use crate::runner::container::resolve::{canonical_spelling, resolve_container};
+    use crate::runner::invocation::{AttemptRole, InvocationId};
+    use crate::topology::events::{AttemptNumber, GenerationId};
+    use crate::topology::registry::TaskKey;
+    use crate::workspace_manager::fixture::{
+        as_git_writes_it, create_dir, link_directory, remove_file,
+    };
+
+    const RUN_ID: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
+    const REFERENCE: &str = "ghcr.io/example/upstroke-runner:entry";
+
+    /// What happens on the host after the start. The paths come from the world's root.
+    struct Change {
+        name: &'static str,
+        make: fn(&Path),
+        /// The words of the refusal of a mount of `way`.
+        refusal: fn(&Path) -> String,
+        /// Whether a mount of `beside` is planned all the same.
+        spares_beside: bool,
+    }
+    let changes = [
+        Change {
+            name: "a run folder in the private root's `runs` becomes a link",
+            make: |root| {
+                let runs = root.join("private").join("runs");
+                create_dir(&runs);
+                link_directory(&root.join("way").join("kept"), &runs.join("01LINKEDRUN"));
+            },
+            refusal: |root| {
+                format!(
+                    "its source contains `{}`, {LINKED_RUN_WORDS}",
+                    root.join("way").join("kept").display()
+                )
+            },
+            spares_beside: true,
+        },
+        Change {
+            name: "a run folder in the checkout's `.upstroke/runs` becomes a link",
+            make: |root| {
+                let runs = rundir::runs_root(&root.join("checkout"));
+                create_dir(&runs);
+                link_directory(&root.join("way").join("kept"), &runs.join("01LINKEDRUN"));
+            },
+            refusal: |root| {
+                format!(
+                    "its source contains `{}`, a run's event log, which a link in the checkout's \
+                     `.upstroke/runs` names",
+                    root.join("way").join("kept").display()
+                )
+            },
+            spares_beside: true,
+        },
+        Change {
+            name: "the `.git` file passes through a link",
+            make: |root| {
+                let pointer = root.join("checkout").join(".git");
+                let admin = root
+                    .join("way")
+                    .join("step")
+                    .join(".git")
+                    .join("worktrees")
+                    .join("checkout");
+                // Removed first, because Git for Windows hides the file, and a hidden file may
+                // refuse to be created anew.
+                remove_file(&pointer);
+                write_file(
+                    &pointer,
+                    format!("gitdir: {}\n", as_git_writes_it(&admin)).as_bytes(),
+                );
+            },
+            refusal: |root| {
+                format!(
+                    "its source contains `{}`, {GIT_WORDS}",
+                    root.join("way").join("step").display()
+                )
+            },
+            spares_beside: true,
+        },
+        // The program makes this folder itself later, and then the way leads into `way`.
+        #[cfg(unix)]
+        Change {
+            name: "the private root's `upstroke.toml` goes back out of a folder that isn't there",
+            make: |root| {
+                link_directory(
+                    Path::new("containers/../../way/end"),
+                    &root.join("private").join("upstroke.toml"),
+                );
+            },
+            refusal: |root| {
+                format!(
+                    "[runner] mounts are configured, and `{}` is not there, and the way goes back \
+                     from it through `..`",
+                    root.join("private").join("containers").display()
+                )
+            },
+            spares_beside: false,
+        },
+    ];
+
+    let runtime = FakeRuntime::new(ContainerTrace::off());
+    runtime.add_image(IMAGE_ID, None);
+    runtime.tag(REFERENCE, IMAGE_ID);
+
+    let mut wrong = Vec::new();
+    for change in &changes {
+        for between_two_containers in [false, true] {
+            let case = format!(
+                "{}, {}",
+                change.name,
+                if between_two_containers {
+                    "between two containers of one runner"
+                } else {
+                    "before the runner is made"
+                }
+            );
+            let tree = scratch("entry-mount-each-container");
+            let root = canonical_spelling(tree.path());
+            let (way, beside, private_root) =
+                (root.join("way"), root.join("beside"), root.join("private"));
+            for directory in [&way.join("kept"), &beside, &private_root] {
+                create_dir(directory);
+            }
+            let (main, checkout) = linked_worktree(&root);
+            link_directory(&main, &way.join("step"));
+
+            let at_the_start = |source: &Path| {
+                let selection = config::RunnerSelection {
+                    kind: RunnerKind::Container,
+                    image: Some(REFERENCE.to_owned()),
+                    credential_volumes: BTreeMap::new(),
+                    mounts: vec![config::RunnerMount {
+                        source: source.to_path_buf(),
+                        target: "/data".to_owned(),
+                        read_only: false,
+                    }],
+                    from_config: true,
+                };
+                let context = mount_context(&selection, &checkout, &private_root)
+                    .unwrap_or_else(|error| panic!("{case}: no mount context: {error}"));
+                resolve_container(&runtime, &selection, &context).unwrap_or_else(|refusal| {
+                    panic!(
+                        "{case}: the start accepts a mount of `{}`: {refusal}",
+                        source.display()
+                    )
+                })
+            };
+            let policies = [&way, &beside].map(|source| at_the_start(source));
+
+            let runner = |policy: &RunnerPolicy| {
+                let git_dir = Workspace::open(&checkout)?.worktree_git_dir()?;
+                container_runner(
+                    policy,
+                    RunIdentity {
+                        private_root: private_root.clone(),
+                        run_id: RUN_ID.to_owned(),
+                        run_dir: rundir::public_dir(&checkout, RUN_ID),
+                        incarnation: "01KZTAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                        repo_key: RepoKey::for_worktree_git_dir(&git_dir)?.as_str().to_owned(),
+                    },
+                    &checkout,
+                    &private_root,
+                    RepositoryGit {
+                        git_dir: &git_dir,
+                        common_dir: &main.join(".git"),
+                    },
+                    vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+                )
+            };
+            let gate = crate::runner::gate_request(
+                ShellKind::Sh.spec("exit 0"),
+                private_root.join("gate"),
+                std::time::Duration::from_secs(10),
+                InvocationId::attempt(
+                    TaskKey(0),
+                    GenerationId(0),
+                    AttemptNumber(1),
+                    AttemptRole::Gate(0),
+                    0,
+                ),
+            );
+
+            let answers = if between_two_containers {
+                let runners = policies.each_ref().map(|policy| {
+                    let runner = runner(policy)
+                        .unwrap_or_else(|error| panic!("{case}: no container runner: {error}"));
+                    if let Err(error) = runner.plan(&gate) {
+                        panic!("{case}: the container before the change is planned: {error}");
+                    }
+                    runner
+                });
+                (change.make)(&root);
+                runners.map(|runner| runner.plan(&gate).err())
+            } else {
+                (change.make)(&root);
+                policies
+                    .each_ref()
+                    .map(|policy| runner(policy).and_then(|runner| runner.plan(&gate)).err())
+            };
+            let refusal = (change.refusal)(&root);
+            let expected = [Some(&refusal), (!change.spares_beside).then_some(&refusal)];
+            for ((name, answer), expected) in
+                ["way", "beside"].into_iter().zip(answers).zip(expected)
+            {
+                let answer = answer.map(|error| error.to_string());
+                let right = match (&answer, expected) {
+                    (None, None) => true,
+                    (Some(said), Some(expected)) => said.contains(expected),
+                    _ => false,
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{case}: a mount of `{name}` was to get {expected:?} and got {answer:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
