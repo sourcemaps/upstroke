@@ -1,5 +1,5 @@
 use super::*;
-use crate::events::{BindingSummary, ChainSummary};
+use crate::events::{BindingSummary, ChainSummary, GateSummary};
 use crate::ir::Tier;
 use crate::workspace_manager::EffectHooks;
 
@@ -361,6 +361,16 @@ fn temporary_folder() -> crate::rundir::scratch_tree::ScratchTree {
         .expect("a folder in the temporary folder")
 }
 
+/// A gate that runs `cmd`.
+fn gate(cmd: &str) -> GateSummary {
+    GateSummary {
+        name: "checks".to_owned(),
+        cmd: cmd.to_owned(),
+        timeout: std::time::Duration::from_secs(60),
+        shell: crate::gates::ShellKind::native(),
+    }
+}
+
 #[test]
 fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_could_not_edit() {
     let chain = |task: &str, agents: Option<&[&str]>| {
@@ -387,6 +397,8 @@ fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_
     let (open, temporary) = (open_folder(), temporary_folder());
     let spelled = "another spelling, such as `.Agents`, may name a folder";
     let around = "its checkout would lie in `";
+    let unnamed = "no rule can name that path, because it is not absolute or not UTF-8";
+    let unruled = "cannot be allowed to an antigravity agent: a blank one, or one that holds";
     for (chains, worker) in [
         (
             vec![chain("alpha", Some(&["antigravity", AGENT]))],
@@ -403,14 +415,28 @@ fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_
         (vec![chain("alpha", None)], None),
         (Vec::new(), None),
     ] {
-        for (spellings, checkouts, closed) in [
-            (true, None, Some(spelled)),
-            (true, Some(&*open), Some(spelled)),
-            (false, Some(temporary.path()), Some(around)),
-            (false, Some(&*open), None),
-            (false, None, None),
+        for (spellings, checkouts, on_the_host, last_gate, closed) in [
+            (true, &*open, false, "make lint", Some(spelled)),
+            (true, &*open, true, "make lint", Some(spelled)),
+            (false, temporary.path(), true, "make lint", Some(around)),
+            (false, temporary.path(), false, "make lint", None),
+            (false, &*open, true, "make lint", None),
+            (false, &*open, false, "make lint", None),
+            (false, Path::new("runs"), true, "make lint", Some(unnamed)),
+            (false, Path::new("runs"), false, "make lint", Some(unnamed)),
+            (false, &*open, true, " ", Some(unruled)),
+            (false, &*open, false, "cargo *", Some(unruled)),
+            (false, &*open, true, "echo )", Some(unruled)),
+            (false, &*open, false, "make\nlint", Some(unruled)),
+            (false, &*open, true, "make\rlint", Some(unruled)),
         ] {
-            let answer = provision::refuse_antigravity_workers(&chains, spellings, checkouts);
+            let answer = provision::refuse_antigravity_workers(
+                &chains,
+                &[gate("cargo test"), gate(last_gate)],
+                spellings,
+                checkouts,
+                on_the_host,
+            );
             match (worker, closed, answer) {
                 (Some(worker), Some(closed), Err(UpstrokeError::Refused { message })) => {
                     let why = message.strip_prefix(worker);
@@ -423,12 +449,14 @@ fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_
     }
 }
 
-/// Creates a run whose only task goes to an Antigravity worker, with its execution root at `root`,
-/// up to the shell's probe, which refuses. Returns that refusal and the probes that were asked for.
+/// Creates a run whose only task goes to an Antigravity worker, with its execution root at `root`
+/// and one gate, `gate_cmd`, up to the shell's probe, which refuses. Returns that refusal and the
+/// probes that were asked for.
 fn created_for_an_antigravity_worker(
     fixture: &Fixture,
     checked: PreLockChecked,
     root: &RootAt,
+    gate_cmd: &str,
 ) -> (Refused, Vec<String>) {
     let policy = checked.runner_policy().clone();
     let mut probes = RecordingProbes::new(checked.runner_policy_sha256());
@@ -444,6 +472,7 @@ fn created_for_an_antigravity_worker(
     for binding in record.chains[0].bindings.iter_mut().flatten() {
         "antigravity".clone_into(&mut binding.agent);
     }
+    record.gate_cmds = vec![gate(gate_cmd)];
     let request = Request {
         repo_root: &fixture.repo,
         repo_key: fixture.repo_key.clone(),
@@ -473,20 +502,35 @@ fn created_for_an_antigravity_worker(
 #[test]
 fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
     let temporary = temporary_folder();
-    for (tag, path, folds, why) in [
+    for (tag, path, folds, gate_cmd, why) in [
         (
             "worker-in-temporary",
             temporary.path().join("runs"),
             false,
+            "cargo test",
             Some("its checkout would lie in `"),
         ),
         (
             "worker-where-case-folds",
             open_folder(),
             true,
+            "cargo test",
             Some("another spelling, such as `.Agents`, may name a folder"),
         ),
-        ("worker-that-can-edit", open_folder(), false, None),
+        (
+            "worker-with-a-gate-no-rule-allows",
+            open_folder(),
+            false,
+            "cargo *",
+            Some("the gate command \"cargo *\" cannot be allowed to an antigravity agent"),
+        ),
+        (
+            "worker-that-can-edit",
+            open_folder(),
+            false,
+            "cargo test",
+            None,
+        ),
     ] {
         let why = if cfg!(windows) {
             Some("another spelling, such as `.Agents`, may name a folder")
@@ -497,7 +541,7 @@ fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
         let made = path.starts_with(temporary.path());
         let root = RootAt { path, folds, made };
         let (refused, probes) =
-            created_for_an_antigravity_worker(&fixture, fixture.checked(), &root);
+            created_for_an_antigravity_worker(&fixture, fixture.checked(), &root, gate_cmd);
         let reached = refused.reached;
         let message = refused.into_error().to_string();
         if let Some(why) = why {
@@ -517,12 +561,11 @@ fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
     }
 }
 
+/// The checks before the lock of a container run in `fixture`'s repository.
 #[cfg(unix)]
-#[test]
-fn a_container_run_with_an_antigravity_worker_may_keep_its_checkouts_in_a_temporary_folder() {
+fn checked_in_a_container(fixture: &Fixture) -> PreLockChecked {
     use crate::runner::container::resolve::MountContext;
 
-    let fixture = Fixture::new("worker-in-container");
     create_private_dir(&fixture.repo.join(".git"), &mut NoRunDirHooks)
         .expect("the repository's .git");
     let selection = container_selection();
@@ -534,22 +577,68 @@ fn a_container_run_with_an_antigravity_worker_may_keep_its_checkouts_in_a_tempor
         &[],
     )
     .expect("the fixture binds a mount context");
-    let checked = super::super::super::prelock::check(&super::super::super::prelock::PreLock {
+    super::super::super::prelock::check(&super::super::super::prelock::PreLock {
         selection: &selection,
         runtime: Some(&runtime),
         private_root: &fixture.private_root,
         ids: &Fixed::default(),
         mounts: &context,
     })
-    .expect("the container policy resolves before the lock");
+    .expect("the container policy resolves before the lock")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_container_run_with_an_antigravity_worker_may_keep_its_checkouts_in_a_temporary_folder() {
+    let fixture = Fixture::new("worker-in-container");
+    let checked = checked_in_a_container(&fixture);
     let temporary = temporary_folder();
     let root = RootAt {
         path: temporary.path().join("runs"),
         folds: false,
         made: true,
     };
-    let (refused, probes) = created_for_an_antigravity_worker(&fixture, checked, &root);
+    let (refused, probes) =
+        created_for_an_antigravity_worker(&fixture, checked, &root, "cargo test");
     assert_eq!(probes.len(), 1, "{:?}", refused.into_error());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_container_run_with_an_antigravity_worker_is_refused_before_any_probe_if_no_rule_can_be_written()
+ {
+    for (tag, path, gate_cmd, why) in [
+        (
+            "container-root-without-a-rule",
+            PathBuf::from("runs"),
+            "cargo test",
+            "no rule can name that path",
+        ),
+        (
+            "container-gate-without-a-rule",
+            open_folder(),
+            "echo )",
+            "the gate command \"echo )\" cannot be allowed to an antigravity agent",
+        ),
+    ] {
+        let fixture = Fixture::new(tag);
+        let checked = checked_in_a_container(&fixture);
+        let root = RootAt {
+            path,
+            folds: false,
+            made: false,
+        };
+        let (refused, probes) =
+            created_for_an_antigravity_worker(&fixture, checked, &root, gate_cmd);
+        let reached = refused.reached;
+        let message = refused.into_error().to_string();
+        assert_eq!(
+            (reached, probes.len()),
+            (Prefix::P3c, 0),
+            "{tag}: {message}"
+        );
+        assert!(message.contains(why), "{tag}: {message}");
+    }
 }
 
 #[test]

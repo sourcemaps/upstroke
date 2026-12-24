@@ -155,20 +155,26 @@
   or an `AGENTS.md` or `GEMINI.md` that is a link out of it. Remove the entry, or select another
   agent. Texts in `skills` and `rules` still reach the model. A schema-4 run looks again right
   before the CLI starts. A run with Antigravity among its agents is refused if its base commit
-  records a submodule. In an Antigravity session Git runs no hooks and no file system monitor, and
-  leaves submodules out of `git diff`, also for a gate command the worker runs itself.
-- An Antigravity worker runs no command but your gate commands, with or without further arguments,
-  also where the CLI would start in its `auto` mode. Its file tools may not write to those folders,
-  `.gemini`, `.git` or `.gitmodules`, nor in the system's temporary directory. Outside the checkout
-  they can write only in the CLI's own folder for the conversation. A sub-agent that gets a worktree
-  of its own cannot change files. A run that could give an Antigravity worker a task is refused if
-  its checkouts would lie in the temporary directory. A run is refused if an Antigravity worker
-  could get a task that writes an output artifact: one with `out=` or, in a plan that declares none,
-  the first design task. Antigravity can review but not implement on Windows, or on a file system
-  that ignores letter case, as macOS usually has. A run that could give it a task there is refused
-  before any agent starts. This entry and the one above were measured on Linux with `agy` 1.6.2 and
-  1.6.3 and nowhere else. When another version is installed, a run warns in its report, a schema-4
-  run that ends in an error beside that error, and `upstroke connect` warns too.
+  records a submodule, a resumed run too. In an Antigravity session Git runs no hooks and no file
+  system monitor, and leaves submodules out of `git diff`, also for a gate command the worker runs
+  itself.
+- A read-only Antigravity attempt no longer keeps the `allow` rules of your own CLI settings, and no
+  attempt may use the tools of your MCP servers. Rules you have saved for a project or for all
+  Antigravity programs still count. An Antigravity agent can read what your own MCP servers offer as
+  resources, without asking. Turning a server off with `agy mcp disable` prevents that.
+- An Antigravity worker runs no command but your gate commands, to which it may add arguments and
+  environment variables, also where the CLI would start in its `auto` mode. Its file tools may not
+  write to those folders, `.gemini`, `.git` or `.gitmodules`, nor in the system's temporary
+  directory. Outside the checkout they can write only in the CLI's own folder for the conversation.
+  A sub-agent that gets a worktree of its own cannot change files. A run that could give an
+  Antigravity worker a task is refused if its checkouts would lie in the temporary directory, or if
+  a gate command is blank or holds `*`, `)` or a line break. A run is refused if an Antigravity
+  worker could get a task that writes an output artifact: one with `out=` or, in a plan that
+  declares none, the first design task. Antigravity can review but not implement on Windows, or on a
+  file system that ignores letter case, as macOS usually has. A run that could give it a task there
+  is refused before any agent starts. This entry and the one above were measured on Linux with `agy`
+  1.6.2 and 1.6.3 and nowhere else. When another version is installed, a run warns in its report, a
+  schema-4 run that ends in an error beside that error, and `upstroke connect` warns too.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic

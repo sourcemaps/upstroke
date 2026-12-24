@@ -274,12 +274,14 @@ impl FreshPrepared {
 /// records a repository of its own. The adapter refuses a checkout that holds a `.gitmodules`, but
 /// where the checkout lacks that file Git reads it from `HEAD`, and what it says there can undo the
 /// setting that keeps the Git the CLI runs out of submodules.
-fn refuse_recorded_repositories(
-    agents: &[String],
+///
+/// A resume asks again: the run may have begun before this check existed.
+pub(in crate::engine) fn refuse_recorded_repositories<'a>(
+    mut agents: impl Iterator<Item = &'a str>,
     workspace: &Workspace,
     base: &str,
 ) -> Result<(), UpstrokeError> {
-    if !agents.iter().any(|agent| agent == antigravity::ADAPTER_ID) {
+    if !agents.any(|agent| agent == antigravity::ADAPTER_ID) {
         return Ok(());
     }
     match workspace.recorded_repository(base)? {
@@ -388,7 +390,7 @@ impl FreshLeased {
         )?;
         one_spelling(&include_spelling, &manager)?;
         let base_sha = workspace.head_sha_full()?;
-        refuse_recorded_repositories(&agents, &workspace, &base_sha)?;
+        refuse_recorded_repositories(agents.iter().map(String::as_str), &workspace, &base_sha)?;
 
         let normalized_plan = normalized_plan_bytes(&analysis.plan, &opts.plan_path)?;
         let inputs = FrozenInputs {
@@ -717,6 +719,12 @@ impl ResumeVerified {
         let runner = start_checked(runner, harness.adapters.shared());
         let runner = profiled(runner, &config.pools);
         one_spelling(&include_spelling, &manager)?;
+        let workspace = Workspace::open(&opts.repo_root)?;
+        refuse_recorded_repositories(
+            started.probed_agents.iter().map(String::as_str),
+            &workspace,
+            started.base_sha.as_str(),
+        )?;
         let paths = RunPaths::from_parts(
             root.public_dir().to_path_buf(),
             root.private_dir().to_path_buf(),

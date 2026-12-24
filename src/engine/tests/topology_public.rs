@@ -233,6 +233,17 @@ fn a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_s
 }
 
 #[test]
+fn a_schema_3_run_with_an_antigravity_agent_starts_no_task_if_head_records_a_submodule() {
+    parallel_slots_and_announcements::run_a_schema_3_run_with_an_antigravity_agent_starts_no_task_if_head_records_a_submodule();
+}
+
+#[test]
+fn a_schema_4_resume_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule()
+ {
+    parallel_slots_and_announcements::run_a_schema_4_resume_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule();
+}
+
+#[test]
 fn a_run_reports_the_version_warning_of_an_agent_that_only_reviews() {
     parallel_slots_and_announcements::run_a_run_reports_the_version_warning_of_an_agent_that_only_reviews();
 }

@@ -426,6 +426,8 @@ impl Run<'_> {
     }
 
     fn drain(&mut self) -> Result<(), UpstrokeError> {
+        let agents = self.caps.keys().map(String::as_str);
+        super::topology::entry::refuse_recorded_repositories(agents, self.workspace, "HEAD")?;
         let mut defer_round = 0u32;
         loop {
             if self.state.budget_stop.is_none() && self.sweep_answers()? {

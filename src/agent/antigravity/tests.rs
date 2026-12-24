@@ -397,7 +397,15 @@ mod suite {
         let home = upstroke
             .parent()
             .expect("the folder lies in the home folder");
-        let mut rules = vec!["command(curl)".to_owned(), "command(wget)".to_owned()];
+        let mut rules = [
+            "command(curl)",
+            "command(wget)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         rules.extend(names.map(|name| format!("write_file({name})")));
         rules.extend(names.map(|name| written(&checkout.join(name))));
         rules.push(written(
@@ -453,6 +461,9 @@ mod suite {
         let from_checkout = [
             "command(curl)",
             "command(wget)",
+            "mcp(*)",
+            "read_url(*)",
+            "execute_url(*)",
             "write_file(.agents)",
             "write_file(.agent)",
             "write_file(_agents)",
@@ -534,8 +545,8 @@ mod suite {
         format!(
             "an Antigravity worker cannot edit files here: its file tools must stay out of \
              {path:?}, and no rule can name that path, because it is not absolute or not UTF-8. \
-             Antigravity can still review. Change the path, or pin another agent for this tier \
-             (`[[pins]]`), and start a new run"
+             Antigravity can still review. Change the path (`HOME` and `TMPDIR` set two of \
+             these), or pin another agent for this tier (`[[pins]]`), and start a new run"
         )
     }
 
@@ -573,12 +584,18 @@ mod suite {
                  Set `HOME` to a folder outside `{folder}`, or pin another agent for this tier \
                  (`[[pins]]`), and start a new run"
             );
-            assert_eq!(closed_below(root, Some(home), temporary), Some(expected));
+            let on_the_host = closed_below(root, Some(home), temporary, true);
+            assert_eq!(on_the_host, Some(expected));
+            let in_a_container = closed_below(root, Some(home), temporary, false);
+            assert_eq!(in_a_container, None, "{folder} is not the container's");
         }
 
         let runs = Path::new("/upstroke/runs");
         for outside in [runs, Path::new("/scratch-2/runs"), home] {
-            assert_eq!(closed_below(outside, Some(home), scratch), None);
+            for on_the_host in [true, false] {
+                let why = closed_below(outside, Some(home), scratch, on_the_host);
+                assert_eq!(why, None);
+            }
         }
         let bytes = Path::new(std::ffi::OsStr::from_bytes(b"/a\xffb"));
         let relative = Path::new(".gemini/antigravity-cli/worktrees");
@@ -588,8 +605,10 @@ mod suite {
             (runs, None, scratch, relative),
             (runs, Some(home), Path::new(""), Path::new("")),
         ] {
-            let why = closed_below(root, home, temporary);
-            assert_eq!(why, Some(unnameable(named)));
+            for on_the_host in [true, false] {
+                let why = closed_below(root, home, temporary, on_the_host);
+                assert_eq!(why, Some(unnameable(named)), "{on_the_host}");
+            }
         }
     }
 
@@ -600,9 +619,18 @@ mod suite {
             "toolPermission": "request-review",
             "agentMode": "",
             "allowNonWorkspaceAccess": false,
-            "permissions": { "deny": ["write_file(*)", "command(*)"] },
+            "permissions": {
+                "allow": [],
+                "deny": [
+                    "write_file(*)",
+                    "command(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                ],
+            },
         });
-        assert_eq!(settings, expected, "and nothing is allowed");
+        assert_eq!(settings, expected, "an empty list replaces the user's own");
     }
 
     #[test]
@@ -1339,11 +1367,11 @@ mod suite {
 
     #[test]
     fn arguments_are_passed_at_their_byte_bound_and_refused_one_byte_over() {
-        let emoji = "\u{1F600}".repeat(3_931);
+        let emoji = "\u{1F600}".repeat(3_918);
         for (at_the_bound, one_over) in [
-            (extra("x".repeat(15_726)), extra("x".repeat(15_727))),
-            (extra(format!("{emoji}xx")), extra(format!("{emoji}xxx"))),
-            (resumed("x".repeat(15_716)), resumed("x".repeat(15_717))),
+            (extra("x".repeat(15_675)), extra("x".repeat(15_676))),
+            (extra(format!("{emoji}xxx")), extra(format!("{emoji}xxxx"))),
+            (resumed("x".repeat(15_665)), resumed("x".repeat(15_666))),
         ] {
             let args = built(&at_the_bound);
             let counted: usize = args.iter().map(|arg| arg.len() + 2).sum();
@@ -1371,8 +1399,8 @@ mod suite {
             run
         };
         for (run, length, bound) in [
-            (extra("x".repeat(32_483)), 32_757, "16000"),
-            (resumed("x".repeat(32_474)), 32_758, "16000"),
+            (extra("x".repeat(32_432)), 32_757, "16000"),
+            (resumed("x".repeat(32_423)), 32_758, "16000"),
             (quoted(4_025), settings_length(&quoted(4_025)), "8192"),
             (quoted(4_029), settings_length(&quoted(4_029)), "8192"),
         ] {
@@ -1508,7 +1536,11 @@ mod suite {
             if let Some(warning) = warning {
                 assert!(
                     warning.contains(&format!("reports version {version:?}"))
-                        && warning.contains("measured only with 1.6.2 and 1.6.3:"),
+                        && warning.contains("measured only with 1.6.2 and 1.6.3:")
+                        && warning.contains(
+                            "may read other folders, follow other links or take its settings \
+                             differently"
+                        ),
                     "{warning}"
                 );
             }

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use crate::agent::antigravity;
 use crate::error::UpstrokeError;
-use crate::events::ChainSummary;
 use crate::events::log::EventLog;
+use crate::events::{ChainSummary, GateSummary};
 use crate::rundir::{
     CreatingMarker, MARKER_STAGED, OWNER_RECORD_STAGED, OwnerRecord, RunLock, RunPaths,
     create_private_dir, create_private_skeleton, create_public_dir, publish_marker,
@@ -168,11 +168,12 @@ pub(super) fn p3c_create_execution_root(
     let case_fold = request.root.case_fold(warnings);
     let p3c = ExecutionRootCreated::new(p3b, case_fold);
     let on_the_host = p3c.owner().runner.kind == RunnerKind::Host;
-    let checkouts = on_the_host.then(|| request.root.path());
     match refuse_antigravity_workers(
         &request.record.chains,
+        &request.record.gate_cmds,
         case_fold || cfg!(windows),
-        checkouts,
+        request.root.path(),
+        on_the_host,
     ) {
         Ok(()) => Ok(p3c),
         Err(error) => Err(p3c.abort(Prefix::P3c, error)),
@@ -181,15 +182,18 @@ pub(super) fn p3c_create_execution_root(
 
 /// Refuses a run whose `chains` could give an Antigravity worker a task, where
 /// that worker could not edit: where `spellings` says that another spelling may
-/// name a folder its settings close, or where they close the folder `checkouts`,
-/// which holds every checkout of a run on the host and is `None` in a container.
+/// name a folder its settings close, where `on_the_host` they close the folder
+/// `checkouts`, which holds every checkout of the run, or where no rule can
+/// name a path they must name or allow one of the `gates`, in a container too.
 ///
 /// The adapter refuses the first kind of attempt too, but other agents may have
 /// been paid by then.
 pub(super) fn refuse_antigravity_workers(
     chains: &[ChainSummary],
+    gates: &[GateSummary],
     spellings: bool,
-    checkouts: Option<&Path>,
+    checkouts: &Path,
+    on_the_host: bool,
 ) -> Result<(), UpstrokeError> {
     let worker = chains.iter().find_map(|chain| {
         let mut bindings = chain.bindings.iter().flatten();
@@ -199,7 +203,9 @@ pub(super) fn refuse_antigravity_workers(
     let why = if spellings {
         Some(antigravity::OTHER_SPELLINGS.to_owned())
     } else {
-        checkouts.and_then(antigravity::closed_to_workers)
+        let mut gates = gates.iter();
+        antigravity::closed_to_workers(checkouts, on_the_host)
+            .or_else(|| gates.find_map(|gate| antigravity::gate_rule(&gate.cmd).err()))
     };
     match (worker, why) {
         (Some((task, tier)), Some(why)) => Err(UpstrokeError::Refused {

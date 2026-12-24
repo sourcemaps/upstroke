@@ -110,6 +110,11 @@ const GIT_SETTINGS: [(&str, &str); 3] = [
     ("diff.ignoreSubmodules", "all"),
 ];
 
+/// What no attempt may do, whatever its mode: call a tool of the user's MCP servers, or act on a
+/// web address. Only a deny rule wins over the `allow` rules that the user has saved below
+/// `~/.gemini/config`, for a project or for every Antigravity program.
+const CLOSED_TOOLS: [&str; 3] = ["mcp(*)", "read_url(*)", "execute_url(*)"];
+
 /// The CLI versions the constants above and the effect of `SessionSettings` were measured with.
 const MEASURED_VERSIONS: [&str; 2] = ["1.6.2", "1.6.3"];
 
@@ -222,8 +227,8 @@ impl AgentAdapter for AntigravityAdapter {
             format!(
                 "the installed Antigravity CLI reports version {:?}, and what keeps its attempts \
                  from starting a checkout's programs and from running other commands was measured \
-                 only with {}: this version may read other folders or take its settings \
-                 differently",
+                 only with {}: this version may read other folders, follow other links or take \
+                 its settings differently",
                 caps.version,
                 MEASURED_VERSIONS.join(" and ")
             )
@@ -597,26 +602,33 @@ struct SessionSettings {
 
 #[derive(Serialize)]
 struct Permissions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allow: Option<Vec<String>>,
+    /// Written even when empty: only then does it take the place of the user's own list.
+    allow: Vec<String>,
     deny: Vec<String>,
 }
 
 fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
-    let rules = run.gate_cmds.iter().map(|gate| gate_rule(gate));
+    let rules = run
+        .gate_cmds
+        .iter()
+        .map(|gate| gate_rule(gate).map_err(no_rule));
     let home = crate::util::user_upstroke_dir();
     let (agent_mode, permissions) = match run.profile.permissions {
         PermissionMode::ReadOnly => (
             "",
             Permissions {
-                allow: None,
-                deny: vec!["write_file(*)".to_owned(), "command(*)".to_owned()],
+                allow: Vec::new(),
+                deny: ["write_file(*)", "command(*)"]
+                    .into_iter()
+                    .chain(CLOSED_TOOLS)
+                    .map(str::to_owned)
+                    .collect(),
             },
         ),
         PermissionMode::Edit => (
             "accept-edits",
             Permissions {
-                allow: Some(rules.collect::<Result<_, _>>()?),
+                allow: rules.collect::<Result<_, _>>()?,
                 deny: edit_denials(
                     &run.workspace,
                     home.as_deref().and_then(Path::parent),
@@ -662,15 +674,14 @@ fn edit_denials(
 ) -> Result<Vec<String>, UpstrokeError> {
     let commands = ["curl", "wget"].map(|program| format!("command({program})"));
     let entries = CLOSED_ENTRIES.map(|name| format!("write_file({name})"));
-    let mut denied = [&commands[..], &entries[..]].concat();
+    let tools = CLOSED_TOOLS.map(str::to_owned);
+    let mut denied = [&commands[..], &tools[..], &entries[..]].concat();
     let in_checkout = CLOSED_ENTRIES.map(|name| checkout.join(name));
     for path in in_checkout
         .into_iter()
         .chain(outer_folders(home, temporary))
     {
-        let rule = path_rule(&path).map_err(|why| UpstrokeError::Refused {
-            message: format!("{why}."),
-        })?;
+        let rule = path_rule(&path).map_err(no_rule)?;
         if !denied.contains(&rule) {
             denied.push(rule);
         }
@@ -695,23 +706,31 @@ fn outer_folders(home: Option<&Path>, temporary: &Path) -> Vec<PathBuf> {
 
 /// Why an Antigravity worker could not edit in a checkout below `root`, whatever the checkout
 /// holds, or `None`: `root` lies in a folder that the settings close, or no rule can name it or one
-/// of those folders. No period ends the text. Links are followed where the paths exist.
-pub(crate) fn closed_to_workers(root: &Path) -> Option<String> {
+/// of those folders. Where `root` lies counts only `on_the_host`: in a container the settings' full
+/// paths match nothing, but each still needs its rule. No period ends the text. Links are followed
+/// where the paths exist.
+pub(crate) fn closed_to_workers(root: &Path, on_the_host: bool) -> Option<String> {
     let home = crate::util::user_upstroke_dir();
     closed_below(
         root,
         home.as_deref().and_then(Path::parent),
         &std::env::temp_dir(),
+        on_the_host,
     )
 }
 
-fn closed_below(root: &Path, home: Option<&Path>, temporary: &Path) -> Option<String> {
+fn closed_below(
+    root: &Path,
+    home: Option<&Path>,
+    temporary: &Path,
+    on_the_host: bool,
+) -> Option<String> {
     let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let folders = outer_folders(home, temporary);
     let place = resolved(root);
     let around = folders
         .iter()
-        .find(|folder| folder.is_absolute() && place.starts_with(resolved(folder)));
+        .find(|folder| on_the_host && folder.is_absolute() && place.starts_with(resolved(folder)));
     if let Some(folder) = around {
         let folder = folder.display();
         return Some(format!(
@@ -735,24 +754,29 @@ fn path_rule(path: &Path) -> Result<String, String> {
         _ => Err(format!(
             "an Antigravity worker cannot edit files here: its file tools must stay out of \
              {path:?}, and no rule can name that path, because it is not absolute or not UTF-8. \
-             Antigravity can still review. Change the path, or pin another agent for this tier \
-             (`[[pins]]`), and start a new run"
+             Antigravity can still review. Change the path (`HOME` and `TMPDIR` set two of \
+             these), or pin another agent for this tier (`[[pins]]`), and start a new run"
         )),
     }
 }
 
-fn gate_rule(gate: &str) -> Result<String, UpstrokeError> {
+/// The rule that allows the gate command `gate`, or why there is none; no period ends that text.
+pub(crate) fn gate_rule(gate: &str) -> Result<String, String> {
     if gate.trim().is_empty() || gate.contains(['*', ')', '\r', '\n']) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "the gate command {gate:?} cannot be allowed to an antigravity agent: a blank \
-                 one, or one that holds `*`, `)` or a line break, changes what its rule \
-                 `command(<gate>)` allows. Change it, for example by moving it into a script, or \
-                 select a different agent."
-            ),
-        });
+        return Err(format!(
+            "the gate command {gate:?} cannot be allowed to an antigravity agent: a blank one, or \
+             one that holds `*`, `)` or a line break, changes what its rule `command(<gate>)` \
+             allows. Change it, for example by moving it into a script, or select a different agent"
+        ));
     }
     Ok(format!("command({gate})"))
+}
+
+/// The refusal of an attempt for which `gate_rule` or `path_rule` says `why` there is no rule.
+fn no_rule(why: String) -> UpstrokeError {
+    UpstrokeError::Refused {
+        message: format!("{why}."),
+    }
 }
 
 #[cfg(test)]

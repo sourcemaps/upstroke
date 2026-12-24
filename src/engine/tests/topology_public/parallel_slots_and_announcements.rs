@@ -616,9 +616,10 @@ struct AntigravityStub {
 }
 
 impl AntigravityStub {
-    fn new() -> Self {
+    /// A stub whose workers ask that many `questions` before they edit.
+    fn new(questions: usize) -> Self {
         Self {
-            stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, 0),
+            stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, questions),
             asked: Mutex::default(),
         }
     }
@@ -717,7 +718,7 @@ pub(super) fn run_a_run_with_an_antigravity_worker_starts_nothing_where_its_sett
     let (_tree, repo) = temp_engine_repo("antigravity-worker");
     seed(&repo, ONE_TASK, Some(ANTIGRAVITY_WORKS));
     let mut opts = topology_options(&repo);
-    let stub = AntigravityStub::new();
+    let stub = AntigravityStub::new(0);
     let refused = run_with(&opts, &BesideAntigravity(&stub))
         .expect_err("the checkouts would lie in the temporary folder");
     assert!(refused.to_string().contains(expected), "{refused}");
@@ -747,47 +748,153 @@ pub(super) fn run_a_run_with_an_antigravity_worker_starts_nothing_where_its_sett
     }
 }
 
+/// Commits an entry that Git reads as a submodule at `vendor/sub`.
+fn commit_a_submodule(repo: &Path) {
+    let head = git_in(repo, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{},vendor/sub", head.trim());
+    git_in(repo, &["update-index", "--add", "--cacheinfo", &entry]);
+    git_in(repo, &["commit", "-q", "-m", "a submodule"]);
+    fs_create_dir_all(repo.join("vendor/sub")).expect("the submodule's folder");
+}
+
+/// Checks that a run or a resume `ended` in the refusal of that submodule.
+fn assert_refused_for_the_submodule(tag: &str, ended: Result<RunReport, UpstrokeError>) {
+    match ended {
+        Err(UpstrokeError::Refused { message }) => assert_eq!(
+            message,
+            "an Antigravity agent cannot work in this repository: its commit records `vendor/sub` \
+             as a Git repository of its own (a submodule). The Antigravity CLI runs Git in a \
+             checkout, and Git can then start programs that a submodule's own configuration \
+             names, outside the limits upstroke sets. Upstroke cannot finish a task in such a \
+             repository with another agent either.",
+            "{tag}"
+        ),
+        other => panic!("{tag}: this was not refused: {other:#?}"),
+    }
+}
+
 pub(super) fn run_a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule()
  {
-    let with_submodule = |tag: &str, config: &str| {
-        let (tree, repo) = temp_engine_repo(tag);
-        seed(&repo, ONE_TASK, Some(config));
-        let head = git_in(&repo, &["rev-parse", "HEAD"]);
-        let entry = format!("160000,{},vendor/sub", head.trim());
-        git_in(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
-        git_in(&repo, &["commit", "-q", "-m", "a submodule"]);
-        fs_create_dir_all(repo.join("vendor/sub")).expect("the submodule's folder");
-        (tree, repo)
-    };
-
     for (tag, config) in [
         ("submodule-worker", ANTIGRAVITY_WORKS),
         ("submodule-reviewer", ANTIGRAVITY_REVIEWS),
     ] {
-        let (_tree, repo) = with_submodule(tag, config);
-        let stub = AntigravityStub::new();
+        let (_tree, repo) = temp_engine_repo(tag);
+        seed(&repo, ONE_TASK, Some(config));
+        commit_a_submodule(&repo);
+        let stub = AntigravityStub::new(0);
         let ended = run_with(&topology_options(&repo), &BesideAntigravity(&stub));
-        match ended {
-            Err(UpstrokeError::Refused { message }) => assert_eq!(
-                message,
-                "an Antigravity agent cannot work in this repository: its commit records \
-                 `vendor/sub` as a Git repository of its own (a submodule). The Antigravity CLI \
-                 runs Git in a checkout, and Git can then start programs that a submodule's own \
-                 configuration names, outside the limits upstroke sets. Upstroke cannot finish a \
-                 task in such a repository with another agent either.",
-                "{tag}"
-            ),
-            other => panic!("{tag}: the run was not refused: {other:#?}"),
-        }
+        assert_refused_for_the_submodule(tag, ended);
         assert_nothing_started(tag, &repo, &stub);
     }
 
-    let (_tree, repo) = with_submodule("submodule-other-agent", ANTIGRAVITY_REVIEWS);
+    let (_tree, repo) = temp_engine_repo("submodule-other-agent");
+    seed(&repo, ONE_TASK, Some(ANTIGRAVITY_REVIEWS));
+    commit_a_submodule(&repo);
     let stub = TopologyStub::new(TOPOLOGY_STUB_EDIT, 0);
     let ended = run_with(&topology_options(&repo), &BorrowedTopologyStub(&stub));
     assert!(
         rundir::latest_run(&repo).is_some(),
         "a run without Antigravity starts: {ended:#?}"
+    );
+}
+
+/// The sequential engine begins no run on a commit with a submodule, whichever agents the run has.
+/// So the log of a parked run is changed to that of a run begun on one.
+pub(super) fn run_a_schema_3_run_with_an_antigravity_agent_starts_no_task_if_head_records_a_submodule()
+ {
+    let resume_answered = |tag: &str, config: &str, source: &dyn AdapterSource| {
+        let (_tree, repo) = temp_engine_repo(tag);
+        seed(&repo, ONE_TASK, Some(config));
+        let parked = run_with(&options(&repo), source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
+        let id = &parked.run_id;
+        until_released(&repo, id);
+        let question = parked.questions[0].question.id.to_string();
+        let answer = crate::answer::Reply::Text("go on".to_owned());
+        submit_answer(&repo, &question, answer).expect("an answer");
+
+        let log_path = rundir::public_dir(&repo, id).join(rundir::EVENT_LOG);
+        let log = fs::read_to_string(&log_path).expect("the parked run's log");
+        let base = git_in(&repo, &["rev-parse", "HEAD"]);
+        commit_a_submodule(&repo);
+        let with_submodule = git_in(&repo, &["rev-parse", "HEAD"]);
+        let changed = log.replace(base.trim(), with_submodule.trim());
+        fs_write(&log_path, &changed).expect("the changed log");
+
+        let resumed = resume_with(&resume_options(&repo, id), source);
+        let kinds = event_kinds(&repo, id);
+        let attempts = kinds.iter().filter(|kind| *kind == "attempt_started");
+        (resumed, attempts.count())
+    };
+
+    for (tag, config, asked) in [
+        (
+            "submodule-legacy-worker",
+            ANTIGRAVITY_WORKS,
+            vec!["probe", "work", "probe"],
+        ),
+        (
+            "submodule-legacy-reviewer",
+            ANTIGRAVITY_REVIEWS,
+            vec!["probe", "probe"],
+        ),
+    ] {
+        let stub = AntigravityStub::new(1);
+        let (resumed, attempts) = resume_answered(tag, config, &BesideAntigravity(&stub));
+        assert_refused_for_the_submodule(tag, resumed);
+        assert_eq!(attempts, 1, "{tag}: the answered task did not start again");
+        assert_eq!(stub.asked(), asked, "{tag}");
+    }
+
+    let tag = "submodule-legacy-other-agent";
+    let stub = TopologyStub::new(TOPOLOGY_STUB_EDIT, 1);
+    let source = BorrowedTopologyStub(&stub);
+    let (resumed, attempts) = resume_answered(tag, ANTIGRAVITY_REVIEWS, &source);
+    assert_eq!(
+        attempts, 2,
+        "without Antigravity the answered task starts again: {resumed:#?}"
+    );
+}
+
+/// The records of a parked run are changed to those of a run begun on a commit with a submodule,
+/// as a build without the check could have left them.
+pub(super) fn run_a_schema_4_resume_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule()
+ {
+    let (_tree, repo) = temp_engine_repo("submodule-resume");
+    seed(&repo, ONE_TASK, Some(ANTIGRAVITY_REVIEWS));
+    let stub = AntigravityStub::new(1);
+    let source = BesideAntigravity(&stub);
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    assert_eq!(stub.asked(), ["probe"], "nothing was reviewed yet");
+    until_released(&repo, &parked.run_id);
+
+    let log_path = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let seal_path = private_dir_of(&repo, &parked.run_id).join(rundir::COMMIT_RECORD);
+    let log = fs::read_to_string(&log_path).expect("the parked run's log");
+    let seal = fs::read(&seal_path).expect("committed.json");
+    let base = git_in(&repo, &["rev-parse", "HEAD"]);
+    commit_a_submodule(&repo);
+    let with_submodule = git_in(&repo, &["rev-parse", "HEAD"]);
+    let changed = log.replace(base.trim(), with_submodule.trim());
+    let first = changed.lines().next().expect("a committed first line");
+    let mut sealed: serde_json::Value = serde_json::from_slice(&seal).expect("a record");
+    sealed["run_started_sha256"] = rundir::run_started_sha256(first.as_bytes()).into();
+    fs_write(&log_path, &changed).expect("the changed log");
+    fs_write(&seal_path, sealed.to_string()).expect("the changed seal");
+
+    let resume = resume_options(&repo, &parked.run_id);
+    assert_refused_for_the_submodule("resumed", resume_with(&resume, &source));
+    assert_eq!(stub.asked(), ["probe"], "the refused resume starts no CLI");
+
+    until_released(&repo, &parked.run_id);
+    fs_write(&log_path, &log).expect("the run's own log");
+    fs_write(&seal_path, &seal).expect("the run's own seal");
+    let resumed = resume_with(&resume, &source);
+    assert!(
+        stub.asked().len() > 1,
+        "with its own records the run goes on: {resumed:#?}"
     );
 }
 
@@ -800,7 +907,7 @@ pub(super) fn run_a_run_reports_the_version_warning_of_an_agent_that_only_review
         } else {
             topology_options(&repo)
         };
-        let stub = AntigravityStub::new();
+        let stub = AntigravityStub::new(0);
         let report = run_with(&opts, &BesideAntigravity(&stub))
             .unwrap_or_else(|error| panic!("{tag}: {error}"));
         assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");

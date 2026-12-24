@@ -128,10 +128,13 @@ cmd = "cargo test"
   captured.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. Antigravity workers may run only your gate commands, with or
-  without further arguments (one holding `*`, `)` or a line break is refused), but Antigravity's
-  settings do not confine what a gate command writes, and do not turn off its built-in web search
-  ([design/20](design/20_design_safety_and_permissions.md)). A run is refused if an Antigravity
+  plus exactly your gate commands. Antigravity workers may run only your gate commands, but may
+  add arguments and environment variables to them (a gate holding `*`, `)` or a line break is
+  refused). Antigravity's settings do not confine what a gate command writes, and do not turn off
+  its built-in web search ([design/20](design/20_design_safety_and_permissions.md)). Rules you have
+  saved for a project or for all Antigravity programs still count. An Antigravity agent can read
+  what your own MCP servers offer as resources, without asking. Turning a server off with
+  `agy mcp disable` prevents that. A run is refused if an Antigravity
   worker could get a task that writes an output artifact: one with `out=` or, in a plan that
   declares none, the first design task. An Antigravity attempt, a reviewer's
   included, is refused if the repository's `.agents` folder, or one named `.agent`, `_agents` or
