@@ -20,7 +20,7 @@ use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
 use crate::workspace_manager::{
     Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, RegistryHold, WORK_TREE_SELECTORS,
-    keeps_common_dir, strip_verbatim, tolerant_registry_access,
+    configured_hook_switches, keeps_common_dir, strip_verbatim, tolerant_registry_access,
 };
 
 pub struct Workspace {
@@ -120,6 +120,37 @@ fn git_command(directory: &Path, scope: GitScope<'_>) -> Command {
         .args(AUTO_MAINTENANCE_REFUSED)
         .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1);
     command
+}
+
+/// The first arguments of a [`git_command`] that runs no hook and no
+/// fsmonitor: `core.hooksPath` at `hooks_path`, an empty directory, which keeps
+/// out the hooks of a hooks directory, and [`configured_hook_switches`] for
+/// those the configuration names. `directory` and `checkout` are the command's
+/// own, `checkout` for a command in a work tree made from it.
+///
+/// This call reads the names, so it is made for each command, right before it,
+/// and a command that is tried again asks again. What a configured hook can
+/// still do on Git 2.54 is said at [`configured_hook_switches`].
+///
+/// # Errors
+///
+/// What [`configured_hook_switches`] refuses: a hook whose name holds an equals
+/// sign stops the command, on every version of Git.
+fn hookless_args(
+    hooks_path: &Path,
+    directory: &Path,
+    checkout: Option<&Path>,
+) -> Result<Vec<OsString>, UpstrokeError> {
+    let mut hooks_config = OsString::from("core.hooksPath=");
+    hooks_config.push(hooks_path);
+    let mut args = vec![
+        OsString::from("-c"),
+        hooks_config,
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+    ];
+    args.extend(configured_hook_switches(directory, checkout)?);
+    Ok(args)
 }
 
 impl Workspace {
@@ -281,13 +312,12 @@ impl Workspace {
         args: &[&str],
     ) -> Result<Output, UpstrokeError> {
         let hooks = PrivateHooksDir::create()?;
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(&hooks.path);
         let mut command = git_command(&self.root, self.scope());
-        command
-            .arg("-c")
-            .arg(hooks_config)
-            .args(["-c", "core.fsmonitor=false"]);
+        command.args(hookless_args(
+            &hooks.path,
+            &self.root,
+            self.checkout.as_deref(),
+        )?);
         if let Some(index) = &self.private_index {
             command
                 .args(PRIVATE_INDEX_CONTROLS)
@@ -328,13 +358,12 @@ impl Workspace {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, UpstrokeError> {
         let hooks = PrivateHooksDir::create()?;
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(&hooks.path);
         let mut command = git_command(&self.root, self.scope());
-        command
-            .arg("-c")
-            .arg(hooks_config)
-            .args(["-c", "core.fsmonitor=false"]);
+        command.args(hookless_args(
+            &hooks.path,
+            &self.root,
+            self.checkout.as_deref(),
+        )?);
         if let Some(index) = &self.private_index {
             command
                 .args(PRIVATE_INDEX_CONTROLS)
@@ -1008,8 +1037,6 @@ impl Workspace {
         hooks_path: &Path,
         commit: &str,
     ) -> Result<(), UpstrokeError> {
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(hooks_path);
         tolerant_registry_access(
             &canonical_common_dir(&self.root)?,
             RegistryHold::Shared,
@@ -1017,17 +1044,8 @@ impl Workspace {
             &mut || legacy_add_veto(path),
             &mut || {
                 let output = git_command(&self.root, GitScope::Registry)
-                    .arg("-c")
-                    .arg(&hooks_config)
-                    .args([
-                        "-c",
-                        "core.fsmonitor=false",
-                        "worktree",
-                        "add",
-                        "-q",
-                        "--detach",
-                        "--force",
-                    ])
+                    .args(hookless_args(hooks_path, &self.root, None)?)
+                    .args(["worktree", "add", "-q", "--detach", "--force"])
                     .arg(path)
                     .arg(commit)
                     .output()
@@ -1048,19 +1066,14 @@ impl Workspace {
     }
 
     fn verify_gate_worktree(&self, path: &Path, hooks_path: &Path) -> Result<(), UpstrokeError> {
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(hooks_path);
         let output = git_command(
             path,
             GitScope::WorkTree {
                 checkout: &self.root,
             },
         )
-        .arg("-c")
-        .arg(hooks_config)
+        .args(hookless_args(hooks_path, path, Some(&self.root))?)
         .args([
-            "-c",
-            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",

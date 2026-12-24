@@ -1848,3 +1848,210 @@ fn the_review_input_read_names_a_submodule_before_git_status_enters_it() {
         marker.display()
     );
 }
+
+/// The answer a program of the tests below appended to `file`, one `git config
+/// --get hook.mine.enabled` for each time it ran: it ran, and each time the
+/// hook was switched off.
+#[cfg(unix)]
+fn assert_every_answer_is_off(file: &Path, what: &str) {
+    let answers = fs::read_to_string(file)
+        .unwrap_or_else(|error| panic!("{what} started no filter: {error}"));
+    assert!(
+        answers.lines().next().is_some() && answers.lines().all(|answer| answer == "false"),
+        "{what}: the hook is switched off in every program Git starts: {answers:?}"
+    );
+}
+
+/// 2001-09-09T01:46:40Z and `seconds` more.
+#[cfg(unix)]
+fn in_2001(seconds: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + seconds)
+}
+
+/// Every command of a [`Workspace`] that runs without the hooks of a hooks
+/// directory has those the configuration names switched off too, on every
+/// version of Git, a hook named after [`Workspace::open`] included. `git
+/// config --get hook.mine.enabled` answers `false` through
+/// `git_with_private_hooks` and through `git_output_with_input`, in the
+/// repository's checkout, over a private index and in a gate snapshot, and it
+/// answers its default while the configuration names no such hook.
+#[test]
+fn every_command_that_runs_without_hooks_switches_the_configured_ones_off() {
+    let (_tree, repo) = temp_repo("hookless-commands");
+    let ws = Workspace::open(&repo).expect("open");
+    let view = ws.with_private_index(ws.private_index_file("-hooks").expect("a private index"));
+    let snapshot = ws.gate_snapshot().expect("the gate snapshot");
+    let places = [
+        ("the checkout", &ws),
+        ("a private index", &view),
+        ("a gate snapshot", snapshot.workspace()),
+    ];
+    let asked = ["config", "--default", "unset", "--get", "hook.mine.enabled"];
+    let answer = |workspace: &Workspace| -> String {
+        let answer = workspace.git_with_private_hooks(&asked);
+        answer.expect("git config runs").trim().to_owned()
+    };
+
+    for (place, workspace) in places {
+        assert_eq!(answer(workspace), "unset", "{place}: no hook is named");
+    }
+    run_git(&repo, &["config", "hook.mine.command", "true"]);
+    run_git(&repo, &["config", "hook.mine.event", "post-commit"]);
+    for (place, workspace) in places {
+        assert_eq!(
+            answer(workspace),
+            "false",
+            "{place}: `git_with_private_hooks` switches the hook off"
+        );
+        let with_input = workspace
+            .git_output_with_input(&asked, Vec::new())
+            .unwrap_or_else(|error| panic!("{place}: the hook has no switch: {error}"));
+        assert_eq!(
+            String::from_utf8_lossy(&with_input).trim(),
+            "false",
+            "{place}: `git_output_with_input` switches the hook off"
+        );
+    }
+}
+
+/// The two commands that make a gate worktree and look at it switch the
+/// configured hooks off, on every version of Git: a program Git starts
+/// inherits what `-c` set, so the filter over the repository's `README.md`
+/// shows the switches of the command that started it. Its smudge command and
+/// its clean command each append the answer of `git config --get
+/// hook.mine.enabled` to a file of their own outside the repository.
+/// `add_gate_worktree` runs the first, and `verify_gate_worktree` the second,
+/// over a file whose modification time no longer is the index's.
+#[cfg(unix)]
+#[test]
+fn the_commands_that_add_and_verify_a_gate_worktree_switch_the_configured_hooks_off() {
+    let (tree, repo) = temp_repo("gate-hook-switches");
+    test_fixture::write_file(repo.join(".gitattributes"), "README.md filter=probe\n")
+        .expect("the attribute");
+    commit_all(&repo, "a file under a filter");
+    let commit = head_of(&repo);
+    let ws = Workspace::open(&repo).expect("open");
+    let answers = |command: &str| tree.path().join(format!("{command}-answers"));
+    for command in ["smudge", "clean"] {
+        run_git(
+            &repo,
+            &[
+                "config",
+                &format!("filter.probe.{command}"),
+                &format!(
+                    "git config --get hook.mine.enabled >> '{}'; cat",
+                    answers(command).display()
+                ),
+            ],
+        );
+    }
+    run_git(&repo, &["config", "hook.mine.command", "true"]);
+    run_git(&repo, &["config", "hook.mine.event", "post-commit"]);
+    let no_hooks = tree.path().join("no-hooks");
+    test_fixture::create_dir(&no_hooks).expect("an empty directory");
+    let gate = tree.path().join("gate");
+
+    ws.add_gate_worktree(&gate, &no_hooks, &commit)
+        .expect("the gate worktree");
+    assert_every_answer_is_off(&answers("smudge"), "the add");
+
+    test_fixture::set_modified_time(gate.join("README.md"), in_2001(0)).expect("an old file");
+    ws.verify_gate_worktree(&gate, &no_hooks)
+        .expect("the gate worktree holds the commit's files");
+    assert_every_answer_is_off(&answers("clean"), "the look at the worktree");
+}
+
+/// The review-input read, whose `git status` writes the index of the checkout
+/// it reads, runs no hook the configuration names. A tracked file's
+/// modification time is not the index's, a hook for post-index-change appends
+/// to a marker outside the repository, and
+/// [`Workspace::review_input_problem_for_tree`] finds no problem, writes the
+/// index and leaves no marker. Plain Git's `status` after it, over a file with
+/// a time of its own again, runs the hook.
+///
+/// Before 2.54 Git runs no configured hook and this test shows nothing about
+/// the switches;
+/// [`every_command_that_runs_without_hooks_switches_the_configured_ones_off`]
+/// shows them on every version.
+#[cfg(unix)]
+#[test]
+fn the_review_input_read_runs_no_configured_hook() {
+    let (tree, repo) = temp_repo("review-input-hook");
+    let ws = Workspace::open(&repo).expect("open");
+    test_fixture::write_file(repo.join("staged.txt"), "staged\n").expect("a change");
+    ws.capture_diff().expect("stage the change");
+    let staged = ws.staged_tree_oid().expect("the staged tree");
+    let readme = repo.join("README.md");
+    test_fixture::set_modified_time(&readme, in_2001(0)).expect("an old file");
+    let marker = tree.path().join("hook-ran");
+    run_git(
+        &repo,
+        &["config", "hook.on-index-change.event", "post-index-change"],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "hook.on-index-change.command",
+            &format!("echo ran >> '{}'; :", marker.display()),
+        ],
+    );
+    let index = repo.join(".git").join("index");
+    let index_before = fs::read(&index).expect("the index");
+
+    assert_eq!(
+        ws.review_input_problem_for_tree(&staged)
+            .expect("the review-input read"),
+        None,
+        "the staged change is all there is"
+    );
+    assert_ne!(
+        fs::read(&index).expect("the index"),
+        index_before,
+        "the read writes the index"
+    );
+    assert!(!marker.exists(), "the read runs no configured hook");
+
+    test_fixture::set_modified_time(&readme, in_2001(1)).expect("an old file");
+    run_git(&repo, &["status"]);
+    let version = String::from_utf8(run_git(&repo, &["version"])).expect("a version is ASCII");
+    let numbers: Vec<u32> = version
+        .trim_start_matches("git version ")
+        .split('.')
+        .map_while(|number| number.trim().parse().ok())
+        .collect();
+    assert!(numbers.len() >= 2, "an unreadable version: {version}");
+    assert_eq!(
+        marker.exists(),
+        numbers >= vec![2, 54],
+        "plain Git's `status` runs the hook from 2.54 on, and this is {version}"
+    );
+}
+
+/// A hook whose name holds an equals sign, which no switch can carry, stops
+/// each command that runs without hooks before Git does, on every version of
+/// Git, and the refusal names its key.
+/// [`Workspace::ensure_execution_prerequisites`] meets it first, and a command
+/// that reaches no hook still answers.
+#[test]
+fn a_hook_named_with_an_equals_sign_stops_a_command_that_runs_without_hooks() {
+    let (_tree, repo) = temp_repo("hook-equals-sign");
+    let ws = Workspace::open(&repo).expect("open");
+    let head = head_of(&repo);
+    ws.ensure_execution_prerequisites()
+        .expect("nothing stops a run yet");
+    run_git(&repo, &["config", "hook.a=b.command", "true"]);
+
+    let refusal = ws
+        .ensure_execution_prerequisites()
+        .expect_err("the hook cannot be switched off")
+        .to_string();
+    assert!(
+        refusal.contains("`hook.a=b.command`") && refusal.contains("rename the hook"),
+        "the refusal names the key: {refusal}"
+    );
+    assert_eq!(
+        ws.head_sha_full().expect("a read that reaches no hook"),
+        head
+    );
+}

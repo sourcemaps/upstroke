@@ -28,6 +28,9 @@ use crate::error::UpstrokeError;
 use super::containment::strip_verbatim;
 use super::refusal::{NotAbsolute, Refusal};
 
+mod configured_hooks;
+pub(crate) use self::configured_hooks::configured_hook_switches;
+
 /// The environment pair that makes Git read the objects the repository holds.
 ///
 /// `git replace A B` installs `refs/replace/A`, and from then on Git reads `B`
