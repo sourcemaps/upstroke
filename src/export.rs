@@ -276,12 +276,21 @@ fn review_outcome(value: ReviewPassOutcome) -> &'static str {
     }
 }
 
-pub fn write(rows: &[Row], format: Format, out: &mut impl Write) -> anyhow::Result<()> {
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("encoding a row as JSON")]
+    Json(#[source] serde_json::Error),
+    #[error("writing the rows")]
+    Output(#[source] std::io::Error),
+}
+
+pub fn write(rows: &[Row], format: Format, out: &mut impl Write) -> Result<(), WriteError> {
     match format {
         Format::Jsonl => {
             for row in rows {
-                out.write_all(json_text(row)?.as_bytes())?;
-                out.write_all(b"\n")?;
+                out.write_all(json_text(row)?.as_bytes())
+                    .map_err(WriteError::Output)?;
+                out.write_all(b"\n").map_err(WriteError::Output)?;
             }
         }
         Format::Csv => write_csv(rows, false, out)?,
@@ -294,8 +303,8 @@ const CSV_HEADER: &str = "schema_version,run_id,upstroke_version,run_started_at,
 
 // JSON leaves U+007F to U+009F as they are, and a terminal can act on them. Outside its strings JSON
 // text is ASCII below U+007F, so each one is in a string, where its escape has the same value.
-fn json_text(value: &impl Serialize) -> serde_json::Result<String> {
-    let json = serde_json::to_string(value)?;
+fn json_text(value: &impl Serialize) -> Result<String, WriteError> {
+    let json = serde_json::to_string(value).map_err(WriteError::Json)?;
     let mut text = String::with_capacity(json.len());
     for character in json.chars() {
         if matches!(character, '\u{7f}'..='\u{9f}') {
@@ -321,8 +330,9 @@ fn show_controls(cell: &str) -> String {
     text
 }
 
-fn write_csv(rows: &[Row], on_terminal: bool, out: &mut impl Write) -> anyhow::Result<()> {
-    out.write_all(CSV_HEADER.as_bytes())?;
+fn write_csv(rows: &[Row], on_terminal: bool, out: &mut impl Write) -> Result<(), WriteError> {
+    out.write_all(CSV_HEADER.as_bytes())
+        .map_err(WriteError::Output)?;
     for row in rows {
         let usage = row.usage.as_ref();
         let fields = vec![
@@ -372,15 +382,15 @@ fn write_csv(rows: &[Row], on_terminal: bool, out: &mut impl Write) -> anyhow::R
         ];
         for (index, field) in fields.iter().enumerate() {
             if index != 0 {
-                out.write_all(b",")?;
+                out.write_all(b",").map_err(WriteError::Output)?;
             }
             if on_terminal {
-                write_csv_field(&show_controls(field), out)?;
+                write_csv_field(&show_controls(field), out).map_err(WriteError::Output)?;
             } else {
-                write_csv_field(field, out)?;
+                write_csv_field(field, out).map_err(WriteError::Output)?;
             }
         }
-        out.write_all(b"\r\n")?;
+        out.write_all(b"\r\n").map_err(WriteError::Output)?;
     }
     Ok(())
 }
@@ -1051,13 +1061,8 @@ mod tests {
             .expect("the arm after it");
         let arm = arm.split_whitespace().collect::<Vec<_>>().join(" ");
 
-        assert!(
-            arm.contains(
-                "for warning in loaded.warnings { \
-                 write_serve_warning(&mut std::io::stderr(), &warning); }"
-            ),
-            "{arm}"
-        );
+        let warnings = "print_export_warnings(&mut std::io::stderr(), &loaded.warnings)?;";
+        assert!(arm.contains(warnings), "{arm}");
         assert!(
             arm.contains(
                 "export::Format::Csv if std::io::stdout().is_terminal() => \
@@ -1065,7 +1070,67 @@ mod tests {
             ),
             "{arm}"
         );
-        assert!(!arm.contains("print"), "{arm}");
+        // Only a space is left of each string in `arm`.
+        assert!(
+            arm.contains(
+                "export::write(&loaded.rows, format, &mut std::io::stdout()) .context( )?;"
+            ),
+            "{arm}"
+        );
+        assert!(source.contains(".context(\"exporting the decisions\")?;"));
+        assert!(!arm.replace(warnings, "").contains("print"), "{arm}");
+    }
+
+    // A writer that takes `left` calls of `write` and fails on every later one.
+    struct Breaks {
+        left: usize,
+    }
+
+    impl Write for Breaks {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.left.checked_sub(1) {
+                Some(left) => {
+                    self.left = left;
+                    Ok(buf.len())
+                }
+                None => Err(std::io::Error::other("the reader went away")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_is_an_output_error_with_its_source_in_every_format() {
+        let rows = rows_with("write-error", "a \"quoted\" text, with a comma");
+        for format in [Format::Jsonl, Format::Csv, Format::CsvOnTerminal] {
+            let mut whole = Breaks { left: usize::MAX };
+            write(&rows, format, &mut whole).expect("a writer that takes it all");
+            let calls = usize::MAX - whole.left;
+            assert!(calls > 1, "{format:?}: {calls}");
+
+            for left in 0..calls {
+                let error = write(&rows, format, &mut Breaks { left })
+                    .expect_err("a write that fails is an error");
+                let at = format!("{format:?} after {left} of {calls} writes: {error:?}");
+                assert!(matches!(error, WriteError::Output(_)), "{at}");
+                assert_eq!(error.to_string(), "writing the rows", "{at}");
+                let source = std::error::Error::source(&error).map(ToString::to_string);
+                assert_eq!(source.as_deref(), Some("the reader went away"), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_no_json_is_a_json_error_with_its_source() {
+        let keyed_by_a_list = std::collections::BTreeMap::from([([1], 1)]);
+        let error = json_text(&keyed_by_a_list).expect_err("a key of a JSON object is a string");
+        assert!(matches!(error, WriteError::Json(_)), "{error:?}");
+        assert_eq!(error.to_string(), "encoding a row as JSON");
+        let source = std::error::Error::source(&error).map(ToString::to_string);
+        assert_eq!(source.as_deref(), Some("key must be a string"));
     }
 
     #[test]

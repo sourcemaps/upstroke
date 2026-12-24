@@ -729,6 +729,16 @@ fn print_windows(
     out.flush().context("printing the window document")
 }
 
+fn print_export_warnings(err: &mut dyn std::io::Write, warnings: &[String]) -> anyhow::Result<()> {
+    for warning in warnings {
+        let mut line = one_line(format!("warning: {warning}"));
+        line.push('\n');
+        err.write_all(line.as_bytes())
+            .context("printing the export's warnings")?;
+    }
+    err.flush().context("printing the export's warnings")
+}
+
 fn write_serve_warning(err: &mut dyn std::io::Write, warning: &str) {
     let _ = writeln!(err, "{}", one_line(format!("warning: {warning}")));
     let _ = err.flush();
@@ -1136,16 +1146,15 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
         Command::ExportDecisions { run_id, format } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let loaded = export::load(&repo_root, &run_id)?;
-            for warning in loaded.warnings {
-                write_serve_warning(&mut std::io::stderr(), &warning);
-            }
+            print_export_warnings(&mut std::io::stderr(), &loaded.warnings)?;
             let format = match format {
                 export::Format::Csv if std::io::stdout().is_terminal() => {
                     export::Format::CsvOnTerminal
                 }
                 format => format,
             };
-            export::write(&loaded.rows, format, &mut std::io::stdout())?;
+            export::write(&loaded.rows, format, &mut std::io::stdout())
+                .context("exporting the decisions")?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Answer {
@@ -1471,6 +1480,30 @@ mod tests {
         assert_eq!(err, format!("warning: {warning}\n").as_bytes());
         let document = read.document.render_json().expect("renders");
         assert_eq!(out, document.as_bytes());
+    }
+
+    #[test]
+    fn print_export_warnings_writes_one_line_a_warning_and_fails_when_a_write_or_the_flush_fails() {
+        let warnings = [
+            "a torn tail".to_owned(),
+            "line one\nline two\u{1b}[2J".to_owned(),
+        ];
+        let mut taken: Vec<u8> = Vec::new();
+        print_export_warnings(&mut taken, &warnings).expect("an in-memory writer takes it all");
+        assert_eq!(
+            String::from_utf8(taken).expect("utf8"),
+            "warning: a torn tail\nwarning: line one line two\\u{1b}[2J\n"
+        );
+
+        for on_flush in [false, true] {
+            let error = print_export_warnings(&mut Fails { on_flush }, &warnings)
+                .expect_err("a warning that cannot be printed is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the export's warnings: the reader went away",
+                "on_flush {on_flush}"
+            );
+        }
     }
 
     #[cfg(unix)]
