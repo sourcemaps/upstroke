@@ -363,6 +363,13 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     // Codex runs a command that a user's own rule allows outside the sandbox named above. This
     // leaves out all of the user's rules, those that forbid a command included.
     args.push("--ignore-rules".to_owned());
+    if run.profile.permissions == PermissionMode::ReadOnly {
+        // Where an administrator lists the allowed permission profiles, Codex does not count
+        // `--sandbox` as a choice and can take a profile that writes. This names the read-only one
+        // too.
+        args.push("-c".to_owned());
+        args.push(r#"default_permissions=":read-only""#.to_owned());
+    }
     // Codex lists the skills of an untrusted repository too, and tells the model to use one that
     // fits; this setting turns the whole list off, the user's own skills included.
     args.push("-c".to_owned());
@@ -1131,7 +1138,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 (label, build_args(&task).expect("valid fixture"))
             })
             .collect();
-        let tail = [
+        let before = [
             "--json",
             "--model",
             "gpt-5.6-sol",
@@ -1142,6 +1149,9 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "-c",
             r#"approval_policy="never""#,
             "--ignore-rules",
+        ];
+        let read_only = ["-c", r#"default_permissions=":read-only""#];
+        let after = [
             "-c",
             "skills.include_instructions=false",
             "-c",
@@ -1160,38 +1170,49 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "features.memory_tool=false",
             "-",
         ];
-        let list = |head: &[&str]| -> Vec<String> {
-            head.iter()
-                .chain(&tail)
-                .map(|arg| (*arg).to_owned())
+        let list = |head: &[&str], profile: &[&str]| -> Vec<String> {
+            [head, &before, profile, &after]
+                .concat()
+                .into_iter()
+                .map(str::to_owned)
                 .collect()
         };
         let expected = vec![
             (
                 "fresh Edit",
-                list(&["exec", "--sandbox", "workspace-write"]),
+                list(&["exec", "--sandbox", "workspace-write"], &[]),
             ),
-            ("fresh ReadOnly", list(&["exec", "--sandbox", "read-only"])),
+            (
+                "fresh ReadOnly",
+                list(&["exec", "--sandbox", "read-only"], &read_only),
+            ),
             (
                 "resumed Edit",
-                list(&[
-                    "exec",
-                    "--sandbox",
-                    "workspace-write",
-                    "resume",
-                    "019ff122-4d61",
-                ]),
+                list(
+                    &[
+                        "exec",
+                        "--sandbox",
+                        "workspace-write",
+                        "resume",
+                        "019ff122-4d61",
+                    ],
+                    &[],
+                ),
             ),
             (
                 "resumed ReadOnly",
-                list(&["exec", "--sandbox", "read-only", "resume", "019ff122-4d61"]),
+                list(
+                    &["exec", "--sandbox", "read-only", "resume", "019ff122-4d61"],
+                    &read_only,
+                ),
             ),
         ];
         assert_eq!(
             named, expected,
             "every attempt must name its own sandbox, checkout and approval policy, take no \
              command rules of the user's, list no skills, and turn off the web tool, the \
-             account's apps, the plugins and the memories"
+             account's apps, the plugins and the memories; a read-only one also names Codex's \
+             read-only profile"
         );
     }
 
