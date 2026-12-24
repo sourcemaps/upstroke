@@ -10,18 +10,43 @@ use yaml_rust2::Yaml;
 
 use super::super::ci_model::{
     BUILD_TESTS_WINDOWS_JOB, CACHE_ACTION, CI_TARGETS, CiTarget, DOWNLOAD_ARTIFACT_ACTION,
-    GIT_IDENTITY_SCRIPT, GOLDEN_IMAGE_TOOLCHAIN, INSTALL_NEXTEST_WINDOWS, OPTIONAL_DEFAULTS_FIELD,
-    RETIRED_TEST_JOB, STEP_FIELDS, TEST_JOB_FIELDS, TEST_JOB_NAME, TEST_JOBS, TEST_STEP_FIELDS,
-    TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB, TEST_WINDOWS_HOSTED_JOB_FIELDS,
-    TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS, TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES,
-    TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV, TestJob, WINDOWS_SHARD_COUNT,
-    WINDOWS_SHARD_FLOOR, WINDOWS_SHARD_WITNESS,
+    DOWNLOAD_FIRST_TRY_FIELDS, DOWNLOAD_FIRST_TRY_ID, DOWNLOAD_SECOND_TRY_CONDITION,
+    DOWNLOAD_SECOND_TRY_FIELDS, DOWNLOAD_TRY_TIMEOUT_MINUTES, GIT_IDENTITY_SCRIPT,
+    GOLDEN_IMAGE_TOOLCHAIN, INSTALL_NEXTEST_WINDOWS, OPTIONAL_DEFAULTS_FIELD, RETIRED_TEST_JOB,
+    STEP_FIELDS, TEST_JOB_FIELDS, TEST_JOB_NAME, TEST_JOBS, TEST_STEP_FIELDS, TEST_TIMEOUT_MINUTES,
+    TEST_WINDOWS_HOSTED_JOB, TEST_WINDOWS_HOSTED_JOB_FIELDS, TEST_WINDOWS_HOSTED_NAME,
+    TEST_WINDOWS_HOSTED_SCRIPTS, TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES, TEST_WINDOWS_PLATFORM,
+    TEST_WINDOWS_STEP_ENV, TestJob, WINDOWS_SHARD_COUNT, WINDOWS_SHARD_FLOOR,
+    WINDOWS_SHARD_WITNESS,
 };
 use super::step_checks::{
     checkout_complaints, heavy_gate_dependency_complaints_with_extra, installs_a_toolchain,
     shell_complaints, step_env_complaints, step_pin_complaints_with_actions, toolchain_complaints,
 };
 use super::{field, field_complaints, field_names, runner_target, scalar, steps_of, unexpected};
+
+/// The fields a step of a test job may declare. Only the two tries of the
+/// archive download, directly before the suite, may carry a limit, and only the
+/// first may go on after an error and only the second may be conditional.
+fn allowed_step_fields(
+    steps: &[Yaml],
+    index: usize,
+    suite_script: &str,
+) -> &'static [&'static str] {
+    let runs = |at: usize| steps.get(at).and_then(|step| scalar(step, "run")) == Some(suite_script);
+    let downloads = |at: usize| {
+        steps.get(at).and_then(|step| scalar(step, "uses")) == Some(DOWNLOAD_ARTIFACT_ACTION)
+    };
+    if runs(index) {
+        &TEST_STEP_FIELDS
+    } else if downloads(index) && downloads(index + 1) && runs(index + 2) {
+        &DOWNLOAD_FIRST_TRY_FIELDS
+    } else if downloads(index) && runs(index + 1) {
+        &DOWNLOAD_SECOND_TRY_FIELDS
+    } else {
+        &STEP_FIELDS
+    }
+}
 
 fn download_artifact_complaints(
     job: &Yaml,
@@ -43,29 +68,62 @@ fn download_artifact_complaints(
         .filter(|(_, step)| scalar(step, "run") == Some(suite_script))
         .map(|(index, _)| index)
         .collect();
-    let mut out = Vec::new();
-    match (downloads.as_slice(), suites.as_slice()) {
-        ([dl_at], [suite_at]) if *suite_at == dl_at + 1 => {
-            let step = &steps[*dl_at];
-            let Some(with) = field(step, "with") else {
-                out.push(format!(
-                    "[{code}] `{named}` step {dl_at} downloads without `with:` inputs"
-                ));
-                return out;
-            };
-            let ok = scalar(with, "name") == Some(artifact_name)
-                && scalar(with, "path") == Some("${{ runner.temp }}");
-            if !ok {
-                out.push(format!(
-                    "[{code}] `{named}` step {dl_at} download `with:` must bind `name: \
-                     {artifact_name}` and `path: ${{{{ runner.temp }}}}`, got {with:?}"
-                ));
-            }
+    let (first_at, second_at) = match (downloads.as_slice(), suites.as_slice()) {
+        ([first_at, second_at], [suite_at])
+            if *second_at == first_at + 1 && *suite_at == second_at + 1 =>
+        {
+            (*first_at, *second_at)
         }
-        _ => out.push(format!(
-            "[{code}] `{named}` downloads at steps {downloads:?} and runs the suite at steps \
-             {suites:?}, not one pinned `{DOWNLOAD_ARTIFACT_ACTION}` immediately before the suite"
-        )),
+        _ => {
+            return vec![format!(
+                "[{code}] `{named}` downloads at steps {downloads:?} and runs the suite at steps \
+                 {suites:?}, not two tries of the pinned `{DOWNLOAD_ARTIFACT_ACTION}` immediately \
+                 before the suite"
+            )];
+        }
+    };
+
+    let mut out = Vec::new();
+    for (at, fields) in [
+        (first_at, DOWNLOAD_FIRST_TRY_FIELDS.as_slice()),
+        (second_at, DOWNLOAD_SECOND_TRY_FIELDS.as_slice()),
+    ] {
+        let step = &steps[at];
+        for complaint in field_complaints(step, fields, &[]) {
+            out.push(format!("[{code}] `{named}` step {at} {complaint}"));
+        }
+        let with = field(step, "with");
+        let bound = |key: &str| with.and_then(|with| scalar(with, key));
+        if bound("name") != Some(artifact_name) || bound("path") != Some("${{ runner.temp }}") {
+            out.push(format!(
+                "[{code}] `{named}` step {at} download `with:` must bind `name: {artifact_name}` \
+                 and `path: ${{{{ runner.temp }}}}`, got {with:?}"
+            ));
+        }
+        let minutes = field(step, "timeout-minutes").and_then(Yaml::as_i64);
+        if minutes != Some(DOWNLOAD_TRY_TIMEOUT_MINUTES) {
+            out.push(format!(
+                "[{code}] `{named}` step {at} is bounded at {minutes:?} minutes, not exactly \
+                 {DOWNLOAD_TRY_TIMEOUT_MINUTES}"
+            ));
+        }
+    }
+    let first = &steps[first_at];
+    if scalar(first, "id") != Some(DOWNLOAD_FIRST_TRY_ID)
+        || field(first, "continue-on-error").and_then(Yaml::as_bool) != Some(true)
+    {
+        out.push(format!(
+            "[{code}] `{named}` step {first_at} is not the first try: it needs `id: \
+             {DOWNLOAD_FIRST_TRY_ID}` and `continue-on-error: true`, so that the second try can \
+             read how it ended"
+        ));
+    }
+    let condition = scalar(&steps[second_at], "if");
+    if condition != Some(DOWNLOAD_SECOND_TRY_CONDITION) {
+        out.push(format!(
+            "[{code}] `{named}` step {second_at} runs if {condition:?}, not \
+             `{DOWNLOAD_SECOND_TRY_CONDITION}`: the suite could then start without the archive"
+        ));
     }
     out
 }
@@ -114,11 +172,7 @@ pub(in crate::effects::tests) fn ci_test_job_complaints(doc: &Yaml) -> Vec<Strin
         for (index, step) in steps_of(job).iter().enumerate() {
             let named = format!("`{id}` step {index}");
             let runs_the_suite = scalar(step, "run") == Some(row.run_shard);
-            let allowed: &[&str] = if runs_the_suite {
-                &TEST_STEP_FIELDS
-            } else {
-                &STEP_FIELDS
-            };
+            let allowed = allowed_step_fields(steps_of(job), index, row.run_shard);
             let strange = unexpected(&field_names(step), allowed);
             if !strange.is_empty() {
                 out.push(format!(
@@ -408,16 +462,12 @@ pub(in crate::effects::tests) fn ci_test_windows_hosted_job_complaints(doc: &Yam
     for (index, step) in steps_of(job).iter().enumerate() {
         let named = format!("`{TEST_WINDOWS_HOSTED_JOB}` step {index}");
         let runs_the_suite = scalar(step, "run") == Some(WINDOWS_SHARD_WITNESS);
-        let allowed: &[&str] = if runs_the_suite {
-            &TEST_STEP_FIELDS
-        } else {
-            &STEP_FIELDS
-        };
+        let allowed = allowed_step_fields(steps_of(job), index, WINDOWS_SHARD_WITNESS);
         let strange = unexpected(&field_names(step), allowed);
         if !strange.is_empty() {
             out.push(format!(
-                "[unexpected-step-field] {named} declares {strange:?}. No step of this job may \
-                 carry an `if:` or `continue-on-error:`."
+                "[unexpected-step-field] {named} declares {strange:?}. Only the first try of the \
+                 archive download may carry `continue-on-error:`, and only the second an `if:`."
             ));
         }
         if runs_the_suite {

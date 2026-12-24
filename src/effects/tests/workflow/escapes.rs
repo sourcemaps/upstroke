@@ -303,8 +303,20 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         name: "MUT-TEST-DOWNLOAD-WRONG-ARTIFACT",
         escape: "`test-macos` downloads the Linux archive instead of the macOS archive",
         job: Some("test-macos"),
-        anchor: "          name: upstroke-tests-macos\n",
-        replacement: "          name: upstroke-tests-linux\n",
+        anchor: "      - name: Download test archive\n\
+                 \x20       id: download\n\
+                 \x20       continue-on-error: true\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-macos\n",
+        replacement: "      - name: Download test archive\n\
+                      \x20       id: download\n\
+                      \x20       continue-on-error: true\n\
+                      \x20       timeout-minutes: 3\n\
+                      \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                      \x20       with:\n\
+                      \x20         name: upstroke-tests-linux\n",
         refused_as: "test-job-download",
     },
     WorkflowEscape {
@@ -1168,8 +1180,20 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         name: "MUT-TEST-WINDOWS-HOSTED-DOWNLOAD-WRONG-ARTIFACT",
         escape: "`test-windows-hosted` downloads the Linux archive instead of the Windows archive",
         job: Some("test-windows-hosted"),
-        anchor: "          name: upstroke-tests-windows\n",
-        replacement: "          name: upstroke-tests-linux\n",
+        anchor: "      - name: Download test archive\n\
+                 \x20       id: download\n\
+                 \x20       continue-on-error: true\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-windows\n",
+        replacement: "      - name: Download test archive\n\
+                      \x20       id: download\n\
+                      \x20       continue-on-error: true\n\
+                      \x20       timeout-minutes: 3\n\
+                      \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                      \x20       with:\n\
+                      \x20         name: upstroke-tests-linux\n",
         refused_as: "test-windows-hosted-download",
     },
     WorkflowEscape {
@@ -1385,6 +1409,176 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
                       \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
                       \x20     - name: Run test shard\n",
         refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-WRONG-ARTIFACT",
+        escape: "the second try in `test-macos` downloads the Linux archive",
+        job: Some("test-macos"),
+        anchor: "      - name: Download test archive, second try\n\
+                 \x20       if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-macos\n",
+        replacement: "      - name: Download test archive, second try\n\
+                      \x20       if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                      \x20       timeout-minutes: 3\n\
+                      \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                      \x20       with:\n\
+                      \x20         name: upstroke-tests-linux\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-ABSOLVED",
+        escape: "`continue-on-error: true` on the second try lets the suite start without an archive",
+        job: Some("test-linux"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n",
+        replacement: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                      \x20       continue-on-error: true\n\
+                      \x20       timeout-minutes: 3\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-ONLY-ON-FAILURE",
+        escape: "the second try runs on `== 'failure'`, so a first try that ends in another way goes past it",
+        job: Some("test-linux"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n",
+        replacement: "        if: steps.download.outcome == 'failure'\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-TRUSTS-THE-OUTCOME",
+        escape: "the second try reads only the outcome, so a first try that ends as a success with half an archive goes past it",
+        job: Some("test-windows-hosted"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n",
+        replacement: "        if: steps.download.outcome != 'success'\n",
+        refused_as: "test-windows-hosted-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-READS-CONCLUSION",
+        escape: "the second try reads `conclusion`, which `continue-on-error` turns into `success`",
+        job: Some("test-macos"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n",
+        replacement: "        if: steps.download.conclusion != 'success'\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SECOND-TRY-UNBOUNDED",
+        escape: "the second try has no limit of its own",
+        job: Some("test-linux"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n",
+        replacement: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-FIRST-TRY-UNBOUNDED",
+        escape: "the first try has no limit of its own, so a stall lasts until the job's limit",
+        job: Some("test-macos"),
+        anchor: "        continue-on-error: true\n\
+                 \x20       timeout-minutes: 3\n",
+        replacement: "        continue-on-error: true\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-FIRST-TRY-LIMIT-RAISED",
+        escape: "the first try may take as long as the job",
+        job: Some("test-linux"),
+        anchor: "        continue-on-error: true\n\
+                 \x20       timeout-minutes: 3\n",
+        replacement: "        continue-on-error: true\n\
+                      \x20       timeout-minutes: 20\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-FIRST-TRY-NOT-ABSOLVED",
+        escape: "the first try fails the job, so the second never runs",
+        job: Some("test-linux"),
+        anchor: "        continue-on-error: true\n",
+        replacement: "",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-STEP-BETWEEN-TRIES",
+        escape: "a pinned step stands between the two tries",
+        job: Some("test-linux"),
+        anchor: "      - name: Download test archive, second try\n",
+        replacement: "      - name: Extra cache between the tries\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
+                      \x20     - name: Download test archive, second try\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-SHARD-STEP-CONDITIONAL",
+        escape: "an `if:` on the shard step lets a job without an archive pass with no test run",
+        job: Some("test-macos"),
+        anchor: "      - name: Run test shard\n",
+        replacement: "      - name: Run test shard\n\
+                      \x20       if: steps.download.outcome == 'success'\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-LINUX-DOWNLOAD-SECOND-TRY-MISSING",
+        escape: "`test-linux` alone has no second try",
+        job: Some("test-linux"),
+        anchor: "      - name: Download test archive, second try\n\
+                 \x20       if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-linux\n\
+                 \x20         path: ${{ runner.temp }}\n",
+        replacement: "",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-MACOS-DOWNLOAD-SECOND-TRY-MISSING",
+        escape: "`test-macos` alone has no second try",
+        job: Some("test-macos"),
+        anchor: "      - name: Download test archive, second try\n\
+                 \x20       if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-macos\n\
+                 \x20         path: ${{ runner.temp }}\n",
+        replacement: "",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-DOWNLOAD-SECOND-TRY-MISSING",
+        escape: "`test-windows-hosted` alone has no second try",
+        job: Some("test-windows-hosted"),
+        anchor: "      - name: Download test archive, second try\n\
+                 \x20       if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n\
+                 \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0\n\
+                 \x20       with:\n\
+                 \x20         name: upstroke-tests-windows\n\
+                 \x20         path: ${{ runner.temp }}\n",
+        replacement: "",
+        refused_as: "test-windows-hosted-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-DOWNLOAD-SECOND-TRY-ABSOLVED",
+        escape: "`continue-on-error: true` on the second try in `test-windows-hosted`",
+        job: Some("test-windows-hosted"),
+        anchor: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                 \x20       timeout-minutes: 3\n",
+        replacement: "        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''\n\
+                      \x20       continue-on-error: true\n\
+                      \x20       timeout-minutes: 3\n",
+        refused_as: "test-windows-hosted-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-SHARD-STEP-CONDITIONAL",
+        escape: "an `if:` on the suite step in `test-windows-hosted`",
+        job: Some("test-windows-hosted"),
+        anchor: "      - name: Test, and witness that the suite ran\n",
+        replacement: "      - name: Test, and witness that the suite ran\n\
+                      \x20       if: steps.download.outcome == 'success'\n",
+        refused_as: "unexpected-step-field",
     },
     WorkflowEscape {
         name: "MUT-BUILD-CLIPPY-COMPONENT-DROPPED",
