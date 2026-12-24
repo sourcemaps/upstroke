@@ -1,16 +1,14 @@
 # The finding ledger: one file per tracked open finding
 
 **Every tracked open finding gets its own file. One per finding — never one per pull request, and
-never one per review pass.** A pass that returns six deferred findings produces six files. An
-unwitnessed, non-`MUST` P3 that both the review JSON and its `accepted-risk` ledger row classify in
-one of the seven non-`security-trust` categories needs no file here — its pull request body ledger
-row is its permanent record (below), and it is outside this directory and the release tech-debt
-sweep. `deferred` findings, `security-trust` findings, P3 `accepted-risk` findings from
-uncategorised reviews, and P2+ `accepted-risk` findings are filed here.
+never one per review pass.** A pass that returns six deferred findings produces six files. A
+`security-trust` P3 is fixed before the merge, whether or not the pull request caused it, and any
+other P3 is not recorded (owner, 2026-12-22; `MAINTAINING.md` step 5), with two exceptions: a `MUST`
+deviation is fixed, and a P3 whose review names no category waits for a person, whatever row or file
+it has, and is fixed when it carries a witness. The six `security-trust` P3s filed before that rule
+stay until they are resolved.
 
-**When a finding is resolved — or retired by an owner-directed sweep of unwitnessed,
-non-mandatory-standard-breaching P3s under `MAINTAINING.md` (*Tech debt sweeps*) — delete the
-file.** This directory is the tracked open-finding queue
+**When a finding is resolved, delete the file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and
 nothing to filter.
 
@@ -89,44 +87,28 @@ what the change that takes it up must keep and must make observable.
 `scripts/pr-ready-audit.sh` counts it as the file for neither, and blocks each id it names as
 `multi-id-file`, whether the finding is deferred or accepted.
 
-**An accepted non-`security-trust` P3 needs no file here when the review JSON classifies it, and is
-accepted without a manual read.** A P3, in every lane, may be recorded as `accepted-risk`, by the
-owner's ruling of 2026-11-13 (amended 2026-12-14). When the review JSON classifies an unwitnessed,
-non-`MUST` P3 in one of the seven non-`security-trust` categories and the pull request body's ledger
-row records that same severity and category, `accepted-risk` means the nit is consciously accepted
-rather than queued as backlog work: its ledger row in the pull request body is the sole record, it
-is outside this directory and the release tech-debt sweep (`MAINTAINING.md`, *Tech debt sweeps*),
-and `scripts/pr-ready-audit.sh` accepts it with zero files here (if filed anyway, one file is still
-allowed and multi-id or duplicate files still block). A `security-trust` P3 recorded as
-`accepted-risk` — or an accepted P3 from a review that omitted `category` — is still filed here like
-every other tracked open finding; on any `accepted-risk` row, a category disagreement between the
-review JSON and the ledger row blocks as `category-mismatch`.
-
-**A `security-trust` P2 is always must-fix, and a non-`security-trust` P2 `deferred` or
+**A `security-trust` P2 or P3 is always must-fix, and a non-`security-trust` P2 `deferred` or
 `accepted-risk` in a `P0–P1` lane is accepted without a manual read when filed once here (owner
-ruling, 2026-12-15).** In every lane, a `security-trust` P2 reported in the newest review (flagged
-by the review JSON or its ledger row, including a review P3 whose row escalates it to `P0`/`P1`/`P2`
-`security-trust`) blocks regardless of disposition (`open-P0`/`open-P1`, or `open-security-P2:<id>`
-in `P0–P1` lanes and `open-P2:<id>` in `P0–P2` lanes) and cannot be auto-`deferred`,
-auto-`accepted-risk`, or self-attested without a fresh pass; any unfixed (`disposition != fixed`)
-`P0`/`P1`/`P2` `security-trust` ledger row also blocks even when omitted from the newest review
-(while `fixed` rows omitted from the newest review are skipped — see `MAINTAINING.md` Repository
-rules for the multi-lens limit). In lanes whose `must_fix_for` is `P0–P1` (`feature`,
+rulings, 2026-12-15 and 2026-12-22).** In every lane, a `security-trust` P2 or P3 reported in the
+newest review (flagged by the review JSON or its ledger row) blocks regardless of disposition and
+cannot be self-attested without a fresh pass, and any unfixed `security-trust` ledger row blocks
+even when omitted from the newest review (`MAINTAINING.md` step 5 names the blockers and the limit
+on `fixed` rows). In lanes whose `must_fix_for` is `P0–P1` (`feature`,
 `refactor`, `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), an unwitnessed, non-`MUST` P2 classified
 in one of the seven non-`security-trust` categories by both the review JSON and its ledger row may
 be `deferred` or recorded `accepted-risk` without a manual read **when filed once under
 `findings/`** so it stays visible in this directory and the release tech-debt sweep (0 files blocks
 as `no-file:<id>`, and an uncategorised review P2 recorded `deferred` or `accepted-risk` goes to
-`MANUAL`). A P2 in a `P0–P2` lane (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`), or any finding
-carrying a failing test, reproduction or mutation witness, or a `MUST` deviation, is still fixed
-whatever its row says (`MAINTAINING.md` step 5).
+`MANUAL`). A P2 in a `P0–P2` lane (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`), a P2 carrying
+a failing test, reproduction or mutation witness, or a `MUST` deviation, is still fixed whatever its
+row says (`MAINTAINING.md` step 5).
 
 ## Deleting is safe, and where the permanent record lives
 
 A deleted finding is not lost. Three things outlive it:
 
-- **The pull request body's ledger table**, which lists every finding of that pull request with
-  its disposition, including the ones fixed before merge. That table is validated by
+- **The pull request body's ledger table**, which lists every recorded finding of that pull request
+  with its disposition, including the ones fixed before merge. That table is validated by
   `validate-pr-body.sh` and `validate-pr-ledger-evidence.sh` and is the auditable record.
 - **Git history.** `git log --diff-filter=D -- findings/ reviews/findings/` lists every finding
   ever closed or retired by an owner-directed P3 sweep, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
@@ -142,15 +124,14 @@ A deleted finding is not lost. Three things outlive it:
 
 The one thing this costs is a grep. Checking whether a defect has recurred used to be a search of
 one file; it is now a search of this directory for tracked open findings and `git log` for closed
-ones (ledger-only non-`security-trust` P3 `accepted-risk` nits are not in either and live only in
-their originating pull request body's ledger table). That matters here — this project does record
-second sightings — so when you close a finding whose shape looks likely to return, say so in the
-body's row rather than relying on the file being findable.
+ones. That matters here — this project does record second sightings — so when you close a finding
+whose shape looks likely to return, say so in the body's row rather than relying on the file being
+findable.
 
 ## What did not change
 
 - **A pull request body still carries its own ledger table**, with the canonical nine-column
-  header, listing every finding of that pull request. The body groups by pull request; this
+  header, listing every recorded finding of that pull request. The body groups by pull request; this
   directory does not.
 - **The closed ledger keeps its resolved history**, as the same ledger up to 2026-09-04, and since
   2026-11-24 it is read at `48f2af7a:reviews/FINDINGS.md`. Its sections keep their numbers,
@@ -158,8 +139,7 @@ body's row rather than relying on the file being findable.
   (`48f2af7a:reviews/FINDINGS.md` §4, §19, §20 and others, in 25 places across 16 files). Nothing is
   renumbered, and its dated narrative and audit sections are left as their authors wrote them. What
   did move is its open rows: every one is a file here now, under the same `id`, so this directory
-  is the tracked open-finding queue (everything open except ledger-only non-`security-trust` P3
-  `accepted-risk` nits, which stay in their pull request body ledgers) and that file is the history
+  is the tracked open-finding queue and that file is the history
   behind it. It is closed to new sections; new tracked findings come here.
 - **The review-preservation rule still applies.** `MAINTAINING.md` lets a push confined to the
   ledger keep its frontier review; that exemption names this directory, so recording a

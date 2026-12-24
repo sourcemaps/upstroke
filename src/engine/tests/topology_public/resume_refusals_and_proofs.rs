@@ -185,6 +185,72 @@ pub(super) fn run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_
     );
 }
 
+/// What [`FailingAnswers`] says whenever it is asked.
+const ANSWER_SOURCE_FAILED: &str = "the answer source of this test cannot be read";
+
+/// An answer source that fails whether it is polled or resolved.
+struct FailingAnswers;
+
+impl FailingAnswers {
+    fn failed() -> Result<Answer, UpstrokeError> {
+        Err(UpstrokeError::Refused {
+            message: ANSWER_SOURCE_FAILED.to_owned(),
+        })
+    }
+}
+
+impl AnswerSource for FailingAnswers {
+    fn id(&self) -> &'static str {
+        "failing"
+    }
+
+    fn poll(&self, _question: &Question) -> Result<Answer, UpstrokeError> {
+        Self::failed()
+    }
+
+    fn resolve(&self, _question: &Question) -> Result<Answer, UpstrokeError> {
+        Self::failed()
+    }
+}
+
+/// A resume whose loop ends in an error has no report, so its error shows the
+/// warnings: the answer source's own text, and the entry's warning that today's
+/// `max_parallel` differs from the record.
+pub(super) fn run_a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings() {
+    let (tree, repo) = temp_engine_repo("topology-error-keeps-warnings");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let today = tree.path().join("today.toml");
+    fs_write(&today, "[engine]\nmax_parallel = 3\n").expect("today's config");
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    resume.config_path = Some(today);
+    let ended = resume_harness(
+        &resume,
+        &Harness {
+            adapters: &source,
+            answers: Some(&FailingAnswers),
+            sleeper: None,
+        },
+    )
+    .expect_err("an answer source that fails ends the command");
+    let shown = ended.to_string();
+    assert!(
+        shown.contains(ANSWER_SOURCE_FAILED),
+        "the error keeps the answer source's own text: {shown}"
+    );
+    assert!(
+        shown.contains("`max_parallel = 3` differs from the `max_parallel = 1`"),
+        "the error shows the entry's warning: {shown}"
+    );
+}
+
 /// A frozen plan that still parses and still reports its source's hash, but
 /// whose first task has another title, is refused by its digest before the
 /// resume takes any lock, writes anything or probes; restored, it resumes.

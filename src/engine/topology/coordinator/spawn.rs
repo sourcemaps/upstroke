@@ -1,3 +1,4 @@
+use super::super::attempt::AttemptSpend;
 use super::*;
 
 impl Coordinator<'_> {
@@ -120,9 +121,9 @@ impl Coordinator<'_> {
         let manager = self.seams.manager;
         let terminal = integrate::integrate(&mut DrivenJournal(self), manager, &request);
         if self.run.stopped().is_none() {
-            if let (Some(charged), Err(ended)) = (self.charged.take(), &terminal) {
+            if let (Some(charged), Err(ended)) = (self.take_verification_charge(), &terminal) {
                 if let Err(append) = self.run.record_charged(charged, self.seams, self.hooks) {
-                    self.supersede(append, Some(ended));
+                    self.supersede(super::super::run::superseded, append, Some(ended));
                 }
             }
         }
@@ -230,6 +231,7 @@ impl Coordinator<'_> {
             },
         );
         let handle = self.runtime.spawn_blocking(move || {
+            let mut spend = AttemptSpend::default();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut work = Work {
                     manager: &seams.manager,
@@ -244,13 +246,14 @@ impl Coordinator<'_> {
                     reviews: &*seams.reviews,
                     input_policy: &*seams.input_policy,
                 };
-                attempt_body(&mut work, &owned)
+                attempt_body(&mut work, &owned, &mut spend)
             }))
             .unwrap_or_else(|panic| Err(panicked(panic.as_ref())));
             client.send(ToCoordinator::Judged {
                 pipeline,
                 identity: sent,
                 outcome: outcome.map(Box::new),
+                charged: spend,
             });
         });
         self.handles.push(handle);
@@ -284,8 +287,7 @@ impl Coordinator<'_> {
             },
         );
         let handle = self.runtime.spawn_blocking(move || {
-            let mut charged = Vec::new();
-            let key = job.candidate.key;
+            let mut account = SpendAccount::default();
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut work = Work {
                     manager: &seams.manager,
@@ -300,11 +302,6 @@ impl Coordinator<'_> {
                     reviews: &*seams.reviews,
                     input_policy: &*seams.input_policy,
                 };
-                let mut account = SpendAccount {
-                    spend: None,
-                    key,
-                    charged: &mut charged,
-                };
                 verification_body(&mut work, &job, &mut account)
             }))
             .unwrap_or_else(|panic| Err(JudgeError::Other(panicked(panic.as_ref()))));
@@ -312,7 +309,7 @@ impl Coordinator<'_> {
                 pipeline,
                 identity: sent,
                 outcome: Box::new(outcome),
-                charged,
+                charged: account.into_passes(),
             });
         });
         self.handles.push(handle);

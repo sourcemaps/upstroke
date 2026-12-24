@@ -304,7 +304,9 @@ impl Observed {
     /// integration reviews each task paid for. For an interrupted run it is read
     /// over the committed log followed by the interrupted settlements its resume
     /// will append for what is in flight, so the spend nobody can know is a floor
-    /// here as it will be in the log.
+    /// here as it will be in the log. An attempt whose `attempt_charged` is in the
+    /// log keeps the prices that charge recorded, and its total is a floor all the
+    /// same: what it spent beyond the charge is unknown.
     fn accounting(&self) -> RunReport {
         RunReport::from_topology(&self.fold, &self.accounting_events(), Vec::new())
     }
@@ -356,6 +358,14 @@ impl Observed {
                 } else {
                     ""
                 }
+            ),
+            TopologyEventBody::AttemptCharged { data } => format!(
+                " task {} attempt {}: {}{} review pass(es)",
+                self.display_id(data.key),
+                data.attempt.0,
+                data.cost_usd
+                    .map_or_else(String::new, |usd| format!("worker ${usd:.4}, ")),
+                data.reviews.len()
             ),
             TopologyEventBody::AttemptInterrupted { data } => format!(
                 " task {} attempt {}",

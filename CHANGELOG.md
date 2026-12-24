@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
+  `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
+  change that pool's `kind` to `api-key` and restart the capacity handler.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -61,7 +64,8 @@
   `buckets` are malformed, without voiding valid primary Gemini `windows`, while failing closed as
   `cli-answer-unrecognised` if a group matches both Gemini and third-party predicates; other
   unrelated groups are ignored, and `as_of` and `age_seconds` stay `null`).
-  Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  Unlike Claude Code and Codex (whose reported used percentages pass through as given, except that a
+  Claude Code share below 0.005 prints as `0`),
   Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
   hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
   decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero
@@ -70,6 +74,14 @@
   and voids the whole read (`cli-answer-unrecognised`). An absent, `null`, or empty `reset_time`
   yields `resets_at: null`, while an invalid, out-of-range, or non-future `reset_time` marks only
   that window `unreadable` without voiding its sibling.
+- Three cases are repaired in which `upstroke capacity --windows` printed a document that Upstroke's
+  own strict reader of saved window documents refuses whole; no command uses that reader yet. A
+  known model that Claude Code lists more than once is now one row. An unreadable row never replaces
+  one that can be read. If the rows that can be read differ, the one row has the highest use and
+  `resets_at` is `null`, so the document gives no reset time for such a model. A share below 0.005
+  percent prints as `0`, where a very small one printed as `1e-8` and negative zero as `-0.0`. A
+  pool in the pools file whose `agent` is empty or blank is now refused like one with no `agent`,
+  where it loaded with a warning before: give it its agent's name, such as `claude-code`.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
@@ -187,6 +199,19 @@
   the file at the error's position, and a run that holds a backtick and cannot be matched is
   withheld whole. The names such a refusal lists as expected are the schema's own and are printed
   whole; a long one was given by its length.
+- A schema-4 run that stopped in the middle of an attempt used to forget what that attempt had
+  already cost, so resuming it could go past `--budget` or `[budgets] run_usd` and `task_usd`. When
+  an error or a halt ends an attempt, the run now records the price its worker reported and
+  what its review passes had cost so far, in a new `attempt_charged` event (`DESIGN.md` §26), and
+  counts them against those ceilings, after a resume too. `upstroke status` and
+  `upstroke export-decisions` show them. What a worker or reviewer process that had not returned
+  cost is still unknown, and so is the cost of one that had returned when its runner then failed, for
+  example while removing its container, and so is what an attempt cost when `upstroke` itself was
+  interrupted (Ctrl-C) or killed during it, even if its agents had already reported a price, so such
+  a run's total is a lower bound. A review price that is negative or not finite is no longer added to
+  a review's cost, in a run of any schema. In the library, `review::ReviewCx` has a new field,
+  `spent` (`None` if the caller does not need prices during a pass), and is no longer `Send` or
+  `Sync`. An older build refuses to open a run that holds the new event.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
@@ -216,6 +241,12 @@
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
+- `upstroke plan --out <file> --dry-run` is new. Give it a brief, as text or with `--brief <file>`.
+  It checks what drafting a plan would use: the output path, the brief and the settings. It prints
+  the agent, model and effort that would be asked, and the pool if there is one. It asks no model,
+  writes nothing and spends nothing. Drafting a plan is not built yet; without `--dry-run` the
+  command refuses. A real run may still refuse the pool named, because the dry run does not check
+  the pool's `profile` or the agent's sign-in.
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
@@ -267,7 +298,9 @@
   auth status --json` reports it; a CLI that cannot say whether it is signed in still passes
   (`PR386-PROFILE-AUTH-NOT-PREFLIGHTED`).
 - When a usage limit stops a schema-4 worker and its agent has another pool the run has not seen
-  exhausted, the task now runs again at once on that pool instead of waiting for the reset.
+  exhausted, the task now runs again at once on that pool instead of waiting for the reset. A
+  `credits` or `api-key` pool counts for this only while the agent lists no other kind of pool,
+  so a usage limit never moves a run from an included pool to a paid one.
 - A schema-4 run whose remaining tasks are deferred on a usage limit now waits until two minutes
   past the reset Claude Code reported, if that is at most 5 h 15 min away.
 - A schema-4 run now records `pool_exhausted` when a usage limit stops an attempt, with the reset
@@ -330,6 +363,11 @@
   home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
+- `upstroke skill install --agent <agent>` writes the skill that ships with Upstroke into the skill
+  folder of Claude Code, Codex, GitHub Copilot or Antigravity. `upstroke skill status` shows where
+  it is installed, and `upstroke skill uninstall --agent <agent>` deletes it. Nothing is installed
+  unless you ask, and a copy that differs from the built-in text is replaced or deleted only with
+  `--force`.
 
 ## 0.1.0 — 2026-08-10
 

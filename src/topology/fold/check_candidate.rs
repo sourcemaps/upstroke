@@ -11,7 +11,7 @@ impl RunState {
         let task = self.task(CANDIDATE_PREPARED, prepared.key)?;
         let generation =
             self.open_generation(CANDIDATE_PREPARED, task, prepared.key, prepared.generation)?;
-        if !matches!(generation.class, GenerationClass::InFlight { .. }) {
+        let GenerationClass::InFlight { attempt: running } = &generation.class else {
             return Err(FoldError::NotTheOpenGeneration {
                 kind: CANDIDATE_PREPARED,
                 key: prepared.key.0,
@@ -22,8 +22,14 @@ impl RunState {
                     generation.class.name()
                 ),
             });
-        }
+        };
         refuse_repeated_candidate(generation, prepared.key, prepared.generation)?;
+        self.check_attempt_spend_unrecorded(
+            CANDIDATE_PREPARED,
+            prepared.key,
+            prepared.generation,
+            *running,
+        )?;
         if !prepared.attempt.is_successful() {
             return Err(FoldError::InconsistentRecord {
                 kind: CANDIDATE_PREPARED,
@@ -248,6 +254,7 @@ mod tests {
             lease: GenerationLease::Own,
             attempts: 1,
             candidate,
+            spend_recorded: None,
         }
     }
 

@@ -141,6 +141,9 @@ impl TopologyFold {
             TopologyEventBody::PlanAmended { data } => {
                 run.check_plan_amended(data).map(|()| Derived::None)
             }
+            TopologyEventBody::AttemptCharged { data } => {
+                run.check_attempt_charged(data).map(|()| Derived::None)
+            }
             TopologyEventBody::MergePrepared { data } => {
                 run.check_merge_prepared(data).map(|()| Derived::None)
             }

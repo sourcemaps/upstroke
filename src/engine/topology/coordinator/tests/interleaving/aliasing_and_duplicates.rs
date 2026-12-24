@@ -443,6 +443,7 @@ fn duplicating(crossed: std::rc::Rc<std::cell::Cell<usize>>) -> Inject<'static> 
                     pipeline,
                     identity,
                     outcome: Ok(forged()),
+                    charged: super::super::scheduling::forged_charge(),
                 })
             }
             4 => {
@@ -477,6 +478,7 @@ fn duplicating(crossed: std::rc::Rc<std::cell::Cell<usize>>) -> Inject<'static> 
                     pipeline: *pipeline,
                     identity: other,
                     outcome: Ok(forged()),
+                    charged: super::super::scheduling::forged_charge(),
                 })
             }
         }

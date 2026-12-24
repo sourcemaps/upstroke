@@ -156,8 +156,9 @@ Current host-process crash containment is deliberately platform-specific. On Uni
 
 **A registry another process is writing.** *In force for the topology's registry accesses, as
 `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md` designs them (§8, over §7, §6 and §5) and its implementation section
-records. It needs no packet change. The frozen legacy engine's accesses are a separate change, follow-up D, and the
-owner's decision.*
+records. It needs no packet change. The frozen legacy engine's three accesses take it too: the item below that
+begins "The frozen legacy engine's three registry accesses" names them, and "A legacy attempt the worktree
+registry refused" says what a refusal does to an attempt.*
 
 **The defect.** Every checkout of a repository registers its linked worktrees in one shared store,
 `<common git dir>/worktrees/`, and Git writes a registration one file at a time.
@@ -286,7 +287,9 @@ stays as adopted.
     The capture reads the registration before it writes its tree. Nothing is judged, published,
     deferred, parked or rejected for them, and no attempt or deferral is spent; the next resume
     settles or reclaims what the command left and runs the work again. Review passes a refused
-    verification had charged are treated as `design/26`'s "The unavailable terminal's spend" says.
+    verification had charged are treated as `design/26`'s "The unavailable terminal's spend" says,
+    and so is what a refused attempt had been charged, its worker's price and its review passes
+    (`attempt_charged`).
   - A task worktree that holds anything while its registration is not whole is kept for the operator
     where a resume's recovery would have removed it, and where a live retry or reuse finds it not
     registered, missing or not holding its retained tree: the command or the resume refuses resumably,
@@ -321,15 +324,14 @@ stays as adopted.
   resumably. Its own run's resume repairs it when Git can still list the store. When Git's listing
   dies on that entry, the resume refuses before any repair. The operator then removes that
   registration directory and the checkout it names, once no Git process is writing it, and resumes.
-- The frozen legacy engine's registry accesses do not take this access, and its coordinator discards
-  an attempt's output on any error. Both are follow-up D's
-  (`PR329-LEGACY-RUNS-IN-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`), a separate change
-  under the owner's decision that calls this access. *By the owner's ruling B-W924-R1, adopted
-  2026-10-08 (the follow-up B record's §9.25 and §9.28):* the legacy gate and review snapshots'
-  add, removal and list each run their Git command again while it dies reading another
-  registration's `commondir` at zero bytes, against a nominal ten-second deadline checked after each
-  attempt (the attempt after a sleep is admitted however late it starts, and no attempt's start or
-  completion has a hard wall-clock bound); nothing else of the legacy engine's accesses changes.
+- The frozen legacy engine's three registry accesses take this access: `switch_branch`'s
+  `git switch`, `add_gate_worktree`'s `git worktree add`, which holds the registry lock shared, and
+  `cleanup_gate_workspace`'s `git worktree remove` with the `git worktree list` that decides whether
+  it took the registration. Each is attempted again until the access's deadline and refuses there
+  as a registry refusal (`UpstrokeError::RegistryRefused`), never as Git state; a failed add
+  refuses so at once unless its destination is an empty directory it can remove. An attempt of the
+  legacy coordinator that meets such a refusal keeps its output in a kept pin instead of
+  discarding it.
 
 **A dead coordinator's Git writers and the slot its resume uses.** *In force for the topology's
 slots, as `48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md` designs them (§4, completed in §5) and its
@@ -441,8 +443,11 @@ ref there.
   environment instead. §26 states the full rule.
 - An instance a still-running earlier writer creates after terminal finalization's last sweep is
   not prevented, and no run reports it. The resource ledger's model, which only tests evaluate,
-  classes it as resumably open in its slot's row. It stays until a later finalization or resume
-  reclaims it, or the operator removes it.
+  classes it as resumably open in its slot's row only when it is given a listing of the instances
+  that stood at that sweep. The sweep gives it none: a test's observer takes one at the sweep's
+  first removal, and so has none when the sweep removes nothing. Without it the model counts no
+  instance as late. It stays until a later finalization or resume reclaims it, or the operator
+  removes it.
 - A prune the engine did not start (a host agent's, the user's, an IDE's, or Git's own maintenance
   in another checkout) is outside it: the external-prune paragraph above. The legacy engine's own
   Git commands start none, because they run with automatic maintenance off.
@@ -554,7 +559,7 @@ blob, only over a snapshot written from the replaced graph). Until
 the v0.1 runner was exempted to match it; the change that closed it amended the freeze for this
 isolation alone, and the exemption's reason went with it.
 
-Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data}` — including `question_raised`, `question_answered`, `design_defect`, `capacity_snapshot`, `pool_exhausted`, and `spend_down_engaged`. `status`, the ledger, and the capacity view are pure folds over this file.
+Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data}` — including `question_raised`, `question_answered`, `design_defect`, `capacity_snapshot`, `pool_exhausted`, `spend_down_engaged`, and, in schema 4, `attempt_charged` (§26). `status`, the ledger, and the capacity view are pure folds over this file.
 
 **One fold, not two.** The engine never mutates run state directly: it appends an event and folds it back in through the same function `resume` and `status` use to rebuild state from the file, and it applies the event *as it will be read back* rather than as constructed. A live run and a replay of its own log are therefore the same computation, not two that agree by inspection. Two things deliberately do not survive replay — a session id and its `resume_next` flag, because both describe a conversation that believed it had left edits in a working tree that a crash has since rolled back (§14 pairs session-resume with tree retention precisely so the two never diverge).
 
@@ -564,14 +569,11 @@ Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data
 unfreeze the PR5-frozen legacy modules it changes and with ruling B-W924-R1-S, as an agent decision by
 `pr11_decide_d` under the owner's delegation of 2026-10-11 (babysit's `0194a1e4…`) — follow-up D
 (`48f2af7a:reviews/2026-10-02-pr11-follow-up-d-record.md` §1, as §2 to §4 amend it, and its Implementation section),
-implemented on draft pull request #331. Nothing in this paragraph is in force until that pull request merges, after
-follow-up B's (pull request #329), whose registry access it calls.
-Once in force, it replaces the last item of "A registry another process is writing" above, which says the frozen
-legacy engine's accesses do not take that access, and with it that item's sentence on the owner's ruling B-W924-R1:
-at the legacy snapshots' add, removal and list, the whole of that ruling's scope, B-W924-R1-S supersedes its retry
-with this paragraph's access. Its sentences on a pin that cannot be written are follow-up D's repair of F1 of the
-owner's full review of #331, made on 2026-10-13 under the owner's instruction "we fix F1 and record the rest", after
-that adoption.* A schema 1–3 run shares its repository's
+in force since pull request #331 merged on 2026-10-14. It calls the registry access of follow-up B (pull
+request #329). At the legacy snapshots' add, removal and list, the whole scope of the owner's ruling B-W924-R1,
+ruling B-W924-R1-S supersedes the retry it gave them with this paragraph's access. Its sentences on a pin that
+cannot be written are follow-up D's repair of F1 of the owner's full review of #331, made on 2026-10-13 under the
+owner's instruction "we fix F1 and record the rest", after that adoption.* A schema 1–3 run shares its repository's
 worktree registry with every other checkout's runs. Its three Git children that
 enumerate the registry — a gate or review snapshot's `git worktree add`, a snapshot's removal together with the
 `git worktree list` that decides it, and the resume's `git switch` — each run as one attempt of that registry
@@ -622,7 +624,7 @@ command also runs with Git's automatic maintenance off, so none of them starts a
 
 v0.2 extends that shipped exact-identity rule into two candidate/merge transactions. After fixing the verified tree, the engine creates and temporarily pins an immutable commit object; `candidate_prepared` is the sole successful settlement for that candidate-producing attempt and records exactly one complete attempt/base/commit/tree identity before the authoritative candidate ref moves, so resume adopts only that exact shape. Recovery then appends the missing `task_candidate_created`, whose append position establishes FIFO order. `merge_rejected` similarly embeds the complete frozen repair-task payload and admission state so rejection, task registration, key assignment, `AwaitingRepair`, and either runnable or human-gated repair state are one append rather than a rejection/spawn/question crash window. A human-gated admission's embedded question is itself authoritative for status, notification, and `upstroke answer`; it is not followed by a duplicate `question_raised`. Each `merge_verification_started` has exactly one terminal record: successful evidence lives inside `merge_prepared`, code failure inside `merge_rejected`, and infrastructure/crash outcomes inside unavailable/interrupted events. There is no standalone successful or failed finish event before the state-changing append. `merge_prepared` records disposition, expected integration SHA, proposed SHA, candidate, verification evidence, and repair lineage before `git update-ref` advances the run ref by compare-and-swap. On resume, expected-old means retry that same transition and append `task_merged`, proposed means append the missing `task_merged`, and any third SHA means refuse; `already_present` uses equal expected/proposed SHAs, so the same rule becomes a checked no-op. A proposed commit with no prepared/rejected terminal event is residue and is reverified; a dangling merge-review process is settled as interrupted with unknown spend first. The event schema moves rather than teaching `task_committed` a second meaning. The complete protocol and fault table are §26.
 
-**Gates are taken from the record, not re-derived — and not refused over.** `run_started` records each effective gate in full (name, command, shell, timeout) and a resume rebuilds and runs *those*, exactly as it reads the review plan from the record rather than re-resolving who judges. This is the property a live run already has for free: config is parsed once at pre-flight and gates execute from memory, so a mid-run edit to `upstroke.toml` cannot change what a running task is verified against. Honouring the same snapshot across an interruption is what makes every `task_committed` in one log mean the same thing — and it matters concretely once runs self-host, because the workspace an implementer edits *contains the `upstroke.toml` its own gates come from*. Refusing on a mismatch was the first design and was worse in both directions: it left the weakened-gate case detected but the run dead, and it made a gate edit that the run's own reviewed task legitimately committed permanently unresumable. A config that differs today is a warning naming the difference, not an error; the edit simply applies to the next run. Logs predating the record re-derive and warn, saying whether the recorded gate *names* still match — which is proof rather than suspicion when they do not — and that resume writes what it settled on into its own `run_resumed`, so the next one is an ordinary record-bearing resume rather than a second re-derivation that could land somewhere else. `shell` is recorded because it is half of what a command means (`cmd = "true"` always passes under `sh` and is not a program at all under `cmd.exe`); the portability that argued against pinning it does not exist anyway, since `private_dir` already records an absolute host path. The finding and the withdrawn refusal remedy were recorded on 2026-08-11. An attempt the log ends mid-flight is settled as `attempt_interrupted`: recorded in the ledger with unknown spend, but not counted against the rung's allowance, because nothing judged the code — the same rule §19 applies to an outage.
+**Gates are taken from the record, not re-derived — and not refused over.** `run_started` records each effective gate in full (name, command, shell, timeout) and a resume rebuilds and runs *those*, exactly as it reads the review plan from the record rather than re-resolving who judges. This is the property a live run already has for free: config is parsed once at pre-flight and gates execute from memory, so a mid-run edit to `upstroke.toml` cannot change what a running task is verified against. Honouring the same snapshot across an interruption is what makes every `task_committed` in one log mean the same thing — and it matters concretely once runs self-host, because the workspace an implementer edits *contains the `upstroke.toml` its own gates come from*. Refusing on a mismatch was the first design and was worse in both directions: it left the weakened-gate case detected but the run dead, and it made a gate edit that the run's own reviewed task legitimately committed permanently unresumable. A config that differs today is a warning naming the difference, not an error; the edit simply applies to the next run. Logs predating the record re-derive and warn, saying whether the recorded gate *names* still match — which is proof rather than suspicion when they do not — and that resume writes what it settled on into its own `run_resumed`, so the next one is an ordinary record-bearing resume rather than a second re-derivation that could land somewhere else. `shell` is recorded because it is half of what a command means (`cmd = "true"` always passes under `sh` and is not a program at all under `cmd.exe`); the portability that argued against pinning it does not exist anyway, since `private_dir` already records an absolute host path. The finding and the withdrawn refusal remedy were recorded on 2026-08-11. An attempt the log ends mid-flight is settled as `attempt_interrupted`: recorded in the ledger with unknown spend (in schema 4, unknown beyond what an `attempt_charged` in the log records for it), but not counted against the rung's allowance, because nothing judged the code — the same rule §19 applies to an outage.
 
 **Effort and worker bindings are taken from the same run snapshot.** `run_started.effort_policy` records the resolved implementation value at small, mid, and frontier plus the review value, while every chain records each rung's exact agent and model plus whether it was pinned. Every worker and every review pass reads those snapshots, so editing `[routing.effort]`, adding a pin, or installing another CLI between processes cannot change one run's execution identity or standard. A mismatch warns and continues with the record; a changed chain shape refuses because recorded rung indices would no longer mean the same thing. Start a new run to adopt current routing.
 
