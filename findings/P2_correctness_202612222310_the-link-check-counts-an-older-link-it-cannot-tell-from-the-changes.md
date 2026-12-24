@@ -64,10 +64,20 @@ meant: a few links that each go through the next one twice take more steps than 
 In a repository that holds such a link, every change fails until the link is taken out or made to
 take fewer.
 
-The same holds for a link that goes round in a loop with a `..` still to come, such as
-`loop/../file.txt` where `loop` is a link to itself. Programs leave a loop at different places, so
-the check cannot know which names they pass after it. No system opens such a link. In a repository
-that holds one, every change that has gates fails until the operator takes it out.
+The same holds for a link that goes round in a loop when a target on its way has a `..` and
+something comes after a link on it, such as `loop/../file.txt` where `loop` is a link to itself.
+Programs leave a loop at different links, so the check cannot know which names they pass after it.
+No system opens such a link. A loop whose links each lead straight to the next does not count. In a
+repository that holds one that counts, every change that has gates fails until the operator takes it
+out.
+
+## A path that is too long to look at
+
+Git writes a checkout from inside it, so a path there can be longer than the system takes with the
+checkout's own folder in front. On Linux these are paths of about 3,960 to 4,095 bytes, where that
+folder's name has 135. The check cannot look at one, so every change that has gates fails, whoever
+made the path, also a change that only removes it. The worker is told to shorten a path of its own.
+The operator has to shorten one that was there before.
 
 ## How a run gets out of it
 
@@ -87,3 +97,5 @@ a path inside the repository, or makes that commit by hand.
   files that were left alone or only edited.
 - Keep the third case as it is unless the file system can say which entry a name stands for. A name
   that is not understood must not let a link through.
+- Read such a path from a folder on its way that is held open: `/proc/self/fd` on Linux, `openat` on
+  macOS, which needs a place in `effects/`.

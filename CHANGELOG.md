@@ -26,12 +26,14 @@
   its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
   A program that applies a target to another folder than the link's own is not covered. An absolute
   target always counts as outside, the null device too. A link that takes more than 64 links to come
-  to its end always counts, whoever made it, and so does one that goes round in a loop and then up.
-  Any other link you committed yourself does not count while no change alters it or a name on its
-  way. Where that cannot be told, it does: when the change holds a file name with a backslash or
-  without UTF-8, brought everything there is in a folder the link goes into and out of again (a file
-  it only edited was there before), or spells a name in another way than the file system lists it. A
-  run that an older version started (schema 1 to 3) and this one resumes is not checked
+  to its end always counts, whoever made it, and so does one that goes round in a loop with a `..`
+  on its way, unless each of its links leads straight to the next. A path in that checkout that is
+  too long for the system to look at fails the change too, whoever made it. Any other link you
+  committed yourself does not count while no change alters it or a name on its way. Where that
+  cannot be told, it does: when the change holds a file name with a backslash or without UTF-8,
+  brought everything there is in a folder the link goes into and out of again (a file it only edited
+  was there before), or spells a name in another way than the file system lists it. A run that an
+  older version started (schema 1 to 3) and this one resumes is not checked
   (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now

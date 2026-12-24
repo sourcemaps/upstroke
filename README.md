@@ -133,9 +133,9 @@ cmd = "cargo test"
   link is read from the folder it stands in: a program that copies it elsewhere, or joins its target
   to a path that goes through another link, can still be led out. A link that a gate's own script
   makes is not looked at. A link that takes more than 64 links to come to its end always counts,
-  whoever made it, and so does one that goes round in a loop and then up. Any other link you
-  committed yourself does not count while no change alters it or a name on its way; when that cannot
-  be told, it does.
+  whoever made it, and so does one that goes round in a loop with a `..` on its way, unless each of
+  its links leads straight to the next. Any other link you committed yourself does not count while
+  no change alters it or a name on its way; when that cannot be told, it does.
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
