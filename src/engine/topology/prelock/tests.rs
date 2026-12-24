@@ -750,20 +750,13 @@ fn a_runtime_that_reads_no_image_environment_refuses_rather_than_inventing_one()
     );
 }
 
-/// The refusal of a new run that neither HOME nor USERPROFILE gives a home
-/// folder, word for word.
+/// The refusal of a new run when neither HOME nor USERPROFILE holds an absolute
+/// path, word for word.
 #[cfg(unix)]
-const NO_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE is set, so this run has no private \
-                               folder for its worktrees and logs. Set HOME and run it again. \
-                               Nothing was locked or created.";
-
-/// The refusal of a new run whose HOME or USERPROFILE gives no absolute path,
-/// word for word.
-#[cfg(unix)]
-const RELATIVE_HOME_REFUSAL: &str = "the home folder that HOME or USERPROFILE gives is not an \
-                                     absolute path, so this run has no private folder for its \
-                                     worktrees and logs. Set it to an absolute path and run it \
-                                     again. Nothing was locked or created.";
+const NO_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE holds an absolute path, so this run \
+                               has no private folder for its worktrees and logs. Set HOME (on \
+                               Windows USERPROFILE) to your home folder and run the command \
+                               again. Nothing was locked or created.";
 
 /// The variables [`home_folder_child`] is told its scratch tree and its case
 /// by. Without both it does nothing.
@@ -1125,16 +1118,13 @@ fn home_folder_child() {
             tree.root,
             "`{case}`: the premise is a working folder in which a folder made shows"
         );
-        assert!(
-            crate::rundir::default_private_root().is_relative(),
-            "`{case}`: the premise is a home folder that is not an absolute path"
-        );
-    } else if profile.is_none() {
+    }
+    if profile.is_none() {
         assert_eq!(
             crate::rundir::default_private_root(),
             tree.fallback,
-            "`{case}`: with neither variable set the fallback is `upstroke` in the folder for \
-             temporary files, which is the folder this case is about"
+            "`{case}`: with no absolute path in either variable the fallback is `upstroke` in the \
+             folder for temporary files, which is in this case's scratch tree"
         );
     }
 
@@ -1162,14 +1152,9 @@ fn home_folder_child() {
     let prepared = prepare_fresh(&opts, &Harness::new(&adapters));
     match case.as_str() {
         FALLBACK_ABSENT | FALLBACK_PRESENT | HOME_EMPTY | HOME_RELATIVE => {
-            let refusal = if home.is_some() {
-                RELATIVE_HOME_REFUSAL
-            } else {
-                NO_HOME_REFUSAL
-            };
             match prepared {
                 Err(UpstrokeError::Refused { message }) => assert_eq!(
-                    message, refusal,
+                    message, NO_HOME_REFUSAL,
                     "`{case}`: the refusal says why and what to do"
                 ),
                 Err(other) => panic!("`{case}`: refused for another reason: {other}"),

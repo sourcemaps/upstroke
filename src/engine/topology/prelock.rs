@@ -176,31 +176,20 @@ fn resolve_policy(
 
 /// The private root a run takes when it is given none: the `.upstroke` folder
 /// in the home folder that HOME or USERPROFILE names. It is refused when
-/// neither variable is set, and when the folder they give is not an absolute
-/// path, as an empty or a relative variable gives.
+/// neither variable holds an absolute path.
 ///
 /// The temporary folder that [`crate::rundir::default_private_root`] falls back
 /// to is not used instead, because other local users can write in it and so
-/// make the run's folder first. A relative path is not used, because it names a
-/// folder in whatever folder the command runs in, the checkout for example.
+/// make the run's folder first.
 ///
 /// # Errors
 ///
-/// [`UpstrokeError::Refused`] in both cases.
+/// [`UpstrokeError::Refused`] when neither variable holds an absolute path.
 pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
-    let root = crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
-        message: "neither HOME nor USERPROFILE is set, so this run has no private folder for \
-                  its worktrees and logs. Set HOME and run it again. Nothing was locked or \
-                  created."
-            .to_owned(),
-    })?;
-    if root.is_absolute() {
-        return Ok(root);
-    }
-    Err(UpstrokeError::Refused {
-        message: "the home folder that HOME or USERPROFILE gives is not an absolute path, so \
-                  this run has no private folder for its worktrees and logs. Set it to an \
-                  absolute path and run it again. Nothing was locked or created."
+    crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+        message: "neither HOME nor USERPROFILE holds an absolute path, so this run has no \
+                  private folder for its worktrees and logs. Set HOME (on Windows USERPROFILE) \
+                  to your home folder and run the command again. Nothing was locked or created."
             .to_owned(),
     })
 }
