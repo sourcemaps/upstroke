@@ -648,6 +648,176 @@ fn a_mount_that_holds_a_link_on_the_way_or_its_missing_end_is_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Replacing a link takes write access to the folder that holds it, which a source inside what the
+/// link leads to doesn't give.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_source_inside_a_links_own_place_is_accepted_and_one_that_holds_it_is_refused() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    const SETTINGS: &str = "the file the private root's `upstroke.toml` names, which holds the \
+                            operator's settings for every repository";
+
+    let world = mount_world("mount-own-place");
+    // On Windows the world's paths are verbatim (`\\?\`); `link_directory` hands these to `cmd`, so
+    // they are spelled plainly.
+    let root = canonical_spelling(&world.root);
+    let name = canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS);
+    let way = root.join("way");
+    let step = way.join("step");
+    let end = root.join("elsewhere").join("end");
+    fs::create_dir_all(&way).expect("the folder that holds the link");
+    fs::create_dir_all(end.join("data")).expect("a folder where the links end");
+    link_directory(&end, &step);
+    link_directory(&step, &name);
+
+    let context = world.context();
+    let mut failures = Vec::new();
+    // Asked as they are written here and not resolved first: on Windows the system may answer with
+    // a path that lies inside a link's own place.
+    for (source, refusal) in [
+        (step.join("data"), None),
+        (step.clone(), Some(("is", &step))),
+        (way, Some(("contains", &step))),
+        (end.clone(), Some(("is", &end))),
+        (end.join("data"), Some(("lies inside", &end))),
+    ] {
+        let expected = refusal.map_or(Ok(()), |(relation, place)| {
+            Err(format!(
+                "its source {relation} `{}`, {SETTINGS}",
+                place.display()
+            ))
+        });
+        let got = refuse_excluded(&source, context.excluded());
+        if got != expected {
+            failures.push(format!(
+                "`{}` was to get {expected:?} and got {got:?}",
+                source.display()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The program reads two names in the checkout and follows a link at each, and on the way to the
+/// checkout too, so a container that reaches what these links lead to chooses what the host reads.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_mount_of_what_a_link_in_the_checkout_leads_to_is_refused() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    // Spelled out here rather than read from the module, so that a name dropped there fails.
+    const SETTINGS: &str = "the file the checkout's `upstroke.toml` names, which holds the \
+                            settings and gate commands of its runs";
+    const RUNS: &str = "the directory the checkout's `.upstroke/runs` names, which holds every \
+                        run's event log";
+    const REPOSITORY: &str = "the repository this run integrates into";
+
+    let mut failures = Vec::new();
+    // Each source is accepted by the world's own context, and refused with its relation to `place`
+    // by the context that `change` gives.
+    let mut check = |case: &str,
+                     world: &MountWorld,
+                     sources: &[(&Path, &str)],
+                     place: &Path,
+                     words: &str,
+                     change: &dyn Fn() -> MountContext| {
+        let mut ask =
+            |stage: &str, context: &MountContext, source: &Path, relation: Option<&str>| {
+                let (runtime, trace) = ready_runtime();
+                let mounted = mounted_selection(vec![configured(source, "/data", false)]);
+                let expected = relation.map(|relation| {
+                    format!("its source {relation} `{}`, {words}", place.display())
+                });
+                let got = resolve_container(&runtime, &mounted, context).map(|_| ());
+                let right = match (&got, &expected) {
+                    (Ok(()), None) => true,
+                    (Err(InspectionRefusal::MountRefused { reason, .. }), Some(expected)) => {
+                        reason == expected && trace.ops().is_empty()
+                    }
+                    _ => false,
+                };
+                if !right {
+                    failures.push(format!(
+                        "`{case}`, {stage}: `{}` was to get {expected:?} and got {got:?}; the \
+                         runtime was asked {:?}",
+                        source.display(),
+                        trace.rendered()
+                    ));
+                }
+            };
+
+        let before = world.context();
+        for (source, _) in sources {
+            ask("before the change", &before, source, None);
+        }
+        ask("before the change", &before, &world.shared, None);
+
+        let after = change();
+        for (source, relation) in sources {
+            ask("after the change", &after, source, Some(relation));
+        }
+        ask("after the change", &after, &world.shared, None);
+    };
+
+    // The settings file is linked to a directory too: a name is resolved whatever it leads to.
+    for (name, below, words) in [
+        ("upstroke.toml", None, SETTINGS),
+        (".upstroke", Some("runs"), RUNS),
+    ] {
+        let world = mount_world(&format!("mount-checkout-{name}"));
+        // On Windows the world's paths are verbatim (`\\?\`); `link_directory` hands these to
+        // `cmd`, so they are spelled plainly.
+        let link = canonical_spelling(&world.repo).join(name);
+        let elsewhere = canonical_spelling(&world.root).join("elsewhere");
+        let store = elsewhere.join("store");
+        let mut place = store.clone();
+        place.extend(below);
+        let inside = place.join("inside");
+        fs::create_dir_all(&inside).expect("a folder outside every withheld path");
+        check(
+            name,
+            &world,
+            &[
+                (&place, "is"),
+                (&inside, "lies inside"),
+                (&elsewhere, "contains"),
+            ],
+            &place,
+            words,
+            &|| {
+                link_directory(&store, &link);
+                world.context()
+            },
+        );
+    }
+
+    // Here the link is there from the start, and only the path the context is bound with changes.
+    let world = mount_world("mount-checkout-way");
+    let root = canonical_spelling(&world.root);
+    let way = root.join("way");
+    let step = way.join("step");
+    fs::create_dir_all(&way).expect("the folder that holds the link");
+    link_directory(&root, &step);
+    check(
+        "a link on the way to the checkout",
+        &world,
+        &[(&way, "contains")],
+        &step,
+        REPOSITORY,
+        &|| {
+            MountContext::bind_with(
+                &step.join("repo"),
+                fixtures::plain_checkout(&world.repo.join(".git")),
+                &world.private,
+                std::slice::from_ref(&world.credentials),
+            )
+            .expect("the context binds a path to the checkout that passes through a link")
+        },
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[cfg(windows)]
 #[test]
 fn a_mount_above_a_withheld_path_that_is_not_unicode_is_refused() {

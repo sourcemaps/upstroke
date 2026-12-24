@@ -140,11 +140,15 @@ pub enum MountExclusion {
     PrivateRoot,
     PrivateEntry(&'static str),
     CredentialLocation,
+    /// A link's own place on the way to a withheld path, with the words of that path's exclusion.
+    /// It refuses a source that is this place or contains it, and none that lies inside it.
+    LinkTo(&'static str),
 }
 
 /// The names the program keeps directly in the private root, each with the words that refuse a
-/// mount reaching it. The program follows a link at each of these names, so what it leads to lies
-/// outside the private root's own entry; a new name the program keeps there belongs in this list.
+/// mount reaching it. Where the program follows a link at such a name, what it leads to lies
+/// outside the private root's own entry. At `workspaces` it refuses a link; the name is here so
+/// that the rule has no exception. A new name the program keeps there belongs in this list.
 const PRIVATE_ENTRIES: &[(&str, &str)] = &[
     (
         "runs",
@@ -194,7 +198,7 @@ impl MountExclusion {
                 "the private root, which holds every run's private artifacts, worktrees and \
                  container intents (DESIGN.md:400)"
             }
-            Self::PrivateEntry(text) => text,
+            Self::PrivateEntry(text) | Self::LinkTo(text) => text,
             Self::CredentialLocation => {
                 "a host credential location; a per-agent credential volume is the only \
                  credential channel into a container"
@@ -251,26 +255,55 @@ impl MountContext {
                 ),
             });
         }
-        let mut context = Self {
+        let context = Self {
             excluded: Some(vec![(MountExclusion::RepositoryRoot, root)]),
         }
+        // As it was given, because the resolved root names no link on the way to it.
+        .withholding(MountExclusion::RepositoryRoot, &[repo_root])
+        // The program follows a link at each of these two names, so what it leads to lies outside
+        // the repository's own entry.
+        .withholding(
+            MountExclusion::PrivateEntry(
+                "the file the checkout's `upstroke.toml` names, which holds the settings and gate \
+                 commands of its runs",
+            ),
+            &[repo_root.join("upstroke.toml")],
+        )
+        .withholding(
+            MountExclusion::PrivateEntry(
+                "the directory the checkout's `.upstroke/runs` names, which holds every run's \
+                 event log",
+            ),
+            &[crate::rundir::runs_root(repo_root)],
+        )
         .withholding(
             MountExclusion::AuthoritativeGit,
             &[git.git_dir, git.common_dir],
         )
-        .withholding(MountExclusion::PrivateRoot, &[private_root]);
-        for &(name, text) in PRIVATE_ENTRIES {
-            context = context.withholding(
-                MountExclusion::PrivateEntry(text),
-                &[private_root.join(name)],
-            );
-        }
-        Ok(context.withholding(MountExclusion::CredentialLocation, credential_locations))
+        .withholding_private_root(private_root)
+        .withholding(MountExclusion::CredentialLocation, credential_locations);
+        Ok(context)
     }
 
-    /// Adds an entry of `exclusion` for each place of each of `paths` ([`places_of`]) to a bound
-    /// context, after the entries it has. A context that is not bound stays so: it accepts no
-    /// mount at all.
+    /// Adds the entries of `private_root` and then those of each name the program keeps in it
+    /// ([`PRIVATE_ENTRIES`]), as [`Self::withholding`] does.
+    #[must_use]
+    pub(crate) fn withholding_private_root(self, private_root: &Path) -> Self {
+        PRIVATE_ENTRIES.iter().fold(
+            self.withholding(MountExclusion::PrivateRoot, &[private_root]),
+            |context, &(name, text)| {
+                context.withholding(
+                    MountExclusion::PrivateEntry(text),
+                    &[private_root.join(name)],
+                )
+            },
+        )
+    }
+
+    /// Adds an entry for each place of each of `paths` ([`places_of`]) to a bound context, after
+    /// the entries it has: of `exclusion` for a place the path resolves to, and of
+    /// [`MountExclusion::LinkTo`] with the words of `exclusion` for a link's own place. A context
+    /// that is not bound stays so: it accepts no mount at all.
     #[must_use]
     pub(crate) fn withholding(
         mut self,
@@ -279,7 +312,10 @@ impl MountContext {
     ) -> Self {
         if let Some(excluded) = &mut self.excluded {
             let places = paths.iter().flat_map(|path| places_of(path.as_ref()));
-            excluded.extend(places.map(|place| (exclusion, place)));
+            excluded.extend(places.map(|place| match place {
+                Place::Resolved(path) => (exclusion, path),
+                Place::Link(path) => (MountExclusion::LinkTo(exclusion.describe()), path),
+            }));
         }
         self
     }
@@ -321,14 +357,25 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
 /// Linux, macOS or Windows follows, so a path with more links opens on none of them.
 const FOLLOWED_LINKS: usize = 64;
 
-/// Every place of one withheld path, each once: where the path resolves to today, then each link
-/// on the way there, then where the links end, whether or not anything is there.
+/// One place of a withheld path ([`places_of`]).
+#[derive(PartialEq, Eq)]
+enum Place {
+    /// Where the path resolves to, or where the links on the way there end.
+    Resolved(PathBuf),
+    /// The own place of a link on the way there.
+    Link(PathBuf),
+}
+
+/// Every place of one withheld path, each once of its kind: where the path resolves to today, then
+/// the own place of each link on the way there, then where the links end, whether or not anything
+/// is there.
 ///
-/// Whoever can replace one of those links, or create the file at a missing end, chooses what the
-/// host reads at `path`.
-fn places_of(path: &Path) -> Vec<PathBuf> {
-    let mut places = vec![canonical_spelling(path)];
-    let mut give = |place: PathBuf| {
+/// Whoever can write what the path resolves to, or create the file at a missing end, chooses what
+/// the host reads at `path`. So does whoever can replace one of those links, which takes write
+/// access to the folder that holds it: a source inside what the link leads to doesn't give that.
+fn places_of(path: &Path) -> Vec<Place> {
+    let mut places = vec![Place::Resolved(canonical_spelling(path))];
+    let mut give = |place: Place| {
         if !places.contains(&place) {
             places.push(place);
         }
@@ -337,12 +384,12 @@ fn places_of(path: &Path) -> Vec<PathBuf> {
     for followed in 0..=FOLLOWED_LINKS {
         match follow_first_link(&reached) {
             None => {
-                give(canonical_spelling(&reached));
+                give(Place::Resolved(canonical_spelling(&reached)));
                 break;
             }
             Some(_) if followed == FOLLOWED_LINKS => break,
             Some((link, next)) => {
-                give(link);
+                give(Place::Link(link));
                 reached = next;
             }
         }
@@ -452,6 +499,10 @@ pub fn refuse_excluded(
     excluded: &[(MountExclusion, PathBuf)],
 ) -> Result<(), String> {
     for (category, path) in excluded {
+        // A source inside a link's own place can't replace the link.
+        if matches!(category, MountExclusion::LinkTo(_)) && !path.starts_with(source) {
+            continue;
+        }
         if let Some(relation) = overlap(source, path) {
             return Err(format!(
                 "its source {relation} `{}`, {}",
