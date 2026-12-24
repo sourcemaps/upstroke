@@ -21,6 +21,9 @@ const EXPORT_SCHEMA_VERSION: u32 = 2;
 pub enum Format {
     Jsonl,
     Csv,
+    // The command picks this one for CSV when stdout is a terminal; `--format` does not offer it.
+    #[value(skip)]
+    CsvOnTerminal,
 }
 
 #[derive(Serialize)]
@@ -277,18 +280,48 @@ pub fn write(rows: &[Row], format: Format, out: &mut impl Write) -> anyhow::Resu
     match format {
         Format::Jsonl => {
             for row in rows {
-                serde_json::to_writer(&mut *out, row)?;
+                out.write_all(json_text(row)?.as_bytes())?;
                 out.write_all(b"\n")?;
             }
         }
-        Format::Csv => write_csv(rows, out)?,
+        Format::Csv => write_csv(rows, false, out)?,
+        Format::CsvOnTerminal => write_csv(rows, true, out)?,
     }
     Ok(())
 }
 
 const CSV_HEADER: &str = "schema_version,run_id,upstroke_version,run_started_at,attempt_started_at,attempt_finished_at,task_id,task_title,attempt,rung,task_kind,suggested_tier,minimum_tier,dependency_count,acceptance_count,path_hints_json,artifact_input_count,artifact_output_count,chain_tiers_json,attempts_per,selected_tier,selection_origin,adapter_id,adapter_cli_version,model,effort,pool,session_resumed,duration_ms,cost_usd,usage_input_tokens,usage_output_tokens,usage_cache_creation_input_tokens,usage_cache_read_input_tokens,usage_num_turns,usage_reasoning_output_tokens,outcome,failure_kind,failure_origin,failure_category,work_evidence,failure_reason,reviews_json\r\n";
 
-fn write_csv(rows: &[Row], out: &mut impl Write) -> anyhow::Result<()> {
+// JSON leaves U+007F to U+009F as they are, and a terminal can act on them. Outside its strings JSON
+// text is ASCII below U+007F, so each one is in a string, where its escape has the same value.
+fn json_text(value: &impl Serialize) -> serde_json::Result<String> {
+    let json = serde_json::to_string(value)?;
+    let mut text = String::with_capacity(json.len());
+    for character in json.chars() {
+        if matches!(character, '\u{7f}'..='\u{9f}') {
+            text.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            text.push(character);
+        }
+    }
+    Ok(text)
+}
+
+// For reading on a terminal only: a cell that holds the two characters `\n` looks the same as a cell
+// that holds a line feed.
+fn show_controls(cell: &str) -> String {
+    let mut text = String::with_capacity(cell.len());
+    for character in cell.chars() {
+        if character.is_control() {
+            text.extend(character.escape_default());
+        } else {
+            text.push(character);
+        }
+    }
+    text
+}
+
+fn write_csv(rows: &[Row], on_terminal: bool, out: &mut impl Write) -> anyhow::Result<()> {
     out.write_all(CSV_HEADER.as_bytes())?;
     for row in rows {
         let usage = row.usage.as_ref();
@@ -308,10 +341,10 @@ fn write_csv(rows: &[Row], out: &mut impl Write) -> anyhow::Result<()> {
             opt(&row.task_features.minimum_tier),
             row.task_features.dependency_count.to_string(),
             row.task_features.acceptance_count.to_string(),
-            serde_json::to_string(&row.task_features.path_hints)?,
+            json_text(&row.task_features.path_hints)?,
             row.task_features.artifact_input_count.to_string(),
             row.task_features.artifact_output_count.to_string(),
-            serde_json::to_string(&row.chain.tiers)?,
+            json_text(&row.chain.tiers)?,
             row.chain.attempts_per.to_string(),
             row.selected_tier.clone(),
             row.selection_origin.to_owned(),
@@ -335,13 +368,17 @@ fn write_csv(rows: &[Row], out: &mut impl Write) -> anyhow::Result<()> {
             row.failure_category.unwrap_or_default().to_owned(),
             row.work_evidence.unwrap_or_default().to_owned(),
             opt(&row.failure_reason),
-            serde_json::to_string(&row.reviews)?,
+            json_text(&row.reviews)?,
         ];
         for (index, field) in fields.iter().enumerate() {
             if index != 0 {
                 out.write_all(b",")?;
             }
-            write_csv_field(field, out)?;
+            if on_terminal {
+                write_csv_field(&show_controls(field), out)?;
+            } else {
+                write_csv_field(field, out)?;
+            }
         }
         out.write_all(b"\r\n")?;
     }
@@ -873,6 +910,162 @@ mod tests {
             write_csv_field(input, &mut output).expect("write");
             assert_eq!(String::from_utf8(output).expect("utf8"), expected);
         }
+    }
+
+    // One exported attempt with `text` in every place that takes free text from a plan or a log.
+    fn rows_with(tag: &str, text: &str) -> Vec<Row> {
+        let mut planned = task("task", text);
+        planned["path_hints"] = json!([text]);
+        let mut finished = attempt_finished(
+            "task",
+            1,
+            "2026-08-01T00:00:02.000Z",
+            Some(FailureKind::GateFailed),
+            true,
+        );
+        finished["data"]["failure"]["reason"] = json!(text);
+        finished["data"]["reviews"][0]["model"] = json!(text);
+        let events = vec![
+            run_started(&["task"]),
+            attempt_started("task", 1, "2026-08-01T00:00:01.000Z", false),
+            finished,
+        ];
+        let mut rows = Fixture::new(tag, events, vec![planned]).rows();
+        rows[0].chain.tiers = vec![text.to_owned()];
+        rows
+    }
+
+    fn exported(rows: &[Row], format: Format) -> String {
+        let mut output = Vec::new();
+        write(rows, format, &mut output).expect("export");
+        String::from_utf8(output).expect("utf8")
+    }
+
+    fn csv_cell(text: &str, column: &str) -> String {
+        let records = csv_records(text);
+        assert_eq!(records.len(), 2, "one header and one row: {text:?}");
+        let at = records[0].iter().position(|name| name == column);
+        records[1][at.expect("a known column")].clone()
+    }
+
+    const CELLS_WITH_CONTROLS: [(&str, &str); 10] = [
+        ("a\u{1b}[2Jb", "a\\u{1b}[2Jb"),
+        ("a\u{7}b", "a\\u{7}b"),
+        ("a\rb", "a\\rb"),
+        ("a\nb", "a\\nb"),
+        ("a\r\nb", "a\\r\\nb"),
+        ("a\tb", "a\\tb"),
+        ("a\u{7f}b", "a\\u{7f}b"),
+        ("a\u{85}b", "a\\u{85}b"),
+        ("a\u{9b}2Jb", "a\\u{9b}2Jb"),
+        ("a,\"b\"\nc", "a,\"b\"\\nc"),
+    ];
+
+    #[test]
+    fn csv_on_a_terminal_shows_each_control_character_of_a_cell_as_an_escape() {
+        for (cell, shown) in CELLS_WITH_CONTROLS {
+            let text = exported(&rows_with("csv-terminal", cell), Format::CsvOnTerminal);
+
+            assert_eq!(text.matches("\r\n").count(), 2, "{text:?}");
+            let without_record_ends = text.replace("\r\n", "");
+            assert!(!without_record_ends.contains(char::is_control), "{text:?}");
+            assert_eq!(csv_cell(&text, "task_title"), shown);
+            assert_eq!(csv_cell(&text, "failure_reason"), shown);
+            // The quoting follows the text as shown: a cell is quoted for its comma or its quote,
+            // not for a line break that is no longer there.
+            let quoted = shown.contains([',', '"']);
+            assert_eq!(text.contains(&format!(",{shown},")), !quoted, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn csv_to_a_file_or_a_pipe_keeps_the_control_characters_of_a_plain_cell() {
+        for (cell, _) in CELLS_WITH_CONTROLS {
+            let text = exported(&rows_with("csv-pipe", cell), Format::Csv);
+
+            assert_eq!(csv_cell(&text, "task_title"), cell);
+            assert_eq!(csv_cell(&text, "failure_reason"), cell);
+            let written = if cell.contains([',', '"', '\r', '\n']) {
+                format!(",\"{}\",", cell.replace('"', "\"\""))
+            } else {
+                format!(",{cell},")
+            };
+            assert_eq!(text.matches(&written).count(), 2, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn exported_json_escapes_delete_and_the_c1_controls_and_keeps_every_value() {
+        let is_escaped = |character: char| matches!(character, '\u{7f}'..='\u{9f}');
+        let escaped = ('\u{7f}'..='\u{9f}').collect::<String>();
+        let value = format!("~\\{escaped}\u{a0}\u{2028}\u{202e}é\n\u{1b}");
+        let rows = rows_with("json-controls", &value);
+
+        let line = exported(&rows, Format::Jsonl);
+        assert!(!line.contains(is_escaped), "{line:?}");
+        assert!(line.contains(r"~\\\u007f\u0080\u0081"), "{line:?}");
+        assert!(line.contains("\\u009f\u{a0}\u{2028}\u{202e}é"), "{line:?}");
+        let row = serde_json::from_str::<Value>(&line).expect("a JSONL row");
+        assert_eq!(row["task_title"], value);
+        assert_eq!(row["failure_reason"], value);
+        assert_eq!(row["task_features"]["path_hints"], json!([value]));
+        assert_eq!(row["chain"]["tiers"], json!([value]));
+        assert_eq!(row["reviews"][0]["model"], value);
+
+        for format in [Format::Csv, Format::CsvOnTerminal] {
+            let text = exported(&rows, format);
+            for (column, field) in [
+                ("path_hints_json", &row["task_features"]["path_hints"]),
+                ("chain_tiers_json", &row["chain"]["tiers"]),
+                ("reviews_json", &row["reviews"]),
+            ] {
+                let cell = csv_cell(&text, column);
+                assert!(!cell.contains(is_escaped), "{column}: {cell:?}");
+                let parsed = serde_json::from_str::<Value>(&cell).expect(column);
+                assert_eq!(&parsed, field, "{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_format_option_offers_jsonl_and_csv_only() {
+        use clap::ValueEnum as _;
+
+        let offered = Format::value_variants()
+            .iter()
+            .filter_map(Format::to_possible_value)
+            .map(|value| value.get_name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(offered, ["jsonl", "csv"]);
+    }
+
+    #[test]
+    fn the_command_guards_its_warnings_and_asks_whether_stdout_is_a_terminal() {
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let code = crate::effects::production_code(&source);
+        let (_, arm) = code
+            .split_once("Command::ExportDecisions { run_id, format } => {")
+            .expect("the arm of export-decisions");
+        let (arm, _) = arm
+            .split_once("Command::Answer {")
+            .expect("the arm after it");
+        let arm = arm.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(
+            arm.contains(
+                "for warning in loaded.warnings { \
+                 write_serve_warning(&mut std::io::stderr(), &warning); }"
+            ),
+            "{arm}"
+        );
+        assert!(
+            arm.contains(
+                "export::Format::Csv if std::io::stdout().is_terminal() => \
+                 { export::Format::CsvOnTerminal }"
+            ),
+            "{arm}"
+        );
+        assert!(!arm.contains("print"), "{arm}");
     }
 
     #[test]

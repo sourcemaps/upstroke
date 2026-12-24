@@ -1137,8 +1137,14 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let loaded = export::load(&repo_root, &run_id)?;
             for warning in loaded.warnings {
-                eprintln!("warning: {warning}");
+                write_serve_warning(&mut std::io::stderr(), &warning);
             }
+            let format = match format {
+                export::Format::Csv if std::io::stdout().is_terminal() => {
+                    export::Format::CsvOnTerminal
+                }
+                format => format,
+            };
             export::write(&loaded.rows, format, &mut std::io::stdout())?;
             Ok(ExitCode::SUCCESS)
         }

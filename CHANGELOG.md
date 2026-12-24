@@ -367,7 +367,10 @@
   as a space, and any other control character as its `\u{..}` escape. When `upstroke connect`
   refuses to overwrite your pools file, the text it proposes shows a tab or carriage return as an
   escape too; in an agent's notes every control character stays a space. The files these commands
-  write are unchanged.
+  write are unchanged. `upstroke export-decisions` prints its warnings the same way, and its JSON,
+  the JSON columns of its CSV included, now has U+007F to U+009F as `\u00XX` escapes, which give a
+  JSON reader the same values. When its CSV goes to a terminal, each control character of a cell is
+  shown as an escape; in a file or a pipe only the JSON columns change.
 
 ## 0.1.0 — 2026-08-10
 
