@@ -403,9 +403,9 @@ each assembled line as `status` sanitizes its lines: a line feed, carriage retur
 space, and any other control character becomes its visible escape, whoever wrote the text: the plan,
 a settings file, a run's log, an agent's CLI or a provider. A typed `\u{` is shown there as it was
 typed. The widths of the preview's columns measure the sanitized cells. Two texts of `connect`
-differ: in a discovery note every control character becomes a space, as said above, and in the
-proposed file of a refusal every one but a line feed is shown as an escape, because the user
-compares that text with the file on disk.
+differ: a discovery note keeps its line breaks, as said above, and every other control character in
+it becomes a space; in the proposed file of a refusal every one but a line feed is shown as an
+escape, because the user compares that text with the file on disk.
 
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then

@@ -42,7 +42,7 @@ pub struct Report {
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
     pub strategy: String,
-    pub capacity: Vec<String>,
+    pub capacity: String,
     pub review: String,
     pub effort: String,
     pub gates: Vec<String>,
@@ -1542,6 +1542,11 @@ mod tests {
         report.review.push('\u{7}');
         report.effort.push('\u{7}');
         let rendered = report.render();
+        let capacity: &str = &report.capacity;
+        assert!(
+            rendered.contains(&format!("\n{capacity}\nok: ")),
+            "{capacity:?}\n{rendered}"
+        );
 
         let stray: Vec<char> = rendered
             .chars()

@@ -65,12 +65,10 @@ pub(super) fn review_echo(plan: &ReviewPlan, cross_family: bool) -> String {
     line
 }
 
-pub(super) fn capacity_echo(cfg: &Config, gathered: &capacity::Gathered) -> Vec<String> {
+pub(super) fn capacity_echo(cfg: &Config, gathered: &capacity::Gathered) -> String {
     if cfg.pools.is_empty() {
-        return vec![
-            "capacity: not connected — run `upstroke connect` to write ~/.upstroke/pools.toml"
-                .to_owned(),
-        ];
+        return "capacity: not connected — run `upstroke connect` to write ~/.upstroke/pools.toml"
+            .to_owned();
     }
     let estimates = capacity::estimate_gathered(&cfg.pools, gathered);
     let mut lines = vec![format!("capacity: {} pool(s) connected", cfg.pools.len())];
@@ -95,6 +93,10 @@ pub(super) fn capacity_echo(cfg: &Config, gathered: &capacity::Gathered) -> Vec<
             .to_owned(),
     );
     lines
+        .into_iter()
+        .map(one_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn to_row(
@@ -217,7 +219,7 @@ pub(super) fn report(report: &Report) -> String {
     out.push(format_args!("{}", report.review));
     out.push(format_args!("{}", report.effort));
     out.push(format_args!("{}", report.strategy));
-    for line in &report.capacity {
+    for line in report.capacity.lines() {
         out.push(format_args!("{line}"));
     }
     out.push(format_args!(

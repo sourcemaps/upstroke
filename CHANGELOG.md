@@ -364,13 +364,15 @@
   and `upstroke connect` now show control characters from a plan, a settings file, a run's log, an
   agent program or a provider as text, as `upstroke status` does. Such text can no longer add a line
   to a report, change its colors or clear the screen: a line feed, carriage return or tab is printed
-  as a space, and any other control character as its `\u{..}` escape. When `upstroke connect`
-  refuses to overwrite your pools file, the text it proposes shows a tab or carriage return as an
-  escape too; in an agent's notes every control character stays a space. The files these commands
-  write are unchanged. `upstroke export-decisions` prints its warnings the same way, and its JSON,
-  the JSON columns of its CSV included, now has U+007F to U+009F as `\u00XX` escapes, which give a
-  JSON reader the same values. When its CSV goes to a terminal, each control character of a cell is
-  shown as an escape; in a file or a pipe only the JSON columns change.
+  as a space, and any other control character as its `\u{..}` escape. In the library,
+  `validate::Report`'s `capacity` and the `id` and `deps` of `validate::Row` now hold this text as
+  it is shown. When `upstroke connect` refuses to overwrite your pools file, the text it proposes
+  shows a tab or carriage return as an escape too; an agent's notes keep their line breaks, and
+  every other control character in them stays a space. The files these commands write are unchanged.
+  `upstroke export-decisions` prints its warnings the same way, and its JSON, the JSON columns of
+  its CSV included, now has U+007F to U+009F as `\u00XX` escapes, which give a JSON reader the same
+  values. When its CSV goes to a terminal, each control character of a cell is shown as an escape;
+  in a file or a pipe only the JSON columns change.
 
 ## 0.1.0 — 2026-08-10
 
