@@ -42,7 +42,7 @@ pub struct Report {
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
     pub strategy: String,
-    pub capacity: String,
+    pub capacity: Vec<String>,
     pub review: String,
     pub effort: String,
     pub gates: Vec<String>,
@@ -1508,6 +1508,78 @@ mod tests {
             "{warning}"
         );
         assert!(!warning.contains("signals alone"), "{warning}");
+    }
+
+    #[test]
+    fn the_validate_report_keeps_each_text_on_its_line_and_shows_its_controls() {
+        const RUN: &str = "01VALIDATETEXT000000000001";
+        const POOL: &str = "hall\nok: 9 tasks, no cycles\u{1b}[5m";
+        let dir = scratch_root("text-lines");
+        let pools = dir.path().join("pools.toml");
+        fs::write(
+            &pools,
+            "[pools.\"hall\\nok: 9 tasks, no cycles\\u001b[5m\"]\nkind = \"subscription-window\"\n\
+             agent = \"gone\\nok: 9 tasks, no cycles\\u001b[6m\"\nsources = [\"signals\"]\n",
+        )
+        .expect("pools");
+        let mut o = opts_with(
+            "## Build\n<!-- upstroke: id=build\u{1b}[2J depends= needs=api\u{1b}[3J \
+             paths=src/\u{1b}c -->\n\n\
+             ## Ship\n<!-- upstroke: id=ship depends=build\u{1b}[2J out=api\u{1b}[3J -->\n",
+            "[[gates]]\nname = \"fmt\\nok: 9 tasks, no cycles\\u001b[8m\"\ncmd = \"true\"\n\n\
+             [routing.strategy]\nmode = \"other\\nok: 9 tasks, no cycles\\u001b[1A\"\n",
+        );
+        o.pools_path = Some(pools);
+        let _run = capacity::tests::schema_4_run_signalling(
+            &o.config_root,
+            RUN,
+            POOL,
+            "5:30am\nok: 9 tasks, no cycles\u{1b}[2J",
+        );
+
+        let mut report = run(&o).expect("validates");
+        assert_eq!(report.plan.tasks[0].id.to_string(), "build\u{1b}[2J");
+        report.review.push('\u{7}');
+        report.effort.push('\u{7}');
+        let rendered = report.render();
+
+        let stray: Vec<char> = rendered
+            .chars()
+            .filter(|c| c.is_control() && *c != '\n')
+            .collect();
+        assert_eq!(stray, Vec::<char>::new(), "{rendered:?}");
+        let lines: Vec<&str> = rendered.lines().collect();
+        let verdicts: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("ok: "))
+            .collect();
+        assert_eq!(verdicts, [&"ok: 2 tasks, no cycles"], "{rendered}");
+
+        let shown = r"build\u{1b}[2J";
+        let rule = "-".repeat(shown.len());
+        assert!(lines[1].starts_with(&format!("{rule}  -")), "{rendered}");
+        assert!(
+            lines[1].ends_with(&format!("-  {rule}  -----")),
+            "{rendered}"
+        );
+        assert!(lines[2].starts_with(&format!("{shown}  ")), "{rendered}");
+        assert!(lines[2].contains(r" [paths: src/\u{1b}c]"), "{rendered}");
+        assert!(lines[3].contains(&format!("  {shown}  ")), "{rendered}");
+        for start in [
+            r"  - task `build\u{1b}[2J` needs artifact `api\u{1b}[3J` produced by `ship` but",
+            r"  - unknown routing strategy mode `other ok: 9 tasks, no cycles\u{1b}[1A` in ",
+            r"gates: fmt ok: 9 tasks, no cycles\u{1b}[8m [from config]",
+            r"strategy: other ok: 9 tasks, no cycles\u{1b}[1A [from config",
+            r"  hall ok: 9 tasks, no cycles\u{1b}[5m [subscription-window] agent=gone ok: 9 tasks",
+            r"    hall ok: 9 tasks, no cycles\u{1b}[5m: exhausted [signal] resets 5:30am ok: 9 tasks",
+            r"    - no adapter for agent `gone ok: 9 tasks, no cycles\u{1b}[6m` in this build",
+            r"  exhausted now: hall ok: 9 tasks, no cycles\u{1b}[5m — ",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.starts_with(start)),
+                "{start}\n{rendered}"
+            );
+        }
     }
 
     #[test]

@@ -355,6 +355,11 @@
   it is installed, and `upstroke skill uninstall --agent <agent>` deletes it. Nothing is installed
   unless you ask, and a copy that differs from the built-in text is replaced or deleted only with
   `--force`.
+- `upstroke validate`, `upstroke run --dry-run` and `upstroke capacity` now show control characters
+  from a plan, a settings file, a run's log or an agent program as text, as `upstroke status` does.
+  Such text can no longer add a line to a report, change its colors or clear the screen: a line
+  feed, carriage return or tab is printed as a space, and any other control character as its
+  `\u{..}` escape. The files these commands write are unchanged.
 
 ## 0.1.0 — 2026-08-10
 

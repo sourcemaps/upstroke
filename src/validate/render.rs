@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::ir::Task;
 use crate::review::{PassBinding, ReviewPlan};
 use crate::route::ResolvedChain;
+use crate::util::terminal::{TerminalLines, one_line};
 
 use super::{Report, Row};
 
@@ -64,37 +65,36 @@ pub(super) fn review_echo(plan: &ReviewPlan, cross_family: bool) -> String {
     line
 }
 
-pub(super) fn capacity_echo(cfg: &Config, gathered: &capacity::Gathered) -> String {
-    use std::fmt::Write as _;
-
+pub(super) fn capacity_echo(cfg: &Config, gathered: &capacity::Gathered) -> Vec<String> {
     if cfg.pools.is_empty() {
-        return "capacity: not connected — run `upstroke connect` to write ~/.upstroke/pools.toml"
-            .to_owned();
+        return vec![
+            "capacity: not connected — run `upstroke connect` to write ~/.upstroke/pools.toml"
+                .to_owned(),
+        ];
     }
     let estimates = capacity::estimate_gathered(&cfg.pools, gathered);
-    let mut out = format!("capacity: {} pool(s) connected\n", cfg.pools.len());
+    let mut lines = vec![format!("capacity: {} pool(s) connected", cfg.pools.len())];
     for (pool, estimate) in cfg.pools.iter().zip(&estimates) {
-        let _ = writeln!(out, "  {}", pool.describe());
-        let _ = writeln!(out, "    {}", estimate.describe());
+        lines.push(format!("  {}", pool.describe()));
+        lines.push(format!("    {}", estimate.describe()));
         for note in &estimate.notes {
-            let _ = writeln!(out, "    - {note}");
+            lines.push(format!("    - {note}"));
         }
     }
-    let _ = writeln!(
-        out,
+    lines.push(format!(
         "  scope: {} — {}",
         cfg.capacity_scope,
         gathered.describe()
-    );
+    ));
     for line in capacity::strategy_preview(&cfg.strategy.mode, &estimates) {
-        let _ = writeln!(out, "  {line}");
+        lines.push(format!("  {line}"));
     }
-    let _ = write!(
-        out,
+    lines.push(
         "  this preview reads files only and never probes (§18) — `upstroke capacity` asks the \
          installed CLIs as well, and `upstroke capacity --refresh` the providers"
+            .to_owned(),
     );
-    out
+    lines
 }
 
 pub(super) fn to_row(
@@ -133,10 +133,11 @@ pub(super) fn to_row(
     if let Some(binding) = second_opinion {
         chain.push_str(&format!(" [second opinion: {}]", binding.describe()));
     }
+    // `report` measures these cells, so they hold the text as it is shown.
     Row {
-        id: task.id.to_string(),
+        id: one_line(task.id.to_string()),
         kind: task.kind.to_string(),
-        deps,
+        deps: one_line(deps),
         chain,
     }
 }
@@ -178,33 +179,33 @@ pub(super) fn report(report: &Report) -> String {
     let kind_width = column_width("kind", report.rows.iter().map(|r| r.kind.as_str()));
     let deps_width = column_width("deps", report.rows.iter().map(|r| r.deps.as_str()));
 
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{:<id_width$}  {:<kind_width$}  {:<deps_width$}  chain\n",
+    let mut out = TerminalLines::default();
+    out.push(format_args!(
+        "{:<id_width$}  {:<kind_width$}  {:<deps_width$}  chain",
         "id", "kind", "deps"
     ));
-    out.push_str(&format!(
-        "{:-<id_width$}  {:-<kind_width$}  {:-<deps_width$}  -----\n",
+    out.push(format_args!(
+        "{:-<id_width$}  {:-<kind_width$}  {:-<deps_width$}  -----",
         "", "", ""
     ));
     for row in &report.rows {
-        out.push_str(&format!(
-            "{:<id_width$}  {:<kind_width$}  {:<deps_width$}  {}\n",
+        out.push(format_args!(
+            "{:<id_width$}  {:<kind_width$}  {:<deps_width$}  {}",
             row.id, row.kind, row.deps, row.chain
         ));
     }
-    out.push('\n');
+    out.push(format_args!(""));
     if !report.warnings.is_empty() {
-        out.push_str("warnings:\n");
+        out.push(format_args!("warnings:"));
         for warning in &report.warnings {
-            out.push_str(&format!("  - {warning}\n"));
+            out.push(format_args!("  - {warning}"));
         }
     }
     if report.gates.is_empty() {
-        out.push_str("gates: none\n");
+        out.push(format_args!("gates: none"));
     } else {
-        out.push_str(&format!(
-            "gates: {} [{}]\n",
+        out.push(format_args!(
+            "gates: {} [{}]",
             report.gates.join(", "),
             if report.gates_from_config {
                 "from config"
@@ -213,19 +214,17 @@ pub(super) fn report(report: &Report) -> String {
             }
         ));
     }
-    out.push_str(&report.review);
-    out.push('\n');
-    out.push_str(&report.effort);
-    out.push('\n');
-    out.push_str(&report.strategy);
-    out.push('\n');
-    out.push_str(&report.capacity);
-    out.push('\n');
-    out.push_str(&format!(
-        "ok: {} tasks, no cycles\n",
+    out.push(format_args!("{}", report.review));
+    out.push(format_args!("{}", report.effort));
+    out.push(format_args!("{}", report.strategy));
+    for line in &report.capacity {
+        out.push(format_args!("{line}"));
+    }
+    out.push(format_args!(
+        "ok: {} tasks, no cycles",
         report.plan.tasks.len()
     ));
-    out
+    out.into_string()
 }
 
 fn column_width<'a>(header: &str, values: impl Iterator<Item = &'a str>) -> usize {
