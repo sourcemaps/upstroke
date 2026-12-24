@@ -520,10 +520,12 @@ paths, never opened) is refused, as is a path the runtime's `--mount` option can
 carry exactly.
 The links on the way to any of these places are withheld too: a source that is or holds
 one is refused, and so is one that is, contains or lies inside the place where they end,
-also when nothing is there yet. Git's directories are taken as the checkout spells them
+also when nothing is there yet. A folder that the way leaves again through `..` counts like
+a link. Git's directories are taken as the checkout spells them
 (its `.git`, what a `.git` file, `GIT_DIR` or `GIT_COMMON_DIR` names, and `commondir`); if
-none of these leads to the directory Git reports, the run is refused. The private root is
-taken as recorded and as `~/.upstroke` names it today. The check itself refuses no link,
+none of these leads to the directory Git reports, the run is refused, and so it is when
+the system doesn't let the check look at a name on one of these ways. The private root is
+taken as recorded and as `~/.upstroke` names it today. Else the check refuses no link,
 but the program does elsewhere: for example, `workspaces` must be a real directory, and a
 schema-4 run whose own folder in `runs` is a link can't be resumed. A link by which the
 operator came to the checkout is seen only when the system's name for the current
