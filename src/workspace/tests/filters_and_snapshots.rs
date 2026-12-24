@@ -1775,6 +1775,43 @@ fn a_capture_asks_about_a_path_only_its_absolute_form_makes_too_long() {
     );
 }
 
+/// A recorded path that is not UTF-8, in its last name or in a folder's. On
+/// Windows the engine cannot spell it, while Git finds a file there, so the
+/// capture asks about it and no error ends the run.
+#[cfg(windows)]
+#[test]
+fn a_capture_asks_about_a_recorded_path_that_is_not_utf8() {
+    for (tag, recorded, named) in [
+        ("file", &b"caf\xe9.txt"[..], "caf\u{fffd}.txt"),
+        (
+            "folder",
+            &b"caf\xe9/inside.txt"[..],
+            "caf\u{fffd}/inside.txt",
+        ),
+    ] {
+        let (_tree, repo) = temp_repo(&format!("capture-not-utf8-{tag}"));
+        let ws = Workspace::open(&repo).expect("open");
+        let object = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD:README.md"]))
+            .expect("an object id is ASCII");
+        let mut entry = format!("100644 {} 0\t", object.trim()).into_bytes();
+        entry.extend_from_slice(recorded);
+        entry.push(b'\n');
+        ws.git_output_with_input(&["update-index", "--add", "--index-info"], entry)
+            .expect("Git records the path");
+        assert_eq!(
+            ws.capture_problem(&ManifestName::Absent)
+                .expect("the question is answered and no error ends the run"),
+            Some(format!(
+                "`{named}` cannot be looked at (the path is not UTF-8, and no task can finish \
+                 until it is renamed in your repository), so Upstroke cannot tell whether a Git \
+                 repository stands there. If the path is too long, shorten it in your repository \
+                 or say in your answer that the worker must not use it; otherwise check the disk \
+                 first. The next attempt starts in a fresh worktree."
+            ))
+        );
+    }
+}
+
 /// The review-input read asks the tree and then the index before it runs
 /// `git status`, which starts Git inside every repository the index records.
 /// A committed submodule whose repository puts its file under a clean filter

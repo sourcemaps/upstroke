@@ -270,7 +270,7 @@ impl Workspace {
             let Some(lead) = path.get(..at) else {
                 continue;
             };
-            match looked_at(&self.on_disk(lead.as_bytes())?) {
+            match self.look(lead.as_bytes()) {
                 looked if looked.is_real_directory() => {}
                 Looked::Found(metadata) if metadata.file_type().is_symlink() => {
                     return Ok(WayTo::Link(lead.to_owned()));
@@ -280,7 +280,7 @@ impl Workspace {
                 }
             }
         }
-        let at_the_path = looked_at(&self.on_disk(path.as_bytes())?);
+        let at_the_path = self.look(path.as_bytes());
         if at_the_path.is_real_directory() || matches!(at_the_path, Looked::Refused(_)) {
             return Ok(WayTo::Other);
         }
@@ -339,7 +339,7 @@ impl Workspace {
                 if gone.contains(lead) {
                     continue 'paths;
                 }
-                match looked_at(&self.on_disk(lead)?) {
+                match self.look(lead) {
                     Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
                     looked if looked.is_real_directory() || looked.is_windows_folder_link() => {
                         real.insert(lead);
@@ -350,7 +350,7 @@ impl Workspace {
                     }
                 }
             }
-            match looked_at(&self.on_disk(path)?) {
+            match self.look(path) {
                 Looked::Nothing => {}
                 Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
                 looked
@@ -361,7 +361,7 @@ impl Workspace {
                                 .any(|entry| entry.path == path && entry.mode == LINK_MODE)) =>
                 {
                     // A directory, a file or a link named `.git` all count.
-                    match looked_at(&self.on_disk(path)?.join(DOT_GIT)) {
+                    match self.look(&[path, b"/", DOT_GIT.as_bytes()].concat()) {
                         Looked::Found(_) => return Ok(Walked::Repository(path)),
                         Looked::Nothing => {}
                         Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
@@ -374,8 +374,9 @@ impl Workspace {
     }
 
     /// `path`, a path Git listed, under the worktree's root: from its bytes on
-    /// Unix and through UTF-8 elsewhere, as `git_path` reads one.
-    fn on_disk(&self, path: &[u8]) -> Result<PathBuf, UpstrokeError> {
+    /// Unix and through UTF-8 elsewhere, as `git_path` reads one. A path that is
+    /// not UTF-8 has none there.
+    fn on_disk(&self, path: &[u8]) -> std::io::Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -383,13 +384,24 @@ impl Workspace {
         }
         #[cfg(not(unix))]
         {
-            let path = std::str::from_utf8(path).map_err(|error| UpstrokeError::Git {
-                message: format!(
-                    "git ls-files returned a path that is not valid UTF-8 ({error}): `{}`",
-                    shown(path)
-                ),
+            let path = std::str::from_utf8(path).map_err(|_| {
+                std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "the path is not UTF-8, and no task can finish until it is renamed in your \
+                     repository",
+                )
             })?;
             Ok(self.root.join(path))
+        }
+    }
+
+    /// What stands at `path`, a path Git listed, as [`looked_at`] reads it. A
+    /// path this system cannot spell is [`Looked::Refused`]: no error of the
+    /// run, and not "nothing", because Git for Windows finds a file there.
+    fn look(&self, path: &[u8]) -> Looked {
+        match self.on_disk(path) {
+            Ok(path) => looked_at(&path),
+            Err(error) => Looked::Refused(error),
         }
     }
 }
