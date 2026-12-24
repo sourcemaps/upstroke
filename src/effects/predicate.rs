@@ -4,9 +4,9 @@
     clippy::disallowed_macros
 )]
 
-use super::blanking::{char_literal_end, literal_end};
+use super::blanking::{comment_end, start_of_code, token_at};
 use super::is_rustc_whitespace;
-use super::module_scan::{block_comment_end, is_doc_comment};
+use super::module_scan::is_doc_comment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Predicate {
@@ -158,20 +158,16 @@ pub(crate) fn with_literal_identity(raw: &str, blanked: &str) -> Option<String> 
             .get(from..to)
             .is_some_and(|run| run.iter().all(|byte| matches!(byte, b' ' | b'\n')))
     };
+    let mut at = start_of_code(raw);
+    if shape.iter().take(at).any(|byte| *byte != b' ') {
+        return None;
+    }
     let mut out = String::with_capacity(raw.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        let comment_end = match (byte, bytes.get(at + 1)) {
-            (b'/', Some(b'/')) => Some(
-                bytes
-                    .get(at..)
-                    .and_then(|rest| rest.iter().position(|next| *next == b'\n'))
-                    .map_or(bytes.len(), |length| at + length),
-            ),
-            (b'/', Some(b'*')) => Some(block_comment_end(bytes, at)),
-            _ => None,
-        };
-        if let Some(end) = comment_end {
+    if at > 0 {
+        out.push(' ');
+    }
+    while at < bytes.len() {
+        if let Some(end) = comment_end(bytes, at) {
             if !erased(at, end) || is_doc_comment(bytes, at) {
                 return None;
             }
@@ -179,30 +175,26 @@ pub(crate) fn with_literal_identity(raw: &str, blanked: &str) -> Option<String> 
             at = end;
             continue;
         }
-        let literal_end = match byte {
-            b'r' | b'b' | b'"' => literal_end(bytes, at),
-            b'\'' => char_literal_end(bytes, at),
-            _ => None,
-        };
-        if let Some(end) = literal_end {
+        let token = token_at(bytes, at);
+        if let Some(end) = token.literal {
             if !erased(at, end) {
                 return None;
             }
             out.push_str(&literal_token(raw.get(at..end)?));
             at = end;
-            continue;
         }
-        let character = raw.get(at..)?.chars().next()?;
-        let width = character.len_utf8();
-        let written = shape.get(at..at + width)?;
-        if Some(written) == bytes.get(at..at + width) {
-            out.push(character);
-        } else if is_rustc_whitespace(character) && written.iter().all(|b| *b == b' ') {
-            out.push(' ');
-        } else {
-            return None;
+        for character in raw.get(at..token.end)?.chars() {
+            let width = character.len_utf8();
+            let written = shape.get(at..at + width)?;
+            if Some(written) == bytes.get(at..at + width) {
+                out.push(character);
+            } else if is_rustc_whitespace(character) && written.iter().all(|b| *b == b' ') {
+                out.push(' ');
+            } else {
+                return None;
+            }
+            at += width;
         }
-        at += width;
     }
     Some(out)
 }
