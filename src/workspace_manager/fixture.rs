@@ -361,13 +361,14 @@ pub(crate) fn tear_registration(manager: &WorkspaceManager, worktree: &Path) -> 
 /// one with a registration store of its own, so that a reader checking the
 /// record against the store that holds the entry compares two stores;
 /// `gitdir` naming another checkout; the relative pointers Git 2.48 writes;
-/// and, where the platform makes one without privilege, a link in place of
-/// `index`.
+/// the spellings of the three files by which a reader looser than Git's would
+/// find the entry, and the line ends both take off; and, where the platform
+/// makes one without privilege, a link in place of `index`.
 pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationConstruction> {
     let manager = &fixture.manager;
     // Every slot is added before any is damaged: Git's worktree list dies on
     // some of the damaged entries, and an add lists the registry first.
-    let mut slots: Vec<(PathBuf, PathBuf)> = (1..=16)
+    let mut slots: Vec<(PathBuf, PathBuf)> = (1..=23)
         .map(|generation| {
             let slot = fixture.add_task(&mut NoHooks, "readers", generation);
             let checkout = manager.slot_path(&slot);
@@ -425,7 +426,7 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
     constructions.push(RegistrationConstruction {
         label: "the checkout's .git not a gitdir pointer",
         checkout,
-        expected: Err("does not begin `gitdir:`"),
+        expected: Err("does not begin `gitdir: `"),
     });
 
     let (checkout, entry) = next();
@@ -492,6 +493,86 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
         checkout,
         expected: Ok(()),
     });
+
+    // Git takes `gitdir: ` off the front of a `.git` file and line ends off its
+    // end, and nothing else: any other blank is part of the path it opens.
+    for (label, before, after, expected) in [
+        (
+            "two spaces after gitdir:",
+            "gitdir:  ",
+            "\n",
+            Err("cannot be resolved"),
+        ),
+        (
+            "no space after gitdir:",
+            "gitdir:",
+            "\n",
+            Err("does not begin `gitdir: `"),
+        ),
+        // Windows drops a space at the end of a name, for Git as for the check.
+        #[cfg(unix)]
+        (
+            "a space after the entry",
+            "gitdir: ",
+            " \n",
+            Err("cannot be read"),
+        ),
+        (
+            "a NUL after the entry",
+            "gitdir: ",
+            "\0\n",
+            Err("cannot be read"),
+        ),
+        (
+            "more line ends after the entry",
+            "gitdir: ",
+            "\r\n\r\n",
+            Ok(()),
+        ),
+    ] {
+        let (checkout, entry) = next();
+        fs::write(
+            checkout.join(".git"),
+            format!("{before}{}{after}", as_git_writes_it(&entry)),
+        )
+        .expect("another spelling of the pointer to the entry");
+        constructions.push(RegistrationConstruction {
+            label,
+            checkout,
+            expected,
+        });
+    }
+    for (label, name) in [
+        ("a space before the path in commondir", "commondir"),
+        ("a space before the path in gitdir", "gitdir"),
+    ] {
+        let (checkout, entry) = next();
+        let named = if name == "commondir" {
+            manager.common_git_dir().to_path_buf()
+        } else {
+            checkout.join(".git")
+        };
+        fs::write(entry.join(name), format!(" {}\n", as_git_writes_it(&named)))
+            .expect("a space before the path the entry records");
+        constructions.push(RegistrationConstruction {
+            label,
+            checkout,
+            expected: Err("cannot be resolved"),
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        let (checkout, entry) = next();
+        let on_the_drive = as_git_writes_it(&entry).replacen(":/", ":", 1);
+        fs::write(checkout.join(".git"), format!("gitdir: {on_the_drive}\n"))
+            .expect("the entry's path without the slash after its drive");
+        constructions.push(RegistrationConstruction {
+            label: "a drive without its slash",
+            checkout,
+            expected: Err("neither absolute nor relative"),
+        });
+    }
 
     #[cfg(unix)]
     {

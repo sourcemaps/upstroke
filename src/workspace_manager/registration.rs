@@ -1001,24 +1001,30 @@ pub(super) enum Whole {
 /// The registration is whole when:
 ///
 /// 1. the checkout's `.git` is a regular file, not a link, that begins
-///    `gitdir:` and names an entry of this repository's own registration store
-///    (the entry's parent canonicalizes to `<common_git_dir>/worktrees`), a
+///    `gitdir: `, with one space, and whose rest without the line ends at its
+///    end names an entry of this repository's own registration store (the
+///    entry's parent canonicalizes to `<common_git_dir>/worktrees`), a
 ///    relative pointer resolved against the checkout;
 /// 2. that entry holds `gitdir`, `commondir`, `HEAD` and `index`, each a
 ///    regular file read without following a link, the first three non-empty;
 /// 3. the guarded child's Git takes the repository's common git dir:
 ///    - with no [`super::COMMON_DIR`] reported ([`ComposedCommonDir::Unknown`] or
-///      [`ComposedCommonDir::Absent`]), `commondir`, a relative one resolved
-///      against the entry, canonicalizes to the repository's common git dir.
-///      This is the check's original rule, unchanged;
+///      [`ComposedCommonDir::Absent`]), `commondir` without the line ends at
+///      its end, a relative one resolved against the entry, canonicalizes to
+///      the repository's common git dir;
 ///    - with a value reported ([`ComposedCommonDir::Present`]): (a) the store
 ///      of the repository `commondir` names, `<commondir>/worktrees`,
 ///      canonicalizes to the entry's parent, so the record names the
 ///      repository whose store holds the entry; and then (b) the value, a
 ///      relative one resolved against the checkout, where the guarded child
 ///      starts, canonicalizes to the repository's common git dir;
-/// 4. `gitdir`, a relative one resolved against the entry, canonicalizes to
-///    the checkout's `.git`.
+/// 4. `gitdir` without the line ends at its end, a relative one resolved
+///    against the entry, canonicalizes to the checkout's `.git`.
+///
+/// So the check takes from `.git` and `commondir` exactly the bytes Git takes
+/// (`read_gitfile_gently` and `get_common_dir_noenv` in its `setup.c`): a blank
+/// that is not a line end at the end is part of the path for both. A looser
+/// reading finds a registration whole while Git opens another repository.
 ///
 /// Paths are compared as the same file, not by spelling. Anything else is
 /// [`Whole::No`], naming the first condition that failed and what was found
@@ -1076,10 +1082,10 @@ fn registration_found(
 ) -> Result<(), String> {
     let pointer = checkout.join(".git");
     let text = registration_file(&pointer, true)?;
-    let Some(named) = text.strip_prefix(b"gitdir:") else {
-        return Err(format!("{} does not begin `gitdir:`", pointer.display()));
+    let Some(named) = text.strip_prefix(b"gitdir: ") else {
+        return Err(format!("{} does not begin `gitdir: `", pointer.display()));
     };
-    let entry = registration_path(checkout, named.trim_ascii(), &pointer)?;
+    let entry = registration_path(checkout, named, &pointer)?;
     let store = common_git_dir.join("worktrees");
     let in_store = match entry.parent() {
         Some(parent) => registration_canonical(parent)? == registration_canonical(&store)?,
@@ -1103,7 +1109,7 @@ fn registration_found(
     }
     let commondir = entry.join("commondir");
     let named = registration_file(&commondir, false)?;
-    let common = registration_path(&entry, named.trim_ascii(), &commondir)?;
+    let common = registration_path(&entry, &named, &commondir)?;
     match composed {
         ComposedCommonDir::Unknown | ComposedCommonDir::Absent => {
             if registration_canonical(&common)? != registration_canonical(common_git_dir)? {
@@ -1144,7 +1150,7 @@ fn registration_found(
     }
     let gitdir = entry.join("gitdir");
     let named = registration_file(&gitdir, false)?;
-    let named_checkout = registration_path(&entry, named.trim_ascii(), &gitdir)?;
+    let named_checkout = registration_path(&entry, &named, &gitdir)?;
     if registration_canonical(&named_checkout)? != registration_canonical(&pointer)? {
         return Err(format!(
             "{} names {}, which is not this checkout's {}",
@@ -1181,18 +1187,26 @@ fn registration_metadata(path: &Path, non_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The bytes of the regular file at `path`, checked first as
-/// [`registration_metadata`] checks it when `checked` (the checkout's `.git`,
-/// which nothing has checked yet).
+/// The bytes of the regular file at `path` without the line ends at its end,
+/// which is all Git takes off a `.git` file or a `commondir`. Any other blank
+/// is part of the path for Git, so it is part of the path here. The file is
+/// checked first as [`registration_metadata`] checks it when `checked` (the
+/// checkout's `.git`, which nothing has checked yet).
 fn registration_file(path: &Path, checked: bool) -> Result<Vec<u8>, String> {
     if checked {
         registration_metadata(path, false)?;
     }
-    fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))
+    let mut bytes =
+        fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    while let Some(b'\n' | b'\r') = bytes.last() {
+        bytes.pop();
+    }
+    Ok(bytes)
 }
 
 /// The path `named` spells, read from `file`, resolved against `base` when it
-/// is relative.
+/// is relative. A Windows path that is neither absolute nor relative is
+/// refused.
 fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, String> {
     let path = decode_path(named).map_err(|error| {
         format!(
@@ -1201,11 +1215,22 @@ fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, 
             error.valid_up_to()
         )
     })?;
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    })
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    // Windows only: a drive without a slash, or a slash without a drive, is
+    // resolved from the folder a program runs in, and Git's is another one.
+    if matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        return Err(format!(
+            "{} names {}, which is neither absolute nor relative",
+            file.display(),
+            path.display()
+        ));
+    }
+    Ok(base.join(path))
 }
 
 /// `path`, canonicalized, or why it cannot be.

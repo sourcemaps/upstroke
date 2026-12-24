@@ -1238,6 +1238,62 @@ fn a_worktree_whose_git_file_names_another_repository_is_refused_before_git_runs
     assert!(!marker.exists(), "no Git ran in the worker's repository");
 }
 
+/// Git takes `gitdir: ` with one space off a `.git` file and only line ends
+/// off its end, so a second space begins the path and makes it relative to the
+/// worktree. A worker can put a repository there and write the run's own entry
+/// after the second space: the check that reads files alone must refuse what
+/// Git would not open as that entry, before Git runs.
+#[cfg(unix)]
+#[test]
+fn a_git_file_with_a_second_space_is_refused_before_git_runs() {
+    let mut run = Run::started("f-capture-git-space");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let worktree = &dispatched.worktree;
+    agent_edits(worktree);
+    let marker = run.fixture.root.join("planted-ran");
+    let planted = format!(" {}", git_dir(worktree).display());
+    git(worktree, &["init", "-q", "--bare", &planted]);
+    let selected = format!("--git-dir={planted}");
+    let own = |args: &[&str]| {
+        let mut argv = vec![selected.as_str()];
+        argv.extend(args);
+        git(worktree, &argv);
+    };
+    own(&["config", "core.bare", "false"]);
+    own(&["config", "core.worktree", &worktree.display().to_string()]);
+    let recorded = format!("100644,{},.gitignore", "1".repeat(40));
+    own(&["update-index", "--add", "--cacheinfo", &recorded]);
+    own(&["update-index", "--skip-worktree", ".gitignore"]);
+    let itself = worktree.join(&planted).display().to_string();
+    own(&["config", "remote.own.url", &itself]);
+    own(&["config", "remote.own.promisor", "true"]);
+    let program = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    own(&["config", "remote.own.uploadpack", &program]);
+    write_file(
+        &worktree.join(".git"),
+        format!("gitdir: {planted}\n").as_bytes(),
+    );
+
+    git(
+        worktree,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    );
+    assert!(
+        marker.exists(),
+        "plain Git opens the planted repository, so the marker measures something"
+    );
+    remove_file(&marker);
+    let captured = super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site());
+    assert!(!marker.exists(), "no Git ran in the worker's repository");
+    match captured {
+        Err(UpstrokeError::RegistryRefused { message }) => assert!(
+            message.starts_with("the capture, in the checkout") && message.contains(".git"),
+            "{message}"
+        ),
+        other => panic!("the capture refuses the worktree: {other:?}"),
+    }
+}
+
 #[test]
 fn a_capture_whose_index_is_deleted_before_its_write_tree_is_refused_at_the_check_before_it() {
     let mut run = Run::started("f-capture-write-tree");

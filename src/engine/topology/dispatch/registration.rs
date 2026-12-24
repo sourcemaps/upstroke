@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::UpstrokeError;
 use crate::topology::events::CommitSha;
@@ -177,10 +177,10 @@ fn registration_found(
 ) -> Result<(), String> {
     let pointer = checkout.join(".git");
     let text = registration_file(&pointer, true)?;
-    let Some(named) = text.strip_prefix(b"gitdir:") else {
-        return Err(format!("{} does not begin `gitdir:`", pointer.display()));
+    let Some(named) = text.strip_prefix(b"gitdir: ") else {
+        return Err(format!("{} does not begin `gitdir: `", pointer.display()));
     };
-    let entry = registration_path(checkout, named.trim_ascii(), &pointer)?;
+    let entry = registration_path(checkout, named, &pointer)?;
     let store = common_git_dir.join("worktrees");
     let in_store = match entry.parent() {
         Some(parent) => registration_canonical(parent)? == registration_canonical(&store)?,
@@ -204,7 +204,7 @@ fn registration_found(
     }
     let commondir = entry.join("commondir");
     let named = registration_file(&commondir, false)?;
-    let common = registration_path(&entry, named.trim_ascii(), &commondir)?;
+    let common = registration_path(&entry, &named, &commondir)?;
     match composed {
         ComposedCommonDir::Unknown | ComposedCommonDir::Absent => {
             if registration_canonical(&common)? != registration_canonical(common_git_dir)? {
@@ -245,7 +245,7 @@ fn registration_found(
     }
     let gitdir = entry.join("gitdir");
     let named = registration_file(&gitdir, false)?;
-    let named_checkout = registration_path(&entry, named.trim_ascii(), &gitdir)?;
+    let named_checkout = registration_path(&entry, &named, &gitdir)?;
     if registration_canonical(&named_checkout)? != registration_canonical(&pointer)? {
         return Err(format!(
             "{} names {}, which is not this checkout's {}",
@@ -280,11 +280,19 @@ fn registration_metadata(path: &Path, non_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The bytes of the regular file at `path` without the line ends at its end,
+/// which is all Git takes off a `.git` file or a `commondir`. Any other blank
+/// is part of the path for Git, so it is part of the path here.
 fn registration_file(path: &Path, checked: bool) -> Result<Vec<u8>, String> {
     if checked {
         registration_metadata(path, false)?;
     }
-    std::fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))
+    let mut bytes = std::fs::read(path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    while let Some(b'\n' | b'\r') = bytes.last() {
+        bytes.pop();
+    }
+    Ok(bytes)
 }
 
 fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, String> {
@@ -295,11 +303,22 @@ fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, 
             error.valid_up_to()
         )
     })?;
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    })
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    // Windows only: a drive without a slash, or a slash without a drive, is
+    // resolved from the folder a program runs in, and Git's is another one.
+    if matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        return Err(format!(
+            "{} names {}, which is neither absolute nor relative",
+            file.display(),
+            path.display()
+        ));
+    }
+    Ok(base.join(path))
 }
 
 #[cfg(unix)]
