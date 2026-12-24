@@ -517,6 +517,9 @@ credential location (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `CODEX_HOME`, and
 `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.copilot`, `~/.gemini`, compared as
 paths, never opened) is refused, as is a path the runtime's `--mount` option cannot
 carry exactly.
+Such links may be used. Where a withheld path goes through links, a source that holds one
+of them is refused as well, and so is one that reaches the place where they end, also when
+nothing is there yet.
 A build for a platform that is neither Unix nor Windows refuses configured mounts.
 The record is digested (a separate v2
 domain, so a record without mounts keeps its v1 digest and its exact bytes), written
