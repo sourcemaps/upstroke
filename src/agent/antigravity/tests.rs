@@ -550,13 +550,17 @@ mod suite {
         let (real, link) = (tree.path().join("real"), tree.path().join("link"));
         create_dir(&real.join("runs"));
         link_directory(&real, &link);
+        let system = crate::rundir::scratch_tree::acquire(Path::new("/tmp"), "antigravity-closed")
+            .expect("a folder below /tmp");
+        let below = system.path().join("runs/1");
+        create_dir(&below);
         let home = Path::new("/home/someone");
         let worktrees = home.join(".gemini/antigravity-cli/worktrees");
         let scratch = Path::new("/scratch");
         for (root, temporary, folder) in [
             (Path::new("/scratch"), scratch, scratch),
             (Path::new("/scratch/runs/1"), scratch, scratch),
-            (Path::new("/tmp/runs/1"), scratch, Path::new("/tmp")),
+            (&below, scratch, Path::new("/tmp")),
             (&worktrees.join("1"), scratch, &worktrees),
             (&real.join("runs"), &link, &link),
             (&link.join("runs"), &real, &real),

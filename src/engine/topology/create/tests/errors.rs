@@ -311,10 +311,12 @@ fn a_run_with_configured_mounts_records_one_runner_in_its_marker_owner_record_an
     );
 }
 
-/// An execution root at `path` that nothing makes, where `folds` says whether case folds.
+/// An execution root at `path`, where `folds` says whether case folds. Only if `made` says so does
+/// `create` make the folder and `remove` take it away again, as a real run does.
 struct RootAt {
     path: PathBuf,
     folds: bool,
+    made: bool,
 }
 
 impl UnpublishedRoot for RootAt {
@@ -323,12 +325,18 @@ impl UnpublishedRoot for RootAt {
     }
 
     fn remove(&self, _hooks: &mut dyn EffectHooks) -> Result<bool, UpstrokeError> {
-        Ok(false)
+        if self.made {
+            crate::workspace_manager::fixture::remove_dir(&self.path);
+        }
+        Ok(self.made)
     }
 }
 
 impl RootCreation for RootAt {
     fn create(&self, _hooks: &mut dyn EffectHooks) -> Result<(), FreshRootFailure> {
+        if self.made {
+            crate::workspace_manager::fixture::create_dir(&self.path);
+        }
         Ok(())
     }
 
@@ -344,6 +352,13 @@ fn open_folder() -> PathBuf {
     } else {
         "/upstroke/runs"
     })
+}
+
+/// A new folder in the system's temporary folder, whose path is spelled as the system spells it,
+/// links and short names included. The guard removes it, also when an assertion fails.
+fn temporary_folder() -> crate::rundir::scratch_tree::ScratchTree {
+    crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "worker-checkouts")
+        .expect("a folder in the temporary folder")
 }
 
 #[test]
@@ -369,7 +384,7 @@ fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_
             bindings,
         }
     };
-    let (open, temporary) = (open_folder(), std::env::temp_dir().join("runs"));
+    let (open, temporary) = (open_folder(), temporary_folder());
     let spelled = "another spelling, such as `.Agents`, may name a folder";
     let around = "its checkout would lie in `";
     for (chains, worker) in [
@@ -391,7 +406,7 @@ fn a_run_is_refused_early_only_if_a_task_could_go_to_an_antigravity_worker_that_
         for (spellings, checkouts, closed) in [
             (true, None, Some(spelled)),
             (true, Some(&*open), Some(spelled)),
-            (false, Some(&*temporary), Some(around)),
+            (false, Some(temporary.path()), Some(around)),
             (false, Some(&*open), None),
             (false, None, None),
         ] {
@@ -457,10 +472,11 @@ fn created_for_an_antigravity_worker(
 
 #[test]
 fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
+    let temporary = temporary_folder();
     for (tag, path, folds, why) in [
         (
             "worker-in-temporary",
-            std::env::temp_dir().join("upstroke-runs"),
+            temporary.path().join("runs"),
             false,
             Some("its checkout would lie in `"),
         ),
@@ -478,7 +494,8 @@ fn a_run_whose_antigravity_worker_could_not_edit_is_refused_before_any_probe() {
             why
         };
         let fixture = Fixture::new(tag);
-        let root = RootAt { path, folds };
+        let made = path.starts_with(temporary.path());
+        let root = RootAt { path, folds, made };
         let (refused, probes) =
             created_for_an_antigravity_worker(&fixture, fixture.checked(), &root);
         let reached = refused.reached;
@@ -525,9 +542,11 @@ fn a_container_run_with_an_antigravity_worker_may_keep_its_checkouts_in_a_tempor
         mounts: &context,
     })
     .expect("the container policy resolves before the lock");
+    let temporary = temporary_folder();
     let root = RootAt {
-        path: std::env::temp_dir().join("upstroke-runs"),
+        path: temporary.path().join("runs"),
         folds: false,
+        made: true,
     };
     let (refused, probes) = created_for_an_antigravity_worker(&fixture, checked, &root);
     assert_eq!(probes.len(), 1, "{:?}", refused.into_error());
