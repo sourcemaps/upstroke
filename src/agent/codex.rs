@@ -360,6 +360,11 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push(untrusted_checkout(&run.workspace)?);
     args.push("-c".to_owned());
     args.push(r#"approval_policy="never""#.to_owned());
+    // Where an administrator does not allow `never`, Codex takes an allowed policy, and a command
+    // can then ask to leave the sandbox. `user` sends that question to a person, and `codex exec`
+    // refuses it. Codex's automatic reviewer is a model that could say yes.
+    args.push("-c".to_owned());
+    args.push(r#"approvals_reviewer="user""#.to_owned());
     // Codex runs a command that a user's own rule allows outside the sandbox named above. This
     // leaves out all of the user's rules, those that forbid a command included.
     args.push("--ignore-rules".to_owned());
@@ -1152,6 +1157,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
             "-c",
             r#"approval_policy="never""#,
+            "-c",
+            r#"approvals_reviewer="user""#,
             "--ignore-rules",
         ];
         let edit = ["-c", r#"default_permissions=":workspace""#];
@@ -1214,9 +1221,9 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox and Codex's profile for it, its checkout and \
-             approval policy, take no command rules of the user's, list no skills, and turn off the \
-             web tool, the account's apps, the plugins and the memories"
+            "every attempt must name its own sandbox and Codex's profile for it, its checkout, \
+             approval policy and approvals reviewer, take no command rules of the user's, list no \
+             skills, and turn off the web tool, the account's apps, the plugins and the memories"
         );
     }
 
@@ -1345,6 +1352,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 r#"projects={ "/repo" = { trust_level = "untrusted" } }"#,
                 "-c",
                 r#"approval_policy="never""#,
+                "-c",
+                r#"approvals_reviewer="user""#,
                 "--ignore-rules",
                 "-c",
                 r#"default_permissions=":workspace""#,

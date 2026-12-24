@@ -29,8 +29,8 @@ sets it aside. An administrator's `requirements.toml` that denies them does.
 ## Measured
 
 Linux, codex-cli 0.177.1, 2026-12-23, with a stand-in for the model service: a worker and a
-reviewer, new and resumed. A command printed the notes, the history, a saved session,
-`config.toml` and the sign-in file.
+reviewer, new and resumed. A command printed the notes, the history, a saved session and the
+sign-in file. A new worker's command printed `config.toml` too.
 
 Not measured: macOS, Windows, other Codex versions.
 

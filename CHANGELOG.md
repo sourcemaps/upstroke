@@ -246,10 +246,13 @@
   administrator's `requirements.toml` lists the allowed permission profiles with `:read-only` and
   `:workspace` among them, a Codex reviewer can no longer write, and a Codex worker runs under
   `:workspace` even if you or the administrator made a wider profile the default, unless the
-  administrator's `managed_config.toml` selects another profile. What an administrator sets for
-  Codex can override all of this. A command in an attempt can still read any file you can, your
-  Codex folder included. Measured on Linux with codex-cli 0.177.1 and nowhere else, the apps and
-  plugins with a stand-in for the account.
+  administrator's `managed_config.toml` selects another profile. Where an administrator forbids the
+  approval policy `never`, Codex's automatic reviewer can no longer let a command of an attempt
+  leave the sandbox, even if you turned it on, unless the administrator sets that reviewer. A
+  permission-request hook still can. What an administrator sets for Codex can override all of this.
+  A command in an attempt can still read any file you can, your Codex folder included. Measured on
+  Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a stand-in for the
+  account.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
