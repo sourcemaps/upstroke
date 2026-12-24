@@ -18,6 +18,9 @@ use crate::workspace_manager::ManifestName;
 /// The mode the index records a repository of its own under (a gitlink).
 const GITLINK_MODE: &[u8] = b"160000";
 
+/// The mode the index records a symbolic link under.
+const LINK_MODE: &[u8] = b"120000";
+
 /// The name of the entry that makes a directory a Git repository.
 const DOT_GIT: &str = ".git";
 
@@ -108,15 +111,17 @@ impl Workspace {
     ///    index records a path (a repository put in a tracked file's place,
     ///    which neither listing shows), read from the filesystem alone, one
     ///    leading directory at a time from the root and never through a link,
-    ///    as Git itself walks it. Only two failures of a look on that walk
-    ///    mean that nothing stands at a place: that it does not exist
-    ///    (`NotFound`, `NotADirectory`), and that its last name, of more than
-    ///    255 bytes, is too long, because nothing can stand at such a name.
-    ///    Every other failure is refused as well, naming the recorded path and
-    ///    the failure, because what stands behind it cannot be told:
-    ///    a place the engine may not look at (`PermissionDenied`), a path too
-    ///    long as a whole for the system, which Git reaches from the
-    ///    worktree's root and so something can stand there, and any other.
+    ///    as Git itself walks it, except on Windows, where Git goes through a
+    ///    junction and the walk goes through any link to a folder. Only two
+    ///    failures of a look on that walk mean that nothing stands at a place:
+    ///    that it does not exist (`NotFound`, `NotADirectory`), and that its
+    ///    last name, of more than 255 bytes, is too long, because nothing can
+    ///    stand at such a name. Every other failure is refused as well, naming
+    ///    the recorded path and the failure, because what stands behind it
+    ///    cannot be told: a place the engine may not look at
+    ///    (`PermissionDenied`), a path too long as a whole for the system,
+    ///    which Git reaches from the worktree's root and so something can stand
+    ///    there, and any other.
     ///
     /// When none finds anything, the answer is the paths a staging could read:
     /// the recorded paths the third question's walk found still there, and the
@@ -286,21 +291,28 @@ impl Workspace {
     /// once however many stages record it. Each leading directory is looked at
     /// with `symlink_metadata`, from the root down, and a leading directory
     /// found real is remembered and not looked at again, so no path is ever
-    /// resolved through a link. A path is gone when a leading directory is
-    /// missing or is no real directory, when nothing stands at it, or when a
-    /// real directory stands in its place; that directory is looked into for an
-    /// entry named `.git`, and the first path where one stands is the answer.
-    /// Anything else at the path, a link among them, is there, and the paths
-    /// still there are the answer when no repository stands at any path. Two
-    /// failures of a look alone mean that nothing stands at a place, as
-    /// [`looked_at`] reads them: the place does not exist (`NotFound`,
-    /// `NotADirectory`), or its last name, of more than 255 bytes, is too long,
-    /// so nothing can stand there. The first look that fails in any other way,
-    /// on the way to a path, at the path or into the directory that stands at
-    /// it, ends the walk, naming the recorded path and the failure; a path too
-    /// long as a whole for the system is among them, because Git reaches it
-    /// from the worktree's root and something can stand there. No failed look
-    /// ends the run.
+    /// resolved through a link, except on Windows: there a link to a folder is
+    /// walked as the folder it leads to, because Git goes through a junction
+    /// and the standard library cannot tell one from a symbolic link. A path is
+    /// gone when a leading directory is missing or is no real directory, when
+    /// nothing stands at it, or when a real directory stands in its place; that
+    /// directory is looked into for an entry named `.git`, and the first path
+    /// where one stands is the answer. Anything else at the path, a link among
+    /// them, is there, and the paths still there are the answer when no
+    /// repository stands at any path. Two failures of a look alone mean that
+    /// nothing stands at a place, as [`looked_at`] reads them: the place does
+    /// not exist (`NotFound`, `NotADirectory`), or its last name, of more than
+    /// 255 bytes, is too long, so nothing can stand there. The first look that
+    /// fails in any other way, on the way to a path, at the path or into the
+    /// directory that stands at it, ends the walk, naming the recorded path and
+    /// the failure; a path too long as a whole for the system is among them,
+    /// because Git reaches it from the worktree's root and something can stand
+    /// there. No failed look ends the run.
+    ///
+    /// Two limits on Windows: a junction at a path the index records as a
+    /// link (mode 120000) is taken for that link and not looked into, and a
+    /// symbolic link to a folder, which Git does not go through, can be asked
+    /// about without need.
     fn repository_in_a_recorded_place<'a>(
         &self,
         recorded: &[Recorded<'a>],
@@ -329,7 +341,7 @@ impl Workspace {
                 }
                 match looked_at(&self.on_disk(lead)?) {
                     Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
-                    looked if looked.is_real_directory() => {
+                    looked if looked.is_real_directory() || looked.is_windows_folder_link() => {
                         real.insert(lead);
                     }
                     Looked::Found(_) | Looked::Nothing => {
@@ -341,7 +353,13 @@ impl Workspace {
             match looked_at(&self.on_disk(path)?) {
                 Looked::Nothing => {}
                 Looked::Refused(error) => return Ok(Walked::Refused(path, error)),
-                looked if looked.is_real_directory() => {
+                looked
+                    if looked.is_real_directory()
+                        || (looked.is_windows_folder_link()
+                            && !recorded
+                                .iter()
+                                .any(|entry| entry.path == path && entry.mode == LINK_MODE)) =>
+                {
                     // A directory, a file or a link named `.git` all count.
                     match looked_at(&self.on_disk(path)?.join(DOT_GIT)) {
                         Looked::Found(_) => return Ok(Walked::Repository(path)),
@@ -411,6 +429,22 @@ impl Looked {
     /// Whether a directory stands there, and not a link to one.
     fn is_real_directory(&self) -> bool {
         matches!(self, Self::Found(metadata) if metadata.is_dir())
+    }
+
+    /// Whether a link to a folder stands there on Windows, a junction or a
+    /// symbolic link: the standard library tells the two apart from a folder
+    /// and not from each other, and Git goes through a junction. Never on
+    /// another system.
+    fn is_windows_folder_link(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt as _;
+            matches!(self, Self::Found(metadata) if metadata.file_type().is_symlink_dir())
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 

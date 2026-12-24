@@ -1278,6 +1278,73 @@ fn a_capture_looks_for_a_repository_behind_no_link() {
     );
 }
 
+/// Git goes through a junction, as the plain repository here shows, so the
+/// capture finds a repository behind one. A junction where the index records a
+/// link stays unasked.
+#[cfg(windows)]
+#[test]
+fn a_capture_finds_a_repository_behind_a_junction() {
+    let (tree, repo) = temp_repo("capture-behind-a-junction");
+    let outside = tree.path().join("outside");
+    let vendor = outside.join("vendor");
+    test_fixture::create_dir_all(&vendor).expect("a folder outside the repository");
+    run_git(&vendor, &["init", "-q"]);
+    test_fixture::write_file(vendor.join("inner.txt"), "inner\n").expect("the inner file");
+    run_git(&vendor, &["config", "user.email", "test@upstroke.local"]);
+    run_git(&vendor, &["config", "user.name", "upstroke tests"]);
+    commit_all(&vendor, "the outside repository's commit");
+    let plain = tree.path().join("plain");
+    test_fixture::create_dir(&plain).expect("the plain repository");
+    run_git(&plain, &["init", "-q"]);
+    for checkout in [&repo, &plain] {
+        let deep = checkout.join("deep");
+        test_fixture::create_dir(&deep).expect("a tracked directory");
+        test_fixture::write_file(deep.join("vendor"), "a file\n").expect("a tracked file");
+        run_git(checkout, &["add", "-A"]);
+        test_fixture::remove_dir_all(&deep).expect("the directory removed");
+        wm_fixture::link_directory(&outside, &deep);
+        let kind = fs::symlink_metadata(&deep)
+            .expect("the junction can be looked at")
+            .file_type();
+        assert!(
+            kind.is_symlink() && !kind.is_dir(),
+            "the standard library calls a junction a link"
+        );
+    }
+    run_git(&plain, &["add", "-A"]);
+    let staged = run_git(&plain, &["ls-files", "--stage", "deep/vendor"]);
+    assert!(
+        staged.starts_with(b"160000 "),
+        "Git records the repository behind the junction: {}",
+        String::from_utf8_lossy(&staged)
+    );
+
+    let ws = Workspace::open(&repo).expect("open");
+    assert_eq!(
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
+        Some(a_repository_in_a_recorded_place("deep/vendor"))
+    );
+
+    wm_fixture::unlink_directory(&repo.join("deep"));
+    run_git(
+        &repo,
+        &["rm", "--quiet", "--force", "--cached", "deep/vendor"],
+    );
+    test_fixture::write_file(repo.join("target"), "vendor").expect("a link's text");
+    let object = String::from_utf8(run_git(&repo, &["hash-object", "-w", "target"]))
+        .expect("an object id is ASCII");
+    let entry = format!("120000,{},link", object.trim());
+    run_git(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
+    wm_fixture::link_directory(&vendor, &repo.join("link"));
+    assert_eq!(
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
+        None,
+        "a junction where the index records a link is not looked into"
+    );
+}
+
 #[test]
 fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
     let (tree, repo) = temp_repo("capture-filter");
