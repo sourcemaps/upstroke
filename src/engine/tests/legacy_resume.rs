@@ -228,6 +228,19 @@ fn an_older_run_goes_on_only_in_the_private_folder_its_log_records() {
     run_directories::run_an_older_run_goes_on_only_in_the_private_folder_its_log_records();
 }
 
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[test]
+fn a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind() {
+    run_directories::run_a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind();
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[cfg(unix)]
+#[test]
+fn an_older_run_goes_on_under_a_private_root_that_is_a_link_to_its_own() {
+    run_directories::run_an_older_run_goes_on_under_a_private_root_that_is_a_link_to_its_own();
+}
+
 #[test]
 fn resume_makes_a_stale_question_payload_agree_with_the_log() {
     questions_and_answers::run_resume_makes_a_stale_question_payload_agree_with_the_log();

@@ -1462,6 +1462,12 @@ fn a_resume_goes_on_only_in_the_root_todays_home_gives() {
             half(&resolved),
             &linked,
         ),
+        (
+            "the folder today's root links to, as an older run on Windows recorded it",
+            &target,
+            half(&target),
+            &linked,
+        ),
     ] {
         let accepted = recorded_root_in_home(RECORDED_RUN, &private_dir, today)
             .unwrap_or_else(|error| panic!("{what}: refused: {error}"));
@@ -1693,4 +1699,130 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
         routed.is_none(),
         "a run of the sequential engine has no topology root: {routed:?}"
     );
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[test]
+fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("given-root");
+    let tree = fixture::canonical(scratch.path());
+    let checkout = tree.join("checkout");
+    let log = rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG);
+    let parent = tree.join("home");
+    let own = parent.join(".upstroke");
+    let sibling = parent.join(".upstroke-other");
+    let link = tree.join("link");
+    let absent = tree.join("absent").join(".upstroke");
+    fixture::create_dir(&own);
+    fixture::create_dir(&sibling);
+    fixture::link_directory(&own, &link);
+    assert_eq!(
+        fixture::canonical(&link),
+        own,
+        "the premise: the link leads to the folder, whose own path has no link on it"
+    );
+    let half = |root: &Path| root.join("runs").join(RECORDED_RUN);
+    let typed = RECORDED_RUN
+        .get(..10)
+        .expect("a run id is longer than that");
+    let options_given = |given: &Path| {
+        let mut opts = ResumeOptions::new(typed.to_owned(), checkout.clone());
+        opts.max_defers = 7;
+        opts.budget_usd = Some(2.5);
+        opts.private_root = Some(given.to_path_buf());
+        opts
+    };
+    // Calls the function over a log that records `private_dir`, and holds that it only reads.
+    let compare = |what: &str, private_dir: &Path, opts: &ResumeOptions, given: &Path| {
+        fixture::write_file(&log, older_run_log(private_dir).as_bytes());
+        let before = every_path_under(&tree);
+        let answer = older_run_under_given_root(opts, given);
+        assert_eq!(
+            every_path_under(&tree),
+            before,
+            "{what}: comparing the given root made or removed something"
+        );
+        answer
+    };
+
+    for (what, recorded, given) in [
+        ("the recorded folder as it is spelled", &own, &own),
+        ("a link to the recorded folder", &own, &link),
+        (
+            "a recorded path that is a link, in the same spelling",
+            &link,
+            &link,
+        ),
+        (
+            "a recorded folder that does not exist, in the same spelling",
+            &absent,
+            &absent,
+        ),
+    ] {
+        let opts = options_given(given);
+        let accepted = compare(what, &half(recorded), &opts, given)
+            .unwrap_or_else(|error| panic!("{what}: refused: {error}"));
+        let mut expected = opts.clone();
+        expected.run_id = RECORDED_RUN.to_owned();
+        expected.private_root = Some(recorded.clone());
+        assert_eq!(
+            format!("{accepted:?}"),
+            format!("{expected:?}"),
+            "{what}: the full id and the recorded root are in place, and every other option is \
+             as it was"
+        );
+    }
+
+    let without_runs = own.join(RECORDED_RUN);
+    for (what, shown, private_dir, given) in [
+        (
+            "a recorded link that leads to the given folder",
+            &link,
+            half(&link),
+            &own,
+        ),
+        (
+            "the parent of the given folder",
+            &parent,
+            half(&parent),
+            &own,
+        ),
+        (
+            "a sibling of the given folder",
+            &sibling,
+            half(&sibling),
+            &own,
+        ),
+        (
+            "an existing folder, while the given one does not exist",
+            &own,
+            half(&own),
+            &absent,
+        ),
+        (
+            "no `runs` before the run id",
+            &without_runs,
+            without_runs.clone(),
+            &own,
+        ),
+    ] {
+        match compare(what, &private_dir, &options_given(given), given) {
+            Err(UpstrokeError::Refused { message }) => assert_eq!(
+                message,
+                format!(
+                    "run `{RECORDED_RUN}` records its private folder under `{}`, and the private \
+                     root given is `{}`. A run goes on only in the folder it recorded. That path \
+                     is compared as it is written, and no link on it is followed. Nothing was \
+                     locked, created or changed.",
+                    shown.display(),
+                    given.display()
+                ),
+                "{what}: the refusal names both folders"
+            ),
+            Err(other) => panic!("{what}: failed for another reason: {other}"),
+            Ok(accepted) => panic!("{what}: the run would go on: {accepted:?}"),
+        }
+    }
 }

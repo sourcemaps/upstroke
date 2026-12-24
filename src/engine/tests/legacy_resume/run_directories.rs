@@ -161,6 +161,116 @@ pub(super) fn run_an_older_run_goes_on_only_in_the_private_folder_its_log_record
     );
 }
 
+/// A run of the sequential engine that started under `private_root` and stopped before its first
+/// attempt was settled: its full id and its two folders.
+fn unfinished_older_run(repo: &Path, private_root: &Path) -> (String, RunPaths) {
+    seed(
+        repo,
+        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n"),
+    );
+    let mut opts = options(repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.private_root = Some(private_root.to_path_buf());
+    let report = run_with(&opts, &fake(Effect::EditFile)).expect("run");
+    let run_id = report.run_id.clone();
+    until_released(repo, &run_id);
+    let recorded = RunPaths::with_private_root(repo, &run_id, private_root);
+
+    truncate_log_before(&recorded, "attempt_finished");
+    git_in(repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert!(
+        recorded.transcripts().join("00-t1-1.json").is_file(),
+        "the premise: the unfinished run left files under {}",
+        recorded.private.display()
+    );
+    (run_id, recorded)
+}
+
+pub(super) fn run_a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind() {
+    let (tree, repo) = temp_engine_repo("wronggiven");
+    let own = private_root_for(&repo);
+    let (run_id, _) = unfinished_older_run(&repo, &own);
+    let other = tree.path().join("other");
+    fs_create_dir(&other).expect("another folder of the scratch tree");
+    assert!(
+        repo.join(".git").join("upstroke-worktree.lock").is_file(),
+        "the premise: the run left the lease's file, so the lease taken below creates nothing"
+    );
+    let source = fake(Effect::EditFile);
+    let mut opts = resume_options(&repo, &run_id);
+    opts.private_root = Some(other.clone());
+
+    // The lease's file is in the tree, and on Windows nobody can read it while the lease is
+    // held. So both snapshots are taken without the lease, and both resumes run under it.
+    let before = private_snapshot(tree.path());
+    // The first lock a resume takes: one that asks for it before it compares is refused for it.
+    let lease = WorktreeLock::acquire(&repo).expect("the test's lease");
+    let answers = [
+        ("resume", resume(&opts)),
+        ("resume_with", resume_with(&opts, &source)),
+    ];
+    drop(lease);
+    let moved = moved_entries(&before, &private_snapshot(tree.path()));
+
+    for (what, answer) in answers {
+        match answer {
+            Err(UpstrokeError::Refused { message }) => assert_eq!(
+                message,
+                format!(
+                    "run `{run_id}` records its private folder under `{}`, and the private root \
+                     given is `{}`. A run goes on only in the folder it recorded. That path is \
+                     compared as it is written, and no link on it is followed. Nothing was \
+                     locked, created or changed.",
+                    own.display(),
+                    other.display()
+                ),
+                "`{what}`: the refusal names both folders"
+            ),
+            Err(error) => panic!("`{what}`: failed for another reason: {error}"),
+            Ok(report) => panic!("`{what}`: went on under another private root: {report:?}"),
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the refused resumes wrote in the scratch tree: {moved:?}"
+    );
+    assert_eq!(
+        (source.adapter.runs().len(), source.adapter.reviews_run()),
+        (0, 0),
+        "a refused resume asked an adapter to build a command"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_an_older_run_goes_on_under_a_private_root_that_is_a_link_to_its_own() {
+    let (tree, repo) = temp_engine_repo("linkgiven");
+    // The folder for temporary files lies behind a link on macOS, and the run has to record a
+    // path without one.
+    let own = fs::canonicalize(tree.path())
+        .expect("the scratch tree resolves")
+        .join("own");
+    let (run_id, recorded) = unfinished_older_run(&repo, &own);
+    let link = tree.path().join("link");
+    fs_symlink(&own, &link).expect("a link to the recorded folder");
+
+    let source = fake(Effect::EditFile);
+    let mut opts = resume_options(&repo, &run_id);
+    opts.private_root = Some(link);
+    let resumed = resume_with(&opts, &source).expect("the resume under a link to its own root");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert_eq!(
+        source.adapter.runs().len(),
+        1,
+        "the resume asked the adapter for the one attempt that was left"
+    );
+    assert!(
+        recorded.transcripts().join("00-t1-2.json").is_file(),
+        "the resumed attempt wrote under {}",
+        recorded.transcripts().display()
+    );
+}
+
 pub(super) fn run_a_private_run_collision_refuses_before_early_error_cleanup() {
     let root =
         rundir::scratch_tree::acquire(&std::env::temp_dir(), "coordinator-private-collision")
