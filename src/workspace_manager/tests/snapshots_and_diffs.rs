@@ -1538,6 +1538,14 @@ fn reading_the_unmerged_entries_enters_no_repository() {
             .expect("the unmerged read"),
         Vec::<String>::new()
     );
+    let unpicked = fixture
+        .manager
+        .proposal_state(&slot, &fixture.head)
+        .expect("the proposal's state");
+    assert!(
+        matches!(unpicked, ProposalState::Unclassified { .. }),
+        "nothing was picked here: {unpicked:?}"
+    );
     assert!(
         !marker.exists(),
         "the unmerged read started no Git inside the repository: {}",
@@ -1563,6 +1571,20 @@ fn reading_the_unmerged_entries_enters_no_repository() {
         vec!["vendored".to_owned()],
         "a conflict over a recorded repository is still answered by its path"
     );
+    match fixture
+        .manager
+        .proposal_state(&slot, &fixture.head)
+        .expect("the proposal's state")
+    {
+        ProposalState::Conflict { paths } => assert_eq!(
+            paths,
+            crate::topology::paths::PathSet::Prefixes {
+                paths: vec!["vendored".into()],
+            },
+            "the proposal's state names the same path"
+        ),
+        other => panic!("a conflict over a recorded repository is a conflict: {other:?}"),
+    }
 }
 
 /// `candidate_diff` shows a submodule's change whatever the repository's

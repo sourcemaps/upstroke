@@ -173,9 +173,17 @@ fn closure_one_readers_accept_a_linked_store_only_under_a_reported_value_naming_
         &entry(recorded_elsewhere.as_path()).join("commondir"),
         format!("{}\n", third.join(".git").display()).as_bytes(),
     );
+    let through_the_link = add(base.as_path(), "through-the-link");
+    let its_entry = entry(through_the_link.as_path());
+    let its_name = its_entry.file_name().expect("the entry's name");
+    let by_the_link = base.join(".git").join("worktrees").join(its_name);
+    write_file(
+        &through_the_link.join(".git"),
+        format!("gitdir: {}\n", by_the_link.display()).as_bytes(),
+    );
     let common = std::fs::canonicalize(base.join(".git")).expect("the run's common directory");
     let named = |value: &Path| ComposedCommonDir::Present(value.as_os_str().to_os_string());
-    let rows: [(&str, &Path, ComposedCommonDir, Result<(), &str>); 8] = [
+    let rows: [(&str, &Path, ComposedCommonDir, Result<(), &str>); 10] = [
         (
             "C4's face, the run's common directory named absolutely",
             whole.as_path(),
@@ -224,6 +232,18 @@ fn closure_one_readers_accept_a_linked_store_only_under_a_reported_value_naming_
             named(common.as_path()),
             Err("not an entry of this repository's registration store"),
         ),
+        (
+            "an entry named through the store's link, no report",
+            through_the_link.as_path(),
+            ComposedCommonDir::Unknown,
+            Err("which is not this repository's common git dir"),
+        ),
+        (
+            "an entry named through the store's link, the run's common directory reported",
+            through_the_link.as_path(),
+            named(common.as_path()),
+            Ok(()),
+        ),
     ];
     let mut failed = Vec::new();
     for (label, checkout, composed, expected) in &rows {
@@ -235,6 +255,85 @@ fn closure_one_readers_accept_a_linked_store_only_under_a_reported_value_naming_
         };
         if !as_stated {
             failed.push(format!("{label}: expected {expected:?}, found {found:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// On Windows the store, or an entry in it, can be a junction. Git follows it
+/// before it goes back from the entry; Windows takes the `..` away by text,
+/// which would lead from the junction's own place to this repository.
+#[cfg(windows)]
+#[test]
+fn closure_one_readers_go_back_from_the_entry_behind_a_junction() {
+    use crate::workspace_manager::fixture::{create_dir, link_directory, scratch};
+
+    let tree = scratch("f-readers-junction");
+    let [linked_store, linked_entry, other] = ["store", "entry", "other"].map(|name| {
+        let repository = tree.path().join(name);
+        create_dir(&repository);
+        git(&repository, &["init", "-q", "-b", "main"]);
+        repository
+    });
+    git(&other, &["config", "user.email", "tests@upstroke.local"]);
+    git(&other, &["config", "user.name", "upstroke tests"]);
+    write_file(&other.join("a.txt"), b"one\n");
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "seed"]);
+    let checkout = tree.path().join("checkout");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &checkout.to_string_lossy(),
+            "HEAD",
+        ],
+    );
+    let real = other.join(".git").join("worktrees");
+    link_directory(&real, &linked_store.join(".git").join("worktrees"));
+    let store = linked_entry.join(".git").join("worktrees");
+    create_dir(&store);
+    link_directory(&real.join("checkout"), &store.join("checkout"));
+    let pointer = checkout.join(".git");
+    let mut failed = Vec::new();
+    for (base, when_reported) in [
+        (&linked_store, Ok(())),
+        (&linked_entry, Err("the store that holds this entry")),
+    ] {
+        let common = base.join(".git");
+        let entry = common.join("worktrees").join("checkout");
+        assert!(
+            entry.join("commondir").is_file(),
+            "the junction leads to the entry"
+        );
+        remove_file(&pointer);
+        write_file(
+            &pointer,
+            format!("gitdir: {}\n", entry.display()).as_bytes(),
+        );
+        for (composed, expected) in [
+            (
+                ComposedCommonDir::Unknown,
+                Err("which is not this repository's common git dir"),
+            ),
+            (
+                ComposedCommonDir::Present(common.clone().into_os_string()),
+                when_reported,
+            ),
+        ] {
+            let label = format!("{} under {composed:?}", entry.display());
+            let found = closure_one_found(&checkout, &common, &composed, &label, &mut failed);
+            let as_stated = match (expected, &found) {
+                (Ok(()), Ok(())) => true,
+                (Err(words), Err(text)) => text.contains(words),
+                _ => false,
+            };
+            if !as_stated {
+                failed.push(format!("{label}: expected {expected:?}, found {found:?}"));
+            }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));

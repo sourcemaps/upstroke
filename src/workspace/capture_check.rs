@@ -319,10 +319,10 @@ impl Workspace {
     /// because Git reaches it from the worktree's root and something can stand
     /// there. No failed look ends the run.
     ///
-    /// Two limits on Windows: a junction at a path the index records as a
-    /// link (mode 120000) is taken for that link and not looked into, and a
-    /// symbolic link to a folder, which Git does not go through, can be asked
-    /// about without need.
+    /// One limit on Windows: a symbolic link to a folder, which Git does not go
+    /// through, can be asked about without need. Where the index records a link
+    /// (mode 120000), one with a relative target is taken for that link; a
+    /// junction's target is always absolute.
     fn repository_in_a_recorded_place<'a>(
         &self,
         recorded: &[Recorded<'a>],
@@ -366,9 +366,10 @@ impl Workspace {
                 looked
                     if looked.is_real_directory()
                         || (looked.is_windows_folder_link()
-                            && !recorded
+                            && !(recorded
                                 .iter()
-                                .any(|entry| entry.path == path && entry.mode == LINK_MODE)) =>
+                                .any(|entry| entry.path == path && entry.mode == LINK_MODE)
+                                && self.leads_by_a_relative_path(path))) =>
                 {
                     // A directory, a file or a link named `.git` all count.
                     match self.look(&[path, b"/", DOT_GIT.as_bytes()].concat()) {
@@ -381,6 +382,14 @@ impl Workspace {
             }
         }
         Ok(Walked::There(there))
+    }
+
+    /// Whether the link at `path` names its target by a relative path. A
+    /// junction never does. A link that cannot be read counts as a junction.
+    fn leads_by_a_relative_path(&self, path: &[u8]) -> bool {
+        self.on_disk(path)
+            .and_then(std::fs::read_link)
+            .is_ok_and(|target| target.is_relative())
     }
 
     /// `path`, a path Git listed, under the worktree's root: from its bytes on

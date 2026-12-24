@@ -1279,8 +1279,7 @@ fn a_capture_looks_for_a_repository_behind_no_link() {
 }
 
 /// Git goes through a junction, as the plain repository here shows, so the
-/// capture finds a repository behind one. A junction where the index records a
-/// link stays unasked.
+/// capture finds a repository behind one, also where the index records a link.
 #[cfg(windows)]
 #[test]
 fn a_capture_finds_a_repository_behind_a_junction() {
@@ -1331,17 +1330,26 @@ fn a_capture_finds_a_repository_behind_a_junction() {
         &repo,
         &["rm", "--quiet", "--force", "--cached", "deep/vendor"],
     );
-    test_fixture::write_file(repo.join("target"), "vendor").expect("a link's text");
-    let object = String::from_utf8(run_git(&repo, &["hash-object", "-w", "target"]))
-        .expect("an object id is ASCII");
-    let entry = format!("120000,{},link", object.trim());
-    run_git(&repo, &["update-index", "--add", "--cacheinfo", &entry]);
-    wm_fixture::link_directory(&vendor, &repo.join("link"));
+    for checkout in [&repo, &plain] {
+        test_fixture::write_file(checkout.join("target"), "vendor").expect("a link's text");
+        let object = String::from_utf8(run_git(checkout, &["hash-object", "-w", "target"]))
+            .expect("an object id is ASCII");
+        let entry = format!("120000,{},link", object.trim());
+        run_git(checkout, &["update-index", "--add", "--cacheinfo", &entry]);
+        wm_fixture::link_directory(&vendor, &checkout.join("link"));
+    }
+    run_git(&plain, &["add", "-A"]);
+    let staged = run_git(&plain, &["ls-files", "--stage", "link"]);
+    assert!(
+        staged.starts_with(b"160000 "),
+        "Git records the repository behind the junction in the link's place: {}",
+        String::from_utf8_lossy(&staged)
+    );
     assert_eq!(
         ws.capture_problem(&ManifestName::Absent)
             .expect("the capture's question"),
-        None,
-        "a junction where the index records a link is not looked into"
+        Some(a_repository_in_a_recorded_place("link")),
+        "a junction where the index records a link is looked into"
     );
 }
 

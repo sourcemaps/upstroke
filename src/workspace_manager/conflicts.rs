@@ -48,10 +48,10 @@ impl WorkspaceManager {
     /// and the two are opposite dispositions (`DESIGN.md` §26.3), so the
     /// worktree is inspected rather than the message parsed:
     ///
-    /// * unmerged index entries (`git diff-files --name-status
-    ///   --diff-filter=U`, NUL-delimited and decoded byte-safely) are a
-    ///   conflict, and their paths are what the repair lineage takes a lease
-    ///   on;
+    /// * unmerged index entries (`git diff-files --ignore-submodules=all
+    ///   --name-status --diff-filter=U`, NUL-delimited and decoded byte-safely)
+    ///   are a conflict, and their paths are what the repair lineage takes a
+    ///   lease on;
     ///
     /// **`diff-files` rather than the porcelain `git diff`, so that the
     /// paragraph above is true.** Porcelain `git diff` against the working
@@ -131,15 +131,7 @@ impl WorkspaceManager {
     /// because a deleted index reads as an empty one and a conflict then reads
     /// as an empty pick.
     fn read_proposal_state(&self, path: &Path, head: &str) -> Result<ProposalState, UpstrokeError> {
-        let unmerged = self.git_ok(
-            path,
-            &[
-                OsString::from("diff-files"),
-                OsString::from("--name-status"),
-                OsString::from("--diff-filter=U"),
-                OsString::from("-z"),
-            ],
-        )?;
+        let unmerged = self.unmerged_records(path)?;
         let paths = decode_changed_paths(&unmerged);
         let conflicted = paths.prefixes().is_none_or(|prefixes| !prefixes.is_empty());
         if conflicted {
@@ -206,9 +198,9 @@ impl WorkspaceManager {
     }
 
     /// The index's unmerged entries as `--name-status --diff-filter=U -z`
-    /// records: the read [`Self::proposal_state`] makes, with
-    /// `--ignore-submodules=all` added, shared by [`Self::unresolved_conflicts`]
-    /// and [`Self::repair_materialize`] so that those two cannot disagree about
+    /// records, read with `--ignore-submodules=all` and shared by
+    /// [`Self::proposal_state`], [`Self::unresolved_conflicts`] and
+    /// [`Self::repair_materialize`] so that the three cannot disagree about
     /// what an unmerged entry is.
     ///
     /// Without the flag, `diff-files` starts Git inside every repository the

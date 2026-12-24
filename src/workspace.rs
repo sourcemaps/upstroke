@@ -803,9 +803,11 @@ impl Workspace {
         }
         let mut names_a_filter = [("unspecified", None), ("unset", None)];
         for record in fields.chunks_exact(3) {
-            let path = record[0];
-            let attribute = record[1];
-            let value = record[2];
+            let [path, attribute, value] = *record else {
+                return Err(UpstrokeError::Git {
+                    message: "git check-attr returned malformed NUL-delimited output".to_owned(),
+                });
+            };
             if attribute != b"filter" {
                 return Err(UpstrokeError::Git {
                     message: "git check-attr returned an unexpected attribute".to_owned(),

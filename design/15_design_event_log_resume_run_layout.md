@@ -420,7 +420,9 @@ asks again, and on a hit it stages nothing more. Between two declared resolution
 about repositories and paths it cannot look at, and only before it stages a folder that stands at a
 path declared resolved, because no other resolution makes Git walk a folder.
 On Windows the question about a repository goes
-through a junction or a link to a folder, because Git goes through a junction. It also refuses a
+through a junction or a link to a folder, because Git goes through a junction; only a link with a
+relative target, where the index records a link, is taken as it stands. In a tracked file's place,
+any entry named `.git` counts as a repository. It also refuses a
 worktree in which it cannot look at a path the index records, because a folder is closed to it, the
 absolute path is too long for the system, or the look fails in another way. A name of more than 255
 bytes that the system refuses as too long is no such path: nothing can stand there. A repository

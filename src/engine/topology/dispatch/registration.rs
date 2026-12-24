@@ -227,7 +227,10 @@ fn registration_found(
     }
     let commondir = entry.join("commondir");
     let named = registration_file(&commondir, false)?;
-    let common = registration_path(&entry, &named, &commondir)?;
+    // Git resolves the links on the way to the entry before it goes back from
+    // it. Linux and macOS do so too; Windows takes the `..` away by text.
+    let real_entry = strip_verbatim(registration_canonical(&entry)?);
+    let common = registration_path(&real_entry, &named, &commondir)?;
     match composed {
         ComposedCommonDir::Unknown | ComposedCommonDir::Absent => {
             if registration_canonical(&common)? != registration_canonical(common_git_dir)? {
@@ -268,7 +271,7 @@ fn registration_found(
     }
     let gitdir = entry.join("gitdir");
     let named = registration_file(&gitdir, false)?;
-    let named_checkout = registration_path(&entry, &named, &gitdir)?;
+    let named_checkout = registration_path(&real_entry, &named, &gitdir)?;
     if registration_canonical(&named_checkout)? != registration_canonical(&pointer)? {
         return Err(format!(
             "{} names {}, which is not this checkout's {}",
