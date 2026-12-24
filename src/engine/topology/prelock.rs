@@ -233,6 +233,32 @@ fn under_home_root(
     Ok((accepted, routed))
 }
 
+/// The options of a resume of a run of the sequential engine that was given the
+/// private root `given`: with the full id of the run, and with the root its log
+/// recorded, in the recorded spelling, as the private root. Every other option
+/// stays as it was. That root is answered only when it is `given`, as that is
+/// spelled or with its links resolved. This function only reads.
+///
+/// # Errors
+///
+/// First what the log of an older run is refused for. After that,
+/// [`UpstrokeError::Refused`] when the run recorded another folder than `given`,
+/// and [`UpstrokeError::Io`] when the links of `given` cannot be resolved for
+/// another reason than that it does not exist.
+pub fn older_run_under_given_root(
+    opts: &ResumeOptions,
+    given: &Path,
+) -> Result<ResumeOptions, UpstrokeError> {
+    let (run_id, private_dir) = older_private_half(opts)?;
+    let root = accepted_root(&run_id, &private_dir, given, |recorded| {
+        RootDerived::refuse_another_root(&run_id, recorded, given)
+    })?;
+    let mut accepted = opts.clone();
+    accepted.run_id = run_id;
+    accepted.private_root = Some(root);
+    Ok(accepted)
+}
+
 /// The full id of the run to resume, the private half its log records, and what
 /// [`route_resume`] answered: `None` for a run of the sequential engine.
 fn recorded_private_half(
@@ -243,6 +269,13 @@ fn recorded_private_half(
         let private_dir = root.private_dir().to_path_buf();
         return Ok((run_id, private_dir, Some(root)));
     }
+    let (run_id, private_dir) = older_private_half(opts)?;
+    Ok((run_id, private_dir, None))
+}
+
+/// The full id of a run of the sequential engine, and the private half its log
+/// records.
+fn older_private_half(opts: &ResumeOptions) -> Result<(String, PathBuf), UpstrokeError> {
     let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
     let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
     // The resume reads this log again under its locks and gives the warnings then.
@@ -250,18 +283,11 @@ fn recorded_private_half(
     let recorded = events::read_all(&log, &mut warnings)?;
     let started = events::started_of(&recorded, &log)?;
     events::ensure_supported_schema(started, &recorded, &log)?;
-    Ok((run_id, PathBuf::from(&started.private_dir), None))
+    Ok((run_id, PathBuf::from(&started.private_dir)))
 }
 
 /// The root of the private half a run recorded, when it is the one today's home
-/// gives: `home_root` as it is spelled, or with its links resolved. Paths are
-/// compared by their components. A `home_root` that does not exist is compared
-/// as it is spelled.
-///
-/// `private_dir` is only compared and never followed, so the file system is not
-/// asked about it. The log lies in the checkout, where others can have chosen
-/// the path, and another user's link can lead to this user's own home folder now
-/// and be turned elsewhere later.
+/// gives, by the comparison of [`accepted_root`].
 ///
 /// A home folder that other users can write in is not detected. They can
 /// replace the folder in it that is accepted here.
@@ -276,23 +302,50 @@ fn recorded_root_in_home(
     private_dir: &Path,
     home_root: &Path,
 ) -> Result<PathBuf, UpstrokeError> {
+    accepted_root(run_id, private_dir, home_root, |recorded| {
+        UpstrokeError::Refused {
+            message: format!(
+                "run `{run_id}` recorded `{}` as the folder for its worktrees and logs, and \
+                 today's home folder gives `{}`. A resume goes on only in the folder today's home \
+                 folder gives. Nothing was locked, created or changed. If you started this run \
+                 under another home folder, set HOME (on Windows USERPROFILE) to that one and \
+                 resume it again. Otherwise start a new run.",
+                recorded.display(),
+                home_root.display()
+            ),
+        }
+    })
+}
+
+/// The root of the private half a run recorded, in the recorded spelling, when
+/// it is `other`: as that is spelled, or with its links resolved. Paths are
+/// compared by their components. An `other` that does not exist is compared as
+/// it is spelled.
+///
+/// `private_dir` is only compared and never followed, so the file system is not
+/// asked about it. The log lies in the checkout, where others can have chosen
+/// the path, and another user's link can lead to `other` now and be turned
+/// elsewhere later.
+///
+/// # Errors
+///
+/// What `refusal` answers for every other recorded path. It is given the
+/// recorded root, or the whole `private_dir` when that does not end in `runs`
+/// and the run's id. [`UpstrokeError::Io`] when resolving `other` fails for
+/// another reason than that it does not exist.
+fn accepted_root(
+    run_id: &str,
+    private_dir: &Path,
+    other: &Path,
+    refusal: impl FnOnce(&Path) -> UpstrokeError,
+) -> Result<PathBuf, UpstrokeError> {
     let recorded = root_before_the_run(run_id, private_dir);
     if let Some(root) = recorded {
-        if root == home_root || is_resolved_form_of(root, home_root)? {
+        if root == other || is_resolved_form_of(root, other)? {
             return Ok(root.to_path_buf());
         }
     }
-    Err(UpstrokeError::Refused {
-        message: format!(
-            "run `{run_id}` recorded `{}` as the folder for its worktrees and logs, and today's \
-             home folder gives `{}`. A resume goes on only in the folder today's home folder \
-             gives. Nothing was locked, created or changed. If you started this run under \
-             another home folder, set HOME (on Windows USERPROFILE) to that one and resume it \
-             again. Otherwise start a new run.",
-            recorded.unwrap_or(private_dir).display(),
-            home_root.display()
-        ),
-    })
+    Err(refusal(recorded.unwrap_or(private_dir)))
 }
 
 /// What stands before `runs/<run_id>` in a recorded private half, or `None`
@@ -311,14 +364,22 @@ fn root_before_the_run<'a>(run_id: &str, private_dir: &'a Path) -> Option<&'a Pa
     (!root.as_os_str().is_empty()).then_some(root)
 }
 
-/// Whether `root` spells `home_root` with its links resolved. Only `home_root`
-/// is resolved.
-fn is_resolved_form_of(root: &Path, home_root: &Path) -> Result<bool, UpstrokeError> {
-    match std::fs::canonicalize(home_root) {
-        Ok(resolved) => Ok(resolved == root),
+/// Whether `recorded` spells `other` with its links resolved. Only `other` is
+/// resolved.
+///
+/// On Windows two spellings count, because the resolved path carries the
+/// verbatim prefix `\\?\` there. A run of schema 4 recorded its folder with that
+/// prefix, and a run of the sequential engine without it. Elsewhere the two are
+/// the same.
+fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool, UpstrokeError> {
+    match std::fs::canonicalize(other) {
+        Ok(resolved) => {
+            Ok(resolved == recorded
+                || crate::workspace_manager::strip_verbatim(resolved) == recorded)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(UpstrokeError::Io {
-            path: home_root.to_path_buf(),
+            path: other.to_path_buf(),
             source,
         }),
     }

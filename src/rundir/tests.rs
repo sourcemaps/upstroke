@@ -8494,10 +8494,8 @@ const OLDER_RESUME_ROOT_GIVEN: &str = "root-given";
 #[cfg(unix)]
 const OLDER_RESUME_OTHER_HOME: &str = "other-home";
 
-/// The older run. In the case with a given root `commit_run` writes its log,
-/// which begins at schema 3 with a line that is not a whole opening event. In
-/// the case without a private root and in the case of the other home
-/// [`write_older_run_log`] writes it, with a whole opening event of schema 1.
+/// The older run. In all three cases [`write_older_run_log`] writes its log,
+/// with a whole opening event of schema 1.
 #[cfg(unix)]
 const OLDER_RUN: &str = "01M0000000000000000000HOME";
 
@@ -8759,8 +8757,8 @@ fn a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing
         let temporary = root.join("tmp");
         let given = root.join("given");
         if case == OLDER_RESUME_ROOT_GIVEN {
-            commit_run(&root.join("checkout"), OLDER_RUN);
             fs::create_dir_all(&given).expect("the folder given as the private root");
+            write_older_run_log(&root, &given.join("runs").join(OLDER_RUN));
         } else {
             let recorded = older_resume_recorded_root(&root);
             write_older_run_log(&root, &recorded.join("runs").join(OLDER_RUN));

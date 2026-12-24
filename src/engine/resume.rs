@@ -50,12 +50,25 @@ pub(crate) fn resume_with(
 
 /// With no private root given, this goes on in the folder the log records. Only [`resume`]
 /// compares that folder with today's home, so nothing outside the crate can call this.
+///
+/// A private root that is given is compared with the recorded one before anything is locked or
+/// written: for a run of schema 4 by [`route_resume`](super::topology::entry::route_resume), and
+/// for an older one here, by
+/// [`older_run_under_given_root`](super::topology::prelock::older_run_under_given_root).
 pub(crate) fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
-    let root = super::topology::entry::route_resume(opts)?;
-    resume_from(opts, harness, root)
+    match (
+        super::topology::entry::route_resume(opts)?,
+        &opts.private_root,
+    ) {
+        (None, Some(given)) => {
+            let opts = super::topology::prelock::older_run_under_given_root(opts, given)?;
+            resume_from(&opts, harness, None)
+        }
+        (root, _) => resume_from(opts, harness, root),
+    }
 }
 
 /// Resumes the run from the one reading of its log that chose it. `root` is what

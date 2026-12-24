@@ -114,7 +114,9 @@ pub(super) fn run_an_older_run_goes_on_only_in_the_private_folder_its_log_record
 
     let mut resume = resume_options(&repo, &run_id);
     resume.private_root = Some(other.clone());
-    let refused = resume_with(&resume, &source)
+    // `resume_with` compares the given root before it locks anything and would refuse it there.
+    // `resume_harness_inner` starts behind that comparison, so the check under the locks answers.
+    let refused = resume_harness_inner(&resume, &Harness::new(&source))
         .expect_err("the log records another private folder than the one given");
     assert_eq!(
         refused.to_string(),

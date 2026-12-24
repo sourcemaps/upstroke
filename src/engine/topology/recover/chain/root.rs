@@ -69,7 +69,7 @@ impl RootDerived {
         }
 
         let end = bytes.iter().position(|byte| *byte == b'\n').unwrap_or(0);
-        let first_line = bytes[..end].to_vec();
+        let first_line = bytes.get(..end).unwrap_or_default().to_vec();
         let event: TopologyEvent =
             serde_json::from_slice(&first_line).map_err(|error| UpstrokeError::Refused {
                 message: format!(
@@ -96,16 +96,7 @@ impl RootDerived {
             let is_given = private_root == given
                 || std::fs::canonicalize(given).is_ok_and(|resolved| resolved == private_root);
             if !is_given {
-                return Err(UpstrokeError::Refused {
-                    message: format!(
-                        "run `{run_id}` records its private folder under `{}`, and the private \
-                         root given is `{}`. A run goes on only in the folder it recorded. That \
-                         path is compared as it is written, and no link on it is followed. \
-                         Nothing was locked, created or changed.",
-                        private_root.display(),
-                        given.display()
-                    ),
-                });
+                return Err(Self::refuse_another_root(&run_id, &private_root, given));
             }
         }
 
@@ -118,6 +109,26 @@ impl RootDerived {
             first_line,
             started,
         })
+    }
+
+    /// The refusal of a resume that was given another private root than the one its run
+    /// recorded. The caller must not have locked or written anything yet, because the message
+    /// says so.
+    pub(crate) fn refuse_another_root(
+        run_id: &str,
+        recorded: &Path,
+        given: &Path,
+    ) -> UpstrokeError {
+        UpstrokeError::Refused {
+            message: format!(
+                "run `{run_id}` records its private folder under `{}`, and the private root given \
+                 is `{}`. A run goes on only in the folder it recorded. That path is compared as \
+                 it is written, and no link on it is followed. Nothing was locked, created or \
+                 changed.",
+                recorded.display(),
+                given.display()
+            ),
+        }
     }
 
     #[must_use]
