@@ -44,6 +44,19 @@ pub(crate) struct HeldPaths {
     untracked: Vec<Vec<u8>>,
 }
 
+/// How the worktree's folders lead to a path, as [`Workspace::way_to`] finds
+/// them.
+pub(crate) enum WayTo {
+    /// Every folder on the way is a real one, and no folder stands at the path.
+    Real,
+    /// This folder on the way is a link, on Windows a junction among them; the
+    /// folders before it are real.
+    Link(String),
+    /// A folder on the way is missing, is no folder or cannot be looked at, or
+    /// a real folder stands at the path, or the path cannot be looked at.
+    Other,
+}
+
 impl Workspace {
     /// Whether the worktree holds something the capture's Git must not meet,
     /// as a sentence for the person who is asked; `None` when it holds
@@ -240,6 +253,33 @@ impl Workspace {
     pub(crate) fn recorded_repository_problem(&self) -> Result<Option<String>, UpstrokeError> {
         let staged = self.git_output_with_private_hooks(&["ls-files", "--stage", "-z"])?;
         Ok(recorded_repository(&recorded_entries(&staged)?))
+    }
+
+    /// How the worktree's folders lead to `path`, a path as the index spells
+    /// it: each folder on the way is looked at with `symlink_metadata`, from
+    /// the root down, and the first that is no real directory is the answer.
+    /// With every one real, what stands at the path is looked at the same way.
+    /// Nothing is read through a link.
+    pub(crate) fn way_to(&self, path: &str) -> Result<WayTo, UpstrokeError> {
+        for (at, _) in path.match_indices('/') {
+            let Some(lead) = path.get(..at) else {
+                continue;
+            };
+            match looked_at(&self.on_disk(lead.as_bytes())?) {
+                looked if looked.is_real_directory() => {}
+                Looked::Found(metadata) if metadata.file_type().is_symlink() => {
+                    return Ok(WayTo::Link(lead.to_owned()));
+                }
+                Looked::Found(_) | Looked::Nothing | Looked::Refused(_) => {
+                    return Ok(WayTo::Other);
+                }
+            }
+        }
+        let at_the_path = looked_at(&self.on_disk(path.as_bytes())?);
+        if at_the_path.is_real_directory() || matches!(at_the_path, Looked::Refused(_)) {
+            return Ok(WayTo::Other);
+        }
+        Ok(WayTo::Real)
     }
 
     /// The third question's walk over the paths the index records, each path

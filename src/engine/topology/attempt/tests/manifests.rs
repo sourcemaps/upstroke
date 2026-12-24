@@ -2660,3 +2660,241 @@ fn a_filter_a_declared_deletion_uncovers_never_starts_in_the_staging() {
         assert!(process.balances(), "{case}");
     }
 }
+
+/// A started repair conflicted at `dir/d.txt` whose worker replaced `dir` by a
+/// link to a folder outside the worktree that holds a `d.txt` of its own.
+fn a_conflicted_path_behind_a_link(
+    run: &mut Run,
+    process: &mut Process,
+    name: &str,
+) -> (
+    (Dispatched, AttemptPlan, AttemptRun, String),
+    std::path::PathBuf,
+) {
+    let head = run.fixture.head.clone();
+    let repair = a_repair_conflicted_at(run, process, &head, "dir/d.txt", "shared\n", name);
+    let outside = run.fixture.root.join(format!("{name}-outside"));
+    write_file(&outside.join("d.txt"), b"outside the worktree\n");
+    let dir = repair.0.worktree.join("dir");
+    remove_file(&dir.join("d.txt"));
+    remove_dir(&dir);
+    crate::workspace_manager::fixture::link_directory(&outside, &dir);
+    (repair, outside.join("d.txt"))
+}
+
+/// A declared deletion takes the path out of the index and removes no file that
+/// a link on the way leads to.
+#[cfg(unix)]
+#[test]
+fn a_declared_deletion_behind_a_link_leaves_the_file_the_link_leads_to() {
+    let mut run = Run::started("deletion-behind-a-link");
+    let mut process = Process::new();
+    let ((dispatched, ..), outside) =
+        a_conflicted_path_behind_a_link(&mut run, &mut process, "deleted-link");
+    declare(&dispatched.worktree, "deleted dir/d.txt\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the repair's capture");
+    assert_eq!(
+        std::fs::read(&outside).ok().as_deref(),
+        Some(&b"outside the worktree\n"[..]),
+        "the file outside the worktree stands"
+    );
+    assert_eq!(capture.refused, None);
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == "dir") && !names.iter().any(|name| name == "dir/d.txt"),
+        "{names:?}"
+    );
+    assert!(
+        git(&dispatched.worktree, &["ls-tree", &capture.tree, "dir"]).starts_with("120000 "),
+        "the link is captured as a link"
+    );
+    assert!(process.balances());
+}
+
+/// Git stages nothing behind a link, so the declaration goes back to the worker.
+#[cfg(unix)]
+#[test]
+fn a_path_declared_resolved_behind_a_link_goes_back_to_the_worker() {
+    let mut run = Run::started("resolution-behind-a-link");
+    let mut process = Process::new();
+    let ((dispatched, plan, started, base), outside) =
+        a_conflicted_path_behind_a_link(&mut run, &mut process, "resolved-link");
+    declare(&dispatched.worktree, "resolved dir/d.txt\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .unwrap_or_else(|error| panic!("the declaration is refused, not an error: {error}"));
+    let entry = "dir/d.txt (declared `resolved`, but `dir` is a link, and Git stages nothing \
+                 behind a link: put a real folder back and write the file there, or declare the \
+                 path `deleted`)";
+    assert_eq!(capture.unresolved, [entry]);
+    assert_eq!(capture.refused, None);
+    assert_eq!(capture.tree, tree_of(&run, &base));
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["dir/d.txt"]);
+    assert_eq!(
+        std::fs::read(&outside).expect("the outside file"),
+        b"outside the worktree\n"
+    );
+    let failure = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            "",
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed")
+        .failure
+        .expect("a refused manifest fails");
+    assert_eq!(failure.kind, crate::ladder::FailureKind::AgentError);
+    assert!(
+        failure
+            .feedback
+            .as_deref()
+            .is_some_and(|feedback| feedback.contains(entry)),
+        "{failure:?}"
+    );
+    assert!(process.balances());
+}
+
+/// A folder on the way that is a file now, or gone, leaves nothing at the path,
+/// and Git records it as removed.
+#[test]
+fn a_path_declared_resolved_whose_folder_is_a_file_or_gone_is_captured_as_removed() {
+    for now_a_file in [false, true] {
+        let mut run = Run::started(if now_a_file {
+            "resolved-folder-now-a-file"
+        } else {
+            "resolved-folder-gone"
+        });
+        let mut process = Process::new();
+        let head = run.fixture.head.clone();
+        let (dispatched, ..) = a_repair_conflicted_at(
+            &mut run,
+            &mut process,
+            &head,
+            "dir/d.txt",
+            "shared\n",
+            "no-folder",
+        );
+        let dir = dispatched.worktree.join("dir");
+        remove_file(&dir.join("d.txt"));
+        remove_dir(&dir);
+        if now_a_file {
+            write_file(&dir, b"a file now\n");
+        }
+        declare(&dispatched.worktree, "resolved dir/d.txt\n");
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| panic!("now_a_file={now_a_file}: {error}"));
+        assert_eq!(capture.refused, None);
+        assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+        let names = tree_names(&dispatched.worktree, &capture.tree);
+        assert_eq!(names.iter().any(|name| name == "dir"), now_a_file);
+        assert!(!names.iter().any(|name| name == "dir/d.txt"), "{names:?}");
+        assert!(process.balances());
+    }
+}
+
+/// A folder standing at a path declared deleted is captured with what it holds.
+#[test]
+fn a_declared_deletion_of_a_path_that_is_a_folder_now_captures_what_the_folder_holds() {
+    let mut run = Run::started("deletion-now-a-folder");
+    let mut process = Process::new();
+    let head = run.fixture.head.clone();
+    let (dispatched, ..) =
+        a_repair_conflicted_at(&mut run, &mut process, &head, "d.txt", "shared\n", "folder");
+    remove_file(&dispatched.worktree.join("d.txt"));
+    write_file(&dispatched.worktree.join("d.txt/inner.txt"), b"inner\n");
+    declare(&dispatched.worktree, "deleted d.txt\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .unwrap_or_else(|error| panic!("a folder at a declared deletion is captured: {error}"));
+    assert_eq!(capture.refused, None);
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, "d.txt/inner.txt"),
+        b"inner\n"
+    );
+    assert!(process.balances());
+}
+
+/// On Windows Git goes through a junction on the way to a path and stages the
+/// path again, as the plain repository here shows, so a declaration behind one
+/// goes back to the worker under either keyword.
+#[cfg(windows)]
+#[test]
+fn a_declaration_behind_a_junction_goes_back_to_the_worker() {
+    for keyword in ["deleted", "resolved"] {
+        let mut run = Run::started(&format!("junction-{keyword}"));
+        let mut process = Process::new();
+        let ((dispatched, _, _, base), outside) =
+            a_conflicted_path_behind_a_link(&mut run, &mut process, keyword);
+        let kind = std::fs::symlink_metadata(dispatched.worktree.join("dir"))
+            .expect("the junction can be looked at")
+            .file_type();
+        assert!(
+            kind.is_symlink() && !kind.is_dir(),
+            "the standard library calls a junction a link"
+        );
+
+        let plain = run.fixture.root.join("plain");
+        let dir = plain.join("dir");
+        write_file(&dir.join("d.txt"), b"tracked\n");
+        git(&plain, &["init", "-q"]);
+        git(&plain, &["add", "-A"]);
+        remove_file(&dir.join("d.txt"));
+        remove_dir(&dir);
+        crate::workspace_manager::fixture::link_directory(
+            outside.parent().expect("the outside folder"),
+            &dir,
+        );
+        git(
+            &plain,
+            &["rm", "--quiet", "--force", "--cached", "--", "dir/d.txt"],
+        );
+        assert_eq!(git(&plain, &["ls-files"]), "");
+        git(&plain, &["add", "-A"]);
+        assert_eq!(
+            git(&plain, &["ls-files"]),
+            "dir/d.txt",
+            "Git stages the path again through the junction"
+        );
+
+        declare(&dispatched.worktree, &format!("{keyword} dir/d.txt\n"));
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| panic!("{keyword}: refused, not an error: {error}"));
+        assert_eq!(
+            capture.unresolved,
+            [format!(
+                "dir/d.txt (declared `{keyword}`, but `dir` is a link, and Upstroke takes no \
+                 declaration for a path behind a link on Windows: put a real folder back)"
+            )]
+        );
+        assert_eq!(capture.refused, None, "{keyword}");
+        assert_eq!(capture.tree, tree_of(&run, &base), "{keyword}");
+        assert_eq!(
+            run.count_after(mark, STAGE, HookPhase::Before),
+            0,
+            "{keyword}"
+        );
+        assert_eq!(
+            unmerged_paths(&dispatched.worktree),
+            ["dir/d.txt"],
+            "{keyword}"
+        );
+        assert_eq!(
+            std::fs::read(&outside).expect("the outside file"),
+            b"outside the worktree\n",
+            "{keyword}"
+        );
+        assert!(process.balances());
+    }
+}

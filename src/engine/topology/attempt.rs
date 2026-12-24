@@ -13,7 +13,7 @@ use crate::runner::{InvocationId, Runner};
 use crate::topology::events::{
     AttemptInterrupted4, AttemptNumber, AttemptStarted4, TopologyEventBody,
 };
-use crate::workspace::{RepositoryAnswer, Workspace};
+use crate::workspace::{RepositoryAnswer, WayTo, Workspace};
 use crate::workspace_manager::{
     DeclaredResolution, ManifestName, ObjectId, ResolutionKind, ResolutionManifest, Slot,
     WorkspaceManager,
@@ -470,8 +470,46 @@ fn refused_capture(
     })
 }
 
+/// The refusal of a declaration the engine cannot stage because the way to its
+/// path in `worktree` leads through a link; `None` for every other.
+///
+/// Git stages nothing behind a symbolic link, so a path declared `resolved`
+/// there goes back to the worker, while one declared `deleted` only leaves the
+/// index. On Windows Git goes through a junction, and both go back: what is
+/// staged behind one is a file outside the worktree, and a path taken out of
+/// the index there comes back with the `add -A`.
+fn refused_behind_a_link(
+    worktree: &Workspace,
+    resolution: &DeclaredResolution,
+) -> Result<Option<String>, UpstrokeError> {
+    use crate::workspace_manager::{DELETED_KEYWORD, RESOLVED_KEYWORD};
+
+    let keyword = match resolution.kind {
+        ResolutionKind::Resolved => RESOLVED_KEYWORD,
+        ResolutionKind::Deleted if cfg!(windows) => DELETED_KEYWORD,
+        ResolutionKind::Deleted => return Ok(None),
+    };
+    let path = &resolution.path;
+    let WayTo::Link(link) = worktree.way_to(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(if cfg!(windows) {
+        format!(
+            "{path} (declared `{keyword}`, but `{link}` is a link, and Upstroke takes no \
+             declaration for a path behind a link on Windows: put a real folder back)"
+        )
+    } else {
+        format!(
+            "{path} (declared `{keyword}`, but `{link}` is a link, and Git stages nothing behind \
+             a link: put a real folder back and write the file there, or declare the path \
+             `{DELETED_KEYWORD}`)"
+        )
+    }))
+}
+
 /// What the worker's manifest resolves in the site's worktree
-/// ([`plan_resolutions`]).
+/// ([`plan_resolutions`]), a declaration whose path lies behind a link refused
+/// ([`refused_behind_a_link`]).
 ///
 /// What the manifest governs: the index's unmerged entries, and the entries a
 /// previous capture of this generation resolved (a retained retry revising
@@ -483,6 +521,7 @@ fn refused_capture(
 fn planned_resolutions(
     manager: &WorkspaceManager,
     site: AttemptSite<'_>,
+    worktree: &Workspace,
 ) -> Result<ResolutionPlan, UpstrokeError> {
     let unmerged = manager.unresolved_conflicts(site.slot)?;
     let resolved = manager.resolved_conflicts(site.slot)?;
@@ -490,7 +529,16 @@ fn planned_resolutions(
         return Ok(ResolutionPlan::default());
     }
     let manifest = manager.resolution_manifest(site.slot)?;
-    Ok(plan_resolutions(&unmerged, &resolved, &manifest))
+    let mut plan = plan_resolutions(&unmerged, &resolved, &manifest);
+    let mut staged = Vec::new();
+    for resolution in std::mem::take(&mut plan.staged) {
+        match refused_behind_a_link(worktree, &resolution)? {
+            Some(refusal) => plan.refused.push(refusal),
+            None => staged.push(resolution),
+        }
+    }
+    plan.staged = staged;
+    Ok(plan)
 }
 
 fn capture_tree(
@@ -540,7 +588,7 @@ fn capture_tree(
     // again, and the driver makes none — no refusal is resumable and a
     // capture error interrupts the attempt, and each closes the generation
     // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
-    let plan = planned_resolutions(manager, site);
+    let plan = planned_resolutions(manager, site, &worktree);
     let deleted: Vec<&str> = plan
         .iter()
         .flat_map(|plan| &plan.staged)

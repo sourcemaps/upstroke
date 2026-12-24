@@ -13,10 +13,11 @@ use std::path::Path;
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, HookPhase, ObjectSite, SubEffectPoint};
+use crate::workspace::{WayTo, Workspace};
 
 use super::{
-    DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, Slot, WorkspaceManager,
-    consult, funnel, point,
+    DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, ResolutionKind, Slot,
+    WorkspaceManager, consult, funnel, point,
 };
 
 impl WorkspaceManager {
@@ -150,6 +151,14 @@ impl WorkspaceManager {
     /// exit 1). An unmerged path needed no override; the flag changes nothing
     /// there.
     pub(crate) const RESOLUTION_RM_ARGV: [&str; 4] = ["rm", "--quiet", "--force", "--"];
+    /// See [`Self::RESOLUTION_RM_ARGV`]: the same resolution where the plain
+    /// form could remove a file outside the worktree or would fail, so it
+    /// takes the path out of the index alone and touches no file. A plain
+    /// `git rm` removes the file a link on the way to the path leads to, and
+    /// exits 128 when a folder stands at the path (measured on git 2.43 and
+    /// 2.55).
+    pub(crate) const RESOLUTION_RM_CACHED_ARGV: [&str; 5] =
+        ["rm", "--quiet", "--force", "--cached", "--"];
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes no dynamic argument.
     pub(crate) const CANDIDATE_WRITE_TREE_ARGV: [&str; 1] = ["write-tree"];
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the commit to pick. The
@@ -194,14 +203,16 @@ impl WorkspaceManager {
     /// conflicted entries and the worker's manifest ([`super::RESOLUTION_MANIFEST`]):
     /// each is staged by its own `git add -- :(literal)<path>` or `git rm
     /// --quiet --force -- :(literal)<path>` ([`DeclaredResolution::argv`])
-    /// before the `add -A`, because `add -A` collapses every unmerged entry
-    /// unconditionally — an untouched conflicted file is staged with its
-    /// markers inside — and so destroys the very record of what was still
-    /// conflicted. The engine runs these and the worker never does: §4, "the
-    /// engine creates branches, stages, commits". The caller stages nothing
-    /// while any unmerged entry is undeclared (`AttemptContext::capture`
-    /// refuses first), so an ordinary capture passes an empty list and runs
-    /// the one `add -A` it always ran.
+    /// before the `add -A` — a deletion as `git rm --quiet --force --cached`
+    /// unless every folder on the way to its path is a real one and none stands
+    /// at the path ([`Self::resolution_argv`]) — because `add -A` collapses
+    /// every unmerged entry unconditionally — an untouched conflicted file is
+    /// staged with its markers inside — and so destroys the very record of what
+    /// was still conflicted. The engine runs these and the worker never does:
+    /// §4, "the engine creates branches, stages, commits". The caller stages
+    /// nothing while any unmerged entry is undeclared
+    /// (`AttemptContext::capture` refuses first), so an ordinary capture passes
+    /// an empty list and runs the one `add -A` it always ran.
     ///
     /// # The capture's questions are asked again
     ///
@@ -332,7 +343,7 @@ impl WorkspaceManager {
             || {
                 self.revalidate_acted_through(Primitive::CandidateStage, Some(slot), None)?;
                 for resolution in resolutions {
-                    self.git_ok(&path, &resolution.argv())?;
+                    self.git_ok(&path, &self.resolution_argv(&path, resolution)?)?;
                 }
                 let name = self.manifest_name(&path)?;
                 let displaces = matches!(
@@ -390,6 +401,40 @@ impl WorkspaceManager {
             },
         )
         .map_err(|error| self.refused_if_pruned(&path, error))
+    }
+
+    /// The command that stages `resolution` in the worktree at `path`:
+    /// [`DeclaredResolution::argv`], except for a declared deletion whose way
+    /// is not real (`Workspace::way_to`), which takes
+    /// [`Self::RESOLUTION_RM_CACHED_ARGV`] with the same pathspec.
+    ///
+    /// `git rm` removes the file it finds at the path, and through a link on
+    /// the way that is a file outside the worktree. So the file is removed only
+    /// when every folder on the way is a real one. Otherwise the path leaves
+    /// the index alone, and the `add -A` after it stages what the worktree
+    /// holds there: the link as a link, a folder at the path with its files.
+    ///
+    /// The limit: the look comes before the command. On the host runner a
+    /// process that outlives its worker can put a link in a folder's place
+    /// between the two.
+    fn resolution_argv(
+        &self,
+        path: &Path,
+        resolution: &DeclaredResolution,
+    ) -> Result<Vec<OsString>, UpstrokeError> {
+        let mut argv = resolution.argv();
+        if resolution.kind == ResolutionKind::Deleted {
+            let worktree = Workspace::open_work_tree(path, &self.base)?;
+            if !matches!(worktree.way_to(&resolution.path)?, WayTo::Real) {
+                let pathspec = argv.pop();
+                argv = Self::RESOLUTION_RM_CACHED_ARGV
+                    .iter()
+                    .map(OsString::from)
+                    .chain(pathspec)
+                    .collect();
+            }
+        }
+        Ok(argv)
     }
 
     /// [`Self::candidate_stage`]'s question after the declared resolutions

@@ -337,7 +337,10 @@ pub struct DeclaredResolution {
 impl DeclaredResolution {
     /// The staging command the engine runs for this resolution inside
     /// `Object.CandidateStage`: `git add -- :(literal)<path>` or
-    /// `git rm --quiet -- :(literal)<path>`.
+    /// `git rm --quiet --force -- :(literal)<path>`. A deletion whose path a
+    /// link leads to, or where a folder stands now, is staged by
+    /// [`WorkspaceManager::RESOLUTION_RM_CACHED_ARGV`] instead, with the same
+    /// pathspec (`WorkspaceManager::resolution_argv`).
     ///
     /// `:(literal)` because the path is an exact index entry and not a
     /// pattern: without it `a[1].txt` is a glob, and a path beginning with

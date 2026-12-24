@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-pub(crate) use self::capture_check::RepositoryAnswer;
+pub(crate) use self::capture_check::{RepositoryAnswer, WayTo};
 use self::kept_index::{CheckoutCapture, TreeChange, controlled, rendered_paths, stopped_part_way};
 use crate::error::UpstrokeError;
 use crate::events::PreparedCommit;
