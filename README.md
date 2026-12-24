@@ -136,7 +136,8 @@ cmd = "cargo test"
   checkout as untrusted, and offers the model no skills, your own included. So on the host runner
   Codex leaves out the settings, hooks and command rules of the repository's `.codex/` folder and
   does not give the model the repository's `AGENTS.md`;
-  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
+  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover:
+  a resume that upstroke now refuses.
   Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
   included. Put what your workers need in your own Codex configuration: it still applies to
   everything the attempt does not set, the details of the sandbox included. No worker gets a

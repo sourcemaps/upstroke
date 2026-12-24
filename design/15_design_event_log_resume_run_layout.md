@@ -95,7 +95,10 @@ when listing it completed and showed it bare or holding only the staged
 `.creating.tmp`. An entry of that name that is not a regular file is contents,
 and the directory is retained. A listing that fails retains the directory and
 reports it unreadable, with the error, because a failed listing is no evidence
-that nothing is there. Reclamation removes the directory by the shape that
+that nothing is there. `run` and `resume` look for links in every run directory
+before the census and stop at one they cannot list (see the run's ignore file
+below), so the census meets only a listing that starts to fail after that look.
+Reclamation removes the directory by the shape that
 listing showed, never by a fresh one, so a directory that gained contents since
 is kept. Removal looks at the staged `.creating.tmp` again and removes only a
 regular file, whatever wrote it; anything else of that name is contents and
@@ -124,7 +127,7 @@ and subsequent check-to-use intervals stated explicitly. They do not provide
 continuous isolation against an active same-user writer or protect every child
 path from such a writer.
 
-**The run's ignore file is made, never replaced.** `.upstroke/.gitignore` holds `*` and keeps a run's files out of Git. `run` and `resume` write it when it is missing or empty. They refuse a link, anything else that is not a plain file, and a file without `*`. A file exchanged between that look and the write is not noticed. `run` and `resume` also refuse a link at `.upstroke`, at `.upstroke/runs` or among the run folders there or directly in one of them, and a resume refuses one at or inside the run's own folder: a repository can commit a link, and the run's files, and what the startup census removes, would lie where it leads. A resume also refuses a private folder that lies in the checkout, because a repository can commit that folder and the log that names it. A link put there after the look is not noticed. `run` looks before it takes its lock on the checkout, because taking it opens the lock files in every run folder, and on Unix a process that opens and closes the file of its own lock loses that lock. For the same reason `run` refuses a plan or settings file that leads to that file. This paragraph was added on 2026-12-23.
+**The run's ignore file is made, never replaced.** `.upstroke/.gitignore` holds `*` and keeps a run's files out of Git. `run` and `resume` write it when it is missing or empty. They refuse a link, anything else that is not a plain file, a file they cannot read, and a file without `*`. A file exchanged between that look and the write is not noticed. `run` and `resume` also refuse a link at `.upstroke`, at `.upstroke/runs` or among the run folders there or directly in one of them, and a resume refuses one at or inside the run's own folder: a repository can commit a link, and the run's files, and what the startup census removes, would lie where it leads. Both also stop at one of these folders that they cannot look at or list, a finished run's included, because a link in it would go unseen. A resume also refuses a private folder that lies in the checkout, because a repository can commit that folder and the log that names it. A link put there after the look is not noticed. `run` looks before it takes its lock on the checkout, because taking it opens the lock files in every run folder, and on Unix a process that opens and closes the file of its own lock loses that lock. For the same reason `run` refuses a plan, a settings file or a project manifest that leads to that file. This paragraph was added on 2026-12-23.
 
 The split keeps transcripts and reviewer records out of ordinary workspace reads, but the shipped host runner does **not** make the public half authoritative against hostile candidate code. Adapter deny rules reduce direct agent-tool access; they are defence in depth, not an OS boundary. Repository-controlled gates execute candidate build/test code as the Upstroke user and can discover the source worktree and modify `.upstroke`. A host-run event log is therefore an operational recovery record for trusted repositories and plans, not a tamper-resistant attestation. Moving coordinator authority outside every role mount and enforcing that with the external/container runner is a blocking backlog item before any stronger claim; use a dedicated OS account or VM for untrusted input.
 
@@ -560,8 +563,8 @@ Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data
 executed or resumed — its snapshots, kept pins and copies, its transition to schema 3, its settlements — describes the
 builds that made those runs. This build writes no such run and refuses to resume one from its log's opening record,
 before a lock or a write; `upstroke status` still reads the log. The text stays as the record of what
-those logs mean, and goes when the reader does. What other sections say about such a resume is meant
-the same way.
+those logs mean, and goes when the reader does. What other sections say about such a resume, the
+advice in §17 to retry it included, is meant the same way.
 
 **A legacy attempt the worktree registry refused.** *ADOPTED on 2026-10-11, with decision O8 (decision B) to
 unfreeze the PR5-frozen legacy modules it changes and with ruling B-W924-R1-S, as an agent decision by
