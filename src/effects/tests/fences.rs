@@ -1005,6 +1005,11 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
                 file_level_lint_worlds(&source, lint),
                 "`{tag}` for `{lint}` reads differently under CRLF"
             );
+            assert_eq!(
+                file_level_lint_worlds(&source, bare),
+                file_level_lint_worlds(&source, lint),
+                "`{tag}` for `{lint}`: asked as `{bare}`, the reader gives another answer"
+            );
             let row = (
                 (*tag).to_owned(),
                 source,

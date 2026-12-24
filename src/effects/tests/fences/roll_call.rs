@@ -252,10 +252,13 @@ pub(in crate::effects::tests) fn an_undecided_prologue_is_no_fence_to_the_census
             resolution.undecided && resolution.level.is_none(),
             "{what}: {resolution:?}"
         );
-        assert!(
-            !file_level_denies(&source, LINT),
-            "{what}: the per-site expectation rule read an undecided prologue as a fence"
-        );
+        for asked in [LINT, "disallowed_methods"] {
+            assert!(
+                !file_level_denies(&source, asked),
+                "{what}, asked as `{asked}`: the per-site expectation rule read an undecided prologue \
+                 as a fence"
+            );
+        }
         let own = unclassified_production_files_leaving_a_governed_lint_unfenced(
             &[("src/a.rs".to_owned(), source.clone())],
             &[],

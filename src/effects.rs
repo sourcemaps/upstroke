@@ -534,7 +534,7 @@ pub(crate) mod lint_levels {
     }
 
     fn is_a_bare_name(path: &[&str], lint: &str) -> bool {
-        lint.starts_with("clippy::")
+        super::normalize_lint(lint).is_some()
             && matches!(path, [name] if !PREFIXLESS_GROUP_ALIASES.contains(name))
     }
 
