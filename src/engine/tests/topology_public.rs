@@ -112,7 +112,8 @@ impl AgentAdapter for TopologyStub {
                 detail: None,
                 session_id: None,
                 usage: None,
-                cost_usd: Some(0.01),
+                // A process without an exit code was stopped or killed: it reported no price.
+                cost_usd: out.code.map(|_| 0.01),
                 transcript_path: PathBuf::new(),
                 duration: out.duration,
             });
