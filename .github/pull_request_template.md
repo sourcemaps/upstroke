@@ -18,7 +18,7 @@
 - [ ] `bash .github/scripts/test-docs-consistency.sh`
 - [ ] `bash .github/scripts/test-pr-ready-audit.sh`
 
-Exact commands and results:
+Exact commands and results, with the head the one local full test run passed on:
 
 ## Review evidence
 

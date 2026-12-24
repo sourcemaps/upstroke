@@ -61,6 +61,10 @@ bash .github/scripts/test-docs-consistency.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
+The full test command runs locally once per pull request, on the head that first goes to its final
+review; the other eight, and the tests of the changed area, run before every push
+(`MAINTAINING.md` step 3).
+
 The crate defines no features today, so `--all-features` is a no-op; use the CI form regardless.
 `1.85.0` is the MSRV and CI pins it; there is **no** `rust-toolchain.toml`, so toolchain selection
 is explicit at call sites. The 5 `test-*.sh` gates in `.github/scripts/` run in CI's `lint` job.

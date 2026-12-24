@@ -12,7 +12,12 @@ source, documentation, workflows, release machinery and this file.
    Review evidence, Risk and rollback, Review finding ledger — and
    `.github/scripts/validate-pr-body.sh` rejects anything else. Run it against your body before
    pushing.
-3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
+3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2). Eight of the nine commands, and
+   the tests of the changed area, run before every push. The full test command,
+   `cargo test --all-targets --all-features`, runs locally once per pull request, on the head that
+   first goes to its final review. A head that moves after that run, by a repair or by taking
+   `master` in, needs no second one: CI's full matrix and the merge queue cover it. The body names
+   the head that run passed on, and no box is ticked for a run that did not happen. Then wait for
    the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, build-once
    `cargo-nextest` archives in `build-tests-linux`, `build-tests-macos`, and `build-tests-windows`
    feeding sharded test matrices `test-linux` [4 shards], `test-macos` [8 shards], and
