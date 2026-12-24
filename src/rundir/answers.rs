@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -179,9 +179,10 @@ pub fn ingest_answer(
     })
 }
 
-/// Whether `path` is there, refusing anything of another kind than `kind`. A link is never
-/// followed.
-fn own_entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, UpstrokeError> {
+/// Whether the folder or file `given` names is there, refusing anything of another kind than `kind`.
+/// A link of that name is never followed.
+fn own_entry(given: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, UpstrokeError> {
+    let path = &by_name(given)?;
     match fs::symlink_metadata(path) {
         Ok(entry) if kind(&entry) => Ok(true),
         Ok(_) => Err(UpstrokeError::Refused {
@@ -197,4 +198,28 @@ fn own_entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, Upstr
             source,
         }),
     }
+}
+
+/// `given` up to its last name. The system follows a link when a separator or `.` comes after its
+/// name, so both are left out. A `..` straight after a link is refused: it leads up from the folder
+/// behind the link.
+fn by_name(given: &Path) -> Result<PathBuf, UpstrokeError> {
+    let mut path = PathBuf::new();
+    for part in given.components() {
+        if part == Component::ParentDir
+            && fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink())
+        {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "{} has `..` after the link {}, which leads up from the folder behind that \
+                     link, so an answer there could be another run's; no answer was read or \
+                     written. Give the path without it",
+                    given.display(),
+                    path.display()
+                ),
+            });
+        }
+        path.push(part);
+    }
+    Ok(path)
 }

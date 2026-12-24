@@ -155,32 +155,40 @@ enum Located {
 struct Census {
     committed: Vec<String>,
     unclassified: Vec<String>,
+    /// The runs whose log is there, or may be, and shows no start of a run.
+    unread: Vec<String>,
 }
 
 fn census(repo_root: &Path) -> Census {
     let mut census = Census {
         committed: Vec::new(),
         unclassified: Vec::new(),
+        unread: Vec::new(),
     };
     for run_id in rundir::run_dir_names(repo_root) {
         let public = rundir::public_dir(repo_root, &run_id);
         match rundir::classify_run_dir(&public) {
             RunDirClass::Committed => census.committed.push(run_id),
-            RunDirClass::Husk if may_hold_a_log(&public) => census.unclassified.push(run_id),
-            RunDirClass::Husk => {}
+            RunDirClass::Husk if has_asked_nothing(&public) => {}
+            RunDirClass::Husk => census.unread.push(run_id),
             RunDirClass::Indeterminate => census.unclassified.push(run_id),
         }
     }
     census
 }
 
-/// Whether something stands where this run's log would, or cannot be looked for. A log that is there
-/// and could not be read may hold a question, so its run is named and not passed over.
-fn may_hold_a_log(public: &Path) -> bool {
-    !matches!(
-        std::fs::symlink_metadata(public.join(rundir::EVENT_LOG)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
+/// Whether a run that never started can be passed over: it has no log, or a plain file that reads to
+/// its end without one whole line, as a run that stopped while it was being made leaves for good.
+/// Anything else in the log's place may hold a question.
+fn has_asked_nothing(public: &Path) -> bool {
+    let log = public.join(rundir::EVENT_LOG);
+    match std::fs::symlink_metadata(&log) {
+        Ok(entry) => {
+            entry.is_file()
+                && crate::util::read_file_bounded(&log).is_ok_and(|bytes| !bytes.contains(&b'\n'))
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 struct LegacyCandidates {
@@ -190,13 +198,19 @@ struct LegacyCandidates {
     unlisted: Vec<String>,
 }
 
-/// The names in a run's `questions` folder. A run without one has asked nothing.
+/// The names in a run's `questions` folder. A run without one has asked nothing. A link to nothing in
+/// its place does not say that.
 fn question_files(questions: &Path) -> std::io::Result<Vec<String>> {
     match std::fs::read_dir(questions) {
         Ok(entries) => entries
             .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
             .collect(),
-        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(missing)
+            if missing.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(questions).is_err() =>
+        {
+            Ok(Vec::new())
+        }
         Err(error) => Err(error),
     }
 }
@@ -240,7 +254,8 @@ fn locate(repo_root: &Path, wanted: &str) -> Result<Located, UpstrokeError> {
 /// Looks only among the runs of this one census: a second look could take a run the first one did
 /// not see, and answer it from a file its log never wrote.
 fn locate_in(repo_root: &Path, wanted: &str, census: &Census) -> Result<Located, UpstrokeError> {
-    let topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
+    let mut topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
+    topology.unread.extend_from_slice(&census.unread);
     let legacy = legacy_candidates(repo_root, &topology.legacy, wanted);
     decide(
         wanted,
@@ -533,6 +548,7 @@ mod tests {
         let missed = Census {
             committed: Vec::new(),
             unclassified: Vec::new(),
+            unread: Vec::new(),
         };
         for wanted in ["q-01ABC", "q-01A"] {
             let Err(refused) = locate_in(&repo, wanted, &missed) else {
@@ -1087,7 +1103,26 @@ mod tests {
                     std::fs::remove_file(&log).expect("the log");
                     std::fs::create_dir(&log).expect("no file any more");
                 },
-                "`01RUN` could not be classified",
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "line",
+                |run| {
+                    std::fs::write(run.join(rundir::EVENT_LOG), "no start of a run\n")
+                        .expect("the log");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            #[cfg(unix)]
+            (
+                "away",
+                |run| {
+                    let (log, away) = (run.join(rundir::EVENT_LOG), run.join("away.jsonl"));
+                    std::fs::remove_file(&log).expect("the log");
+                    std::fs::write(&away, "").expect("an empty file");
+                    std::os::unix::fs::symlink(&away, &log).expect("a link to it");
+                },
+                "the log of run `01RUN` could not be read",
             ),
             #[cfg(unix)]
             (
@@ -1096,6 +1131,16 @@ mod tests {
                     let questions = run.join("questions");
                     std::fs::remove_dir_all(&questions).expect("the questions");
                     std::fs::write(&questions, "").expect("no folder any more");
+                },
+                "the question files of run 01RUN could not be listed",
+            ),
+            #[cfg(unix)]
+            (
+                "link",
+                |run| {
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::os::unix::fs::symlink("gone", &questions).expect("a link to nothing");
                 },
                 "the question files of run 01RUN could not be listed",
             ),
@@ -1115,6 +1160,26 @@ mod tests {
                 "{case}: {refused}"
             );
             answer(&repo, "q-01XYZ", Reply::Option(1)).expect("by its full id");
+        }
+    }
+
+    /// A run that stopped while it was being made leaves a log without one whole line, for good. It
+    /// has asked nothing, so a prefix still finds the one question there is.
+    #[test]
+    fn a_prefix_answers_beside_a_run_that_never_wrote_a_whole_line() {
+        for (case, log) in [
+            ("empty", ""),
+            ("torn", "{\"ts\":\"2026-08-20T00:00:00Z\",\"ev"),
+        ] {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "02RUN", "q-01XYZ");
+            let husk = rundir::public_dir(&repo, "01RUN");
+            std::fs::create_dir_all(&husk).expect("a run being made");
+            std::fs::write(husk.join(rundir::EVENT_LOG), log).expect("its log");
+            show(&repo, "q-01").expect(case);
+            let recorded = answer(&repo, "q-01", Reply::Option(1)).expect(case);
+            assert_eq!(recorded.run_id, "02RUN", "{case}");
         }
     }
 

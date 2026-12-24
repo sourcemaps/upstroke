@@ -684,14 +684,25 @@ fn an_answer_is_never_read_through_a_link() {
         let error = ingest_answer(answers, "q-1", &mut NoHooks).expect_err(what);
         assert!(error.to_string().contains("no answer was read"), "{error}");
     };
+    let spelled = |folder: &Path, tail: &str| {
+        let mut spelled = folder.as_os_str().to_owned();
+        spelled.push(tail);
+        PathBuf::from(spelled)
+    };
     refused(&linked, "a linked folder with no answer in it");
     refused(&own, "a link to a file that is not there yet");
     let staged = stage_answer(&other, "q-1", &serde_json::json!({}), &mut NoHooks).expect("stage");
     publish_answer(staged, &mut NoHooks).expect("publish");
     refused(&linked, "a linked folder with the other run's answer in it");
+    for tail in ["/", "//", "/.", "/./", "/..", "/../other"] {
+        refused(&spelled(&linked, tail), tail);
+    }
     refused(&own, "a link to the other run's answer");
     let read = |answers: &Path, id: &str| ingest_answer(answers, id, &mut NoHooks).expect("a read");
-    assert!(read(&other, "q-1").is_some(), "a run's own answer");
+    for tail in ["", "/", "/.", "/../other"] {
+        let answer = read(&spelled(&other, tail), "q-1");
+        assert!(answer.is_some(), "a run's own answer at `{tail}`");
+    }
     assert_eq!(read(&own, "q-2"), None, "no answer yet");
     assert_eq!(read(&root.join("none"), "q-1"), None, "no folder yet");
 }

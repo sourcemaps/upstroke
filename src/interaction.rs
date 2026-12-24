@@ -1474,15 +1474,23 @@ mod tests {
         std::os::unix::fs::symlink(&other, &linked).expect("link");
         let id = QuestionId::from("q-LINKED");
         let record = AnswerRecord::unattributed(Answer::Declined);
-        let refused = write_answer(&linked, &id, &record).expect_err("a linked folder");
-        assert!(
-            matches!(&refused, UpstrokeError::Refused { message }
-                if message.contains("no answer was read or written")),
-            "{refused}"
-        );
-        assert!(residue_of(&other).is_empty(), "{:?}", residue_of(&other));
+        let spelled = |folder: &Path, tail: &str| {
+            let mut spelled = folder.as_os_str().to_owned();
+            spelled.push(tail);
+            PathBuf::from(spelled)
+        };
+        for tail in ["", "/", "//", "/.", "/./", "/..", "/../other"] {
+            let refused = write_answer(&spelled(&linked, tail), &id, &record).expect_err(tail);
+            assert!(
+                matches!(&refused, UpstrokeError::Refused { message }
+                    if message.contains("no answer was read or written")),
+                "`{tail}`: {refused}"
+            );
+            let left = residue_of(&other);
+            assert!(left.is_empty(), "`{tail}`: {left:?}");
+        }
         assert_eq!(
-            write_answer(&other, &id, &record).expect("a folder of its own"),
+            write_answer(&spelled(&other, "/."), &id, &record).expect("a folder of its own"),
             AnswerPublication::Published
         );
         let missing = write_answer(&tree.path().join("none"), &id, &record).expect_err("no folder");
