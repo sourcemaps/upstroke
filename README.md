@@ -79,8 +79,8 @@ the command failed. A command-line usage error also exits `2`.
 
 A run has no budget unless you set `--budget` or `[budgets]`. A budget stops new work once the
 reported spend of finished work reaches it; work already started, and its reviews, can exceed it.
-Costs are API-equivalent, so notional on a subscription, and a total marked `?` is missing a price
-a CLI did not report.
+For the narrowest stop, set `max_parallel = 1` under `[engine]`. Costs are API-equivalent, so
+notional on a subscription, and a total marked `?` is missing a price a CLI did not report.
 
 ## Plans
 Tasks are top-level `##`/`###` sections, excluding acceptance headings; a plan with no task
