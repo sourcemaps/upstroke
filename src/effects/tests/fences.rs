@@ -210,11 +210,40 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
         Predicted(Resolution),
         Builds(bool),
         AnotherLintsOldName(Resolution),
+        ABareName {
+            taken: Resolution,
+            unknown: Resolution,
+        },
     }
 
     fn starts_the_file(prologue: &str) -> bool {
         prologue.starts_with('\u{feff}')
             || (prologue.starts_with("#!") && !prologue.starts_with("#!["))
+    }
+
+    fn judge_prediction(
+        lint: &str,
+        tag: &str,
+        resolution: Resolution,
+        (built, fired, rejected, diagnostics): (bool, Vec<String>, bool, Vec<(String, String)>),
+        observed_shapes: &mut BTreeSet<(bool, Vec<String>, bool)>,
+    ) {
+        let (wants_build, wants_fired, wants_rejected) = predict(resolution);
+        assert_eq!(
+            (built, fired.clone(), rejected),
+            (
+                wants_build,
+                wants_fired
+                    .iter()
+                    .map(|level| (*level).to_owned())
+                    .collect(),
+                wants_rejected
+            ),
+            "`{tag}` for `{lint}` — the reader answered {resolution:?} and clippy-driver \
+             did something else: built={built} fired={fired:?} E0453={rejected}; all \
+             diagnostics {diagnostics:?}"
+        );
+        observed_shapes.insert((built, fired, rejected));
     }
 
     fn judge(
@@ -223,25 +252,26 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
         wants: &Wants,
         (built, fired, rejected, diagnostics): (bool, Vec<String>, bool, Vec<(String, String)>),
         observed_shapes: &mut BTreeSet<(bool, Vec<String>, bool)>,
+        bare_names_are_unknown: &mut BTreeSet<bool>,
     ) {
         match *wants {
-            Wants::Predicted(resolution) => {
-                let (wants_build, wants_fired, wants_rejected) = predict(resolution);
-                assert_eq!(
-                    (built, fired.clone(), rejected),
-                    (
-                        wants_build,
-                        wants_fired
-                            .iter()
-                            .map(|level| (*level).to_owned())
-                            .collect(),
-                        wants_rejected
-                    ),
-                    "`{tag}` for `{lint}` — the reader answered {resolution:?} and clippy-driver \
-                     did something else: built={built} fired={fired:?} E0453={rejected}; all \
-                     diagnostics {diagnostics:?}"
+            Wants::Predicted(resolution) => judge_prediction(
+                lint,
+                tag,
+                resolution,
+                (built, fired, rejected, diagnostics),
+                observed_shapes,
+            ),
+            Wants::ABareName { taken, unknown } => {
+                let is_unknown = diagnostics.iter().any(|(_, code)| code == "unknown_lints");
+                bare_names_are_unknown.insert(is_unknown);
+                judge_prediction(
+                    lint,
+                    tag,
+                    if is_unknown { unknown } else { taken },
+                    (built, fired, rejected, diagnostics),
+                    observed_shapes,
                 );
-                observed_shapes.insert((built, fired, rejected));
             }
             Wants::Builds(builds) => assert_eq!(
                 built, builds,
@@ -307,10 +337,6 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
         (
             "forbid_then_deny",
             "#![forbid(clippy::disallowed_methods)]\n#![deny(clippy::disallowed_methods)]\n",
-        ),
-        (
-            "deny_then_allow_bare",
-            "#![deny(clippy::disallowed_methods)]\n#![allow(disallowed_methods)]\n",
         ),
         (
             "cfg_attr_not_test_forbid",
@@ -472,14 +498,6 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
             "#![deny(clippy::disallowed_methods)]\n#![allow(clippy::style)]\n",
         ),
         (
-            "allow_prefixless_all",
-            "#![deny(clippy::disallowed_methods)]\n#![allow(all)]\n",
-        ),
-        (
-            "allow_prefixless_style",
-            "#![deny(clippy::disallowed_methods)]\n#![allow(style)]\n",
-        ),
-        (
             "expect_clippy_all",
             "#![deny(clippy::disallowed_methods)]\n#![expect(clippy::all)]\n",
         ),
@@ -627,6 +645,47 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
             "prefixless_group_alias_expect",
             "#![deny(clippy::disallowed_methods)]\n#![expect(clippy_style)]\n",
         ),
+    ];
+
+    let bare_names: &[(&str, &str, &str, &str)] = &[
+        (
+            "deny_then_allow_bare",
+            "#![deny(clippy::disallowed_methods)]\n",
+            "allow",
+            "disallowed_methods",
+        ),
+        (
+            "allow_then_deny_bare",
+            "#![allow(clippy::disallowed_methods)]\n",
+            "deny",
+            "disallowed_methods",
+        ),
+        ("deny_bare", "", "deny", "disallowed_methods"),
+        ("forbid_bare", "", "forbid", "disallowed_methods"),
+        (
+            "forbid_then_allow_bare",
+            "#![forbid(clippy::disallowed_methods)]\n",
+            "allow",
+            "disallowed_methods",
+        ),
+        (
+            "allow_prefixless_all",
+            "#![deny(clippy::disallowed_methods)]\n",
+            "allow",
+            "all",
+        ),
+        (
+            "allow_prefixless_style",
+            "#![deny(clippy::disallowed_methods)]\n",
+            "allow",
+            "style",
+        ),
+        ("deny_raw_bare", "", "deny", "r#disallowed_methods"),
+        ("deny_prefixless_all", "", "deny", "all"),
+        ("deny_prefixless_style", "", "deny", "style"),
+        ("forbid_raw_bare", "", "forbid", "r#disallowed_methods"),
+        ("forbid_prefixless_all", "", "forbid", "all"),
+        ("forbid_prefixless_style", "", "forbid", "style"),
     ];
 
     let unread: &[(&str, &str, bool)] = &[
@@ -873,6 +932,7 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
     let tree = scratch_dir("levels");
     let scratch = tree.path();
     let mut observed_shapes: BTreeSet<(bool, Vec<String>, bool)> = BTreeSet::new();
+    let mut bare_names_are_unknown: BTreeSet<bool> = BTreeSet::new();
     for (lint, body) in GOVERNED {
         let bare = normalize_lint(lint).expect("a governed lint");
         let spelled = |text: &str| text.replace("disallowed_methods", bare);
@@ -907,6 +967,51 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
                 alone.push(row);
             } else if predict(resolution).2 {
                 refused.push(row);
+            } else {
+                passes.push(row);
+            }
+        }
+
+        for (tag, before, level, name) in bare_names {
+            let source = format!(
+                "{}{body}",
+                spelled(&format!("{before}#![{level}({name})]\n"))
+            );
+            let answer = |prologue: &str| {
+                file_level_lint_resolution(&format!("{}{body}", spelled(prologue)), lint)
+            };
+            let taken = answer(&format!("{before}#![{level}(clippy::{name})]\n"));
+            let unknown = answer(before);
+            assert_ne!(
+                predict(taken),
+                predict(unknown),
+                "`{tag}` for `{lint}`: both answers predict one result, so this row compares nothing"
+            );
+            let resolution = file_level_lint_resolution(&source, lint);
+            assert!(
+                resolution.undecided && resolution.level.is_none(),
+                "`{tag}` for `{lint}`: one Clippy takes a bare name and another does not know it, \
+                 and the reader claimed one answer: {resolution:?}"
+            );
+            assert_eq!(
+                file_level_lint_worlds(&source, lint),
+                [taken, unknown]
+                    .map(|one| (one.level, one.refused_downgrade))
+                    .into(),
+                "`{tag}` for `{lint}`: the two answers are the prefixed name's and no statement's"
+            );
+            assert_eq!(
+                file_level_lint_worlds(&source.replace('\n', "\r\n"), lint),
+                file_level_lint_worlds(&source, lint),
+                "`{tag}` for `{lint}` reads differently under CRLF"
+            );
+            let row = (
+                (*tag).to_owned(),
+                source,
+                Wants::ABareName { taken, unknown },
+            );
+            if predict(taken).2 || predict(unknown).2 {
+                alone.push(row);
             } else {
                 passes.push(row);
             }
@@ -1014,6 +1119,7 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
                     wants,
                     read(built, diagnostics),
                     &mut observed_shapes,
+                    &mut bare_names_are_unknown,
                 );
             }
         }
@@ -1024,6 +1130,7 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
                 wants,
                 outcome(tag, source, &[]),
                 &mut observed_shapes,
+                &mut bare_names_are_unknown,
             );
         }
 
@@ -1053,6 +1160,11 @@ pub(super) fn the_file_level_lint_reader_answers_what_rustc_does() {
         );
     }
 
+    assert_eq!(
+        bare_names_are_unknown.len(),
+        1,
+        "one Clippy either takes every bare name or knows none: {bare_names_are_unknown:?}"
+    );
     assert!(
         observed_shapes.len() >= 4,
         "the fixtures produced only {} distinct compiler outcomes: {observed_shapes:?}",

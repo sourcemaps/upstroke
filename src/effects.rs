@@ -280,6 +280,8 @@ pub(crate) mod lint_levels {
 
     const LINT_TOOLS_NAMING_NO_GOVERNED_LINT: [&str; 2] = ["rustdoc", "rustc"];
 
+    const A_CLIPPY_THAT_TAKES_A_BARE_NAME: &str = "a Clippy that takes a bare lint name";
+
     const MOST_UNDECIDED_PREDICATES: usize = 12;
 
     #[must_use]
@@ -401,11 +403,13 @@ pub(crate) mod lint_levels {
                 if !in_the_production_build {
                     continue;
                 }
-                for effect in stated.ok()? {
-                    statements.push(Statement {
-                        effect,
-                        conditions: conditions.clone(),
-                    });
+                for (effect, by_a_bare_name) in stated.ok()? {
+                    // Each statement owns its conditions: two names in one list can differ in them.
+                    let mut conditions = conditions.clone();
+                    if by_a_bare_name {
+                        conditions.push(A_CLIPPY_THAT_TAKES_A_BARE_NAME.to_owned());
+                    }
+                    statements.push(Statement { effect, conditions });
                 }
             }
             at = close + 1;
@@ -454,7 +458,7 @@ pub(crate) mod lint_levels {
         attribute: &str,
         lint: &str,
         recorded: bool,
-    ) -> Result<Vec<Effect>, Unreadable> {
+    ) -> Result<Vec<(Effect, bool)>, Unreadable> {
         const LEVELS: [&str; 5] = ["allow", "expect", "warn", "deny", "forbid"];
         let (name_end, name) = attribute_name_token(attribute);
         if attribute
@@ -482,21 +486,22 @@ pub(crate) mod lint_levels {
                 continue;
             }
             let path = lint_path(entry).ok_or(Unreadable)?;
-            match what_a_lint_path_names(&path, lint) {
-                Named::TheLint => effects.push(Effect::Level {
-                    level,
-                    by_a_group: false,
-                    recorded,
-                }),
-                Named::AGroupOfIt => effects.push(Effect::Level {
-                    level,
-                    by_a_group: true,
-                    recorded,
-                }),
-                Named::Warnings => effects.push(Effect::Warnings),
-                Named::Other => {}
+            let by_a_group = match what_a_lint_path_names(&path, lint) {
+                Named::TheLint => false,
+                Named::AGroupOfIt => true,
+                Named::Warnings => {
+                    effects.push((Effect::Warnings, false));
+                    continue;
+                }
+                Named::Other => continue,
                 Named::Unknown => return Err(Unreadable),
-            }
+            };
+            let stated = Effect::Level {
+                level,
+                by_a_group,
+                recorded,
+            };
+            effects.push((stated, is_a_bare_name(&path, lint)));
         }
         Ok(effects)
     }
@@ -526,6 +531,11 @@ pub(crate) mod lint_levels {
             }
             rest = rest.strip_prefix("::")?.trim_start();
         }
+    }
+
+    fn is_a_bare_name(path: &[&str], lint: &str) -> bool {
+        lint.starts_with("clippy::")
+            && matches!(path, [name] if !PREFIXLESS_GROUP_ALIASES.contains(name))
     }
 
     fn what_a_lint_path_names(path: &[&str], lint: &str) -> Named {

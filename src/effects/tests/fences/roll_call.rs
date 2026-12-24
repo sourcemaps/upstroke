@@ -237,6 +237,14 @@ pub(in crate::effects::tests) fn an_undecided_prologue_is_no_fence_to_the_census
             "a platform the production valuations disagree on",
             "#![cfg_attr(unix, forbid(clippy::disallowed_methods))]\n",
         ),
+        (
+            "a `deny` without `clippy::`, which one Clippy takes and another does not know",
+            "#![deny(disallowed_methods)]\n",
+        ),
+        (
+            "a `forbid` without `clippy::`, which one Clippy takes and another does not know",
+            "#![forbid(disallowed_methods)]\n",
+        ),
     ] {
         let source = format!("{prologue}fn go() {{}}\n");
         let resolution = crate::effects::lint_levels::file_level_lint_resolution(&source, LINT);
