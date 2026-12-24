@@ -1,10 +1,10 @@
 ## 25. Export schema (`export-decisions`)
 
-Decided 2026-08-11, landed 2026-08-12. `upstroke export-decisions <run-id> [--format jsonl|csv]` emits a local schema-2 JSONL/CSV projection of one finished run: one logical row per recorded worker attempt, in raw `AttemptStarted` encounter order. JSONL is the default; CSV carries the same facts as a stable rectangular column set. Both go to stdout, leaving persistence and location to the caller. Consumers select behaviour from `schema_version`, never by assuming an open enum.
+`upstroke export-decisions <run-id> [--format jsonl|csv]` emits a local schema-2 JSONL/CSV projection of one finished run: one logical row per recorded worker attempt, in raw `AttemptStarted` encounter order. JSONL is the default; CSV carries the same facts as a stable rectangular column set. Both go to stdout, leaving persistence and location to the caller. Consumers select behaviour from `schema_version`, never by assuming an open enum.
 
 The command is local and read-only. It resolves an exact run id or unambiguous prefix by the run-directory rules, reads that run's event log and frozen `plan.normalized.json`, and uses the read-only liveness probe. It makes no HTTP request, switches no branch, acquires no run lock, and writes neither repository nor run record. It refuses a live run: a moving partial dataset is not a decision record. The liveness probe brackets the event-log read — the exporter reads the file again after the first pass and requires the exact text to be unchanged, so a resume observed anywhere across that window is a refusal rather than a row manufactured from a live attempt. A recoverable incomplete final line from a dead process remains exportable and is reported on stderr; stdout stays exclusively JSONL or CSV.
 
-This is an interpretation and calibration surface (§23.2), not a learned-router feed: learned routing stays parked under §21, and the export adds no upload, aggregation, scoring, ranking, model call, or live-tail mode.
+This is for interpretation and calibration (§23.2), not a feed for a learned router. The export adds no upload, aggregation, scoring, ranking, model call, or live-tail mode.
 
 ### Row construction and authority
 
@@ -14,7 +14,7 @@ A finished run may still contain a dangling start. It emits one row whose outcom
 
 `AttemptStarted` is the pre-spawn authority for adapter id, the CLI version observed at pre-flight (`preflight_cli_version`, exported as `adapter_cli_version`), full configured model slug, `effort`, pool, resumed-session identity, and `selection_origin`. Each `ReviewRecord` carries its own `preflight_cli_version` and `effort`. A run-level version map or finish-only copy is not a substitute: either loses the identity of an interrupted attempt or makes a later fact pre-execution authority.
 
-`SelectionOrigin` written to events is exactly `auto`, `user_override`, `pin`, or `exploration`. Current execution produces `auto` or `pin`; the other two are reserved for the v0.2 binder. `unknown` is never an event value — it is an exporter-derived sentinel for a legacy start that predates the field, and such an absence is never rewritten as `auto`.
+`SelectionOrigin` written to events is exactly `auto`, `user_override`, `pin`, or `exploration`. The engine records `auto` or `pin`; the other two are reserved. For a schema-4 run the exporter writes `user_override` when a person's answer put the attempt on the agent and model it ran on. `unknown` is never an event value — it is an exporter-derived sentinel for a legacy start that predates the field, and such an absence is never rewritten as `auto`.
 
 ### Schema 2
 
@@ -52,17 +52,13 @@ JSON types are normative. A "measured" field is a stored fact copied from the ev
 | `failure_reason` | string | yes | measured settlement prose; null on pass and on a dangling start |
 | `reviews` | array of review objects, below | never | measured review passes that actually ran, in recorded pass order; empty when none ran or the start dangles |
 
-**What an attempt's interval is not (schema 4).** A schema-4 run appends
-`attempt_started` when it admits the attempt, before the attempt acquires its
-per-agent and per-pool slot permit. So `attempt_started_at` to
-`attempt_finished_at` can include time spent waiting for a slot. Two rows whose
-intervals overlap did not necessarily run their workers at the same time. In
-the command-line scenario's case B (`max_per_agent = 1`), the attempt intervals
-overlap while the workers ran one after the other. Worker concurrency is
-measured from the role processes' own lifetimes, never from these timestamps.
-A successful schema-4 attempt's `attempt_finished_at` is its
-`candidate_prepared`. The order is the protected admission code's, and this
-paragraph describes it rather than changing it.
+**What an attempt's interval is not (schema 4).** A schema-4 run appends `attempt_started` when it
+admits the attempt, before the attempt acquires its per-agent and per-pool slot permit. So
+`attempt_started_at` to `attempt_finished_at` can include time spent waiting for a slot, and two
+rows whose intervals overlap did not necessarily run their workers at the same time: with
+`max_per_agent = 1` they ran one after the other. Worker concurrency is measured from the role
+processes' own lifetimes, never from these timestamps. A successful schema-4 attempt's
+`attempt_finished_at` is its `candidate_prepared`.
 
 **Which text a row carries (schema 4).** A schema-4 run joins each attempt to its task's entry in the run's registry. A `plan_amended` record (§26) replaces that entry's title, body, acceptance criteria and path hints, so a row's `task_title` and `task_features` are read from the entry as the log's fold held it when the row's `attempt_started` was appended: every `plan_amended` recorded before that start is applied, and none recorded after it. Rows of one task can therefore differ in `task_title`, `acceptance_count` and `path_hints`. An edit of the body alone changes no exported field, and no field names an amendment. Where the rest of this section says a title, a count, a path hint or a join comes from the frozen plan, a schema-4 row takes it from that entry.
 
@@ -113,4 +109,4 @@ Null scalars are empty cells; booleans are `true`/`false`; numbers use their JSO
 
 The four provenance classes are disjoint: exporter-supplied metadata (`schema_version` only); measured stored facts (raw events and the frozen plan — stored, not independently verified); deterministic derived values (the resumed boolean, outcome, category, evidence, legacy `unknown`, plan-array counts, dangling-start fields); and assumptions about valid input (the event log's append order defines attempt-start order; event timestamps and identities are well formed; the run id agrees with its `RunStarted`; every attempt task and every run-start chain joins exactly once to a task in the frozen plan; attempt/settlement identities pair uniquely; chain tiers are non-empty and `attempts_per` is positive; numeric values satisfy the types above; the frozen plan is the plan named by the run's recorded hash). Assumptions are not fallback permission: the exporter validates every join and invariant it relies on and fails loudly naming the run and offending identity. It never fills a gap from today's source plan, config, catalog, pricing table, or a provider call.
 
-The export schema version is independent of the event schema. Schema 2 was required when the public exhaustive failure domain gained `review_input_too_large` and `review_input_opaque`; a change to one schema does not imply a change to the other.
+The export schema version is independent of the event schema. A change to one does not imply a change to the other.

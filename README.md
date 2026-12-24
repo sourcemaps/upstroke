@@ -102,8 +102,8 @@ while you are present.
 Pools are user-level, in `~/.upstroke/pools.toml`, written by `upstroke connect`; routing, gates and
 budgets are repo-level, in `upstroke.toml`. Any of those settings can also be written once for the
 whole machine, in `~/.upstroke/upstroke.toml`: the repository's file is laid over it and wins
-wherever both speak. Zero config works; the configuration reference is
-[design/17](design/17_design_configuration_reference.md).
+wherever both speak, except that it can't widen a container you set up there. Zero config works;
+the configuration reference is [design/17](design/17_design_configuration_reference.md).
 ```toml
 [routing]
 fix = { chain = ["small", "mid", "frontier"], attempts_per = 2 }
