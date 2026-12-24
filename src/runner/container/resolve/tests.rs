@@ -626,17 +626,6 @@ fn a_mount_that_holds_a_link_on_the_way_or_its_missing_end_is_refused() {
         removed: Some(way.join("gone")),
         refused: vec![(way.to_path_buf(), way.join("gone"))],
     });
-    #[cfg(unix)]
-    check("loop", SETTINGS, |way, _| Layout {
-        folders: Vec::new(),
-        links: vec![
-            (way.join("second"), way.join("first")),
-            (way.join("first"), way.join("second")),
-        ],
-        leads_to: way.join("first"),
-        removed: None,
-        refused: vec![(way.to_path_buf(), way.join("first"))],
-    });
     // Where the links end today stays the first place, before the link on the way there.
     check("step-to-end-beside-it", SETTINGS, |way, _| Layout {
         folders: vec![way.join("end")],
@@ -828,7 +817,6 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
     /// What lies around the link at the withheld path.
     struct Layout {
         folders: Vec<PathBuf>,
-        file: Option<PathBuf>,
         /// Each other link's text and own path.
         links: Vec<(PathBuf, PathBuf)>,
         /// The text of the link at the withheld path, which is made last.
@@ -877,9 +865,6 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
         let layout = lay_out(&canonical_spelling(&world.root));
         for folder in &layout.folders {
             fs::create_dir_all(folder).expect("a folder outside every withheld path");
-        }
-        if let Some(file) = &layout.file {
-            fs::write(file, "file\n").expect("a file outside every withheld path");
         }
         for (_, link) in &layout.links {
             fs::create_dir_all(link.with_file_name("d")).expect("the folder beside a link");
@@ -930,14 +915,12 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
 
     check("long-text", SETTINGS, |root| Layout {
         folders: vec![root.join("elsewhere")],
-        file: None,
         links: vec![(root.join("elsewhere"), root.join("way/step"))],
         leads_to: winding(LIMIT, "../../way/step"),
         refused: vec![(root.join("way"), root.join("way/step"))],
     });
     check("two-long-texts", CHECKOUT, |root| Layout {
         folders: vec![root.join("way")],
-        file: None,
         links: vec![(
             winding(LIMIT * 3 / 4, "../way/gone"),
             root.join("first/one"),
@@ -952,7 +935,6 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
         let link = |index: usize| root.join(format!("hop-{index}")).join("link");
         Layout {
             folders: vec![root.join("elsewhere")],
-            file: None,
             links: (0..10)
                 .map(|index| {
                     let rest = if index == 9 {
@@ -974,10 +956,9 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
         let link = |index: usize| root.join("hops").join(index.to_string());
         Layout {
             folders: vec![root.join("elsewhere/inner")],
-            file: None,
-            links: (0..41)
+            links: (0..63)
                 .map(|index| {
-                    let text = if index == 40 {
+                    let text = if index == 62 {
                         root.join("elsewhere/inner")
                     } else {
                         link(index + 1)
@@ -995,7 +976,6 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
     // `..` leaves the folder the link leads to, and not the one that holds the link.
     check("back-out-of-a-linked-folder", SETTINGS, |root| Layout {
         folders: vec![root.join("elsewhere/inner"), root.join("elsewhere/next")],
-        file: None,
         links: vec![(root.join("elsewhere/inner"), root.join("way/folder"))],
         leads_to: root.join("way/folder/../next/gone"),
         refused: vec![(
@@ -1003,23 +983,8 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
             root.join("elsewhere/next/gone"),
         )],
     });
-    check("back-out-of-a-missing-name", SETTINGS, |root| Layout {
-        folders: vec![root.join("way")],
-        file: None,
-        links: Vec::new(),
-        leads_to: PathBuf::from("../../way/gone/../end"),
-        refused: vec![(root.join("way"), root.join("way/gone/../end"))],
-    });
-    check("back-out-of-a-file", SETTINGS, |root| Layout {
-        folders: vec![root.join("way")],
-        file: Some(root.join("way/file")),
-        links: Vec::new(),
-        leads_to: PathBuf::from("../../way/file/../end"),
-        refused: vec![(root.join("way"), root.join("way/file/../end"))],
-    });
     check("back-out-of-a-folder", SETTINGS, |root| Layout {
         folders: vec![root.join("way/dir"), root.join("elsewhere/end")],
-        file: None,
         links: Vec::new(),
         leads_to: root.join("way/dir/../../elsewhere/end"),
         refused: vec![(root.join("way"), root.join("way/dir"))],
@@ -1051,6 +1016,200 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
         failures.push(format!(
             "`long-name`: the context was to be refused with \"{begins}...{ends}\" and got {got:?}"
         ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where the walk can't follow a way to its end, a place on it would be missing from the list, so
+/// the run stops and names the place. The same mounts are accepted while the way is an ordinary one.
+#[cfg(any(unix, windows))]
+#[test]
+fn a_way_the_check_cannot_follow_to_its_end_stops_the_run() {
+    const CREDENTIALS: &str = "a host credential location; a per-agent credential volume is the \
+                               only credential channel into a container";
+    const SETTINGS: &str = "the file the private root's `upstroke.toml` names, which holds the \
+                            operator's settings for every repository";
+
+    fn bind(world: &MountWorld, credentials: &Path) -> Result<MountContext, UpstrokeError> {
+        MountContext::bind_with(
+            &world.repo,
+            fixtures::plain_checkout(&world.repo.join(".git")),
+            &world.private,
+            &[credentials.to_path_buf()],
+        )
+    }
+
+    /// What is wrong with the answer to a mount of `way`, which is to be accepted.
+    fn not_accepted(case: &str, context: &MountContext, way: &Path) -> Option<String> {
+        let (runtime, _trace) = ready_runtime();
+        let mounted = mounted_selection(vec![configured(way, "/data", false)]);
+        resolve_container(&runtime, &mounted, context)
+            .err()
+            .map(|refusal| {
+                format!("`{case}`: before the change a mount of `way` was refused: {refusal}")
+            })
+    }
+
+    /// What is wrong with `got`, which is to be a refusal that begins and ends so.
+    fn not_refused(
+        case: &str,
+        got: &Result<MountContext, UpstrokeError>,
+        begins: &str,
+        ends: &str,
+    ) -> Option<String> {
+        let right = matches!(
+            got,
+            Err(UpstrokeError::Refused { message })
+                if message.starts_with(begins) && message.ends_with(ends)
+        );
+        (!right).then(|| {
+            format!(
+                "`{case}`: the context was to be refused with \"{begins}...{ends}\" and got \
+                 {got:?}"
+            )
+        })
+    }
+
+    let mut failures = Vec::new();
+
+    let world = mount_world("mount-no-end-empty-path");
+    let way = canonical_spelling(&world.root).join("way");
+    fs::create_dir_all(&way).expect("a folder outside every withheld path");
+    failures.extend(not_accepted("empty path", &world.context(), &way));
+    failures.extend(not_refused(
+        "empty path",
+        &bind(&world, Path::new("")),
+        "[runner] mounts are configured, and `` cannot be looked at (",
+        &format!(
+            "). It lies on the way to ``, {CREDENTIALS}. So whether a mount reaches that path \
+             cannot be decided"
+        ),
+    ));
+
+    #[cfg(unix)]
+    {
+        use crate::workspace_manager::fixture::link_directory;
+
+        const MISSING: &str = "is not there, and the way goes back from it through `..`";
+
+        /// The case, the text of the link at the withheld path, what lies around it, and the place
+        /// and the reason of the refusal. The paths come from the world's root.
+        type Case = (
+            &'static str,
+            fn(&Path) -> PathBuf,
+            fn(&Path),
+            &'static str,
+            &'static str,
+        );
+        let cases: [Case; 5] = [
+            (
+                "missing name",
+                |_| PathBuf::from("../../way/gone/../end"),
+                |_| {},
+                "way/gone",
+                MISSING,
+            ),
+            (
+                "file",
+                |_| PathBuf::from("../../way/file/../end"),
+                |root| fs::write(root.join("way/file"), "file\n").expect("a file on the way"),
+                "way/file",
+                "is no directory, and the way goes back from it through `..`",
+            ),
+            // The program makes this folder itself later, and then the way leads into `way`.
+            (
+                "made later",
+                |_| PathBuf::from("containers/../../../way/end"),
+                |_| {},
+                "state/private/containers",
+                MISSING,
+            ),
+            (
+                "loop",
+                |root| root.join("way/first"),
+                |root| {
+                    link_directory(&root.join("way/second"), &root.join("way/first"));
+                    link_directory(&root.join("way/first"), &root.join("way/second"));
+                },
+                "way/second",
+                "is one link more than the 64 this check follows on one way",
+            ),
+            (
+                "65 links",
+                |root| root.join("hops/0"),
+                |root| {
+                    let hops = root.join("hops");
+                    fs::create_dir_all(&hops).expect("the folder of the links");
+                    for index in 0..63 {
+                        link_directory(
+                            &hops.join((index + 1).to_string()),
+                            &hops.join(index.to_string()),
+                        );
+                    }
+                    link_directory(&root.join("way"), &hops.join("63"));
+                },
+                "hops/63",
+                "is one link more than the 64 this check follows on one way",
+            ),
+        ];
+        for (index, (case, text, lay_out, place, reason)) in cases.into_iter().enumerate() {
+            let world = mount_world(&format!("mount-no-end-{index}"));
+            let root = canonical_spelling(&world.root);
+            let withheld = canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS);
+            let way = root.join("way");
+            fs::create_dir_all(&way).expect("a folder outside every withheld path");
+            lay_out(&root);
+            failures.extend(not_accepted(case, &world.context(), &way));
+            link_directory(&text(&root), &withheld);
+            failures.extend(not_refused(
+                case,
+                &bind(&world, &world.credentials),
+                &format!(
+                    "[runner] mounts are configured, and `{}` {reason}. It lies on the way to \
+                     `{}`, {SETTINGS}. ",
+                    root.join(place).display(),
+                    withheld.display()
+                ),
+                "So whether a mount reaches that path cannot be decided",
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_dir;
+
+        for (case, goes_back) in [("a full path", false), ("a text with `..`", true)] {
+            let world = mount_world(&format!("mount-no-end-windows-{goes_back}"));
+            let root = canonical_spelling(&world.root);
+            let withheld = canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS);
+            let way = root.join("way");
+            fs::create_dir_all(way.join("end")).expect("a folder outside every withheld path");
+            failures.extend(not_accepted(case, &world.context(), &way));
+            let text = if goes_back {
+                PathBuf::from(r"..\..\way\end")
+            } else {
+                way.join("end")
+            };
+            symlink_dir(&text, &withheld).expect("a directory link at the withheld path");
+            let got = bind(&world, &world.credentials);
+            if goes_back {
+                failures.extend(not_refused(
+                    case,
+                    &got,
+                    &format!(
+                        "[runner] mounts are configured, and `{}` is a link whose text goes back \
+                         through `..`, which this check does not follow on Windows; give the link \
+                         a full path. It lies on the way to `{}`, {SETTINGS}. ",
+                        withheld.display(),
+                        withheld.display()
+                    ),
+                    "So whether a mount reaches that path cannot be decided",
+                ));
+            } else if let Err(error) = got {
+                failures.push(format!("`{case}`: no context was bound: {error}"));
+            }
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

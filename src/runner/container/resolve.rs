@@ -315,7 +315,7 @@ impl MountContext {
     ///
     /// # Errors
     ///
-    /// [`UpstrokeError::Refused`] when a name on the way to one of `paths` cannot be looked at, so
+    /// [`UpstrokeError::Refused`] when the way to one of `paths` cannot be followed to its end, so
     /// that a way that is known only in part never reads as a whole one.
     pub(crate) fn withholding(
         mut self,
@@ -325,11 +325,10 @@ impl MountContext {
         if let Some(excluded) = &mut self.excluded {
             for path in paths {
                 let path = path.as_ref();
-                let places = places_of(path).map_err(|(place, error)| UpstrokeError::Refused {
+                let places = places_of(path).map_err(|(place, reason)| UpstrokeError::Refused {
                     message: format!(
-                        "[runner] mounts are configured, and `{}` cannot be looked at ({error}). \
-                         It lies on the way to `{}`, {}. So whether a mount reaches that path \
-                         cannot be decided",
+                        "[runner] mounts are configured, and `{}` {reason}. It lies on the way to \
+                         `{}`, {}. So whether a mount reaches that path cannot be decided",
                         place.display(),
                         path.display(),
                         exclusion.describe()
@@ -377,9 +376,9 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
     locations
 }
 
-/// How many links [`places_of`] follows for one path, which also ends a loop. At the next link the
-/// walk stops and keeps the places it has. It is more than Linux, macOS or Windows follows, so a
-/// path with more links opens on none of them.
+/// How many links [`places_of`] follows for one path, which also ends a loop. The next link is an
+/// error. It is more than Linux, macOS or Windows follows at once, but a program that opens a path
+/// in two steps gets through more, so the walk doesn't pass over what lies behind that link.
 const FOLLOWED_LINKS: usize = 64;
 
 /// One place of a withheld path ([`places_of`]).
@@ -438,18 +437,24 @@ fn parts_from_the_last(path: &Path) -> impl Iterator<Item = Part> {
 /// name. The system limits the length of one path it is asked about, and not of a way that it goes
 /// itself, so it still opens a path whose links would make one that is too long to ask about.
 ///
+/// At each name the walk records a place at or below the folder it stands in, or returns an error.
+///
 /// # Errors
 ///
-/// The place that cannot be looked at and the system's error for it, because what lies behind it is
-/// not known. That nothing is at a place is no error: the way ends there.
-fn places_of(path: &Path) -> Result<Vec<Place>, (PathBuf, io::Error)> {
+/// The place where the walk can't go on and the reason, because what lies behind that place is not
+/// known: it can't be looked at, it is one link more than [`FOLLOWED_LINKS`], the way goes back
+/// through `..` from a name that isn't there or is no directory, or, on Windows, from a link's text.
+/// That nothing is at a place is no error by itself: when only names are to come, the way ends
+/// there.
+fn places_of(path: &Path) -> Result<Vec<Place>, (PathBuf, String)> {
     let mut places = vec![Place::Resolved(canonical_spelling(path))];
     let mut give = |place: Place| {
         if !places.contains(&place) {
             places.push(place);
         }
     };
-    let start = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let unseen = |error: io::Error| format!("cannot be looked at ({error})");
+    let start = std::path::absolute(path).map_err(|error| (path.to_path_buf(), unseen(error)))?;
     // The next part is the last of these.
     let mut to_come: Vec<Part> = parts_from_the_last(&start).collect();
     let mut reached = PathBuf::new();
@@ -482,19 +487,46 @@ fn places_of(path: &Path) -> Result<Vec<Place>, (PathBuf, io::Error)> {
             {
                 None
             }
-            Err(error) => return Err((place(), error)),
+            Err(error) => return Err((place(), unseen(error))),
         };
         match kind {
             Some(kind) if kind.is_symlink() => {
                 if followed == FOLLOWED_LINKS {
-                    return Ok(places);
+                    return Err((
+                        place(),
+                        format!(
+                            "is one link more than the {FOLLOWED_LINKS} this check follows on one \
+                             way"
+                        ),
+                    ));
                 }
                 followed += 1;
                 give(Place::Link(place()));
-                let text = next.read_link().map_err(|error| (place(), error))?;
+                let text = next.read_link().map_err(|error| (place(), unseen(error)))?;
+                // Windows may take `..` off the text before it follows anything.
+                if cfg!(windows) && text.components().any(|part| part == Component::ParentDir) {
+                    return Err((
+                        place(),
+                        "is a link whose text goes back through `..`, which this check does not \
+                         follow on Windows; give the link a full path"
+                            .to_owned(),
+                    ));
+                }
                 to_come.extend(parts_from_the_last(&text));
             }
             Some(kind) if kind.is_dir() || to_come.is_empty() => reached = next,
+            // Names alone stay below this place. `..` leaves it for one that isn't known yet.
+            _ if to_come.iter().any(|part| matches!(part, Part::Up)) => {
+                let what = if kind.is_some() {
+                    "is no directory"
+                } else {
+                    "is not there"
+                };
+                return Err((
+                    place(),
+                    format!("{what}, and the way goes back from it through `..`"),
+                ));
+            }
             // Nothing is there, or nothing that the rest of the way could go through.
             _ => {
                 let mut end = place();
