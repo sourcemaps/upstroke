@@ -2938,10 +2938,11 @@ not_an_effect = [
 #
 # An effect can change a file, another process or process-wide state, reach
 # another process, or open, signal or close a kernel object others can depend
-# on, or take the signal of one, or cancel a request that another caller made.
-# It is judged by what the function can do, not by today's callers or by
-# `clippy.toml`. Reading and querying are not effects by themselves, and neither
-# is setting one's own handle's mode.
+# on, or take the signal of one, or take bytes that another reader could be
+# waiting for, or set how an end of a pipe waits or sends, or cancel a request
+# that another caller made. It is judged by what the function can do, not by
+# today's callers or by `clippy.toml`. A read or a query that does none of this,
+# and so takes nothing away and signals nothing, is not an effect.
 #
 # The table has three classes:
 #   * `effect`: an effect that `clippy.toml` denies. Each has one
@@ -2990,9 +2991,7 @@ not_an_effect = [
 # `include!` is no limit: another test of the policy refuses it in every scanned
 # source, and this one refuses a `use` of it, which could rename it.
 #
-# Some functions in `not_an_effect` could look like effects:
-#   * `SetNamedPipeHandleState` sets the mode of a handle the caller has.
-#   * `ReadFile` reads.
+# One function in `not_an_effect` could look like an effect:
 #   * `LocalFree` frees memory the caller holds and touches no kernel object.
 [windows_sys]
 not_an_effect = [
@@ -3103,7 +3102,6 @@ not_an_effect = [
     "Win32::Storage::FileSystem::OPEN_EXISTING",
     "Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX",
     "Win32::Storage::FileSystem::READ_CONTROL",
-    "Win32::Storage::FileSystem::ReadFile",
     "Win32::Storage::FileSystem::SECURITY_DELEGATION",
     "Win32::Storage::FileSystem::SECURITY_IDENTIFICATION",
     "Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT",
@@ -3130,7 +3128,6 @@ not_an_effect = [
     "Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS",
     "Win32::System::Pipes::PIPE_TYPE_BYTE",
     "Win32::System::Pipes::PIPE_WAIT",
-    "Win32::System::Pipes::SetNamedPipeHandleState",
     "Win32::System::Threading::CREATE_SUSPENDED",
     "Win32::System::Threading::GetCurrentProcess",
     "Win32::System::Threading::GetProcessTimes",
@@ -3268,6 +3265,11 @@ files = ["src/util.rs"]
 why_not_denied = "Its one caller, `windows_fsync_dir`, syncs a directory it opened itself, in a module that has the lint allowance."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::ReadFile"
+files = ["src/agent/proc/pipe_io.rs", "src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Both files in its row have the lint allowance, so a denial would stop neither."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::Storage::FileSystem::SetFileInformationByHandle"
 files = ["src/runner/container/tests.rs", "src/workspace_manager/tests.rs"]
 why_not_denied = "Only tests call it, to leave a file or a directory pending deletion, and their modules have the lint allowance."
@@ -3301,6 +3303,11 @@ why_not_denied = "Its one caller, `run_overlapped`, asks about its own operation
 path = "Win32::System::Pipes::CreatePipe"
 files = ["src/agent/proc/pipe_io.rs"]
 why_not_denied = "Its one file has the lint allowance, and the pipe it makes has no name that another process could open."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Pipes::SetNamedPipeHandleState"
+files = ["src/agent/proc/pipe_io.rs"]
+why_not_denied = "Its one file has the lint allowance, so a denial would not stop it."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::Threading::CreateEventW"

@@ -163,11 +163,11 @@ disallowed-methods = [
     # linked: the msvc-target clippy run enforces them, and `effects::tests::
     # socket_denials_refuse_types_and_constructors` proves each refusal on Windows.
     #
-    # Five calls that a pipe is used with are deliberately absent. Three of them,
-    # `CreatePipe`, `CreateFileW` and `WriteFile`, are effects that are not
-    # denied: their `[[windows_sys.undenied_effect]]` rows in
-    # `effects/wrappers.toml` say why, and hold the files that may name them. The
-    # other two, `SetNamedPipeHandleState` and `ReadFile`, are no effects.
+    # Five calls that a pipe is used with are deliberately absent: `CreatePipe`,
+    # `CreateFileW`, `ReadFile`, `SetNamedPipeHandleState` and `WriteFile`. All
+    # five are effects that are not denied: their
+    # `[[windows_sys.undenied_effect]]` rows in `effects/wrappers.toml` say why,
+    # and hold the files that may name them.
     #
     # A denial says nothing in a module whose allow covers this lint. There the
     # `[windows_sys]` table of `effects/wrappers.toml` holds: it has a row for
