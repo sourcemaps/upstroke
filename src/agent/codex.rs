@@ -363,13 +363,17 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     // Codex runs a command that a user's own rule allows outside the sandbox named above. This
     // leaves out all of the user's rules, those that forbid a command included.
     args.push("--ignore-rules".to_owned());
-    if run.profile.permissions == PermissionMode::ReadOnly {
-        // Where an administrator lists the allowed permission profiles, Codex does not count
-        // `--sandbox` as a choice and can take a profile that writes. This names the read-only one
-        // too.
-        args.push("-c".to_owned());
-        args.push(r#"default_permissions=":read-only""#.to_owned());
-    }
+    // Where an administrator lists the allowed permission profiles, Codex does not count
+    // `--sandbox` as a choice and can take a wider profile. This names the sandbox's own profile
+    // too. Without such a list `--sandbox` decides, and the user's sandbox settings apply.
+    args.push("-c".to_owned());
+    args.push(
+        match run.profile.permissions {
+            PermissionMode::Edit => r#"default_permissions=":workspace""#,
+            PermissionMode::ReadOnly => r#"default_permissions=":read-only""#,
+        }
+        .to_owned(),
+    );
     // Codex lists the skills of an untrusted repository too, and tells the model to use one that
     // fits; this setting turns the whole list off, the user's own skills included.
     args.push("-c".to_owned());
@@ -1150,6 +1154,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             r#"approval_policy="never""#,
             "--ignore-rules",
         ];
+        let edit = ["-c", r#"default_permissions=":workspace""#];
         let read_only = ["-c", r#"default_permissions=":read-only""#];
         let after = [
             "-c",
@@ -1180,7 +1185,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         let expected = vec![
             (
                 "fresh Edit",
-                list(&["exec", "--sandbox", "workspace-write"], &[]),
+                list(&["exec", "--sandbox", "workspace-write"], &edit),
             ),
             (
                 "fresh ReadOnly",
@@ -1196,7 +1201,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                         "resume",
                         "019ff122-4d61",
                     ],
-                    &[],
+                    &edit,
                 ),
             ),
             (
@@ -1209,10 +1214,9 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox, checkout and approval policy, take no \
-             command rules of the user's, list no skills, and turn off the web tool, the \
-             account's apps, the plugins and the memories; a read-only one also names Codex's \
-             read-only profile"
+            "every attempt must name its own sandbox and Codex's profile for it, its checkout and \
+             approval policy, take no command rules of the user's, list no skills, and turn off the \
+             web tool, the account's apps, the plugins and the memories"
         );
     }
 
@@ -1342,6 +1346,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 "-c",
                 r#"approval_policy="never""#,
                 "--ignore-rules",
+                "-c",
+                r#"default_permissions=":workspace""#,
                 "-c",
                 "skills.include_instructions=false",
                 "-c",
