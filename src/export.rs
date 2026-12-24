@@ -1081,7 +1081,8 @@ mod tests {
         assert!(!arm.replace(warnings, "").contains("print"), "{arm}");
     }
 
-    // A writer that takes `left` calls of `write` and fails on every later one.
+    // A writer that takes `left` calls of `write`, fails on the next one and takes
+    // every call after it: an error that is dropped is not reported by a later call.
     struct Breaks {
         left: usize,
     }
@@ -1093,7 +1094,10 @@ mod tests {
                     self.left = left;
                     Ok(buf.len())
                 }
-                None => Err(std::io::Error::other("the reader went away")),
+                None => {
+                    self.left = usize::MAX;
+                    Err(std::io::Error::other("the reader went away"))
+                }
             }
         }
 
