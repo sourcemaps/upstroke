@@ -2938,11 +2938,13 @@ not_an_effect = [
 #
 # An effect can change a file, another process or process-wide state, reach
 # another process, or open, signal or close a kernel object others can depend
-# on, or take the signal of one, or take bytes that another reader could be
-# waiting for, or set how an end of a pipe waits or sends, or cancel a request
-# that another caller made. It is judged by what the function can do, not by
-# today's callers or by `clippy.toml`. A read or a query that does none of this,
-# and so takes nothing away and signals nothing, is not an effect.
+# on. It can also change anything else about a kernel object that another holder
+# of it can notice: for example, take its signal, take bytes that another reader
+# could be waiting for, set how an end of a pipe waits or sends, cancel a
+# request that another caller made, move the position of a listing, or set free
+# a notice that the holder waits for. It is judged by what the function can do,
+# not by today's callers or by `clippy.toml`. A read or a query that does none
+# of this, and so takes nothing away and signals nothing, is not an effect.
 #
 # The table has three classes:
 #   * `effect`: an effect that `clippy.toml` denies. Each has one
@@ -3092,7 +3094,6 @@ not_an_effect = [
     "Win32::Storage::FileSystem::FileDispositionInfoEx",
     "Win32::Storage::FileSystem::FileIdInfo",
     "Win32::Storage::FileSystem::GetFileInformationByHandle",
-    "Win32::Storage::FileSystem::GetFileInformationByHandleEx",
     "Win32::Storage::FileSystem::GetFileType",
     "Win32::Storage::FileSystem::GetFinalPathNameByHandleW",
     "Win32::Storage::FileSystem::GetShortPathNameW",
@@ -3113,8 +3114,6 @@ not_an_effect = [
     "Win32::System::Console::CTRL_SHUTDOWN_EVENT",
     "Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD",
     "Win32::System::Diagnostics::ToolHelp::THREADENTRY32",
-    "Win32::System::Diagnostics::ToolHelp::Thread32First",
-    "Win32::System::Diagnostics::ToolHelp::Thread32Next",
     "Win32::System::IO::OVERLAPPED",
     "Win32::System::JobObjects::IsProcessInJob",
     "Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION",
@@ -3122,7 +3121,6 @@ not_an_effect = [
     "Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
     "Win32::System::JobObjects::JobObjectBasicAccountingInformation",
     "Win32::System::JobObjects::JobObjectExtendedLimitInformation",
-    "Win32::System::JobObjects::QueryInformationJobObject",
     "Win32::System::Pipes::PIPE_NOWAIT",
     "Win32::System::Pipes::PIPE_READMODE_BYTE",
     "Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS",
@@ -3265,6 +3263,11 @@ files = ["src/util.rs"]
 why_not_denied = "Its one caller, `windows_fsync_dir`, syncs a directory it opened itself, in a module that has the lint allowance."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetFileInformationByHandleEx"
+files = ["src/rundir/scratch_tree.rs", "src/runner/container/resolve.rs"]
+why_not_denied = "Its two callers, `windows_directory_id` in `rundir::scratch_tree` and `source_identity` in `runner::container::resolve`, ask for the file identity alone, and the second module forbids `clippy::disallowed_methods` outside tests, so a denial would take that fence down, while the first has the lint allowance."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::Storage::FileSystem::ReadFile"
 files = ["src/agent/proc/pipe_io.rs", "src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Both files in its row have the lint allowance, so a denial would stop neither."
@@ -3285,6 +3288,16 @@ files = ["src/agent/proc.rs"]
 why_not_denied = "Its one caller, `primary_thread`, asks for the thread list alone, to find the first thread of a child its module has just made, and that module has the lint allowance."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::System::Diagnostics::ToolHelp::Thread32First"
+files = ["src/agent/proc.rs"]
+why_not_denied = "Its one caller, `primary_thread`, begins the walk of a snapshot that it took itself and hands to nobody, and its module has the lint allowance, so a denial would not stop it."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::Diagnostics::ToolHelp::Thread32Next"
+files = ["src/agent/proc.rs"]
+why_not_denied = "Its one caller, `primary_thread`, goes on with the walk of a snapshot that it took itself and hands to nobody, until it finds a thread of the process it was asked about, and its module has the lint allowance, so a denial would not stop it."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::System::IO::CancelIoEx"
 files = ["src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Its one caller, `run_overlapped`, names the one operation of its own that it cancels, and other modules reach it only through `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, which `clippy.toml` denies as wrappers."
@@ -3298,6 +3311,11 @@ why_not_denied = "Only one test reaches it, through its helper `plant_foreign_re
 path = "Win32::System::IO::GetOverlappedResult"
 files = ["src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Its one caller, `run_overlapped`, asks about its own operation, whose event is a manual-reset one, so it takes no signal from anyone, and other modules reach it only through `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, which `clippy.toml` denies as wrappers."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::JobObjects::QueryInformationJobObject"
+files = ["src/agent/proc.rs"]
+why_not_denied = "Its one caller, `real_query_accounting`, asks for the accounting figures alone, about a job that its module made and gave no completion port, and that module has the lint allowance, so a denial would not stop it."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::Pipes::CreatePipe"
