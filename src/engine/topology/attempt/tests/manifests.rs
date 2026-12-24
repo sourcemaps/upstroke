@@ -1680,6 +1680,115 @@ fn a_declared_deletion_of_an_ignore_file_is_asked_about_again() {
     );
 }
 
+#[test]
+fn a_repository_uncovered_between_two_declared_resolutions_is_refused() {
+    // A repair that conflicts at the `.gitignore` that hides `sub/nested/` and
+    // at the file `sub`. The worker puts a folder in the place of `sub` with a
+    // repository at `sub/nested`, declares the ignore file deleted and `sub`
+    // resolved. The first asking passes, because Git ignores the repository;
+    // the first resolution removes the ignore file, and the second would make
+    // `git add` walk the folder and enter the repository, so the staging asks
+    // before it. Without a repository the capture completes.
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    for left in ["nothing", "no-commit", "one-commit", "git-file"] {
+        let name = format!("uncovered-between-{left}");
+        let mut run = Run::started(&name);
+        let mut process = Process::new();
+        let head = run.fixture.head.clone();
+        let side = |parent: &str, side: &str| {
+            run.commit_changing(
+                parent,
+                &[
+                    (".gitignore", Some(&format!("sub/nested/\n# {side}\n"))),
+                    ("sub", Some(&format!("{side}\n"))),
+                ],
+                &format!("{name}-{side}"),
+            )
+        };
+        let ancestor = side(&head, "ancestor");
+        let base = side(&ancestor, "base");
+        let candidate = side(&ancestor, "candidate");
+        let (dispatched, plan) = repair_from(&mut run, &base, &candidate);
+        let worktree = &dispatched.worktree;
+        assert_eq!(unmerged_paths(worktree), [".gitignore", "sub"], "{left}");
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the repair's attempt starts");
+        write_file(&worktree.join(".gitignore"), b"sub/nested/\n");
+        remove_file(&worktree.join("sub"));
+        write_file(&worktree.join("sub/plain.txt"), b"the worker's\n");
+        let nested = worktree.join("sub/nested");
+        if left != "nothing" {
+            write_file(&nested.join("inner.txt"), b"not committed\n");
+        }
+        match left {
+            "no-commit" => {
+                git(&nested, &["init", "-q"]);
+            }
+            "one-commit" => leave_a_repository_with_one_commit(&nested),
+            "git-file" => {
+                let outside = run.fixture.root.join("outside-repository");
+                let outside = outside.to_str().expect("a fixture path is UTF-8");
+                git(&nested, &["init", "-q", "--separate-git-dir", outside]);
+                leave_a_repository_with_one_commit(&nested);
+                assert!(nested.join(".git").is_file(), "a file names the repository");
+            }
+            _ => {}
+        }
+        declare(worktree, "deleted .gitignore\nresolved sub\n");
+
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| {
+                panic!("{left}: the staging ends with an answer, and it failed: {error}")
+            });
+        assert_eq!(
+            run.count_after(mark, STAGE, HookPhase::Before),
+            1,
+            "{left}: the first asking passed, so the staging was reached"
+        );
+        let recorded = git(worktree, &["ls-files", "--stage"]);
+        assert!(!recorded.contains("160000 "), "{left}: {recorded}");
+        if left == "nothing" {
+            assert_eq!(capture.refused, None, "{left}");
+            let names = tree_names(worktree, &capture.tree);
+            assert!(
+                names.iter().any(|held| held == "sub/plain.txt"),
+                "{names:?}"
+            );
+            assert!(!names.iter().any(|held| held == ".gitignore"), "{names:?}");
+        } else {
+            let refusal = capture
+                .refused
+                .clone()
+                .unwrap_or_else(|| panic!("{left}: the capture refuses: {capture:?}"));
+            assert!(
+                refusal.starts_with(&a_repository_inside_the_worktree("sub/nested")),
+                "{left}: {refusal}"
+            );
+            assert_eq!(
+                unmerged_paths(worktree),
+                ["sub"],
+                "{left}: the ignore file's deletion is staged and the folder is not"
+            );
+            assert_eq!(capture.tree, tree_of(&run, &base), "{left}");
+            let diff = run
+                .fixture
+                .manager
+                .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+                .expect("diff");
+            assert!(diff.trim().is_empty(), "{left}: {diff}");
+            assert!(
+                worktree.join(RESOLUTION_MANIFEST).is_file(),
+                "{left}: the manifest stands"
+            );
+        }
+        assert!(process.balances(), "{left}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_declared_deletion_of_an_override_is_asked_about_again() {

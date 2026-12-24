@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, HookPhase, ObjectSite, SubEffectPoint};
-use crate::workspace::{WayTo, Workspace};
+use crate::workspace::{RepositoryAnswer, WayTo, Workspace};
 
 use super::{
     DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, ResolutionKind, Slot,
@@ -239,8 +239,14 @@ impl WorkspaceManager {
     /// that repository or store a filtered file as it stands, nor the
     /// manifest's removal.
     ///
-    /// No question is asked between two declared resolutions, and none can be
-    /// asked inside one command. An attributes file that leaves the index there
+    /// Between two declared resolutions one question is asked, and only in one
+    /// place: before a path declared resolved at which a folder stands, whether
+    /// a repository stands in the worktree
+    /// ([`Self::problem_before_resolution`]). `git add` walks such a folder, and
+    /// an ignore file that an earlier resolution removed can have hidden a
+    /// repository in it. No other resolution walks one. No question about a
+    /// filter is asked there, and none can be asked inside one command.
+    /// An attributes file that leaves the index there
     /// can uncover a filter for a file that the next resolution, or the same
     /// command, then reads. No configured filter starts: each of these commands
     /// runs with every filter and merge driver the configuration names switched
@@ -297,8 +303,8 @@ impl WorkspaceManager {
     /// that record exactly when no completed capture leaves one behind. A
     /// capture that refuses the worktree before anything is staged, or refuses
     /// the manifest, never reaches this funnel and leaves it standing with
-    /// nothing staged; one that this funnel refuses after the declared
-    /// resolutions leaves it standing with only those staged, and the changes
+    /// nothing staged; one that this funnel refuses after a declared resolution
+    /// leaves it standing with at most those staged, and the changes
     /// under a directory it displaced; one that fails inside this funnel before
     /// the removal — the declared staging, the displaced staging or the `add
     /// -A` returning a Git error — leaves it standing with whatever was staged.
@@ -313,7 +319,7 @@ impl WorkspaceManager {
     ///
     /// `None` when it staged the candidate; `Some` with the sentence for the
     /// person when a question asked again found something, the worktree then
-    /// holding only the declared resolutions staged, and, when it was the one
+    /// holding at most the declared resolutions staged, and, when it was the one
     /// before the `add -A`, the changes under a directory the manifest
     /// displaced. A stop is no error: the caller parks the attempt with the
     /// sentence.
@@ -342,7 +348,12 @@ impl WorkspaceManager {
             EffectSiteId::Object(ObjectSite::CandidateStage),
             || {
                 self.revalidate_acted_through(Primitive::CandidateStage, Some(slot), None)?;
-                for resolution in resolutions {
+                for (done, resolution) in resolutions.iter().enumerate() {
+                    if done > 0 {
+                        if let Some(problem) = self.problem_before_resolution(&path, resolution)? {
+                            return Ok(Some(problem));
+                        }
+                    }
                     self.git_ok(&path, &self.resolution_argv(&path, resolution)?)?;
                 }
                 let name = self.manifest_name(&path)?;
@@ -435,6 +446,40 @@ impl WorkspaceManager {
             }
         }
         Ok(argv)
+    }
+
+    /// [`Self::candidate_stage`]'s question before a declared resolution that
+    /// follows another one in the worktree at `path`, as a sentence for the
+    /// person who is asked; `None` when it finds nothing.
+    ///
+    /// It asks only before a path declared resolved at which a folder may stand
+    /// (`Workspace::a_folder_may_stand_at`), and only the three questions about
+    /// repositories (`Workspace::repository_problem`). None of these reads
+    /// starts Git inside a nested repository or runs a filter.
+    ///
+    /// The answer is read from the slot's index, so it is checked as it is
+    /// returned ([`Self::answered_whole`]).
+    fn problem_before_resolution(
+        &self,
+        path: &Path,
+        resolution: &DeclaredResolution,
+    ) -> Result<Option<String>, UpstrokeError> {
+        if resolution.kind != ResolutionKind::Resolved {
+            return Ok(None);
+        }
+        let worktree = Workspace::open_work_tree(path, &self.base)?;
+        if !worktree.a_folder_may_stand_at(&resolution.path) {
+            return Ok(None);
+        }
+        let problem = match worktree.repository_problem()? {
+            RepositoryAnswer::Problem(problem) => Some(problem),
+            RepositoryAnswer::Held(_) => None,
+        };
+        self.answered_whole(
+            path,
+            "the staging's read of the repositories before a declared resolution",
+            problem,
+        )
     }
 
     /// [`Self::candidate_stage`]'s question after the declared resolutions

@@ -416,7 +416,10 @@ declares deleted is not such a path, because the engine only removes it, and nei
 manifest. The engine removes a declared deletion's file only when every folder on its way is a real
 one, never through a link. A repair's declared resolutions change the index, and so does a manifest
 that displaces a directory. Either can uncover any of these, so after each of the two the capture
-asks again, and on a hit it stages nothing more. On Windows the question about a repository goes
+asks again, and on a hit it stages nothing more. Between two declared resolutions it asks again only
+about repositories and paths it cannot look at, and only before it stages a folder that stands at a
+path declared resolved, because no other resolution makes Git walk a folder.
+On Windows the question about a repository goes
 through a junction or a link to a folder, because Git goes through a junction. It also refuses a
 worktree in which it cannot look at a path the index records, because a folder is closed to it, the
 absolute path is too long for the system, or the look fails in another way. A name of more than 255
@@ -427,7 +430,8 @@ submodule in the captured tree and in the index before it runs `git status`.
 
 On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
 the workspace manager also switches off by name each filter and merge driver that the configuration
-read in that slot names. No question is asked between two declared resolutions, or inside one
+read in that slot names.
+No question about a filter is asked between two declared resolutions, or inside one
 command that takes an attributes file out of the index, so there these switches alone keep an
 uncovered filter from starting. A file under a filter is then stored as it stands, and the task
 parks because the next question or the captured tree names the filter. A path under a merge driver

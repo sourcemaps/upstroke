@@ -287,6 +287,16 @@ impl Workspace {
         Ok(WayTo::Real)
     }
 
+    /// Whether staging `path`, as the index spells it, can make Git walk a
+    /// folder: one stands there, on Windows a link to one among them, or the
+    /// look failed and does not say that nothing stands there.
+    pub(crate) fn a_folder_may_stand_at(&self, path: &str) -> bool {
+        let looked = self.look(path.as_bytes());
+        looked.is_real_directory()
+            || looked.is_windows_folder_link()
+            || matches!(looked, Looked::Refused(_))
+    }
+
     /// The third question's walk over the paths the index records, each path
     /// once however many stages record it. Each leading directory is looked at
     /// with `symlink_metadata`, from the root down, and a leading directory

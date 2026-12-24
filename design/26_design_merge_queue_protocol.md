@@ -391,6 +391,8 @@ the index records (§15). A `.git` in a directory in which the index still
 records a file is no such repository. The capture asks about repositories, and
 about paths it cannot look at, before it reads the conflict. It asks about
 filters once it has read the manifest, leaving out the paths declared deleted.
+With one declared resolution staged, it asks about repositories again before it
+stages a folder at a path declared resolved.
 It asks everything again after it stages the declared resolutions, and again
 after it stages the changes under a directory the manifest displaced; nothing of
 the engine's changes the index between the last question and the staging of the
