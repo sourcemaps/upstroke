@@ -8,7 +8,7 @@ reviewed_sha: 2467df322b17ba8ee93eb345e1a19367c0b75e37
 location: src/agent/proc/tests.rs:879
 provenance: pre_existing
 first_bad:
-guard: the project owner / the round that next opens `kill_tree`'s Unix group settlement. Filed as its own fingerprint rather than as a member of `CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES`: that row names four members and this is none of them
+guard: the project owner / the round that next opens `kill_tree`'s Unix group settlement. Filed as its own fingerprint rather than as a member of `CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES`: that row, now closed, names four members and this is none of them
 ---
 
 ## Failure sequence
@@ -34,6 +34,7 @@ Derived by reading every failed and every cancelled `test (macos-latest)` job lo
 2026-09-06/13 window — 296 distinct logs — not by grepping for a mention.
 
 **Why this is a row and not a member of an existing one.** `CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES`
+(closed: `9bdb7b74:findings/P1_liveness_202609031117_intermittent-kill-settle-and-residue-failures.md`)
 limits itself to four named fingerprints — `W2-MACOS-HOST-CONTAINMENT-ROLE-GROUP`,
 `PR104-WINDOWS-SETTLE-PATH-HINT`, `PR107-WINDOWS-SETTLE-REPLAY-ALREADYSTARTED`,
 `PR107-LINUX-WORKSPACE-RESIDUE-EMPTY-GITDIR` — and this test is none of them; the macOS member is
