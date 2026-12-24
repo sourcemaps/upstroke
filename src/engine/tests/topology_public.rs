@@ -252,6 +252,17 @@ fn a_schema_4_resume_proves_its_owner_and_commit_records_before_it_writes_its_in
     resume_refusals_and_proofs::run_a_schema_4_resume_proves_its_owner_and_commit_records_before_it_writes_its_include();
 }
 
+#[test]
+fn a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_does_not_look_into_an_execution_root_it_has_not_verified() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_does_not_look_into_an_execution_root_it_has_not_verified();
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned by the recorded-shell guards, in a process whose PATH holds a fake shell"]

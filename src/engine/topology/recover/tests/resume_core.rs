@@ -192,6 +192,12 @@ fn resume_with_explicit_private_root_mismatch_refused_before_any_lock() {
 }
 
 #[test]
+fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written() {
+    records_and_barrier::a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written(
+    );
+}
+
+#[test]
 fn malformed_recorded_locator_refused_before_any_lock() {
     records_and_barrier::malformed_recorded_locator_refused_before_any_lock();
 }

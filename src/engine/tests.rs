@@ -172,6 +172,17 @@ fn workspace_prepared_pin_target(
     workspace.prepared_pin_target(pin_ref)
 }
 
+fn workspace_ensure_run_exclusions(workspace: &Workspace) -> Result<(), UpstrokeError> {
+    workspace.ensure_run_exclusions()
+}
+
+fn workspace_recorded_objects_scope(
+    workspace: &Workspace,
+    private_root: Option<&Path>,
+) -> Result<crate::runner::host::ManagedRepository, UpstrokeError> {
+    workspace.recorded_objects_scope(private_root)
+}
+
 fn fs_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     fs::write(path, contents)
 }
@@ -211,6 +222,11 @@ fn fs_set_permissions(path: impl AsRef<Path>, perm: fs::Permissions) -> std::io:
 #[cfg(unix)]
 fn fs_symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(unix)]
+fn fs_hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    fs::hard_link(original, link)
 }
 
 fn fs_create_file(path: impl AsRef<Path>) -> std::io::Result<fs::File> {

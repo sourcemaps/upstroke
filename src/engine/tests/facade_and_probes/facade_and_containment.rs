@@ -133,23 +133,16 @@ pub(super) fn run_the_engine_facade_exposes_exactly_the_items_the_packet_enumera
     assert_eq!(
         top_level_public_fns(source),
         BTreeSet::new(),
-        "the engine facade declares a public function of its own again; its six entry points \
+        "the engine facade declares a public function of its own again; its four entry points \
          are defined in the conductor modules they drive and re-exported here"
     );
     let entry_points: BTreeSet<String> = public_facade_entry_points().into_iter().collect();
     assert_eq!(
         entry_points,
-        [
-            "run",
-            "run_with",
-            "run_harness",
-            "resume",
-            "resume_with",
-            "resume_harness",
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .collect::<BTreeSet<String>>(),
+        ["run", "run_with", "run_harness", "resume"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<String>>(),
         "the engine facade's public functions moved away from the packet's list"
     );
 
@@ -249,9 +242,16 @@ pub(super) fn run_the_engine_facade_exposes_exactly_the_items_the_packet_enumera
 const CONDUCTOR_MODULES: [&str; 2] = ["coordinator", "resume"];
 
 fn top_level_public_fns(production: &str) -> std::collections::BTreeSet<&str> {
+    top_level_fns(production, "pub fn ")
+}
+
+fn top_level_fns<'a>(
+    production: &'a str,
+    declaration: &str,
+) -> std::collections::BTreeSet<&'a str> {
     production
         .lines()
-        .filter_map(|line| line.strip_prefix("pub fn "))
+        .filter_map(|line| line.strip_prefix(declaration))
         .filter_map(|rest| rest.split(['(', '<', ' ']).next())
         .collect()
 }
@@ -296,6 +296,17 @@ fn public_facade_entry_points() -> Vec<String> {
     names
 }
 
+/// The resumes that only this crate can call, in the order of their names. They
+/// go on in the folder the log records when they are given no private root, so
+/// the facade does not export them.
+fn crate_only_resume_entry_points() -> Vec<String> {
+    let production = crate::effects::production_code(include_str!("../../resume.rs"));
+    top_level_fns(&production, "pub(crate) fn ")
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(super) fn run_every_public_write_coordinator_entry_point_establishes_containment() {
     let (_tree, repo) = temp_engine_repo("containment-facade");
     let mut run_opts = options(&repo);
@@ -306,7 +317,7 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
     let adapters = BuiltinAdapters;
 
     type Call<'a> = Box<dyn Fn() -> Result<RunReport, UpstrokeError> + 'a>;
-    let entry_points: Vec<(&str, Call<'_>)> = vec![
+    let public: Vec<(&str, Call<'_>)> = vec![
         ("run", Box::new(|| run(&run_opts))),
         ("run_with", Box::new(|| run_with(&run_opts, &adapters))),
         (
@@ -314,6 +325,8 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
             Box::new(|| run_harness(&run_opts, &Harness::new(&adapters))),
         ),
         ("resume", Box::new(|| resume(&resume_opts))),
+    ];
+    let crate_only: Vec<(&str, Call<'_>)> = vec![
         (
             "resume_with",
             Box::new(|| resume_with(&resume_opts, &adapters)),
@@ -324,17 +337,30 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
         ),
     ];
 
-    let mut driven: Vec<&str> = entry_points.iter().map(|(name, _)| *name).collect();
-    driven.sort_unstable();
+    let names = |calls: &[(&str, Call<'_>)]| -> Vec<String> {
+        let mut names: Vec<String> = calls.iter().map(|(name, _)| (*name).to_owned()).collect();
+        names.sort_unstable();
+        names
+    };
     assert_eq!(
-        driven,
+        names(&public),
         public_facade_entry_points(),
         "a public engine entry point is not driven here; every one of them makes its caller a \
          write coordinator"
     );
-    assert_eq!(driven.len(), 6, "six entry points, and this is the count");
+    assert_eq!(
+        names(&crate_only),
+        crate_only_resume_entry_points(),
+        "a `pub(crate)` function of `engine::resume` is not driven here; every one of them makes \
+         its caller a write coordinator"
+    );
+    assert_eq!(
+        (public.len(), crate_only.len()),
+        (4, 2),
+        "four public entry points and two that only this crate can call"
+    );
 
-    for (name, call) in &entry_points {
+    for (name, call) in public.iter().chain(&crate_only) {
         let before = crate::runner::host::containment_establishments();
         let outcome = call();
         assert!(

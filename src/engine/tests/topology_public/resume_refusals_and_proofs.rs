@@ -306,6 +306,37 @@ pub(super) fn run_a_schema_4_resume_refuses_a_retitled_frozen_plan_by_its_digest
     );
 }
 
+/// A log's first line, without the newline that commits it, and the rest from that newline on.
+fn first_line_and_rest(log: &[u8]) -> (&str, &[u8]) {
+    let first_end = log
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .expect("a committed first line");
+    let first = std::str::from_utf8(log.get(..first_end).expect("the first line"))
+        .expect("a UTF-8 first line");
+    (first, log.get(first_end..).expect("the rest of the log"))
+}
+
+/// `log` with the locator `from` in its first line exchanged for `to`, and not
+/// another byte changed.
+fn retargeted_log(log: &[u8], from: &Path, to: &Path) -> Vec<u8> {
+    let (first, rest) = first_line_and_rest(log);
+    let spelled = |path: &Path| {
+        format!(
+            "\"private_dir\":{}",
+            serde_json::to_string(path.to_str().expect("a UTF-8 path")).expect("a JSON string")
+        )
+    };
+    assert_eq!(
+        first.matches(&spelled(from)).count(),
+        1,
+        "the premise: the first line spells its locator once"
+    );
+    let mut retargeted = first.replacen(&spelled(from), &spelled(to), 1).into_bytes();
+    retargeted.extend_from_slice(rest);
+    retargeted
+}
+
 /// PR12-CI-01 (P1) and, the same defect, PR12-RESUME-INCLUDE-BEFORE-RECORD-VERIFICATION
 /// (INV-15, O18): through `engine::resume_with`, a parked schema-4 run whose private half is
 /// present refuses before any private write when its owner or commit record is missing,
@@ -474,27 +505,7 @@ pub(super) fn run_a_schema_4_resume_proves_its_owner_and_commit_records_before_i
 
     let foreign = tree.path().join("another-home");
     let foreign_half = foreign.join("runs").join(&parked.run_id);
-    let first_end = committed
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .expect("a committed first line");
-    let first = std::str::from_utf8(committed.get(..first_end).expect("the first line"))
-        .expect("a UTF-8 first line");
-    let spelled = |path: &Path| {
-        format!(
-            "\"private_dir\":{}",
-            serde_json::to_string(path.to_str().expect("a UTF-8 path")).expect("a JSON string")
-        )
-    };
-    assert_eq!(
-        first.matches(&spelled(&private)).count(),
-        1,
-        "the premise: the first line spells its locator once"
-    );
-    let mut retargeted = first
-        .replacen(&spelled(&private), &spelled(&foreign_half), 1)
-        .into_bytes();
-    retargeted.extend_from_slice(committed.get(first_end..).expect("the rest of the log"));
+    let retargeted = retargeted_log(&committed, &private, &foreign_half);
     for (what, copies, says) in [
         (
             "a conforming root holding no records",
@@ -588,4 +599,145 @@ pub(super) fn run_a_schema_4_resume_proves_its_owner_and_commit_records_before_i
         assert_eq!(resumed_after, resumed_before + 1, "include {state:?}");
         until_released(&repo, &parked.run_id);
     }
+}
+
+/// The log lies in the checkout, so it can be exchanged after the reading a
+/// resume compared. The steps here are those of `engine::resume::resume_from`,
+/// with the exchange between the reading and the first of them. The recovery
+/// opens the log only with the first line that the commit record names, so it
+/// refuses the other one before it appends to it.
+pub(super) fn run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading() {
+    use crate::engine::topology::entry::{prepare_resume, route_resume};
+
+    let (tree, repo) = temp_engine_repo("topology-resume-exchanged-log");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let root = route_resume(&resume)
+        .expect("the parked run's log routes")
+        .expect("a schema-4 run");
+
+    let foreign = tree.path().join("another-home");
+    let foreign_half = foreign.join("runs").join(&parked.run_id);
+    fs_create_dir_all(&foreign_half).expect("a conforming private half elsewhere");
+    fs_write(foreign_half.join("note"), "of the other folder\n").expect("a file in it");
+    let theirs = private_snapshot(&foreign);
+    let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let committed = fs::read(&log).expect("the parked run's log");
+    let exchanged = retargeted_log(
+        &committed,
+        &private_dir_of(&repo, &parked.run_id),
+        &foreign_half,
+    );
+    fs_write(&log, &exchanged).expect("the log, exchanged");
+
+    let harness = Harness::new(&source);
+    let _contained = crate::runner::host::contain_write_command(&mut crate::agent::proc::NoHooks)
+        .expect("the containment of a write command");
+    let verified = prepare_resume(&resume, &harness, root)
+        .expect("the reading that was compared is prepared")
+        .verify(&resume)
+        .expect("the run's records prove the reading that was compared");
+    let workspace = Workspace::open(&repo).expect("the repository");
+    workspace_ensure_run_exclusions(&workspace).expect("the run exclusions");
+    let repository = workspace_recorded_objects_scope(&workspace, Some(verified.private_root()))
+        .expect("the recorded objects");
+    let refused = verified
+        .run(&resume, &harness, repository)
+        .expect_err("a log exchanged after its first reading is refused");
+
+    let digest_of = |log: &[u8]| rundir::run_started_sha256(first_line_and_rest(log).0.as_bytes());
+    let says = format!(
+        "the committed first line digests {}, and the commit record says {}",
+        digest_of(&exchanged),
+        digest_of(&committed)
+    );
+    assert!(
+        refused.to_string().contains(&says),
+        "the committed first line is not the one the commit record names: {refused}"
+    );
+    let moved = moved_entries(&theirs, &private_snapshot(&foreign));
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote in the folder the exchanged log names: {moved:?}"
+    );
+    assert!(
+        fs::read(&log).expect("the log") == exchanged,
+        "the refused resume wrote the log"
+    );
+}
+
+/// The recorded execution root is a path in the checkout's log until the run's
+/// records prove that line. Here the line names a folder that looks as if its
+/// file system folded case, and the record says it does not, so a resume that
+/// looked into the folder first would refuse for the case of paths.
+#[cfg(unix)]
+pub(super) fn run_a_schema_4_resume_does_not_look_into_an_execution_root_it_has_not_verified() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (tree, repo) = temp_engine_repo("topology-resume-unverified-execution-root");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+
+    let other = tree.path().join("another-execution-root");
+    fs_create_dir(&other).expect("another folder of the scratch tree");
+    let (spelled, folded) = (other.join("tasks"), other.join("TASKS"));
+    fs_write(&spelled, "one file\n").expect("the file the names lead to");
+    if fs::symlink_metadata(&folded).is_err() {
+        fs_hard_link(&spelled, &folded).expect("the file's second name");
+    }
+    let entry_of = |path: &Path| {
+        let found = fs::symlink_metadata(path).expect("the file");
+        (found.dev(), found.ino())
+    };
+    assert_eq!(
+        entry_of(&spelled),
+        entry_of(&folded),
+        "the premise: `tasks` and `TASKS` are two names of one file"
+    );
+
+    let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let committed = fs::read(&log).expect("the parked run's log");
+    let (first, rest) = first_line_and_rest(&committed);
+    let mut started: serde_json::Value = serde_json::from_str(first).expect("the first line");
+    for (field, value) in [
+        (
+            "/data/execution_root",
+            serde_json::json!(other.to_str().expect("a UTF-8 path")),
+        ),
+        ("/data/path_policy/case_fold", serde_json::json!(false)),
+    ] {
+        *started
+            .pointer_mut(field)
+            .unwrap_or_else(|| panic!("the first line records {field}")) = value;
+    }
+    let mut exchanged = serde_json::to_vec(&started).expect("the exchanged first line");
+    exchanged.extend_from_slice(rest);
+    fs_write(&log, &exchanged).expect("the log, exchanged");
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source)
+        .expect_err("a first line the commit record does not name is refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("says the committed first line digests"),
+        "the refusal is the commit record's: {message}"
+    );
+    assert!(
+        !message.contains("folds case"),
+        "the refusal is not about the case of paths: {message}"
+    );
 }

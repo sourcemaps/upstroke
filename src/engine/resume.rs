@@ -28,32 +28,46 @@ use super::preflight::{
     preflight_with_recorded, validate_inputs,
 };
 use super::report::{RunReport, last_reason};
+use super::topology::recover::RootDerived;
 use crate::topology::effects::EventSite;
 
 pub fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
     if opts.private_root.is_some() {
         return resume_with(opts, &BuiltinAdapters);
     }
-    let opts = super::topology::prelock::under_todays_home(opts)?;
-    resume_with(&opts, &BuiltinAdapters)
+    let (opts, root) = super::topology::prelock::under_todays_home(opts)?;
+    resume_from(&opts, &Harness::new(&BuiltinAdapters), root)
 }
 
-/// A caller that gives no private root goes on in the folder the log records, and only [`resume`]
-/// compares that folder with today's home first.
-pub fn resume_with(
+/// With no private root given, this goes on in the folder the log records. Only [`resume`]
+/// compares that folder with today's home, so nothing outside the crate can call this.
+pub(crate) fn resume_with(
     opts: &ResumeOptions,
     adapters: &dyn AdapterSource,
 ) -> Result<RunReport, UpstrokeError> {
     resume_harness(opts, &Harness::new(adapters))
 }
 
-/// A caller that gives no private root goes on in the folder the log records, and only [`resume`]
-/// compares that folder with today's home first.
-pub fn resume_harness(
+/// With no private root given, this goes on in the folder the log records. Only [`resume`]
+/// compares that folder with today's home, so nothing outside the crate can call this.
+pub(crate) fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
-    if let Some(root) = super::topology::entry::route_resume(opts)? {
+    let root = super::topology::entry::route_resume(opts)?;
+    resume_from(opts, harness, root)
+}
+
+/// Resumes the run from the one reading of its log that chose it. `root` is what
+/// [`route_resume`](super::topology::entry::route_resume) answered, and `None` means a run of
+/// the sequential engine. The log is not read again to decide the folder, because it lies in
+/// the checkout and can have changed since.
+fn resume_from(
+    opts: &ResumeOptions,
+    harness: &Harness<'_>,
+    root: Option<RootDerived>,
+) -> Result<RunReport, UpstrokeError> {
+    if let Some(root) = root {
         let _contained = contain_write_command(&mut NoHooks)?;
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;

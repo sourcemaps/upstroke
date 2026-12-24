@@ -559,7 +559,6 @@ pub fn prepare_resume(
     compare_recorded_gates(&config, &opts.repo_root, &started, &mut warnings);
 
     refuse_unshareable_width(started.limits.max_parallel, harness)?;
-    hold_recorded_case_policy(&started, &mut warnings)?;
     refuse_recorded_mount_targets(&started)?;
     refuse_withheld_recorded_mounts(&started, &opts.repo_root, root.private_root())?;
     let image_environment = match started.runner.kind {
@@ -594,7 +593,7 @@ pub fn prepare_resume(
 
 impl ResumePrepared {
     pub fn verify(self, opts: &ResumeOptions) -> Result<ResumeVerified, UpstrokeError> {
-        let Self { root, settled } = self;
+        let Self { root, mut settled } = self;
         let mut hooks = NoTopologyHooks::new();
 
         let workspace = Workspace::open(&opts.repo_root)?;
@@ -615,6 +614,10 @@ impl ResumePrepared {
             &mut hooks,
         )?;
         hold_recorded_execution_root(records.locks().root(), &manager)?;
+        // This looks into the recorded execution root, so it stands here: only now is that path
+        // known to be the workspace manager's own. The log that names it lies in the checkout,
+        // where others can have written it.
+        hold_recorded_case_policy(&settled.started, &mut settled.warnings)?;
         Ok(ResumeVerified {
             records,
             settled,
@@ -840,21 +843,44 @@ pub(crate) mod initial_log_read_fault {
 
     pub(crate) const INJECTED: &str = "injected failure of the initial complete log read";
 
+    struct Watched {
+        log: PathBuf,
+        hits: usize,
+        fails: bool,
+    }
+
     thread_local! {
-        static ARMED: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+        static ARMED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     }
 
     #[must_use]
     pub(crate) struct Armed(());
 
+    /// Every reading of `log` on this thread fails, and is counted.
     pub(crate) fn arm(log: &Path) -> Armed {
-        ARMED.with(|armed| *armed.borrow_mut() = Some((log.to_path_buf(), 0)));
+        watch(log, true)
+    }
+
+    /// Every reading of `log` on this thread is counted and goes through. Only
+    /// a Unix test asks for this.
+    #[cfg(unix)]
+    pub(crate) fn arm_to_count(log: &Path) -> Armed {
+        watch(log, false)
+    }
+
+    fn watch(log: &Path, fails: bool) -> Armed {
+        let watched = Watched {
+            log: log.to_path_buf(),
+            hits: 0,
+            fails,
+        };
+        ARMED.with(|armed| *armed.borrow_mut() = Some(watched));
         Armed(())
     }
 
     impl Armed {
         pub(crate) fn hits(&self) -> usize {
-            ARMED.with(|armed| armed.borrow().as_ref().map_or(0, |(_, hits)| *hits))
+            ARMED.with(|armed| armed.borrow().as_ref().map_or(0, |watched| watched.hits))
         }
     }
 
@@ -866,8 +892,11 @@ pub(crate) mod initial_log_read_fault {
 
     pub(super) fn refuse(log: &Path) -> Result<(), UpstrokeError> {
         ARMED.with(|armed| match armed.borrow_mut().as_mut() {
-            Some((armed_log, hits)) if armed_log.as_path() == log => {
-                *hits += 1;
+            Some(watched) if watched.log == log => {
+                watched.hits += 1;
+                if !watched.fails {
+                    return Ok(());
+                }
                 Err(UpstrokeError::Io {
                     path: log.to_path_buf(),
                     source: std::io::Error::other(INJECTED),

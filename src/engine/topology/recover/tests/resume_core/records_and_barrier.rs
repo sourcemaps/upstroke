@@ -47,6 +47,99 @@ pub(super) fn resume_with_explicit_private_root_mismatch_refused_before_any_lock
     );
 }
 
+/// The recorded root is compared as the log spells it, and only the given one's
+/// links are resolved. So a recorded link that leads to the given root now is
+/// refused, and the two controls are the two ways a given root is accepted.
+pub(super) fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    // The links lie in a tree of their own, because the log names one before the fixture exists.
+    let tree = fixture_tree("compared-root-links");
+    let recording = |tag: &str, root: &std::path::Path| {
+        let locator = root.join("runs").join(RUN_ID);
+        Fixture::build(
+            tag,
+            Damage {
+                locator: Some(
+                    locator
+                        .to_str()
+                        .expect("the scratch path is UTF-8")
+                        .to_owned(),
+                ),
+                ..Damage::default()
+            },
+        )
+    };
+
+    let recorded_link = tree.path().join("recorded-link");
+    let fixture = recording("compared-recorded-link", &recorded_link);
+    link_directory(&fixture.private_root, &recorded_link);
+    assert_eq!(
+        std::fs::canonicalize(&recorded_link).expect("the recorded link resolves"),
+        std::fs::canonicalize(&fixture.private_root).expect("the given root resolves"),
+        "the premise: the recorded root is a link to the given one"
+    );
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    given.explicit_root = Some(fixture.private_root.clone());
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a recorded link is not the folder it leads to") {
+        UpstrokeError::Refused { message } => assert_eq!(
+            message,
+            format!(
+                "run `{RUN_ID}` records its private folder under `{}`, and the private root \
+                 given is `{}`. A run goes on only in the folder it recorded. That path is \
+                 compared as it is written, and no link on it is followed. Nothing was locked, \
+                 created or changed.",
+                recorded_link.display(),
+                fixture.private_root.display()
+            ),
+            "the refusal names both roots and says how they are compared"
+        ),
+        other => panic!("refused for another reason: {other}"),
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the refusal at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by a refusal that precedes the acquisition"
+    );
+
+    let accepted = fixture
+        .derive(Some(&recorded_link))
+        .expect("the recorded root, given as the log spells it, is accepted");
+    assert_eq!(
+        accepted.private_root(),
+        recorded_link,
+        "the run goes on under the root it recorded"
+    );
+
+    let folder = tree.path().join("recorded-folder");
+    mkdir(&folder);
+    let recorded = std::fs::canonicalize(&folder).expect("the recorded folder resolves");
+    let given_link = tree.path().join("given-link");
+    link_directory(&folder, &given_link);
+    assert_ne!(
+        given_link, recorded,
+        "the premise: the given root is spelled otherwise than the recorded one"
+    );
+    let accepted = recording("compared-given-link", &recorded)
+        .derive(Some(&given_link))
+        .expect("a given link that leads to the recorded root is accepted");
+    assert_eq!(
+        accepted.private_root(),
+        recorded,
+        "the run goes on under the root it recorded"
+    );
+}
+
 pub(super) fn malformed_recorded_locator_refused_before_any_lock() {
     for (tag, locator) in [
         ("no-runs", format!("/tmp/upstroke-pr7e-root/{RUN_ID}")),

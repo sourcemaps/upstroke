@@ -1414,15 +1414,9 @@ fn a_home_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
     }
 }
 
-#[test]
-fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one() {
-    use crate::workspace_manager::fixture;
-
-    let scratch = Scratch::new("recorded-options");
-    let tree = fixture::canonical(scratch.path());
-    let checkout = tree.join("checkout");
-    let home_root = tree.join("home").join(".upstroke");
-    let private_dir = home_root.join("runs").join(RECORDED_RUN);
+/// The log of [`RECORDED_RUN`] as the older engine starts one, with `private_dir`
+/// as the private half it records.
+fn older_run_log(private_dir: &Path) -> String {
     let started = serde_json::json!({
         "ts": "2026-08-20T00:00:00Z",
         "event": "run_started",
@@ -1442,9 +1436,21 @@ fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one
             "chains": [],
         },
     });
+    format!("{started}\n")
+}
+
+#[test]
+fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-options");
+    let tree = fixture::canonical(scratch.path());
+    let checkout = tree.join("checkout");
+    let home_root = tree.join("home").join(".upstroke");
+    let private_dir = home_root.join("runs").join(RECORDED_RUN);
     fixture::write_file(
         &rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG),
-        format!("{started}\n").as_bytes(),
+        older_run_log(&private_dir).as_bytes(),
     );
 
     let mut opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout);
@@ -1455,8 +1461,12 @@ fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one
     opts.budget_usd = Some(2.5);
     let before = every_path_under(&tree);
 
-    let accepted = under_home_root(&opts, || Ok(home_root.clone()))
+    let (accepted, routed) = under_home_root(&opts, || Ok(home_root.clone()))
         .expect("the run recorded the root today's home gives");
+    assert!(
+        routed.is_none(),
+        "a run of the sequential engine has no topology root: {routed:?}"
+    );
     let mut expected = opts.clone();
     expected.private_root = Some(home_root.clone());
     assert_eq!(
@@ -1478,5 +1488,61 @@ fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one
         every_path_under(&tree),
         before,
         "reading what the run recorded made or removed something"
+    );
+}
+
+/// The log lies in the checkout, so it can change between the reading that is
+/// compared and the resume. Here it changes while today's home is asked, which
+/// is after that reading.
+#[test]
+fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goes_on_in() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-changed");
+    let tree = fixture::canonical(scratch.path());
+    let checkout = tree.join("checkout");
+    let log = rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG);
+    let home_root = tree.join("home").join(".upstroke");
+    let other_half = tree
+        .join("other")
+        .join(".upstroke")
+        .join("runs")
+        .join(RECORDED_RUN);
+    let first_log = older_run_log(&home_root.join("runs").join(RECORDED_RUN));
+    let other_log = older_run_log(&other_half);
+    fixture::write_file(&log, first_log.as_bytes());
+
+    let typed = RECORDED_RUN
+        .get(..10)
+        .expect("a run id is longer than that");
+    let opts = ResumeOptions::new(typed.to_owned(), checkout);
+    let (accepted, routed) = under_home_root(&opts, || {
+        fixture::write_file(&log, other_log.as_bytes());
+        Ok(home_root.clone())
+    })
+    .expect("the first reading recorded the root today's home gives");
+
+    let on_disk = std::fs::read_to_string(&log).expect("the log is readable");
+    let started: serde_json::Value =
+        serde_json::from_str(on_disk.trim_end()).expect("the log is one JSON line");
+    assert_eq!(
+        started
+            .pointer("/data/private_dir")
+            .and_then(serde_json::Value::as_str),
+        other_half.to_str(),
+        "the premise: the log on disk names the other folder now"
+    );
+    assert_eq!(
+        accepted.private_root.as_deref(),
+        Some(home_root.as_path()),
+        "the resume goes on in the folder that was compared"
+    );
+    assert_eq!(
+        accepted.run_id, RECORDED_RUN,
+        "the options name the run that was read by its full id"
+    );
+    assert!(
+        routed.is_none(),
+        "a run of the sequential engine has no topology root: {routed:?}"
     );
 }

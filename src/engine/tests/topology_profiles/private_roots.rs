@@ -251,10 +251,18 @@ pub(super) fn run_linked_private_folder_child() {
     };
     let mut again = resume_options(&repo, run_id);
     again.private_root = None;
+    let readings = crate::engine::topology::entry::initial_log_read_fault::arm_to_count(
+        &rundir::public_dir(&repo, run_id).join(rundir::EVENT_LOG),
+    );
     let refused = resume(&again).expect_err("a finished run has nothing to continue");
     assert!(
         refused.to_string().contains("already finished"),
         "the folder was accepted, so the answer is about the run: {refused}"
+    );
+    assert_eq!(
+        readings.hits(),
+        1,
+        "the resume goes on from the reading it compared, and does not route the log again"
     );
 }
 

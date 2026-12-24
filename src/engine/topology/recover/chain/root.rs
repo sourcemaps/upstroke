@@ -89,17 +89,21 @@ impl RootDerived {
         let private_dir = PathBuf::from(&started.private_dir);
         let private_root = authorized_root(&private_dir, &run_id)?;
 
-        if let Some(explicit) = explicit_private_root {
-            let explicit = normalize(explicit);
-            if explicit != normalize(&private_root) {
+        if let Some(given) = explicit_private_root {
+            // The recorded root is compared by its components and never resolved. The log lies in
+            // the checkout, so others can have chosen that path, and a link on it can lead to the
+            // given root now and elsewhere later. Only the given root's links are resolved.
+            let is_given = private_root == given
+                || std::fs::canonicalize(given).is_ok_and(|resolved| resolved == private_root);
+            if !is_given {
                 return Err(UpstrokeError::Refused {
                     message: format!(
-                        "run `{run_id}` records its private half under `{}`, and \
-                         `--private-root {}` names another root. A run always resumes \
-                         under the root it recorded — today's default is not authority — \
-                         so nothing was locked and nothing was touched.",
+                        "run `{run_id}` records its private folder under `{}`, and the private \
+                         root given is `{}`. A run goes on only in the folder it recorded. That \
+                         path is compared as it is written, and no link on it is followed. \
+                         Nothing was locked, created or changed.",
                         private_root.display(),
-                        explicit.display()
+                        given.display()
                     ),
                 });
             }
@@ -187,8 +191,4 @@ fn authorized_root(private_dir: &Path, run_id: &str) -> Result<PathBuf, Upstroke
         return Err(malformed());
     }
     Ok(root)
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
