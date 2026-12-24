@@ -88,6 +88,13 @@ impl TopologyRun {
                 ),
             })?;
         let ledger = hooks.effects().durability_ledger();
+        // Asked by the signal monitor, on its thread. The registration outlives the coordinator.
+        let stop = crate::agent::proc::stop::listen({
+            let outbox = outbox.clone();
+            move || {
+                let _ = outbox.send(ToCoordinator::Shutdown);
+            }
+        });
         let mut coordinator = Coordinator {
             run: self,
             seams,
@@ -123,7 +130,8 @@ impl TopologyRun {
             injector: Injector(injector),
             runtime,
         };
-        let outcome = coordinator.drive();
+        let outcome = coordinator.drive(&stop);
+        stop.recorded();
         coordinator.join();
         drop(coordinator);
         self.reopen();
@@ -242,7 +250,10 @@ struct Unrecorded {
 }
 
 impl Coordinator<'_> {
-    fn drive(&mut self) -> Result<Progress, UpstrokeError> {
+    fn drive(
+        &mut self,
+        stop: &crate::agent::proc::stop::Registration<'_>,
+    ) -> Result<Progress, UpstrokeError> {
         loop {
             if let Err(error) = self.admit() {
                 self.fail(error);
@@ -251,7 +262,12 @@ impl Coordinator<'_> {
                 return self.finish();
             }
             if self.live.is_empty() {
-                match self.idle() {
+                // At rest no charge is kept that the log would take, so a signal has nothing to
+                // wait for.
+                stop.owes(false);
+                let rested = self.idle();
+                stop.owes(true);
+                match rested {
                     Ok(progress @ Progress::Finished { .. }) => return Ok(progress),
                     Ok(_) => continue,
                     Err(error) => {
