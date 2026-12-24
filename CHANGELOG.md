@@ -356,10 +356,11 @@
   pools file and machine settings. A command that needs the home folder, such as `upstroke connect`
   without `--pools` or `upstroke capacity serve` without `--dir`, now refuses without a home
   folder.
-- For users of the library: `engine::resume_with` and `engine::resume_harness` are no longer
-  public, because they didn't check the folder a run recorded. Use `engine::resume`, which runs the
-  built-in adapters. With `ResumeOptions::private_root` set, it refuses a run that recorded another
-  folder, and it no longer follows a link on the recorded path.
+- For users of the library: given no private root, `engine::resume_with` and
+  `engine::resume_harness` now also go on only in the folder today's home folder gives. They used
+  to go on wherever the run's log says. With `ResumeOptions::private_root` set, every resume
+  refuses a run that recorded another folder, and it no longer follows a link on the recorded
+  path.
 - `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
   home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
