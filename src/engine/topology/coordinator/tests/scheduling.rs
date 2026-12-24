@@ -216,6 +216,14 @@ pub(super) fn forged() -> Box<Judged> {
     })
 }
 
+/// A charge for [`forged`], at a price no worker of the scaffold reports: a discarded completion
+/// that had it recorded would show in the log.
+pub(super) fn forged_charge() -> crate::engine::topology::attempt::AttemptSpend {
+    let mut charged = crate::engine::topology::attempt::AttemptSpend::default();
+    charged.worker_reported(Some(1_000.0));
+    charged
+}
+
 pub(super) fn shutdown_at_first_point(runner: &RecordingRunner) -> Scheduler<'_> {
     let mut shut = false;
     Scheduler::scripted(

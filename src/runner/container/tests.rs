@@ -616,8 +616,13 @@ fn every_child_module_of_the_container_funnel_states_its_own_lint_level() {
 fn every_docker_gated_test_is_named_and_present() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut sources = String::new();
+    let mut stripped = String::new();
     for path in walk(&root.join("src").join("runner")) {
-        sources.push_str(&fs::read_to_string(&path).expect("read source"));
+        let source = fs::read_to_string(&path).expect("read source");
+        // A `#!` line is skipped only at the start of a text, so no file may follow
+        // another one here.
+        stripped.push_str(&crate::effects::blank_comments(&source));
+        sources.push_str(&source);
     }
     assert!(!DOCKER_GATED_TESTS.is_empty());
     for name in DOCKER_GATED_TESTS {
@@ -627,7 +632,6 @@ fn every_docker_gated_test_is_named_and_present() {
         );
     }
     let mut called: BTreeSet<String> = BTreeSet::new();
-    let stripped = crate::effects::blank_comments(&sources);
     let opener = "docker_gate(";
     let mut rest = stripped.as_str();
     while let Some(index) = rest.find(opener) {

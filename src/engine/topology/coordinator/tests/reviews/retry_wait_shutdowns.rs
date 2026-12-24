@@ -10,12 +10,14 @@ fn retained_attempt_finished_of_delta(body: &TopologyEventBody) -> bool {
     matches!(body, TopologyEventBody::AttemptFinished { data } if data.key == TaskKey(3))
 }
 
+/// `charged` is the tasks whose first attempts have a charge recorded after the shutdown, in order.
 fn stopped_and_recorded(
     wide: &Wide,
     error: &UpstrokeError,
     at_shutdown: usize,
     sequence: SequenceId,
     retried: TaskKey,
+    charged: &[u32],
 ) {
     let events = wide.env.durable_events();
     let kinds = kinds_of(&events);
@@ -55,10 +57,36 @@ fn stopped_and_recorded(
         !warnings.contains("the append recording the review passes a verification charged failed"),
         "the record's append did not fail: {warnings}"
     );
+    let appended: Vec<(&str, Option<Identity>)> = wide
+        .run
+        .events()
+        .get(at_shutdown..)
+        .expect("the log holds what it held at the shutdown")
+        .iter()
+        .map(|event| {
+            let attempt = match &event.body {
+                TopologyEventBody::AttemptCharged { data } => Some(Identity::Attempt {
+                    key: data.key,
+                    generation: data.generation,
+                    attempt: data.attempt,
+                }),
+                _ => None,
+            };
+            (event.body.kind(), attempt)
+        })
+        .collect();
+    let expected: Vec<(&str, Option<Identity>)> =
+        std::iter::once(("merge_verification_charged", None))
+            .chain(
+                charged
+                    .iter()
+                    .map(|key| ("attempt_charged", Some(attempt_identity(*key)))),
+            )
+            .collect();
     assert_eq!(
-        kinds_of(wide.run.events()).get(at_shutdown..),
-        Some(&["merge_verification_charged"][..]),
-        "nothing but the record was appended after the wait answered the shutdown"
+        appended, expected,
+        "nothing but the record and these tasks' charges was appended after the wait answered \
+         the shutdown"
     );
     assert_eq!(
         of_key(&events, "attempt_started", retried.0),
@@ -142,7 +170,7 @@ pub(super) fn a_shutdown_answered_inside_a_retrys_wait_records_the_passes_its_ca
                 && *ending == crate::engine::topology::scaffold::Ending::Cancelled),
         "the third reviewer was still running, and the shutdown cancelled it: {endings:?}"
     );
-    stopped_and_recorded(&wide, &error, at_shutdown, sequence, TaskKey(0));
+    stopped_and_recorded(&wide, &error, at_shutdown, sequence, TaskKey(0), &[]);
     let key = started_key(&wide.env.durable_events(), sequence);
     resumed_to_completion(wide, &tasks, key, sequence);
 }
@@ -200,7 +228,8 @@ pub(super) fn a_shutdown_answered_inside_a_retrys_wait_after_the_result_arrived_
             .all(|(invocation, _)| !review_pass(invocation, 2)),
         "two reviewers verify"
     );
-    stopped_and_recorded(&wide, &error, at_shutdown, sequence, TaskKey(3));
+    // Gamma's worker had returned.
+    stopped_and_recorded(&wide, &error, at_shutdown, sequence, TaskKey(3), &[2]);
     let key = started_key(&wide.env.durable_events(), sequence);
     resumed_to_completion(wide, &tasks, key, sequence);
 }

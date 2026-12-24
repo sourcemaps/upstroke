@@ -282,7 +282,8 @@ impl Coordinator<'_> {
                 pipeline,
                 identity,
                 outcome,
-            } => self.judged(origin, pipeline, &identity, outcome),
+                charged,
+            } => self.judged(origin, pipeline, &identity, outcome, &charged),
             ToCoordinator::Verified {
                 pipeline,
                 identity,

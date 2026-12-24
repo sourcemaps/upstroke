@@ -56,6 +56,9 @@ name and `SHA256SUMS` identify the commit.
 | Command | What it does |
 |---|---|
 | `upstroke connect` | Discovers agent CLIs and writes `~/.upstroke/pools.toml`. |
+| `upstroke skill status` | Shows where the skill that ships with Upstroke is installed, for each agent. |
+| `upstroke skill install --agent claude-code` | Opt-in: writes that skill to `~/.claude/skills/upstroke/SKILL.md`, so the agent you talk to knows how to plan and supervise runs. Also `codex`, `copilot` and `antigravity`. |
+| `upstroke skill uninstall --agent claude-code` | Deletes it again. |
 | `upstroke validate plan.md` | Prints the task graph, model chains, gates and reviewers, at zero spend. |
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
 | `upstroke plan --out plan.md --brief brief.md --dry-run` | Checks what drafting a plan from a brief would use: the output path, the brief, the settings and the model it would ask. Asks no model, writes nothing, spends nothing. Drafting is not built yet. A run may still refuse the pool named: its profile and sign-in are not checked. |

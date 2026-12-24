@@ -238,7 +238,7 @@ fn an_unknown_field_is_refused_at_every_object_boundary_of_every_transaction() {
         }
     }
     assert_eq!(
-        visited, 138,
+        visited, 141,
         "the corpus covers a different number of object boundaries than it did"
     );
     assert_eq!(
@@ -357,8 +357,52 @@ fn every_required_payload_field_is_refused_when_it_is_absent() {
         }
     }
     assert_eq!(
-        deletions, 398,
+        deletions, 406,
         "the corpus requires a different number of fields than it did"
+    );
+}
+
+#[test]
+fn an_attempt_charge_reads_a_null_price_and_refuses_a_missing_one() {
+    let canonical = every_kind()
+        .iter()
+        .zip(canonical_events())
+        .find(|(body, _)| body.kind() == "attempt_charged")
+        .map(|(_, canonical)| canonical)
+        .expect("the corpus has an attempt_charged payload");
+
+    let mut unpriced = canonical.clone();
+    unpriced["data"]["cost_usd"] = serde_json::Value::Null;
+    let read: TopologyEvent =
+        serde_json::from_value(unpriced.clone()).expect("a null worker price is a known value");
+    let TopologyEventBody::AttemptCharged { data } = &read.body else {
+        panic!("not an attempt_charged: {}", read.body.kind());
+    };
+    assert_eq!(data.cost_usd, None);
+    assert_eq!(
+        serde_json::to_value(&read).expect("serialize"),
+        unpriced,
+        "a null price is written back as a null, not left out"
+    );
+
+    for key in ["cost_usd", "reviews"] {
+        let mut missing = canonical.clone();
+        missing["data"]
+            .as_object_mut()
+            .expect("a payload object")
+            .remove(key)
+            .expect("present");
+        assert!(
+            serde_json::from_value::<TopologyEvent>(missing).is_err(),
+            "an attempt_charged without `{key}` was read"
+        );
+    }
+
+    let mut widened = canonical;
+    widened["data"]["reviews"][0]["future_column"] = serde_json::Value::from(1);
+    assert!(
+        serde_json::from_value::<TopologyEvent>(widened).is_err(),
+        "a review pass inside a charge is read as strictly as any schema-4 list"
     );
 }
 

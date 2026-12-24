@@ -63,6 +63,137 @@ fn attempt_started_is_durable_before_any_spawn() {
 }
 
 #[test]
+fn a_reported_price_that_is_no_amount_is_kept_as_unknown_and_charges_nothing() {
+    let attempt = crate::topology::events::AttemptNumber(2);
+    let charge_of = |reported: Option<f64>| {
+        let mut spend = AttemptSpend::default();
+        spend.worker_reported(reported);
+        spend.charge(ALPHA, GENERATION, attempt)
+    };
+    for unknown in [
+        None,
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(-0.25),
+    ] {
+        assert_eq!(charge_of(unknown), None, "{unknown:?} is nothing to record");
+    }
+    for price in [0.0, 0.25] {
+        assert_eq!(
+            charge_of(Some(price)),
+            Some(crate::topology::events::AttemptCharged {
+                key: ALPHA,
+                generation: GENERATION,
+                attempt,
+                cost_usd: Some(price),
+                reviews: Vec::new(),
+            }),
+            "a price of {price} is charged to the attempt it was reported for"
+        );
+    }
+}
+
+fn pass(name: &str, cost_usd: Option<f64>) -> ReviewRecord {
+    ReviewRecord {
+        pass: name.to_owned(),
+        agent: "reviewer".to_owned(),
+        model: "review-model".to_owned(),
+        adapter: None,
+        preflight_cli_version: None,
+        effort: None,
+        pool: None,
+        cost_usd,
+        outcome: crate::events::ReviewPassOutcome::Passed,
+    }
+}
+
+#[test]
+fn a_pass_charged_so_far_is_replaced_by_its_next_charge() {
+    let so_far = |cost_usd: Option<f64>| ReviewRecord {
+        outcome: crate::events::ReviewPassOutcome::Unavailable,
+        ..pass("second", cost_usd)
+    };
+    let mut spend = AttemptSpend::default();
+    let charged = |spend: &AttemptSpend| {
+        spend
+            .charge(ALPHA, GENERATION, crate::topology::events::AttemptNumber(1))
+            .expect("a pass is something to record")
+            .reviews
+    };
+
+    spend.charge_so_far(&pass("first", Some(1.0)));
+    ReviewAccount::charge(&mut spend, &pass("first", Some(2.5)));
+    spend.charge_so_far(&so_far(Some(0.25)));
+    assert_eq!(
+        charged(&spend),
+        vec![pass("first", Some(2.5)), so_far(Some(0.25))],
+        "the running pass stands after the finished one, which it does not replace"
+    );
+    for unusable in [f64::NAN, f64::INFINITY, -0.25] {
+        spend.charge_so_far(&so_far(Some(unusable)));
+        assert_eq!(
+            charged(&spend),
+            vec![pass("first", Some(2.5)), so_far(None)],
+            "{unusable} so far is kept as unknown, in place of the price before it"
+        );
+    }
+    ReviewAccount::charge(&mut spend, &pass("second", Some(0.5)));
+    assert_eq!(
+        charged(&spend),
+        vec![pass("first", Some(2.5)), pass("second", Some(0.5))],
+        "the finished pass takes the place of what it had cost so far"
+    );
+    ReviewAccount::charge(&mut spend, &pass("third", None));
+    assert_eq!(
+        charged(&spend).len(),
+        3,
+        "a finished pass is not replaced by the next one"
+    );
+}
+
+#[test]
+fn the_passes_of_a_spend_are_charged_in_order_and_an_unusable_price_as_unknown() {
+    let attempt = crate::topology::events::AttemptNumber(2);
+    let mut spend = AttemptSpend::default();
+    for (name, reported) in [
+        ("first", Some(2.5)),
+        ("second", Some(-2.5)),
+        ("third", Some(f64::NAN)),
+        ("fourth", Some(f64::INFINITY)),
+        ("fifth", None),
+        ("sixth", Some(0.0)),
+    ] {
+        ReviewAccount::charge(&mut spend, &pass(name, reported));
+    }
+    let of_passes = |cost_usd: Option<f64>| crate::topology::events::AttemptCharged {
+        key: ALPHA,
+        generation: GENERATION,
+        attempt,
+        cost_usd,
+        reviews: vec![
+            pass("first", Some(2.5)),
+            pass("second", None),
+            pass("third", None),
+            pass("fourth", None),
+            pass("fifth", None),
+            pass("sixth", Some(0.0)),
+        ],
+    };
+    assert_eq!(
+        spend.charge(ALPHA, GENERATION, attempt),
+        Some(of_passes(None)),
+        "passes are something to record where the worker's price is unknown"
+    );
+    spend.worker_reported(Some(0.25));
+    assert_eq!(
+        spend.charge(ALPHA, GENERATION, attempt),
+        Some(of_passes(Some(0.25))),
+        "and they stand beside the worker's price where it is known"
+    );
+}
+
+#[test]
 fn every_process_of_an_attempt_is_recorded_reviewers_included() {
     let mut run = Run::started("ledger-covers-reviews");
     let dispatched = run.dispatch(ALPHA, 0);
@@ -148,7 +279,7 @@ fn a_completed_review_is_charged_before_its_processes_are_checked_against_the_gr
 
     let reviews = CostedReview { cost_usd: 2.5 };
     let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let mut account = SpendingAccount::default();
+    let mut account = SpendAccount::default();
     let error = Judge {
         manager: &run.fixture.manager,
         hooks: &mut run.hooks,
@@ -197,17 +328,19 @@ fn a_completed_review_is_charged_before_its_processes_are_checked_against_the_gr
     );
     assert_eq!(
         account
-            .charged
+            .passes()
             .iter()
             .map(|review| review.cost_usd)
             .collect::<Vec<_>>(),
         vec![Some(2.5)],
         "the pass that returned is charged, whatever the settlement after it does"
     );
+    let mut spend = crate::engine::topology::select::Spend::new();
+    spend.record_reviews(ALPHA, account.passes());
     assert!(
-        (account.spend.run_total() - 2.5).abs() < 1e-9,
+        (spend.run_total() - 2.5).abs() < 1e-9,
         "and the run total a ceiling reads carries it: {}",
-        account.spend.run_total()
+        spend.run_total()
     );
 }
 
