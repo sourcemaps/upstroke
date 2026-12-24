@@ -242,9 +242,12 @@
   does not. Codex's memories are off in an attempt too, if you had turned them on. Put what workers
   need in the plan. Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt
   either: Codex ran a command they allowed outside the sandbox, in a review too. The rules that
-  forbid a command are left out with them, so such a command can run, inside the sandbox. Measured
-  on Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a stand-in for the
-  account.
+  forbid a command are left out with them, so such a command can run, inside the sandbox. A Codex
+  reviewer can no longer write where an administrator's `requirements.toml` lists the allowed
+  permission profiles with `:read-only` among them, unless the administrator's `managed_config.toml`
+  selects another profile. What an administrator sets for Codex can override all of this. A command
+  in an attempt can still read any file you can, your Codex folder included. Measured on Linux with
+  codex-cli 0.177.1 and nowhere else, the apps and plugins with a stand-in for the account.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
