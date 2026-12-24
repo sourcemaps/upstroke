@@ -677,6 +677,7 @@ fn an_answer_is_never_read_through_a_link() {
     let root = tree.path();
     let (other, linked, own) = (root.join("other"), root.join("linked"), root.join("own"));
     create_dir(&other).expect("the other run's answers");
+    create_dir(&other.join("sub")).expect("a folder in it");
     create_dir(&own).expect("the run's own folder");
     link_directory(&other, &linked);
     link_directory(&other.join("q-1.json"), &own.join("q-1.json"));
@@ -694,15 +695,47 @@ fn an_answer_is_never_read_through_a_link() {
     let staged = stage_answer(&other, "q-1", &serde_json::json!({}), &mut NoHooks).expect("stage");
     publish_answer(staged, &mut NoHooks).expect("publish");
     refused(&linked, "a linked folder with the other run's answer in it");
-    for tail in ["/", "//", "/.", "/./", "/..", "/../other"] {
+    for tail in [
+        "/",
+        "//",
+        "/.",
+        "/./",
+        "/..",
+        "/../other",
+        "/sub/..",
+        "/sub/../..",
+        "/sub/../../other",
+        "/gone/..",
+    ] {
         refused(&spelled(&linked, tail), tail);
     }
     refused(&own, "a link to the other run's answer");
     let read = |answers: &Path, id: &str| ingest_answer(answers, id, &mut NoHooks).expect("a read");
-    for tail in ["", "/", "/.", "/../other"] {
+    for tail in ["", "/", "/.", "/../other", "/sub/..", "/gone/.."] {
         let answer = read(&spelled(&other, tail), "q-1");
         assert!(answer.is_some(), "a run's own answer at `{tail}`");
     }
+    let here = std::env::current_dir().expect("the current directory");
+    let from_here = |folder: &Path| {
+        let up = here
+            .components()
+            .skip(1)
+            .map(|_| std::path::Component::ParentDir);
+        up.chain(folder.components().skip(1)).collect::<PathBuf>()
+    };
+    refused(
+        &from_here(&linked),
+        "a link at the end of a path that begins with `..`",
+    );
+    let own_from_here = read(&from_here(&other), "q-1");
+    assert!(own_from_here.is_some(), "a path that begins with `..`");
+    let back = read(Path::new("src/.."), "effect_sites");
+    assert!(back.is_some(), "a path back to the current directory");
+    let unseen = ingest_answer(&spelled(&other, "/q-1.json/x/.."), "q-1", &mut NoHooks);
+    assert!(
+        matches!(unseen, Err(UpstrokeError::Io { .. })),
+        "{unseen:?}"
+    );
     assert_eq!(read(&own, "q-2"), None, "no answer yet");
     assert_eq!(read(&root.join("none"), "q-1"), None, "no folder yet");
 }

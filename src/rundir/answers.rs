@@ -51,7 +51,8 @@ impl StagedAnswer {
 ///
 /// A link, or anything else that is not a folder, is refused where the answers
 /// folder should be, and nothing is staged: an answer put there could reach
-/// another run. A folder that is not there is an I/O error.
+/// another run. A `..` after a link in its path is refused too. A folder that is
+/// not there is an I/O error.
 ///
 /// A serialization failure stages nothing. An I/O error creating the file
 /// leaves nothing; one writing it removes the staged file, or leaves it,
@@ -64,6 +65,7 @@ pub fn stage_answer<T: Serialize>(
     hooks: &mut dyn RunDirHooks,
 ) -> Result<StagedAnswer, UpstrokeError> {
     funnel(hooks, EffectSiteId::Answer(AnswerSite::StageWrite), || {
+        let answers = &by_name(answers)?;
         // A folder that is not there yet fails at the open below, as an I/O error.
         own_entry(answers, fs::Metadata::is_dir)?;
         let staged = answers.join(format!(
@@ -167,6 +169,7 @@ pub fn ingest_answer(
     hooks: &mut dyn RunDirHooks,
 ) -> Result<Option<String>, UpstrokeError> {
     funnel(hooks, EffectSiteId::Answer(AnswerSite::Ingest), || {
+        let answers = &by_name(answers)?;
         let path = answers.join(format!("{component}.json"));
         if !own_entry(answers, fs::Metadata::is_dir)? || !own_entry(&path, fs::Metadata::is_file)? {
             return Ok(None);
@@ -179,10 +182,9 @@ pub fn ingest_answer(
     })
 }
 
-/// Whether the folder or file `given` names is there, refusing anything of another kind than `kind`.
-/// A link of that name is never followed.
-fn own_entry(given: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, UpstrokeError> {
-    let path = &by_name(given)?;
+/// Whether the folder or file `path` names is there, refusing anything of another kind than `kind`.
+/// A link of that name is never followed, if `path` comes from `by_name`.
+fn own_entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, UpstrokeError> {
     match fs::symlink_metadata(path) {
         Ok(entry) if kind(&entry) => Ok(true),
         Ok(_) => Err(UpstrokeError::Refused {
@@ -200,26 +202,40 @@ fn own_entry(given: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, Upst
     }
 }
 
-/// `given` up to its last name. The system follows a link when a separator or `.` comes after its
-/// name, so both are left out. A `..` straight after a link is refused: it leads up from the folder
-/// behind the link.
+/// The one path that is looked at, read and written for `given`. The system follows a link when
+/// anything comes after its name, so this path has no separator or `.` at its end and no `..` after
+/// a name. A `..` takes away the name before it, which is the same place unless that name is a link;
+/// then it is refused, because it leads up from the folder behind the link. That leaves the last name
+/// for `own_entry` to look at. A link higher up is followed.
 fn by_name(given: &Path) -> Result<PathBuf, UpstrokeError> {
     let mut path = PathBuf::new();
     for part in given.components() {
-        if part == Component::ParentDir
-            && fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink())
-        {
-            return Err(UpstrokeError::Refused {
-                message: format!(
-                    "{} has `..` after the link {}, which leads up from the folder behind that \
-                     link, so an answer there could be another run's; no answer was read or \
-                     written. Give the path without it",
-                    given.display(),
-                    path.display()
-                ),
-            });
+        if part != Component::ParentDir || path.file_name().is_none() {
+            path.push(part);
+            continue;
         }
-        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(entry) if entry.is_symlink() => {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "{} has `..` after the link {}, which leads up from the folder behind that \
+                         link, so an answer there could be another run's; no answer was read or \
+                         written. Give the path without it",
+                        given.display(),
+                        path.display()
+                    ),
+                });
+            }
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                return Err(UpstrokeError::Io { path, source });
+            }
+            Ok(_) | Err(_) => {
+                path.pop();
+            }
+        }
+    }
+    if path.as_os_str().is_empty() {
+        path.push(Component::CurDir);
     }
     Ok(path)
 }

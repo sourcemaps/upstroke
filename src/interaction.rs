@@ -1470,7 +1470,7 @@ mod tests {
     fn the_answer_writer_refuses_a_linked_folder_for_every_caller() {
         let tree = scratch("linked-answers");
         let (other, linked) = (tree.path().join("other"), tree.path().join("linked"));
-        std::fs::create_dir(&other).expect("another run's answers");
+        std::fs::create_dir_all(other.join("sub")).expect("another run's answers");
         std::os::unix::fs::symlink(&other, &linked).expect("link");
         let id = QuestionId::from("q-LINKED");
         let record = AnswerRecord::unattributed(Answer::Declined);
@@ -1479,18 +1479,29 @@ mod tests {
             spelled.push(tail);
             PathBuf::from(spelled)
         };
-        for tail in ["", "/", "//", "/.", "/./", "/..", "/../other"] {
+        for tail in [
+            "",
+            "/",
+            "//",
+            "/.",
+            "/./",
+            "/..",
+            "/../other",
+            "/sub/..",
+            "/sub/../..",
+            "/sub/../../other",
+            "/gone/..",
+        ] {
             let refused = write_answer(&spelled(&linked, tail), &id, &record).expect_err(tail);
             assert!(
                 matches!(&refused, UpstrokeError::Refused { message }
                     if message.contains("no answer was read or written")),
                 "`{tail}`: {refused}"
             );
-            let left = residue_of(&other);
-            assert!(left.is_empty(), "`{tail}`: {left:?}");
+            assert_eq!(residue_of(&other), ["sub"], "`{tail}`");
         }
         assert_eq!(
-            write_answer(&spelled(&other, "/."), &id, &record).expect("a folder of its own"),
+            write_answer(&spelled(&other, "/gone/.."), &id, &record).expect("a folder of its own"),
             AnswerPublication::Published
         );
         let missing = write_answer(&tree.path().join("none"), &id, &record).expect_err("no folder");
