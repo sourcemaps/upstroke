@@ -969,6 +969,29 @@ fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
                 .collect(),
         }
     });
+    // The system gives up on a way through so many links, so only the walk finds where it ends.
+    check("many-links", SETTINGS, |root| {
+        let link = |index: usize| root.join("hops").join(index.to_string());
+        Layout {
+            folders: vec![root.join("elsewhere/inner")],
+            file: None,
+            links: (0..41)
+                .map(|index| {
+                    let text = if index == 40 {
+                        root.join("elsewhere/inner")
+                    } else {
+                        link(index + 1)
+                    };
+                    (text, link(index))
+                })
+                .collect(),
+            leads_to: link(0),
+            refused: vec![
+                (root.join("hops"), link(0)),
+                (root.join("elsewhere"), root.join("elsewhere/inner")),
+            ],
+        }
+    });
     // `..` leaves the folder the link leads to, and not the one that holds the link.
     check("back-out-of-a-linked-folder", SETTINGS, |root| Layout {
         folders: vec![root.join("elsewhere/inner"), root.join("elsewhere/next")],
