@@ -4273,8 +4273,13 @@ def check_release_restores_no_cache(rel_raw_text):
     """No job of the release workflow may restore a cache. A tag's run can read one that a run on `master` saved, and nothing
     verifies it. That includes the test jobs, whose code runs in the same workflow run as the jobs that publish.
 
-    This reads the file's text, so the YAML form doesn't matter. It is aimed at mistakes made in good faith. It doesn't see what
-    a listed action or a script does by itself, or a word hidden on purpose, for example by a YAML escape.
+    This reads the file's text, so the YAML form doesn't matter. setup-node can cache by default, so it may stand only once: in the
+    npm job, where check_d2c_release_invariants reads its input.
+
+    This check and check_release_downloads_own_files look for caches and other runs' files in the steps with `uses` and their inputs.
+    They are aimed at mistakes made in good faith. They don't see what a `run` script fetches, for example with `gh run download` or
+    `curl`, what a listed action does by itself, or a word hidden on purpose, for example by a YAML escape. Whoever reads a change of
+    this workflow looks for those.
     """
     uses_key_re = re.compile(r"""(?<![\w-])uses["']?\s*:""", re.IGNORECASE)
     uses_line_re = re.compile(r"(?:- )?uses: ([^\s@]+)@[0-9a-f]{40}(?: +#.*)?")
@@ -4282,7 +4287,6 @@ def check_release_restores_no_cache(rel_raw_text):
 
     cache_errors = []
     setup_node_count = 0
-    cache_off_count = 0
     for raw_ln in rel_raw_text.splitlines():
         ln = raw_ln.strip()
         if ln.startswith("#"):
@@ -4295,33 +4299,77 @@ def check_release_restores_no_cache(rel_raw_text):
                 )
             elif m.group(1) == "actions/setup-node":
                 setup_node_count += 1
-        if ln == cache_off_line:
-            cache_off_count += 1
-        elif "cache" in ln.lower():
+        if ln != cache_off_line and "cache" in ln.lower():
             cache_errors.append(f"release.yml must not restore a cache, found {ln!r}")
-    if cache_off_count != setup_node_count:
+    if setup_node_count != 1:
         cache_errors.append(
-            "release.yml must set `package-manager-cache: false` once for each actions/setup-node step, "
-            f"found {cache_off_count} for {setup_node_count}"
+            "release.yml must use actions/setup-node exactly once, in the npm job, because it can cache by default, "
+            f"found {setup_node_count}"
         )
     return cache_errors
 
 
+# The inputs that each job of the release workflow gives actions/download-artifact. A job that isn't listed doesn't use it.
+RELEASE_DOWNLOAD_INPUTS = {
+    "github-release": {"path", "merge-multiple", "pattern"},
+    "test-linux-musl-arm64": {"name", "path"},
+    "test-linux-musl-x64": {"name", "path"},
+    "test-macos": {"name", "path"},
+    "test-windows": {"name", "path"},
+}
+
+
+def check_release_downloads_own_files(rel_dict):
+    """A job of the release workflow may download only what a job of the same run uploaded. Inputs such as `run-id` with
+    `github-token` make actions/download-artifact take files of another run, and `name` goes before `pattern`. So each of its steps
+    has exactly the inputs that RELEASE_DOWNLOAD_INPUTS lists for its job.
+
+    The docstring of check_release_restores_no_cache says what these checks don't see.
+    """
+    download_errors = []
+    for job_id, job in rel_dict.get("jobs", {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/download-artifact@"):
+                continue
+            wanted = RELEASE_DOWNLOAD_INPUTS.get(job_id)
+            found = step.get("with")
+            if wanted is None:
+                download_errors.append(f"release.yml job {job_id!r} must not use actions/download-artifact")
+            elif not isinstance(found, dict) or set(found) != wanted:
+                download_errors.append(
+                    f"release.yml job {job_id!r} must give actions/download-artifact exactly the inputs "
+                    f"{sorted(wanted)}, found {found!r}"
+                )
+    return download_errors
+
+
 def run_release_cache_negative_controls(rel_raw_text):
-    """Deterministic in-memory mutation tests for check_release_restores_no_cache."""
+    """Deterministic in-memory mutation tests for check_release_restores_no_cache and check_release_downloads_own_files."""
+
+    def run_both_checks(raw_text):
+        parsed, _ = parse_workflow_yaml_text(raw_text)
+        return check_release_restores_no_cache(raw_text) + check_release_downloads_own_files(parsed)
+
     # The controls need a clean workflow to add to.
-    if check_release_restores_no_cache(rel_raw_text):
+    if run_both_checks(rel_raw_text):
         return []
     nc_errors = []
 
     verify_step = "      - run: cargo fmt --check\n"
     binaries_step = "      - name: Record toolchain version\n"
     new_job = "  verify:\n"
+    release_download_input = "          merge-multiple: true\n"
+    # The upload has the same `name`, so only both lines together stand once.
+    macos_download_inputs = "          name: upstroke-tests-macos\n          path: ${{ runner.temp }}\n"
     actions_rule = "may only use a listed action"
     word_rule = "must not restore a cache"
-    setup_node_rule = "once for each actions/setup-node step"
+    setup_node_rule = "must use actions/setup-node exactly once"
+    no_download_rule = "must not use actions/download-artifact"
+    inputs_rule = "must give actions/download-artifact exactly the inputs"
 
-    # (case, line in front of which the text is added, added text, rules that must speak)
+    # (case, whole lines in front of which the text is added, added text, rules that must speak)
     cases = [
         (
             "verify-rust-cache",
@@ -4391,17 +4439,54 @@ def run_release_cache_negative_controls(rel_raw_text):
             "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n",
             (setup_node_rule,),
         ),
+        (
+            "setup-node-line-on-another-step",
+            binaries_step,
+            (
+                "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n"
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          package-manager-cache: false\n"
+            ),
+            (setup_node_rule,),
+        ),
+        (
+            "release-download-from-another-run",
+            release_download_input,
+            (
+                "          run-id: 1234567890\n"
+                "          github-token: ${{ github.token }}\n"
+            ),
+            (inputs_rule,),
+        ),
+        (
+            "release-download-by-name",
+            release_download_input,
+            "          name: upstroke-x86_64-unknown-linux-musl.tar.gz\n",
+            (inputs_rule,),
+        ),
+        (
+            "test-download-from-another-run",
+            macos_download_inputs,
+            "          run-id: 1234567890\n",
+            (inputs_rule,),
+        ),
+        (
+            "download-in-binaries",
+            binaries_step,
+            "      - uses: actions/download-artifact@0000000000000000000000000000000000000000\n",
+            (no_download_rule,),
+        ),
     ]
-    lines = rel_raw_text.splitlines(keepends=True)
     for case_name, anchor, added, rules in cases:
-        count = lines.count(anchor)
-        if count != 1:
+        places = [m.start() for m in re.finditer("^" + re.escape(anchor), rel_raw_text, re.MULTILINE)]
+        if len(places) != 1:
             nc_errors.append(
-                f"negative control {case_name!r}: expected exactly 1 line {anchor!r}, found {count}"
+                f"negative control {case_name!r}: expected exactly 1 line {anchor!r}, found {len(places)}"
             )
             continue
-        at = lines.index(anchor)
-        got_errors = check_release_restores_no_cache("".join([*lines[:at], added, *lines[at:]]))
+        at = places[0]
+        got_errors = run_both_checks(rel_raw_text[:at] + added + rel_raw_text[at:])
         if len(got_errors) != len(rules) or any(
             sum(rule in got for got in got_errors) != 1 for rule in rules
         ):
@@ -4414,6 +4499,7 @@ def run_release_cache_negative_controls(rel_raw_text):
 
 
 errors.extend(check_release_restores_no_cache(rel_raw))
+errors.extend(check_release_downloads_own_files(rel))
 errors.extend(run_release_cache_negative_controls(rel_raw))
 errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
