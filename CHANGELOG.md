@@ -311,16 +311,25 @@
   requires `upstroke-ci` and `upstroke-pr-policy` only; the review obligation stands (2026-08-23).
 - Renamed project from `tactus` to `upstroke`. Binary, crate, env-var prefix (`UPSTROKE_*`), user
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
-- `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
-  plan and attempt log (`DESIGN.md` §25).
-- `upstroke run` and `upstroke resume` now need a home folder: `HOME` or `USERPROFILE` must give an
-  absolute path. Without one they kept a run's worktrees and logs in `upstroke` under the system's
-  temporary folder, which on a shared machine another local user can create first. `upstroke resume`
-  also goes on only when the folder the run recorded is the one today's home folder gives, so a run
-  started under another home folder needs that one set. A run started without a home folder cannot be
-  resumed; start it again.
+- `upstroke run` and `upstroke resume` now need a home folder: `HOME` or `USERPROFILE` must hold an
+  absolute path. With neither set, they kept a run's worktrees and logs in `upstroke` under the
+  system's temporary folder, which on a shared machine another local user can create first.
+  `upstroke resume` also goes on only when the folder the run recorded is the one today's home
+  folder gives, so a run started under another home folder needs that one set. A run started
+  without a home folder cannot be resumed; start it again.
+- An empty or relative `HOME` or `USERPROFILE` no longer counts as the home folder, and the other
+  of the two is tried. Upstroke used to look for `.upstroke` in the current directory then, and
+  could take a repository's files for your own pools file and machine settings. A command that
+  needs the home folder, such as `upstroke connect` without `--pools` or `upstroke capacity serve`
+  without `--dir`, now refuses if neither holds an absolute path.
+- For users of the library: `engine::resume_with` and `engine::resume_harness` are no longer
+  public, because they didn't check the folder a run recorded. Use `engine::resume`, which runs the
+  built-in adapters. With `ResumeOptions::private_root` set, it refuses a run that recorded another
+  folder, and it no longer follows a link on the recorded path.
 - `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
   home folder is set.
+- `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
+  plan and attempt log (`DESIGN.md` §25).
 
 ## 0.1.0 — 2026-08-10
 
