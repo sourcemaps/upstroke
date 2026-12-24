@@ -173,13 +173,19 @@
   counted. Without this, Git can look inside such a repository under that repository's own
   configuration, outside the worker's container, and one without a commit ends the run. The capture
   asks before it stages anything, and again after a repair's declared resolutions. A `.git` in a
-  directory with files you track is no such repository.
+  directory with files you track is no such repository. If the worker left a folder that Upstroke
+  may not open or change, the run still stops when it removes that worktree: restore the folder's
+  permissions and resume. A conflict resolved by deletion never removes a file through a link. A
+  path declared resolved behind a link goes back to the worker, and on Windows so does one declared
+  deleted.
 - In a task's or an integration's worktree, Upstroke's own Git runs no filter and no merge driver of
   yours, because either can run a script a task has changed. Where your driver would resolve a file,
   a lock file for instance, the change gets Git's three-way merge: it conflicts and is repaired, or
   merges and is judged by your gates. The merge strategy is `ort` and the new commit is unsigned,
   whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge driver whose name contains `=`
-  stops the run with a message; rename it.
+  stops the run with a message; rename it. On Windows, a configuration with so many filters and
+  merge drivers that the command line grows too long (about a hundred filters with 64-character
+  names) stops the run too.
 - The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
   `diff.ignoreSubmodules` or `diff.submodule` says.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer

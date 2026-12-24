@@ -359,7 +359,11 @@ or `git rm` for a resolution by deletion). The engine refuses a result with any
 unmerged index entry the manifest did not declare resolved, before any gate or
 review runs; a declared resolution that is wrong reaches the ordinary gates and
 review, whose configured checks decide what is detected, since ground truth is
-the diff. A same-generation retry re-enters the worktree the previous attempt
+the diff. A path declared resolved behind a link is refused like an undeclared
+one, because what stands there is not the repository's file. On Windows so is a
+path declared deleted behind a link, because Git walks through a junction and
+would stage the path again. A same-generation retry re-enters the worktree the
+previous attempt
 left, and its manifest may revise a resolution that attempt declared: the index
 records which entries a capture resolved, and the engine reads those beside the
 unmerged ones. The manifest does not outlive a capture that completes with it
@@ -368,7 +372,8 @@ to govern removes it unread, as the last step of its staging — so a
 declaration is applied once, by the capture of the attempt that wrote it, and
 a later attempt declares afresh what it revises; what it does not name is
 captured as any path is. Three captures leave the manifest standing: one that
-refuses the worktree, which has staged nothing or only the declared resolutions;
+refuses the worktree, which has staged at most the declared resolutions
+and the changes under a directory the manifest displaced;
 one that refuses the manifest, which stages nothing; and one that does not
 reach the removal — a Git error at staging, a held index lock, the process
 killed — which leaves whatever it had staged in the index. A further capture of
@@ -383,12 +388,20 @@ generation's. A capture also refuses a worktree whose index records a
 repository, one that holds a repository Git does not ignore, one with a path to
 stage under a clean or smudge filter, and one in which it cannot look at a path
 the index records (§15). A `.git` in a directory in which the index still
-records a file is no such repository. The capture asks before it reads the
-conflict, and again after it stages the declared resolutions. On a refusal it
+records a file is no such repository. The capture asks about repositories, and
+about paths it cannot look at, before it reads the conflict. It asks about
+filters once it has read the manifest, leaving out the paths declared deleted.
+It asks everything again after it stages the declared resolutions, and again
+after it stages the changes under a directory the manifest displaced; nothing of
+the engine's changes the index between the last question and the staging of the
+whole tree. On a refusal it
 stages nothing more. A completed worker's attempt settles like one whose change
 no reviewer can be shown: its cost is counted, no gate or review runs, and the
 task parks with a question. A failed worker keeps its own failure. Either way
-the generation closes, so a later attempt starts in a fresh worktree. No task
+the generation closes, so a later attempt starts in a fresh worktree. If a
+folder's permissions keep the engine from removing the closed worktree, the run
+stops there, after the settlement, and so does each resume until they are
+restored. No task
 can therefore finish in a repository that has a submodule. Correcting a refused
 manifest in place, in a retained retry, is
 recorded as a successor (`PR249-REFUSED-MANIFEST-HANDOFF`) and not promised

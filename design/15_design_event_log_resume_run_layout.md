@@ -399,28 +399,36 @@ So a schema 4 capture never lets Git enter a repository. Before it stages anythi
 commands that neither look inside a repository nor run a filter, whether the slot's index records a
 repository (a submodule), whether one stands in the worktree where Git does not ignore it, in a
 tracked file's place included, and whether a clean or smudge filter covers a path whose content it
-would stage. If so, it stages nothing. A repair's declared resolutions change the index and can
-uncover any of these, so after staging them the capture asks again, and on a hit it stages nothing
-more. It also refuses a worktree in which it cannot look at a path the index records, because a
-folder is closed to it, the absolute path is too long for the system, or the look fails in another
-way. A name longer than the file system can hold is no such path: nothing can stand there. A
-repository that Git ignores is neither recorded nor entered. A `.git` in a directory in which the
-index still records a file is no repository to Git, and the capture completes. The review-input read
-looks for a submodule in the captured tree and in the index before it runs `git status`.
+would stage. If so, it stages nothing. A path a repair declares deleted is not such a path, because
+the engine only removes it, and neither is the worker's manifest. The engine removes a declared
+deletion's file only when every folder on its way is a real one, never through a link. A repair's
+declared resolutions change the index, and so does a manifest that displaces a directory. Either can
+uncover any of these, so after each of the two the capture asks again, and on a hit it stages
+nothing more. On Windows the question about a repository goes through a junction or a link to a
+folder, because Git goes through a junction. It also refuses a worktree in which it cannot look at a
+path the index records, because a folder is closed to it, the absolute path is too long for the
+system, or the look fails in another way. A name of more than 255 bytes that the system refuses as
+too long is no such path: nothing can stand there. A repository that Git ignores is neither recorded
+nor entered. A `.git` in a directory in which the index still records a file is no repository to
+Git, and the capture completes. The review-input read looks for a submodule in the captured tree and
+in the index before it runs `git status`.
 
 On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
 the workspace manager also switches off by name each filter and merge driver that the configuration
-read in that slot names. A file under a filter is then stored as it stands, and the task parks
-because the captured tree names the filter. A path under a merge driver gets Git's three-way merge.
-A name that holds `=` cannot be switched off, and the command fails before Git runs.
-`git worktree add` runs at the managed base and is not covered: no run starts over a path under a
-filter, and no capture or verification accepts one, so the commits it checks out have none. The
-engine's cherry-picks use the `ort` strategy and are not signed, whatever the configuration says.
+read in that slot names. No question is asked between two declared resolutions, or inside one
+command that takes an attributes file out of the index, so there these switches alone keep an
+uncovered filter from starting. A file under a filter is then stored as it stands, and the task
+parks because the next question or the captured tree names the filter. A path under a merge driver
+gets Git's three-way merge. A name that holds `=` cannot be switched off, and the command fails
+before Git runs. `git worktree add` runs at the managed base and is not covered: no run starts over
+a path under a filter, and no capture or verification accepts one, so the commits it checks out have
+none. The engine's cherry-picks use the `ort` strategy and are not signed, whatever the
+configuration says.
 
 A container is given a copy of the index (§26) and is gone before the capture starts, so a worker
 there cannot change the answers. On the host runner a process that outlives its worker can still
-write between the question and the staging; it already runs as the user, and that runner is no
-boundary against it.
+write between a question, or the read of the configured names, and the command after it; it already
+runs as the user, and that runner is no boundary against it.
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a
