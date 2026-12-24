@@ -451,6 +451,25 @@
 #                                `set -e` can see it, and `read` or `mapfile` leaves what it was
 #                                to fill holding whatever it held before. The guard is the class:
 #                                the script carries no here-string and no here-document at all
+#   MUT-KEEP-ADDITIONS-ONLY      any change under findings/ kept the review: a changed `id:`, a
+#                                deleted or renamed finding, a symlink, the archived ledger's name
+#   MUT-KEEP-MOVE-INTO-LEDGER    a source file moved into findings/ was listed by its new name only
+#   MUT-KEEP-NAME-QUOTED         a name git quotes was read as one outside the ledger, a repair
+#   MUT-KEEP-NOCASEMATCH         an inherited `nocasematch` read `Findings/` as the ledger
+#   MUT-KEEP-RELATIVE            under diff.relative a source edit was left out of the listing
+#   MUT-KEEP-HASH-NAME           a checked-out file named with a commit's hash ended the audit
+#   MUT-KEEP-BASE-MOVES          two questions about one push were answered from two bases
+#   MUT-KEEP-UNREADABLE          a commit git cannot read was judged from what it could
+#   MUT-KEEP-WHOLE-TREE          from a subfolder, or under some git settings, a gate edit or a changed
+#                                merge went unseen
+#   MUT-KEEP-LOCALE              in a Turkish locale a held name in capitals was read as a new one
+#   MUT-KEEP-CLEAN-MERGE         an honest merge lost its review, or one made on master, above it or
+#                                through an earlier commit of the branch kept it wrongly
+#   MUT-KEEP-HISTORY             a replace ref or a graft hid a pushed commit
+#   MUT-KEEP-BASE-NAME           a tag or a local branch called `origin/master` was taken for the base,
+#                                or a missing `origin/master` let the wrong-base check pass
+#   MUT-KEEP-SHORT-SHA           a review's shortened SHA was looked up as the name of a branch
+#   MUT-KEEP-NO-MERGE-BASE       a base with no commit in common ended the run with no row
 set -euo pipefail
 export PATH="/usr/bin:/bin:$PATH"
 # NOTHING HERE WRITES INTO THE TREE IT JUDGES. This gate runs `scripts/pr-review-parse.py`
@@ -8483,6 +8502,7 @@ expect MUT-MANUAL-SCAN-FAILS-OPEN "$(PATH="$empty_path" state_of repairs manual:
 expect MUT-MANUAL-SCAN-FAILS-OPEN "$(PATH="$empty_path" state_of merge-edits:abc1234 manual:a)" NEEDS-ATTEST
 expect MUT-MANUAL-SCAN-FAILS-OPEN "$(PATH="$empty_path" state_of repairs no-review)" NOT-READY
 expect MUT-MANUAL-SCAN-FAILS-OPEN "$(PATH="$empty_path" state_of ledger-only)" READY
+expect MUT-KEEP-ADDITIONS-ONLY "$(PATH="$empty_path" state_of ledger-rewrite manual:a)" NEEDS-ATTEST
 # A hard blocker that merely CONTAINS the manual prefix is still hard: the test is the prefix, on
 # the whole element, and `grep '^manual:'` over a printed list was matching line starts in text
 # the elements themselves could have supplied.
@@ -8938,8 +8958,8 @@ case "$*" in
                               fi
                               if [[ -n "${STUB_LEDGER_DIR:-}" ]]; then cat "$STUB_LEDGER_DIR/$3"
                               else cat "$STUB_LEDGER_BODY"; fi ;;
-  "pr view"*)                 printf '%s\n%s\nfalse\nCLEAN\nmaster\n%s\n0\n' \
-                                "$STUB_BRANCH" "$head" "$head" ;;
+  "pr view"*)                 printf '%s\n%s\nfalse\nCLEAN\n%s\n%s\n0\n' \
+                                "$STUB_BRANCH" "$head" "${STUB_BASE:-master}" "$head" ;;
   *) echo "GH-UNSTUBBED $*" >&2; exit 97 ;;
 esac
 GH
@@ -10191,6 +10211,347 @@ done
 # Both answers are among them, so the agreement above is not one answer agreeing with itself.
 ((policy_passes > 0 && policy_fails > 0)) \
   || error "MUT-BODY-POLICY-DIVERGES: [$policy_passes] bodies pass and [$policy_fails] fail; both must occur"
+
+# --- what a push may change and keep the review ------------------------------------------------
+# Every commit below is made with plumbing in one repository of its own, under one Git config of its
+# own and no inherited GIT_* variable, so an odd name is never a file on disk and no setting of the
+# machine decides a case. The review of KEEP_REVIEWED is either a PASS, or lists one P2 whose row
+# says `fixed`: a repair earns that row credit and a ledger rewrite does not.
+while IFS= read -r keep_name; do unset "$keep_name"; done < <(compgen -v GIT_ || true)
+printf '[user]\n\tname = t\n\temail = t@example\n[merge]\n\tff = only\n' > "$tmp/keep-gitconfig"
+export GIT_CONFIG_GLOBAL="$tmp/keep-gitconfig" GIT_CONFIG_SYSTEM=/dev/null
+keep_repo="$tmp/keep-repo"
+git init -q "$keep_repo"
+mkdir "$keep_repo/findings"
+keep_git() { git -C "$keep_repo" "$@"; }
+keep_put() {  # keep_put NAME CONTENT [MODE]: an entry of the index
+  local blob; blob="$(printf '%s\n' "$2" | keep_git hash-object -w --stdin)"
+  printf '%s %s\t%s\0' "${3:-100644}" "$blob" "$1" | keep_git update-index -z --index-info
+}
+keep_drop() { keep_git update-index --force-remove -- "$1"; }
+keep_at() { keep_git read-tree "$1"; keep_head="$1"; }  # what follows is built on this commit
+keep_commit() { keep_head="$(keep_git commit-tree "$(keep_git write-tree)" -p "$keep_head" -m "$1")"; }
+keep_merge() {  # keep_merge OURS THEIRS: git's own merge of the two, never a fast-forward
+  local tree; tree="$(keep_git merge-tree --write-tree "$1" "$2")"
+  keep_head="$(keep_git commit-tree "$tree" -p "$1" -p "$2" -m merge)"
+}
+keep_open=$'---\nid: KEEP-OPEN\nseverity: P2\n---\n\nAn open finding.'
+keep_new=$'---\nid: KEEP-P2\nseverity: P2\n---\n\nA new finding.'
+keep_lib=$'pub fn one() {}\npub fn two() {}\npub fn three() {}'
+keep_put src/lib.rs "$keep_lib"
+keep_put findings/README.md readme
+keep_put findings/PROCESS.md process
+keep_put findings/P2_open.md "$keep_open"
+keep_put findings/P2_info.md "$keep_open"
+keep_base="$(keep_git commit-tree "$(keep_git write-tree)" -m base)"
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+keep_git remote add origin "$keep_repo"
+keep_at "$keep_base"; keep_commit reviewed; keep_reviewed="$keep_head"
+keep_review() {  # keep_review FILE REVIEWED VERDICT FINDINGS-JSON
+  { printf 'Reviewed head: %s\n\n```json\n' "$2"
+    printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"%s","findings":[%s]}' \
+      "$2" "$keep_base" "$3" "$4"
+    printf '\n```\n'; } > "$1"
+}
+keep_review "$tmp/keep-pass.md" "$keep_reviewed" PASS ''
+keep_review "$tmp/keep-p2.md" "$keep_reviewed" CHANGES_REQUIRED \
+  '{"id":"KEEP-P2","severity":"P2","category":"correctness"}'
+for keep_name in fixed deferred accepted-risk; do
+  accept_ledger "$tmp/keep-$keep_name-row.md" KEEP-P2 P2 "$keep_name" correctness
+done
+keep_run() {  # keep_run REVIEW BODY HEAD [ENV...]: "<status>|<the audit's output, on one line>"
+  local review="$1" body="$2" head="$3" out status=0; shift 3
+  out="$(cd "${keep_dir:-$keep_repo}" && env STUB_BRANCH=feature/a-slug STUB_HEAD="$head" \
+    STUB_REVIEW_BODY="$review" STUB_LEDGER_BODY="$body" PATH="$accept_gh:$PATH" "$@" \
+    bash "$root/scripts/pr-ready-audit.sh" 999 2>&1)" || status=$?
+  printf '%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")"
+}
+keep_reads() {  # keep_reads CASE GOT STATE MOVED: one row, exit 0, that state and that reading
+  expect "$1 status" "${2%%|*}" 0
+  contains "$1" "$2" " $3 "
+  contains "$1" "$2" " moved=$4 "
+  [[ "$2" == *GH-UNSTUBBED* ]] && error "$1: the audit made a call this case does not model: [$2]"
+  return 0
+}
+keep_case() {  # keep_case CASE MOVED [ENV...]: KEEP_HEAD under the PASS, and under the `fixed` row
+  local name="$1" moved="$2" pass=NEEDS-ATTEST fixed=NOT-READY; shift 2
+  case "$moved" in ledger-only) pass=READY ;; repairs | merge-edits:*) fixed=NEEDS-ATTEST ;; esac
+  keep_reads "$name" "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_head" "$@")" \
+    "$pass" "$moved"
+  keep_reads "$name, fixed row" \
+    "$(keep_run "$tmp/keep-p2.md" "$tmp/keep-fixed-row.md" "$keep_head" "$@")" "$fixed" "$moved"
+}
+
+# The control: one finding added.
+keep_at "$keep_reviewed"; keep_put findings/P2_new.md "$keep_new"; keep_commit "add a finding"
+keep_added="$keep_head"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [one finding added]" ledger-only
+keep_reads "MUT-KEEP-ADDITIONS-ONLY [one finding added, deferred]" \
+  "$(keep_run "$tmp/keep-p2.md" "$tmp/keep-deferred-row.md" "$keep_head")" READY ledger-only
+
+# A source file moved into the ledger, alone, and behind a merge of two commits the base lacks.
+keep_at "$keep_reviewed"; keep_drop src/lib.rs; keep_put findings/lib.md "$keep_lib"
+keep_commit "move a source file into the ledger"
+keep_case "MUT-KEEP-MOVE-INTO-LEDGER [move]" repairs
+keep_merge "$keep_added" "$keep_head"
+keep_case "MUT-KEEP-MOVE-INTO-LEDGER [move behind a clean merge]" "merge-edits:${keep_head:0:7}"
+
+# Every change to a finding that is not its addition. The first gives an open finding's file to the
+# reviewed finding, so its `deferred` or `accepted-risk` row finds the one file it asks for.
+keep_at "$keep_reviewed"; keep_put findings/P2_open.md "$keep_new"; keep_commit "change an id"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [id changed]" ledger-rewrite
+for keep_name in deferred accepted-risk; do
+  keep_reads "MUT-KEEP-ADDITIONS-ONLY [id changed, $keep_name]" \
+    "$(keep_run "$tmp/keep-p2.md" "$tmp/keep-$keep_name-row.md" "$keep_head")" NEEDS-ATTEST ledger-rewrite
+done
+keep_head="$keep_reviewed"; keep_put src/lib.rs 'pub fn one() {}'; keep_commit "both in one commit"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [id changed beside a repair]" repairs
+keep_at "$keep_reviewed"; keep_drop findings/P2_open.md; keep_commit "delete a finding"
+keep_deleted="$keep_head"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [deleted]" ledger-rewrite
+keep_head="$keep_reviewed"; keep_put findings/P2_other.md "$keep_open"; keep_commit "rename a finding"
+keep_renamed="$keep_head"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [renamed inside]" ledger-rewrite
+keep_at "$keep_added"; keep_put findings/P2_new.md "$keep_new again"; keep_commit "edit the addition"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [added, then edited]" ledger-rewrite
+
+# A symlink at a name the reviewed commit had vacated.
+keep_at "$keep_deleted"; keep_put findings/P2_open.md ../src/lib.rs 120000; keep_commit "a symlink"
+keep_review "$tmp/keep-vacated.md" "$keep_deleted" PASS ''
+keep_reads "MUT-KEEP-ADDITIONS-ONLY [symlink]" \
+  "$(keep_run "$tmp/keep-vacated.md" "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST ledger-rewrite
+
+# That name again as a regular file, which edits the finding the merge base holds: with that base,
+# then with one that has renamed the finding since. Asked from findings/, where a lookup that is
+# relative to the folder finds nothing.
+keep_at "$keep_deleted"; keep_put findings/P2_open.md "$keep_new"; keep_commit "add the name again"
+for keep_name in "$keep_base" "$keep_renamed"; do
+  keep_git update-ref refs/remotes/origin/master "$keep_name"
+  keep_name="name used again, base: $(keep_git log -1 --format=%s "$keep_name")"
+  keep_reads "MUT-KEEP-ADDITIONS-ONLY [$keep_name]" "$(keep_dir="$keep_repo/findings" \
+    keep_run "$tmp/keep-vacated.md" "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST ledger-rewrite
+done
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+
+# Two merge bases, each with a name the other lacks. The reviewed commit deletes both; one comes back.
+keep_at "$keep_reviewed"; keep_put findings/P2_x.md "$keep_open"; keep_commit x; keep_x="$keep_head"
+keep_at "$keep_reviewed"; keep_put findings/P2_y.md "$keep_open"; keep_commit y; keep_y="$keep_head"
+keep_merge "$keep_x" "$keep_y"; keep_git update-ref refs/remotes/origin/master "$keep_head"
+keep_merge "$keep_y" "$keep_x"; keep_at "$keep_head"
+keep_drop findings/P2_x.md; keep_drop findings/P2_y.md; keep_commit "delete both"; keep_cut="$keep_head"
+keep_review "$tmp/keep-both.md" "$keep_cut" PASS ''
+for keep_name in x y; do
+  keep_at "$keep_cut"; keep_put "findings/P2_$keep_name.md" "$keep_new"; keep_commit "one comes back"
+  keep_reads "MUT-KEEP-ADDITIONS-ONLY [name used again, merge base $keep_name]" \
+    "$(keep_run "$tmp/keep-both.md" "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST ledger-rewrite
+done
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+
+# The archived ledger's name, and a document that is not a finding.
+keep_at "$keep_reviewed"; keep_put reviews/FINDINGS.md "$keep_new"; keep_commit "the archived name"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [reviews/FINDINGS.md added]" ledger-rewrite
+keep_at "$keep_reviewed"; keep_put findings/PROCESS.md changed; keep_commit "edit a document"
+keep_case "MUT-KEEP-ADDITIONS-ONLY [findings/PROCESS.md edited]" repairs
+
+# What is an addition, what else is in the ledger, and what is an ordinary path.
+for keep_name in 'findings/run.sh 100644 ledger-rewrite' 'findings/P2_x.md 100755 ledger-rewrite' \
+  'findings/P2_x.md 120000 ledger-rewrite' 'findings/P2_OPEN.md 100644 ledger-rewrite' \
+  'findings/sub/P2_x.md 100644 ledger-only' 'reviews/findings/P2_x.md 100644 ledger-rewrite' \
+  'reviews/run.sh 100644 repairs' 'findings/README.md 100644 repairs'; do
+  read -r keep_name keep_mode keep_want <<< "$keep_name"
+  keep_at "$keep_reviewed"; keep_put "$keep_name" "$keep_new" "$keep_mode"; keep_commit "$keep_name"
+  keep_case "MUT-KEEP-ADDITIONS-ONLY [$keep_name $keep_mode]" "$keep_want"
+done
+
+# Names git quotes, and again under the setting that would have it print one of them raw.
+for keep_name in $'findings/P2_\xc3\xa9.md' 'findings/P2_".md' 'findings/P2_\.md' $'findings/P2_\xc3' \
+  $'reviews/findings/P2_\xc3\xa9.md'; do
+  keep_at "$keep_reviewed"; keep_put "$keep_name" "$keep_new"; keep_commit "an odd name"
+  printf -v keep_name '%q' "$keep_name"
+  keep_case "MUT-KEEP-NAME-QUOTED [$keep_name]" ledger-rewrite
+  keep_case "MUT-KEEP-NAME-QUOTED [$keep_name, quotePath=false]" ledger-rewrite \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false
+done
+
+# Another directory whose name differs in case, under an inherited `nocasematch`.
+keep_at "$keep_reviewed"; keep_put Findings/note.md "$keep_new"; keep_commit "outside the ledger"
+keep_case MUT-KEEP-NOCASEMATCH repairs BASHOPTS=nocasematch
+
+# A source edit, audited from findings/ under diff.relative.
+keep_at "$keep_reviewed"; keep_put src/lib.rs 'pub fn four() {}'; keep_commit "edit the source"
+keep_source="$keep_head"
+keep_dir="$keep_repo/findings" keep_case MUT-KEEP-RELATIVE repairs \
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true
+
+# Files named with the full hash of an earlier commit and of the base, checked out.
+keep_at "$keep_added"; keep_put "$keep_added" x; keep_put "$keep_base" x; keep_commit "hash names"
+keep_git checkout-index -- "$keep_added" "$keep_base"
+keep_case MUT-KEEP-HASH-NAME repairs
+rm -- "$keep_repo/$keep_added" "$keep_repo/$keep_base"
+
+# Who starts the audit, and where, must not change its answer. Each file is reviewed beside a new one
+# and merged with a master that made the same edit (not to the gate). Every row starts in findings/,
+# under a Git setting that hid the answer.
+keep_at "$keep_base"; keep_put src/lib.rs 'pub fn one() {}'; keep_put vendor 'pub fn one() {}' 160000
+keep_commit "master moves"; keep_y="$keep_head"
+keep_git update-ref refs/remotes/origin/master "$keep_y"
+keep_rows=('src/lib.rs 100644 diff.relative=true' 'src/lib.rs 100644 diff.external=true'
+  'vendor 160000 diff.ignoreSubmodules=all' '.github/scripts/sub 160000 diff.ignoreSubmodules=all')
+for keep_name in .github/{workflows/ci.yml,scripts/x.sh,actions/x/action.yml} .config/nextest.toml \
+  .cargo/config.toml rust-toolchain rust-toolchain.toml clippy.toml Cargo.toml scripts/lane.sh \
+  effects/wrappers.toml src/effects/tests.rs src/effects.rs src/rundir/scratch_tree.rs; do
+  keep_rows+=("$keep_name 100644 diff.relative=true")
+done
+for keep_name in "${keep_rows[@]}"; do
+  read -r keep_name keep_mode keep_set <<< "$keep_name"
+  keep_at "$keep_reviewed"; keep_put "$keep_name" 'pub fn one() {}' "$keep_mode"; keep_put src/own.rs own
+  keep_commit "$keep_name"; keep_review "$tmp/keep-own.md" "$keep_head" PASS ''
+  keep_merge "$keep_head" "$keep_y"; keep_want=(NEEDS-ATTEST "merge-edits:${keep_head:0:7}")
+  [[ "$keep_name" != src/lib.rs && "$keep_name" != vendor ]] \
+    && keep_want=(NOT-READY 'merges-only blockers=review-stale:gate-edit-with-merge-in')
+  keep_reads "MUT-KEEP-WHOLE-TREE [$keep_name $keep_set]" "$(keep_dir="$keep_repo/findings" \
+    keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" "$keep_head" GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="${keep_set%%=*}" GIT_CONFIG_VALUE_0="${keep_set#*=}")" "${keep_want[@]}"
+done
+
+# An honest clean merge keeps its review, with an outside diff program set and beside files named by
+# the merge base's and the merge's own hashes.
+keep_at "$keep_reviewed"; keep_put src/own.rs own; keep_commit own; keep_own="$keep_head"
+keep_review "$tmp/keep-own.md" "$keep_head" PASS ''; keep_merge "$keep_head" "$keep_y"
+touch "$keep_repo/$keep_base" "$keep_repo/$keep_head"
+keep_reads "MUT-KEEP-CLEAN-MERGE [honest]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_head" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=true)" READY merges-only
+rm -- "$keep_repo/$keep_base" "$keep_repo/$keep_head"
+keep_merge "$keep_y" "$keep_own"
+keep_reads "MUT-KEEP-CLEAN-MERGE [honest, made on master]" "$(keep_run "$tmp/keep-own.md" \
+  "$tmp/no-findings-body.md" "$keep_head")" READY merges-only
+
+# A replace ref, and a graft that has master claim the pushed commit, show git a history nobody
+# pushed. Turning grafts off must not make git hint at them on every call.
+keep_git replace "$keep_source" "$keep_added"; keep_head="$keep_source"
+keep_case "MUT-KEEP-HISTORY [replace ref]" repairs
+keep_git replace -d "$keep_source" > /dev/null
+mkdir -p "$keep_repo/.git/info"
+printf '%s %s %s\n' "$keep_y" "$keep_base" "$keep_source" > "$keep_repo/.git/info/grafts"
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_source")"
+rm -- "$keep_repo/.git/info/grafts"
+keep_reads "MUT-KEEP-HISTORY [graft]" "$got" NEEDS-ATTEST repairs
+[[ "$got" != *hint:* ]] || error "MUT-KEEP-HISTORY [graft hint]: [$got]"
+
+# A tag or a local branch called `origin/master` is not the base.
+for keep_name in tags heads; do
+  keep_git update-ref "refs/$keep_name/origin/master" "$keep_source"; keep_head="$keep_source"
+  keep_case "MUT-KEEP-BASE-NAME [refs/$keep_name]" repairs
+  keep_git update-ref -d "refs/$keep_name/origin/master"
+done
+keep_orphan="$(keep_git commit-tree "$keep_base^{tree}" -m orphan)"
+keep_git update-ref refs/remotes/origin/next "$keep_base"
+keep_git update-ref refs/tags/origin/master "$keep_orphan"
+contains "MUT-KEEP-BASE-NAME [base next]" "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" \
+  "$keep_added" STUB_BASE=next)" "review-base-on-master-not-next:${keep_base:0:7}"
+keep_git update-ref -d refs/tags/origin/master
+# With no `origin/master` at all, nothing says whether the review was made on it.
+keep_git update-ref -d refs/remotes/origin/master
+contains "MUT-KEEP-BASE-NAME [base next, no master]" "$(keep_run "$tmp/keep-pass.md" \
+  "$tmp/no-findings-body.md" "$keep_added" STUB_BASE=next)" "base-unresolved:master"
+keep_git update-ref refs/remotes/origin/master "$keep_y"
+
+# A review's shortened SHA is a name too: a branch spelt that way answers for it.
+keep_review "$tmp/keep-own.md" "${keep_reviewed:0:7}" PASS ''
+keep_git update-ref "refs/heads/${keep_reviewed:0:7}" "$keep_source"
+contains "MUT-KEEP-SHORT-SHA [reviewed]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_source")" "reviewed-sha-unknown:${keep_reviewed:0:7}"
+keep_git update-ref -d "refs/heads/${keep_reviewed:0:7}"
+keep_base="${keep_base:0:7}" keep_review "$tmp/keep-own.md" "$keep_reviewed" PASS ''
+contains "MUT-KEEP-SHORT-SHA [base]" "$(keep_run "$tmp/keep-own.md" "$tmp/no-findings-body.md" \
+  "$keep_added")" "review-base-not-on-master:${keep_base:0:7}"
+
+# Master made the file executable that the branch edits, so the branch's patch changes: whichever
+# parent comes first, and where the branch is merged into a commit of the author's above master.
+keep_at "$keep_base"; keep_put src/lib.rs "$keep_lib" 100755; keep_commit "set a mode"; keep_x="$keep_head"
+keep_git update-ref refs/remotes/origin/master "$keep_x"
+keep_at "$keep_reviewed"; keep_put src/lib.rs 'pub fn one() {}'; keep_commit edit; keep_own="$keep_head"
+keep_review "$tmp/keep-own.md" "$keep_own" PASS ''
+keep_at "$keep_x"; keep_commit "empty, above master"; keep_empty="$keep_head"
+keep_at "$keep_x"; keep_put findings/P2_new.md "$keep_new"; keep_commit "a finding above master"
+for keep_name in "branch $keep_own $keep_x" "master $keep_x $keep_own" \
+  "empty $keep_empty $keep_own" "finding $keep_head $keep_own"; do
+  read -r keep_name keep_a keep_b <<< "$keep_name"; keep_merge "$keep_a" "$keep_b"
+  keep_reads "MUT-KEEP-CLEAN-MERGE [first parent: $keep_name]" "$(keep_run "$tmp/keep-own.md" \
+    "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST "merge-edits:${keep_head:0:7}"
+done
+# The same through an earlier commit of the reviewed branch: no parent of the inner merge holds the
+# reviewed commit, and the outer merge shows only the later one's patch.
+keep_merge "$keep_empty" "$keep_own"; keep_b="$keep_head"
+keep_at "$keep_own"; keep_put src/own.rs own; keep_commit "a later commit"
+keep_review "$tmp/keep-own.md" "$keep_head" PASS ''; keep_merge "$keep_head" "$keep_b"
+keep_reads "MUT-KEEP-CLEAN-MERGE [through an earlier commit]" "$(keep_run "$tmp/keep-own.md" \
+  "$tmp/no-findings-body.md" "$keep_head")" NEEDS-ATTEST "merge-edits:${keep_head:0:7}"
+
+# A base with no commit in common is a blocker, not the end of the run.
+keep_git update-ref refs/remotes/origin/master "$keep_orphan"
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+keep_reads MUT-KEEP-NO-MERGE-BASE "$got" NOT-READY ledger-only
+contains MUT-KEEP-NO-MERGE-BASE "$got" no-merge-base
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+got="$(keep_dir="$keep_repo/.git" keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+expect "MUT-KEEP-WHOLE-TREE [no checkout] status" "${got%%|*}" 2
+contains "MUT-KEEP-WHOLE-TREE [no checkout]" "$got" "refusing: this folder is in no git checkout"
+
+# In Turkish `I` is not the capital of `i`. The log below holds the C locale on every machine; this
+# holds the answer where a Turkish locale can be built, and says so where it cannot.
+localedef -i tr_TR -f UTF-8 "$tmp/tr_TR.UTF-8" > /dev/null 2>&1 || true
+if [[ "$(LOCPATH="$tmp" LC_ALL=tr_TR.UTF-8 bash -c 'x=I; printf %s "${x,,}"' 2> /dev/null)" != i ]]; then
+  keep_at "$keep_reviewed"; keep_put findings/P2_INFO.md "$keep_new"; keep_commit "in capitals"
+  keep_case "MUT-KEEP-LOCALE [tr_TR.UTF-8]" ledger-rewrite LOCPATH="$tmp" LC_ALL=tr_TR.UTF-8
+else
+  echo "test-pr-ready-audit: MUT-KEEP-LOCALE [tr_TR.UTF-8] did not run: no such locale here"
+fi
+
+# The base ref moves from X to Y once the audit has looked it up, and the head merges both; then a
+# base that cannot be looked up at all.
+keep_at "$keep_reviewed"; keep_put src/y.rs y; keep_commit Y; keep_y="$keep_head"
+keep_at "$keep_reviewed"; keep_put src/x.rs x; keep_commit X; keep_x="$keep_head"
+keep_merge "$keep_x" "$keep_y"
+mkdir "$tmp/keep-wrap"
+cat > "$tmp/keep-wrap/git" <<'WRAP'
+#!/usr/bin/env bash
+if [[ "$*" != *origin/master* ]]; then exec "$KEEP_GIT" "$@"; fi
+printf '%s %s\n' "${LC_ALL-}" "$*" >> "$KEEP_LOG"
+status=0; "$KEEP_GIT" "$@" || status=$?
+"$KEEP_GIT" update-ref refs/remotes/origin/master "$KEEP_NEXT" && exit "$status"
+WRAP
+chmod +x "$tmp/keep-wrap/git"
+keep_git update-ref refs/remotes/origin/master "$keep_x"
+keep_reads MUT-KEEP-BASE-MOVES "$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_head" \
+  LC_ALL=C.UTF-8 KEEP_GIT="$(command -v git)" KEEP_LOG="$tmp/keep-wrap/log" KEEP_NEXT="$keep_y" \
+  PATH="$tmp/keep-wrap:$accept_gh:$PATH")" NEEDS-ATTEST repairs
+expect "MUT-KEEP-BASE-MOVES calls naming the base" "$(< "$tmp/keep-wrap/log")" \
+  "C rev-parse --verify --quiet refs/remotes/origin/master^{commit}"
+keep_git update-ref -d refs/remotes/origin/master
+got="$(keep_run "$tmp/keep-pass.md" "$tmp/no-findings-body.md" "$keep_added")"
+contains "MUT-KEEP-BASE-MOVES [no base]" "$got" " NOT-READY "
+contains "MUT-KEEP-BASE-MOVES [no base]" "$got" "base-unresolved:master"
+keep_git update-ref refs/remotes/origin/master "$keep_base"
+
+# What git cannot read ends the audit without a row: a commit whose tree is missing, alone and under a
+# merge, and the merge base's findings folder under a push that only adds a finding.
+keep_ends() {  # keep_ends CASE REVIEW HEAD
+  local got; got="$(keep_run "$2" "$tmp/no-findings-body.md" "$3")"
+  [[ "${got%%|*}" != 0 && "$got" != *"#999 "* && "$got" != *GH-UNSTUBBED* ]] \
+    || error "MUT-KEEP-UNREADABLE [$1]: judged without it: [$got]"
+}
+keep_at "$keep_source"; keep_put findings/P2_new.md "$keep_new"; keep_commit "add a finding"
+keep_alone="$keep_head"
+keep_merge "$keep_added" "$keep_source"
+keep_name="$(keep_git rev-parse "$keep_source^{tree}")"
+rm -f -- "$keep_repo/.git/objects/${keep_name:0:2}/${keep_name:2}"
+keep_ends "a commit's tree" "$tmp/keep-pass.md" "$keep_alone"
+keep_ends "a commit's tree under a merge" "$tmp/keep-pass.md" "$keep_head"
+keep_at "$keep_deleted"; keep_put findings/P2_new.md "$keep_new"; keep_commit "add a finding"
+keep_name="$(keep_git rev-parse "$keep_base:findings")"
+rm -f -- "$keep_repo/.git/objects/${keep_name:0:2}/${keep_name:2}"
+keep_ends "the merge base's folder" "$tmp/keep-vacated.md" "$keep_head"
 
 bg_wait_all
 if ((failed)); then
