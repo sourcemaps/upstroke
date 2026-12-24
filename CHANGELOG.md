@@ -16,25 +16,6 @@
   path and the container is the boundary, and a run from an older build (schema 1 to 3) resumed
   with its private directory behind a symbolic link. An attempt whose checkout path is not valid
   UTF-8 is refused.
-- A change that adds or alters a symbolic link that leads out of its checkout, or alters a name on
-  the way of one, now fails before its first gate, and the worker is told which link it is. A gate
-  used to follow it: with `node_modules/` ignored, a worker's link to your installed packages was
-  committed, and an `npm ci` gate emptied your own folder. The check is made once before the first
-  gate, and again when a change is put on a head that has moved. A link has to stay inside in two
-  ways: as the system follows it, and as Node's `realpathSync` does, which drops a name and the `..`
-  after it from a target without looking at what the name is. A link the change made also fails when
-  its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
-  A program that applies a target to another folder than the link's own is not covered. An absolute
-  target always counts as outside, the null device too. A link that takes more than 64 links to come
-  to its end always counts, whoever made it, and so does one that goes round in a loop with a `..`
-  on its way, unless each of its links leads straight to the next. A path in that checkout that is
-  too long for the system to look at fails the change too, whoever made it. Any other link you
-  committed yourself does not count while no change alters it or a name on its way. Where that
-  cannot be told, it does: when the change holds a file name with a backslash or without UTF-8,
-  brought everything there is in a folder the link goes into and out of again (a file it only edited
-  was there before), or spells a name in another way than the file system lists it. A run that an
-  older version started (schema 1 to 3) and this one resumes is not checked
-  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
   `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
   support multi-candidate cross-adapter requests. On the wire, `request` replaces single
@@ -63,6 +44,27 @@
   On Unix, `upstroke capacity serve` answers over a local socket; `upstroke capacity ask` sends it
   a request and `upstroke capacity close` a close. Windows refuses all three. The command takes no
   live window readings, so it does not rank pools by them. No run asks for capacity yet.
+- A change that adds or alters a symbolic link that leads out of its checkout, or alters a name on
+  the way of one, now fails before its first gate, and the worker is told which link it is. A gate
+  used to follow it: with `node_modules/` ignored, a worker's link to your installed packages was
+  committed, and an `npm ci` gate emptied your own folder. The check is made once before the first
+  gate, and again when a change is put on a head that has moved. A link has to stay inside in two
+  ways: as the system follows it, and as Node's `realpathSync` does, which drops a name and the `..`
+  after it from a target without looking at what the name is. A link the change made also fails when
+  its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
+  A program that applies a target to another folder than the link's own is not covered. An absolute
+  target always counts as outside, the null device too. A link that takes more than 64 links to come
+  to its end always counts, whoever made it, and so does one that goes round in a loop with a `..`
+  on its way, unless each of its links leads straight to the next. So does one whose way meets the
+  same link twice in the same text, or has more than 4,095 bytes of targets on it (1,023 on macOS):
+  older versions of `realpath -m` go wrong there. A folder or a link in that checkout whose path is
+  too long for the system to look at fails the change too, whoever made it. Any other link you
+  committed yourself does not count while no change alters it or a name on its way. Where that
+  cannot be told, it does: when the change holds a file name with a backslash or without UTF-8,
+  brought everything there is in a folder the link goes into and out of again (a file it only edited
+  was there before), or spells a name in another way than the file system lists it. A run that an
+  older version started (schema 1 to 3) and this one resumes is not checked
+  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself

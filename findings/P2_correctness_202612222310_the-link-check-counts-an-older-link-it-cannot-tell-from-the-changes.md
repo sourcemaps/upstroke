@@ -67,17 +67,32 @@ take fewer.
 The same holds for a link that goes round in a loop when a target on its way has a `..` and
 something comes after a link on it, such as `loop/../file.txt` where `loop` is a link to itself.
 Programs leave a loop at different links, so the check cannot know which names they pass after it.
-No system opens such a link. A loop whose links each lead straight to the next does not count. In a
-repository that holds one that counts, every change that has gates fails until the operator takes it
-out.
+No system opens such a link, except one that goes round only by the text of its targets: with
+`current` a link to `releases/v2` and `config` one to `current/../config/prod`, the system opens
+`config`, but Node's `realpathSync` does not come to an end (tried with Node 22). A loop whose links
+each lead straight to the next does not count. In a repository that holds one that counts, every
+change that has gates fails until the operator takes it out.
+
+The same holds for a link whose way meets one link twice in the same text, which is one target with
+what was still to come after it. `realpath -m` of GNU coreutils 8.32 takes that for a loop, keeps
+the link as a plain name and reads the next targets from the wrong folder. It takes a text with one
+name in it twice, as in `k/k/N`, or a real loop. The check does not work out where that program
+ends. The same holds when the targets on a link's way have more than 4,095 bytes in all, 1,023 on
+macOS. That program keeps the text it still has to read in a buffer as long as a path of the system.
+When a text does not fit, it loses what was still to come, and can take a link for one of a loop
+after that. The check adds up whole targets, so it also counts a link whose texts would each have
+fit.
 
 ## A path that is too long to look at
 
 Git writes a checkout from inside it, so a path there can be longer than the system takes with the
 checkout's own folder in front. On Linux these are paths of about 3,960 to 4,095 bytes, where that
-folder's name has 135. The check cannot look at one, so every change that has gates fails, whoever
-made the path, also a change that only removes it. The worker is told to shorten a path of its own.
-The operator has to shorten one that was there before.
+folder's name has 135. The check cannot look at a folder or a link with such a path, so every change
+that has gates fails while one is there, whoever made the path. A plain file does no harm as long as
+its folder can be listed and no link leads to it. A change that removes such a path passes when the
+folders it was in go with it. When one of them stays, the check looks for the next name in it, and
+fails the change if that is still too long. The worker is told to shorten a path of its own. The
+operator has to shorten one that was there before.
 
 ## How a run gets out of it
 
