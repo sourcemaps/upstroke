@@ -17,14 +17,14 @@ guard: the change that keeps a Codex attempt's commands out of the user's Codex 
 
 1. A user runs upstroke with Codex as the worker or the reviewer. Their Codex folder holds the
    sign-in file, saved sessions, the history and, if they turned them on, Codex's notes.
-2. upstroke names Codex's sandbox with `--sandbox`. That limits what a command writes. It lets every
-   command read the whole disk, in a read-only attempt too.
+2. upstroke names Codex's sandbox and its permission profile. That limits what a command writes. On
+   the host runner it lets every command read the whole disk, in a read-only attempt too.
 3. Text in the repository, or in the change under review, asks the model to print one of those
    files. The command runs without a question, and its output goes to the model.
 4. From there it can reach the change, the reviewer's reply, or an MCP server the user configured.
 
-A `[permissions]` profile with which the user denies such reads does not help, because `--sandbox`
-sets it aside. An administrator's `requirements.toml` that denies them does.
+A `[permissions]` profile with which the user denies such reads does not help by itself, because the
+command line names another one. An administrator's `requirements.toml` that denies them does.
 
 ## Measured
 
