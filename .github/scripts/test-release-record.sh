@@ -4278,8 +4278,8 @@ def check_release_restores_no_cache(rel_raw_text):
 
     This check and check_release_downloads_own_files look for caches and other runs' files in the steps with `uses` and their inputs.
     They are aimed at mistakes made in good faith. They don't see what a `run` script fetches, for example with `gh run download` or
-    `curl`, what a listed action does by itself, or a word hidden on purpose, for example by a YAML escape. Whoever reads a change of
-    this workflow looks for those.
+    `curl`, what `actions/checkout` brings with `ref` or `repository`, what a container image holds, what a listed action does by
+    itself, or a word hidden on purpose, for example by a YAML escape. Whoever reads a change of this workflow looks for those.
     """
     uses_key_re = re.compile(r"""(?<![\w-])uses["']?\s*:""", re.IGNORECASE)
     uses_line_re = re.compile(r"(?:- )?uses: ([^\s@]+)@[0-9a-f]{40}(?: +#.*)?")
@@ -4319,20 +4319,24 @@ RELEASE_DOWNLOAD_INPUTS = {
 }
 
 
-def check_release_downloads_own_files(rel_dict):
+def check_release_downloads_own_files(rel_dict, rel_raw_text):
     """A job of the release workflow may download only what a job of the same run uploaded. Inputs such as `run-id` with
     `github-token` make actions/download-artifact take files of another run, and `name` goes before `pattern`. So each of its steps
     has exactly the inputs that RELEASE_DOWNLOAD_INPUTS lists for its job.
 
+    It reads the parsed file, so it also counts the action's lines in the text: a line that is no step it has read is an error.
+
     The docstring of check_release_restores_no_cache says what these checks don't see.
     """
     download_errors = []
+    steps_read = 0
     for job_id, job in rel_dict.get("jobs", {}).items():
         if not isinstance(job, dict):
             continue
         for step in job.get("steps") or []:
             if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/download-artifact@"):
                 continue
+            steps_read += 1
             wanted = RELEASE_DOWNLOAD_INPUTS.get(job_id)
             found = step.get("with")
             if wanted is None:
@@ -4342,6 +4346,13 @@ def check_release_downloads_own_files(rel_dict):
                     f"release.yml job {job_id!r} must give actions/download-artifact exactly the inputs "
                     f"{sorted(wanted)}, found {found!r}"
                 )
+    lines_in_text = sum(
+        bool(re.match(r"(?:- )?uses: actions/download-artifact@", ln.strip())) for ln in rel_raw_text.splitlines()
+    )
+    if steps_read != lines_in_text:
+        download_errors.append(
+            f"release.yml has {lines_in_text} actions/download-artifact lines, but this check reads {steps_read} such steps"
+        )
     return download_errors
 
 
@@ -4350,7 +4361,7 @@ def run_release_cache_negative_controls(rel_raw_text):
 
     def run_both_checks(raw_text):
         parsed, _ = parse_workflow_yaml_text(raw_text)
-        return check_release_restores_no_cache(raw_text) + check_release_downloads_own_files(parsed)
+        return check_release_restores_no_cache(raw_text) + check_release_downloads_own_files(parsed, raw_text)
 
     # The controls need a clean workflow to add to.
     if run_both_checks(rel_raw_text):
@@ -4368,6 +4379,7 @@ def run_release_cache_negative_controls(rel_raw_text):
     setup_node_rule = "must use actions/setup-node exactly once"
     no_download_rule = "must not use actions/download-artifact"
     inputs_rule = "must give actions/download-artifact exactly the inputs"
+    count_rule = "actions/download-artifact lines, but this check reads"
 
     # (case, whole lines in front of which the text is added, added text, rules that must speak)
     cases = [
@@ -4503,6 +4515,20 @@ def run_release_cache_negative_controls(rel_raw_text):
             ),
             (),
         ),
+        (
+            "download-under-capital-steps",
+            new_job,
+            (
+                "  reuse-artifacts:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    Steps:\n"
+                "      - uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          run-id: 1234567890\n"
+                "          github-token: ${{ github.token }}\n"
+            ),
+            (count_rule,),
+        ),
     ]
     for case_name, anchor, added, rules in cases:
         places = [m.start() for m in re.finditer("^" + re.escape(anchor), rel_raw_text, re.MULTILINE)]
@@ -4525,7 +4551,7 @@ def run_release_cache_negative_controls(rel_raw_text):
 
 
 errors.extend(check_release_restores_no_cache(rel_raw))
-errors.extend(check_release_downloads_own_files(rel))
+errors.extend(check_release_downloads_own_files(rel, rel_raw))
 errors.extend(run_release_cache_negative_controls(rel_raw))
 errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
