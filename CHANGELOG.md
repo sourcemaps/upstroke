@@ -250,9 +250,9 @@
   approval policy `never`, Codex's automatic reviewer can no longer let a command of an attempt
   leave the sandbox, even if you turned it on, unless the administrator sets that reviewer. A
   permission-request hook still can. What an administrator sets for Codex can override all of this.
-  A command in an attempt can still read any file you can, your Codex folder included. Measured on
-  Linux with codex-cli 0.177.1 and nowhere else, the apps and plugins with a stand-in for the
-  account.
+  On the host runner a command in an attempt can still read any file you can, your Codex folder
+  included; an administrator can deny it. Measured on Linux with codex-cli 0.177.1 and nowhere else,
+  the apps and plugins with a stand-in for the account.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
