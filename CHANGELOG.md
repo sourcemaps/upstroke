@@ -211,11 +211,14 @@
   `upstroke export-decisions` show them. What a worker or reviewer process that had not returned
   cost is still unknown, and so is the cost of one that had returned when its runner then failed, for
   example while removing its container, and so is what an attempt cost when `upstroke` itself was
-  interrupted (Ctrl-C) or killed during it, even if its agents had already reported a price, so such
-  a run's total is a lower bound. A review price that is negative or not finite is no longer added to
-  a review's cost, in a run of any schema. In the library, `review::ReviewCx` has a new field,
-  `spent` (`None` if the caller does not need prices during a pass), and is no longer `Send` or
-  `Sync`. An older build refuses to open a run that holds the new event.
+  killed outright (`kill -9`, a power cut) during it, so such a run's total is a lower bound. When
+  Ctrl-C, SIGTERM, SIGHUP or SIGQUIT ends `upstroke` on Linux or macOS, it first records the prices
+  its agents had already reported, and waits at most five seconds for that; after the first half
+  second, a second Ctrl-C ends it at once. On Windows, Ctrl-C still loses those prices. A review
+  price that is negative or not finite is no longer added to a review's cost, in a run of any
+  schema. In the library, `review::ReviewCx` has a new field, `spent` (`None` if the caller does
+  not need prices during a pass), and is no longer `Send` or `Sync`. An older build refuses to open
+  a run that holds the new event.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
