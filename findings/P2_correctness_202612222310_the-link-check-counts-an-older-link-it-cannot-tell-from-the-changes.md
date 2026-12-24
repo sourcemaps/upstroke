@@ -88,8 +88,16 @@ The same holds for a link whose way meets another link under a spelling the chec
 another case, another Unicode form, a short name of Windows. Spell the target as the checkout lists
 it. A folder or a file under another spelling is no reason. On a volume that stores names in another
 form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled
-right. On Windows a target with `"`, `*`, `:`, `<`, `>`, `?`, `|` or a control character counts as
-leading out. What the programs of Cygwin and MSYS do with such names was read, not tried.
+right.
+
+The same holds on Windows for a link whose way has a name that the programs of Cygwin and MSYS can
+take for another: one with `"`, `*`, `:`, `<`, `>`, `?`, `|`, a control character or a character
+from U+F000 to U+F0FF, one that starts with a space, one that ends in a dot or a space, and one
+where nothing is but a link stands under the same name with `.exe`. A changed name of the first
+kinds that the checkout does not list makes every link count that leads out, also when the change
+only removed it. An older link to an absolute target is not meant: it does not count while no change
+alters it or a name on its way. What those programs do with such names was not tried. With
+`core.protectNTFS` off, Git for Windows also writes names such as `aux`; that is not covered.
 
 ## A path that is too long to look at
 

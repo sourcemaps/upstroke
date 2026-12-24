@@ -60,16 +60,16 @@
   target always counts as outside, the null device too. A link that takes more than 64 links to come
   to its end always counts, whoever made it, and so does one that goes round in a loop, and one
   whose way meets a link under another spelling than the checkout has, meets the same link twice in
-  the same text, or has more than 4,095 bytes of targets on it (1,023 on macOS): programs go wrong
-  there. While such a link is in the repository, every change with gates fails. The failure names
-  it, and you have to correct it or take it out. A folder or a link in that checkout whose path is
-  too long for the system to look at fails the change too, whoever made it. Any other link you
-  committed yourself does not count while no change alters it or a name on its way. Where that
-  cannot be told, it does: when the change holds a file name with a backslash or without UTF-8,
-  brought everything there is in a folder the link goes into and out of again (a file it only edited
-  was there before), or spells a name in another way than the file system lists it. A run that an
-  older version started (schema 1 to 3) and this one resumes is not checked
-  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
+  the same text, has more than 4,095 bytes of targets on it (1,023 on macOS), or on Windows has a
+  name that Cygwin's programs read as another: programs go wrong there. While such a link is in the
+  repository, every change with gates fails. The failure names it, and you have to correct it or
+  take it out. A folder or a link in that checkout whose path is too long for the system to look at
+  fails the change too, whoever made it. Any other link you committed yourself does not count while
+  no change alters it or a name on its way. Where that cannot be told, it does: when the change
+  holds a file name with a backslash or without UTF-8, brought everything there is in a folder the
+  link goes into and out of again (a file it only edited was there before), or spells a name in
+  another way than the file system lists it. A run that an older version started (schema 1 to 3) and
+  this one resumes is not checked (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself
