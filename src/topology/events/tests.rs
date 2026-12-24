@@ -707,7 +707,20 @@ fn every_kind() -> Vec<TopologyEventBody> {
                 }],
             },
         },
+        TopologyEventBody::AttemptCharged {
+            data: attempt_charged(),
+        },
     ]
+}
+
+fn attempt_charged() -> AttemptCharged {
+    AttemptCharged {
+        key: task_key(5),
+        generation: GenerationId(2),
+        attempt: AttemptNumber(3),
+        cost_usd: Some(1.25),
+        reviews: attempt_record().reviews,
+    }
 }
 
 fn payload_of(body: &TopologyEventBody) -> serde_json::Value {
@@ -1347,6 +1360,26 @@ fn canonical_events() -> Vec<serde_json::Value> {
                     "body": "Add the payload types\nand their parse test.",
                     "acceptance": ["every field is required"],
                     "path_hints": ["src/topology/Ünicode events.rs"],
+                }],
+            }),
+        ),
+        envelope(
+            "attempt_charged",
+            serde_json::json!({
+                "key": 5,
+                "generation": 2,
+                "attempt": 3,
+                "cost_usd": 1.25,
+                "reviews": [{
+                    "pass": "second-opinion",
+                    "agent": "copilot",
+                    "model": "gpt-5.6",
+                    "adapter": "copilot",
+                    "preflight_cli_version": "0.9.3",
+                    "effort": "medium",
+                    "pool": "copilot-business",
+                    "cost_usd": null,
+                    "outcome": "passed",
                 }],
             }),
         ),

@@ -34,7 +34,8 @@ impl EventEmitter for RunEmitter<'_> {
             return Err(EmitFailure::Clean(UpstrokeError::Refused {
                 message: format!(
                     "nothing further is appended in this process but the record of the review \
-                     passes a verification had charged: {why}"
+                     passes a verification had charged: {why}. The record of what an attempt had \
+                     been charged, where no event holds it yet, is appended as well"
                 ),
             }));
         }

@@ -150,6 +150,195 @@ fn a_schema_4_logs_interrupted_attempt_counts_once_unpriced_on_the_pool_it_start
     );
 }
 
+fn charge(cost_usd: Option<f64>, reviews: Vec<crate::events::ReviewRecord>) -> TopologyEvent {
+    use crate::topology::events::{AttemptCharged, AttemptNumber, GenerationId};
+    topology(TopologyEventBody::AttemptCharged {
+        data: AttemptCharged {
+            key: BETA,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(1),
+            cost_usd,
+            reviews,
+        },
+    })
+}
+
+fn passed(pool: &str, usd: f64) -> crate::events::ReviewRecord {
+    priced_review("review", pool, usd, ReviewPassOutcome::Passed)
+}
+
+fn spent(usd: Option<f64>, attempts: u32, unpriced: u32) -> Spend {
+    Spend {
+        usd,
+        attempts,
+        unpriced,
+    }
+}
+
+#[test]
+fn a_schema_4_charge_replaces_the_unpriced_draw_of_its_interruption() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-schema4-charged");
+    let repo = tree.path();
+    let mut run = schema_4_run_signalling(repo, SCHEMA_4_RUN, "claude-max", FIVE_THIRTY);
+    run.begin_attempt(BETA, "claude-max");
+    run.push(charge(
+        Some(0.5),
+        vec![passed("claude-max", 0.25), passed("copilot-pro", 0.125)],
+    ));
+
+    let expected = BTreeMap::from([
+        ("claude-max".to_owned(), spent(Some(0.75), 3, 1)),
+        ("copilot-pro".to_owned(), spent(Some(0.125), 1, 0)),
+    ]);
+    for settled in [false, true] {
+        if settled {
+            run.push(interrupted(BETA));
+        }
+        let (gathered, warnings) = folded(repo);
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!((gathered.runs, gathered.unread), (1, 0));
+        assert_eq!(
+            gathered.observations.self_spend, expected,
+            "the refused attempt draws once unpriced, and the charged one once for its worker \
+             and once for each pass; interruption in the log: {settled}"
+        );
+        assert_eq!(
+            gathered.observations.exhausted,
+            exhausted(&[("claude-max", Some(FIVE_THIRTY))]),
+            "a charge says nothing about success, so the pool stays held; interruption in the \
+             log: {settled}"
+        );
+    }
+
+    let ended = |pool: Option<&str>, cost_usd: Option<f64>| {
+        observe_topology(&[
+            started(ALPHA, Some("claude-max")),
+            interrupted(ALPHA),
+            started(BETA, pool),
+            charge(cost_usd, vec![passed("copilot-pro", 0.125)]),
+            interrupted(BETA),
+        ])
+        .self_spend
+    };
+    let copilot = || ("copilot-pro".to_owned(), spent(Some(0.125), 1, 0));
+    assert_eq!(
+        ended(Some("claude-max"), None),
+        BTreeMap::from([("claude-max".to_owned(), spent(None, 2, 2)), copilot()]),
+        "a charge without a worker's price is one unpriced draw, and so is the interruption of \
+         the attempt that has no charge"
+    );
+    assert_eq!(
+        ended(None, Some(0.5)),
+        BTreeMap::from([("claude-max".to_owned(), spent(None, 1, 1)), copilot()]),
+        "a start that names no pool leaves the worker's price on none"
+    );
+}
+
+#[test]
+fn a_schema_4_charge_marks_a_review_that_was_cut_off_as_a_lower_bound() {
+    use crate::topology::events::{
+        InfrastructureKind, MergeVerificationCharged, MergeVerificationInterrupted,
+        MergeVerificationUnavailable, SequenceId, UnavailableCause, UnavailableOutcome,
+    };
+
+    let cut_off = || {
+        priced_review(
+            "review",
+            "copilot-pro",
+            0.25,
+            ReviewPassOutcome::Unavailable,
+        )
+    };
+
+    let tree = crate::workspace_manager::fixture::scratch("capacity-schema4-cut-off-review");
+    let repo = tree.path();
+    let mut run = schema_4_run_signalling(repo, SCHEMA_4_RUN, "claude-max", FIVE_THIRTY);
+    run.begin_attempt(BETA, "claude-max");
+    run.push(charge(
+        Some(0.5),
+        vec![passed("claude-max", 0.125), cut_off()],
+    ));
+    for settled in [false, true] {
+        if settled {
+            run.push(interrupted(BETA));
+        }
+        let (gathered, warnings) = folded(repo);
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!((gathered.runs, gathered.unread), (1, 0));
+        assert_eq!(
+            gathered.observations.self_spend,
+            BTreeMap::from([
+                ("claude-max".to_owned(), spent(Some(0.625), 3, 1)),
+                ("copilot-pro".to_owned(), spent(Some(0.25), 1, 1)),
+            ]),
+            "the cut-off pass is one draw at a price that is a lower bound, and only the refused \
+             attempt is unpriced on the worker's pool; interruption in the log: {settled}"
+        );
+    }
+
+    let spend = |events: &[TopologyEvent]| observe_topology(events).self_spend;
+    let on_copilot = |unpriced: u32| {
+        BTreeMap::from([("copilot-pro".to_owned(), spent(Some(0.25), 1, unpriced))])
+    };
+
+    let mut verification = vec![topology(TopologyEventBody::MergeVerificationCharged {
+        data: MergeVerificationCharged {
+            sequence: SequenceId(1),
+            reviews: vec![cut_off()],
+        },
+    })];
+    assert_eq!(
+        spend(&verification),
+        on_copilot(1),
+        "the charge of a merge verification marks its cut-off pass the same way"
+    );
+    verification.push(topology(TopologyEventBody::MergeVerificationInterrupted {
+        data: MergeVerificationInterrupted {
+            sequence: SequenceId(1),
+            detail: "the coordinator that held this verification did not survive it".to_owned(),
+        },
+    }));
+    assert_eq!(
+        spend(&verification),
+        on_copilot(1),
+        "the interruption of a charged verification adds nothing"
+    );
+
+    assert_eq!(
+        spend(&[finished(failed(
+            settled(None, vec![cut_off()]),
+            FailureKind::ReviewUnavailable,
+            FailureOrigin::Reviewer,
+        ))]),
+        on_copilot(0),
+        "the same pass in a settled attempt's record is no lower bound"
+    );
+    assert_eq!(
+        spend(&[topology(TopologyEventBody::MergeVerificationUnavailable {
+            data: MergeVerificationUnavailable {
+                sequence: SequenceId(1),
+                cause: UnavailableCause::Infrastructure {
+                    kind: InfrastructureKind::ReviewerTimeout,
+                },
+                outcome: UnavailableOutcome::Deferred { defers: 1 },
+                reviews: vec![cut_off()],
+            },
+        })]),
+        on_copilot(0),
+        "nor is it in a verification's terminal"
+    );
+
+    let on_no_pool = crate::events::ReviewRecord {
+        pool: None,
+        ..cut_off()
+    };
+    assert_eq!(
+        spend(&[charge(None, vec![passed("copilot-pro", 0.25), on_no_pool])]),
+        on_copilot(0),
+        "a cut-off pass that names no pool marks no other pass's price"
+    );
+}
+
 #[test]
 fn an_unresumed_runs_in_flight_attempt_counts_once_unpriced_on_the_pool_it_started_on() {
     let tree = crate::workspace_manager::fixture::scratch("capacity-schema4-in-flight");

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `upstroke validate --emit-json` no longer writes through a link at `plan.normalized.json`. A
+  repository could commit one, and the command then replaced the content of the file it led to,
+  inside the checkout or outside it, or made a new file where it led. The command now refuses a link
+  there and leaves it as it is.
 - `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
   `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
   change that pool's `kind` to `api-key` and restart the capacity handler.
@@ -199,6 +203,19 @@
   the file at the error's position, and a run that holds a backtick and cannot be matched is
   withheld whole. The names such a refusal lists as expected are the schema's own and are printed
   whole; a long one was given by its length.
+- A schema-4 run that stopped in the middle of an attempt used to forget what that attempt had
+  already cost, so resuming it could go past `--budget` or `[budgets] run_usd` and `task_usd`. When
+  an error or a halt ends an attempt, the run now records the price its worker reported and
+  what its review passes had cost so far, in a new `attempt_charged` event (`DESIGN.md` §26), and
+  counts them against those ceilings, after a resume too. `upstroke status` and
+  `upstroke export-decisions` show them. What a worker or reviewer process that had not returned
+  cost is still unknown, and so is the cost of one that had returned when its runner then failed, for
+  example while removing its container, and so is what an attempt cost when `upstroke` itself was
+  interrupted (Ctrl-C) or killed during it, even if its agents had already reported a price, so such
+  a run's total is a lower bound. A review price that is negative or not finite is no longer added to
+  a review's cost, in a run of any schema. In the library, `review::ReviewCx` has a new field,
+  `spent` (`None` if the caller does not need prices during a pass), and is no longer `Send` or
+  `Sync`. An older build refuses to open a run that holds the new event.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
@@ -285,7 +302,9 @@
   auth status --json` reports it; a CLI that cannot say whether it is signed in still passes
   (`PR386-PROFILE-AUTH-NOT-PREFLIGHTED`).
 - When a usage limit stops a schema-4 worker and its agent has another pool the run has not seen
-  exhausted, the task now runs again at once on that pool instead of waiting for the reset.
+  exhausted, the task now runs again at once on that pool instead of waiting for the reset. A
+  `credits` or `api-key` pool counts for this only while the agent lists no other kind of pool,
+  so a usage limit never moves a run from an included pool to a paid one.
 - A schema-4 run whose remaining tasks are deferred on a usage limit now waits until two minutes
   past the reset Claude Code reported, if that is at most 5 h 15 min away.
 - A schema-4 run now records `pool_exhausted` when a usage limit stops an attempt, with the reset
@@ -305,6 +324,11 @@
 - `[runner] mounts` now takes effect on Unix and Windows, as part of the run's recorded execution
   identity; a config accepted while mounts were inert may now be refused. On Windows a source must
   be on a drive letter, and a link, junction or other reparse point is refused.
+- If your own `~/.upstroke/upstroke.toml` sets up a container, a repository's `upstroke.toml` can no
+  longer add a mount or a credential volume to it, or change one: a new run is refused, and the
+  message names both files and the key. Before, the repository's mounts simply took the place of
+  yours. The repository may still repeat or drop your mounts and name another image. If a repository
+  of yours needs a mount, add it to your own file. A resumed run keeps what it started with.
 - A decline, or a lineage member's failed settlement, meeting an open verification of its lineage
   now cancels it instead of releasing it, ending in `merge_verification_interrupted` (INV-07, L13).
 - A schema-4 integration verification that ends with no terminal carrying the review passes it paid
@@ -331,6 +355,11 @@
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
+- `upstroke skill install --agent <agent>` writes the skill that ships with Upstroke into the skill
+  folder of Claude Code, Codex, GitHub Copilot or Antigravity. `upstroke skill status` shows where
+  it is installed, and `upstroke skill uninstall --agent <agent>` deletes it. Nothing is installed
+  unless you ask, and a copy that differs from the built-in text is replaced or deleted only with
+  `--force`.
 
 ## 0.1.0 — 2026-08-10
 

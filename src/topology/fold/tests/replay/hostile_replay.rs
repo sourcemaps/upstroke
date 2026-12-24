@@ -323,6 +323,18 @@ fn one_field_invalid(event: &TopologyEvent) -> Vec<(String, TopologyEvent)> {
             }
             case("ops.key", TopologyEventBody::PlanAmended { data: moved });
         }
+        TopologyEventBody::AttemptCharged { data } => {
+            let mut moved = data.clone();
+            moved.attempt = AttemptNumber(moved.attempt.0 + 1);
+            case("attempt", TopologyEventBody::AttemptCharged { data: moved });
+            let mut moved = data.clone();
+            moved.cost_usd = None;
+            moved.reviews.clear();
+            case(
+                "cost_usd+reviews",
+                TopologyEventBody::AttemptCharged { data: moved },
+            );
+        }
         TopologyEventBody::CapacitySnapshot { .. }
         | TopologyEventBody::PoolExhausted { .. }
         | TopologyEventBody::DesignDefect { .. } => {}

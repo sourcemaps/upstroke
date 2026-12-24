@@ -51,10 +51,19 @@ pub(super) fn a_pipeline_error_cancels_the_others_and_ends_the_command_resumably
         "no live `attempt_interrupted`: recovery settles the open attempts: {kinds:?}"
     );
     assert_eq!(count(&events, "attempt_started"), 3, "{kinds:?}");
-    assert_eq!(
-        kinds.last(),
-        Some(&"attempt_started"),
-        "nothing was appended after the error: {kinds:?}"
+    assert!(
+        count(&events, "attempt_charged") == 1
+            && kinds.ends_with(&["attempt_started", "attempt_charged"]),
+        "one charge was appended after the error, and nothing else: {kinds:?}"
+    );
+    assert!(
+        matches!(events.last().map(|event| &event.body),
+            Some(TopologyEventBody::AttemptCharged { data })
+                if data.key == TaskKey(0)
+                    && data.generation == GenerationId(0)
+                    && data.attempt == AttemptNumber(1)),
+        "it is alpha's, whose worker had returned: {:?}",
+        events.last()
     );
     let mut cancelled: Vec<u32> = wide
         .env
@@ -309,11 +318,22 @@ pub(super) fn a_fatal_verification_completion_interrupts_on_receipt_without_wait
         wide.env.runner.endings()
     );
     let events = wide.env.durable_events();
-    assert_eq!(
-        kinds_of(&events).last(),
-        Some(&"merge_verification_started"),
-        "nothing is appended after the verification started: {:?}",
+    assert!(
+        kinds_of(&events).ends_with(&["merge_verification_started", "attempt_charged"]),
+        "one event is appended after the verification started: {:?}",
         kinds_of(&events)
+    );
+    assert!(
+        matches!(events.last().map(|event| &event.body),
+            Some(TopologyEventBody::AttemptCharged { data })
+                if data.key == TaskKey(2)
+                    && data.generation == GenerationId(0)
+                    && data.attempt == AttemptNumber(1)
+                    && data.cost_usd.is_some()
+                    && data.reviews.is_empty()),
+        "it charges gamma's attempt its worker's price, and no pass, since its review was \
+         cancelled: {:?}",
+        events.last()
     );
     assert!(wide.run.invocations_balance(), "{:?}", wide.run.warnings());
     replay_equals_live(&wide);
