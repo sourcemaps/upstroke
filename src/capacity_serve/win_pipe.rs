@@ -101,14 +101,16 @@ pub enum PipeError {
     Unsupported,
     /// Windows looked up a name, a pipe's or a directory's, and it or a part of
     /// its path is missing.
-    #[error("no pipe of that name exists")]
+    #[error("nothing of that name exists")]
     NotFound,
     /// Windows refused to look up or make a directory, or to make an instance
     /// of a pipe.
     #[error("access was denied")]
     AccessDenied,
-    /// An object the transport checked admits someone other than the user.
-    #[error("the pipe is not private to this user: {reason}")]
+    /// The pipe, the serve directory, the directory's path or its volume is
+    /// refused, because it may not be private to this user. The reason names
+    /// which of them it is.
+    #[error("refused, because it may not be private to this user: {reason}")]
     Insecure {
         /// Why, in plain words.
         reason: String,
@@ -1862,11 +1864,13 @@ fn open_error(code: u32) -> OpenEnd<PipeError> {
     match classify_win32(code) {
         Win32Class::Busy => OpenEnd::Busy,
         Win32Class::Missing => OpenEnd::Failed(PipeError::NotFound),
-        // This user's own server admits this user, so a pipe that refuses them
-        // is served by someone else.
-        Win32Class::AccessDenied => OpenEnd::Failed(insecure(
-            "the pipe refused this user, so someone else serves it",
-        )),
+        // The code does not say who serves the pipe. It can be another user's
+        // server, or this user's own server when this process has fewer rights
+        // than the user, as one below medium integrity or one with a restricted
+        // token has.
+        Win32Class::AccessDenied => {
+            OpenEnd::Failed(insecure("the pipe refused access to this process"))
+        }
         Win32Class::PeerClosed | Win32Class::Other(_) => {
             OpenEnd::Failed(os_error("CreateFileW", code))
         }
@@ -1999,7 +2003,7 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::NotFound`] when no pipe of that name exists,
-/// [`PipeError::Insecure`] when the open of the pipe is refused,
+/// [`PipeError::Insecure`] when the pipe refuses access to this process,
 /// [`PipeError::Busy`] when the deadline passes and no open found an instance
 /// free,
 /// [`PipeError::PeerAuthFailed`] when what opened is not a pipe or its owner,
@@ -2446,7 +2450,7 @@ mod tests {
                 PipeError::AccessDenied,
                 PipeError::AccessDenied,
                 OpenEnd::Failed(PipeError::Insecure {
-                    reason: "the pipe refused this user, so someone else serves it".to_owned(),
+                    reason: "the pipe refused access to this process".to_owned(),
                 }),
                 not_waited(pipe_model::ERROR_ACCESS_DENIED),
             ),
@@ -2579,6 +2583,30 @@ mod tests {
                 &expected,
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_names_what_was_refused() {
+        assert_eq!(
+            insecure("the volume of the serve directory keeps no access lists").to_string(),
+            "refused, because it may not be private to this user: the volume of the serve \
+             directory keeps no access lists",
+            "the refusal of a volume names the volume and no pipe"
+        );
+        assert_eq!(
+            PipeError::NotFound.to_string(),
+            "nothing of that name exists",
+            "a missing name can be a pipe's or a directory's"
+        );
+        let OpenEnd::Failed(refused) = open_error(pipe_model::ERROR_ACCESS_DENIED) else {
+            panic!("a refused access ends the open of a pipe");
+        };
+        assert_eq!(
+            refused.to_string(),
+            "refused, because it may not be private to this user: the pipe refused access to \
+             this process",
+            "a refused access does not say who serves the pipe"
+        );
     }
 
     /// The production source files under `src`, by repository-relative path,
