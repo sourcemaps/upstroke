@@ -532,20 +532,25 @@ impl WorkspaceManager {
     ///
     /// A store that is gone behind its link holds no registration, whichever it
     /// was, and refusing it would refuse every resume until an operator
-    /// repaired the link. The entry is then spelled below the place the link
-    /// names ([`Self::store_gone_behind_link`]).
+    /// repaired the link. The entry is then spelled below the place where the
+    /// store was ([`Self::store_gone_behind_link`]). That is asked only of a
+    /// store that could not be proven, because it may go while it is being
+    /// proven.
     fn registration_unbound(&self, path: &Path) -> Result<PathBuf, UpstrokeError> {
         let name = path.file_name().ok_or_else(|| UpstrokeError::Git {
             message: format!("{} has no final component", path.display()),
         })?;
-        if let Some(place) = self.store_gone_behind_link()? {
-            return Ok(place.join(name));
-        }
         let store = self.common_git_dir.join("worktrees");
-        if self.store == RegistrationStore::Own {
-            refuse_reparse_points(&self.common_git_dir, &store, Leaf::Directory)?;
-        }
-        self.registration_spelled(&store.join(name))
+        let proven = || {
+            if self.store == RegistrationStore::Own {
+                refuse_reparse_points(&self.common_git_dir, &store, Leaf::Directory)?;
+            }
+            self.registration_spelled(&store.join(name))
+        };
+        proven().or_else(|refused| {
+            let place = self.store_gone_behind_link()?;
+            place.map(|place| place.join(name)).ok_or(refused)
+        })
     }
 
     /// Make a registration's removal durable: [`sync_checkout_removed`]'s
@@ -578,6 +583,10 @@ impl WorkspaceManager {
     /// attempt whose barrier was refused, and a power loss that brought the old
     /// link back would bring back the registration deleted below it.
     ///
+    /// A store can also go between the look at the registration's name and the
+    /// store's own barrier, which then finds nothing to open. It is gone like
+    /// one that went before: the directory above it is synced.
+    ///
     /// Behind a link that names nothing, the directory above the store may be
     /// gone as well, and then holds nothing to sync. Everywhere else its
     /// absence is the barrier's error.
@@ -598,6 +607,13 @@ impl WorkspaceManager {
                 // A store at the root of its volume has nothing above it.
                 Ok(true) if store.parent().is_some() => sync_directory_entry(store, ledger),
                 Ok(_) => Ok(()),
+                Err(UpstrokeError::Io { path, source })
+                    if path == store
+                        && source.kind() == std::io::ErrorKind::NotFound
+                        && store.parent().is_some() =>
+                {
+                    sync_directory_entry(store, ledger)
+                }
                 Err(error) => Err(error),
             };
             match settled {

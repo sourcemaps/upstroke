@@ -6,6 +6,7 @@
 #![allow(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
@@ -297,26 +298,28 @@ impl WorkspaceManager {
     /// be a link, and the link of one pinned at derivation must still lead to
     /// its target. A store that is gone, by its name or behind its link
     /// ([`Self::store_gone_behind_link`]), has nothing to sync, and its absence
-    /// is held by the directory above it. The caller waits while another
-    /// removal is taking the store away ([`barriers_once_handles_close`]).
+    /// is held by the directory above it. Whether it is gone behind its link is
+    /// asked only of a store that could not be proven, because it may go while
+    /// it is being proven. The caller waits while another removal is taking the
+    /// store away ([`barriers_once_handles_close`]).
     ///
     /// # Errors
     ///
     /// The refusal of a store that is a link where none was pinned, or whose
-    /// link was pointed elsewhere, or an I/O error, which a removed link is.
+    /// link leads to another directory, or an I/O error, which a removed link
+    /// is, and one that leads nowhere while the pinned target is still there.
     fn sync_registration_store(&self, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
         let named = self.common_git_dir.join("worktrees");
-        let store = match (self.store_gone_behind_link()?, &self.store) {
-            (Some(place), _) => place,
-            (None, RegistrationStore::Own) => {
-                refuse_reparse_points(&self.common_git_dir, &named, Leaf::Directory)?;
-                named
+        let proven = match &self.store {
+            RegistrationStore::Own => {
+                refuse_reparse_points(&self.common_git_dir, &named, Leaf::Directory)
+                    .map(|()| Cow::Owned(named))
             }
-            (None, RegistrationStore::Pinned(target)) => {
-                refuse_another_store(&named, target)?;
-                target.clone()
+            RegistrationStore::Pinned(target) => {
+                refuse_another_store(&named, target).map(|()| Cow::Borrowed(target.as_path()))
             }
         };
+        let store = proven.or_else(|refused| self.store_gone_behind_link()?.ok_or(refused))?;
         sync_directory_if_there(&store, ledger)?;
         // A store at the root of its volume has nothing above it.
         let above = store

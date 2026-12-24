@@ -4481,7 +4481,9 @@ fn pinned_store_retry_child() {
 /// registration went with it converges and the execution root goes, both with
 /// the manager derived before the store went and with one a resume derives over
 /// the link as it is now. What is left to sync is the directory above the place
-/// the link names, if that is there, and the common git directory.
+/// the link names, if that is there, and the common git directory. That holds
+/// however the link spells the place, and for a manager that pinned the store
+/// also once the link was pointed elsewhere.
 ///
 /// **Admission.** As for
 /// [`a_retry_with_no_registration_left_refuses_a_pinned_store_that_was_lost`],
@@ -4505,6 +4507,7 @@ fn a_store_that_is_gone_behind_its_link_refuses_neither_a_slot_nor_the_root() {
 /// The child of [`a_store_that_is_gone_behind_its_link_refuses_neither_a_slot_nor_the_root`],
 /// over the store its parent linked: the registration is deleted with its
 /// barrier refused, the emptied store goes, and later the directory above it.
+/// The link is then made again in other words, and last pointed elsewhere.
 #[test]
 #[ignore = "linked child of the pinned-store tests"]
 fn store_gone_behind_its_link_child() {
@@ -4532,51 +4535,49 @@ fn store_gone_behind_its_link_child() {
         }
         for (derived, manager) in [("before", &pinned), ("after", &resumed)] {
             let case = format!("derived {derived} the store went, above it {above_is_there}");
-            manager
-                .create_execution_root(&mut NoHooks)
-                .unwrap_or_else(|error| panic!("{case}: a root to remove: {error}"));
-
-            let mut hooks = harness().0.recording_durability();
-            manager
-                .remove_worktree(&mut hooks, &slot)
-                .unwrap_or_else(|error| panic!("{case}: the slot's retry: {error}"));
-            assert_barriers(
-                &hooks.ledger(),
-                &[&target, above, &store, common],
-                &[
-                    (&target, &admin, false),
-                    (above, &target, false),
-                    (common, &store, true),
-                ],
-                &case,
-            );
-            manager
-                .remove_intent(&mut NoHooks, &slot)
-                .unwrap_or_else(|error| panic!("{case}: the slot's intent: {error}"));
-
-            let mut hooks = harness().0.recording_durability();
-            let removed = remove_root_as_finalization_does(manager, &mut hooks)
-                .unwrap_or_else(|error| panic!("{case}: the root's removal: {error}"));
-            assert!(
-                removed && !manager.execution_root().exists(),
-                "{case}: the root is removed"
-            );
-            let expected = if above_is_there {
-                vec![above, common]
-            } else {
-                vec![common]
-            };
-            assert_eq!(synced_directories(&hooks.ledger()), expected, "{case}");
-            assert!(
-                fs::symlink_metadata(&store).is_ok_and(|link| is_reparse_point(&link)),
-                "{case}: the operator's link is left alone"
-            );
+            assert_removals_over_a_gone_store(manager, &slot, &target, &case);
         }
     }
 
-    // The manager derived before the store went goes by the place it pinned. A
-    // link pointed elsewhere since then is another store to it, also where
-    // nothing is behind that link either.
+    let linked_as = |names: &Path| {
+        fs::create_dir_all(&target).expect("the store is there again");
+        super::fixture::unlink_directory(&store);
+        plant_directory_link(names, &store);
+        let pinned = handed.derive("derive the manager over the link made again");
+        fs::remove_dir(&target).expect("the store goes again");
+        pinned
+    };
+    fs::create_dir_all(&target).expect("a store to link again");
+
+    // The link names a second link, with a separator at the end of its name.
+    #[cfg(unix)]
+    {
+        let second = handed.root.join("second");
+        plant_directory_link(&target, &second);
+        let pinned = linked_as(&second.join(""));
+        let resumed = handed.derive("derive a manager over two links that name nothing");
+        for (derived, manager) in [("before", &pinned), ("after", &resumed)] {
+            let case = format!("two links, derived {derived} the store went");
+            assert_removals_over_a_gone_store(manager, &slot, &target, &case);
+        }
+        fs::create_dir_all(&target).expect("a store to link again");
+    }
+
+    // The link names the store in another case than the one it was made in,
+    // which the pinned target has. Not every file system finds it that way.
+    let other_case = target.with_file_name("WORKTREES");
+    if cfg!(windows) {
+        assert!(other_case.is_dir(), "Windows finds a name in either case");
+    }
+    if other_case.is_dir() {
+        let pinned = linked_as(&other_case);
+        assert_removals_over_a_gone_store(&pinned, &slot, &target, "a link in another case");
+        fs::create_dir_all(&target).expect("the pinned store is there");
+    }
+
+    // A link pointed elsewhere since the manager was derived is another store to
+    // it, also where nothing is behind that link either: the store it pinned is
+    // still there. Once that has gone too, it is gone wherever the link points.
     let elsewhere = handed.root.join("elsewhere");
     fs::create_dir(&elsewhere).expect("another directory");
     super::fixture::unlink_directory(&store);
@@ -4597,6 +4598,65 @@ fn store_gone_behind_its_link_child() {
     remove_root_as_finalization_does(&pinned, &mut NoHooks)
         .expect_err("a link pointed elsewhere refuses the root's removal");
     assert!(pinned.execution_root().is_dir(), "the root stands");
+
+    fs::remove_dir(&target).expect("the pinned store goes as well");
+    assert_removals_over_a_gone_store(&pinned, &slot, &target, "a link pointed elsewhere");
+}
+
+/// The retry of `slot`'s removal and the execution root's removal both converge
+/// over a store at `target` that is gone behind its link: the barriers fall to
+/// the directory above it, if that is there, and to the common git directory,
+/// and the link is left alone.
+fn assert_removals_over_a_gone_store(
+    manager: &WorkspaceManager,
+    slot: &Slot,
+    target: &Path,
+    case: &str,
+) {
+    let checkout = manager.slot_path(slot);
+    let admin = target.join(checkout.file_name().expect("a checkout name"));
+    let above = target.parent().expect("the directory above the target");
+    let common = manager.common_git_dir();
+    let store = common.join("worktrees");
+    manager
+        .create_execution_root(&mut NoHooks)
+        .unwrap_or_else(|error| panic!("{case}: a root to remove: {error}"));
+
+    let mut hooks = harness().0.recording_durability();
+    manager
+        .remove_worktree(&mut hooks, slot)
+        .unwrap_or_else(|error| panic!("{case}: the slot's retry: {error}"));
+    assert_barriers(
+        &hooks.ledger(),
+        &[target, above, &store, common],
+        &[
+            (target, &admin, false),
+            (above, target, false),
+            (common, &store, true),
+        ],
+        case,
+    );
+    manager
+        .remove_intent(&mut NoHooks, slot)
+        .unwrap_or_else(|error| panic!("{case}: the slot's intent: {error}"));
+
+    let mut hooks = harness().0.recording_durability();
+    let removed = remove_root_as_finalization_does(manager, &mut hooks)
+        .unwrap_or_else(|error| panic!("{case}: the root's removal: {error}"));
+    assert!(
+        removed && !manager.execution_root().exists(),
+        "{case}: the root is removed"
+    );
+    let expected = if above.is_dir() {
+        vec![above, common]
+    } else {
+        vec![common]
+    };
+    assert_eq!(synced_directories(&hooks.ledger()), expected, "{case}");
+    assert!(
+        fs::symlink_metadata(&store).is_ok_and(|link| is_reparse_point(&link)),
+        "{case}: the operator's link is left alone"
+    );
 }
 
 /// A registration another process removes between this removal's scan and its

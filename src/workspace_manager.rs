@@ -59,6 +59,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![cfg_attr(not(test), forbid(clippy::disallowed_macros))]
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -470,19 +471,26 @@ impl WorkspaceManager {
     ///
     /// `None` is every other store, which the caller proves or refuses itself:
     /// no store at all, a directory, and a link that leads somewhere. It is
-    /// also the answer for a link that names another place than the target
-    /// pinned at derivation.
+    /// also the answer while something is still at the target pinned at
+    /// derivation: that store is not gone, the link was pointed elsewhere.
     ///
-    /// The place is read from the link, and from the links behind it, because a
-    /// manager derived after the store went has pinned no target. The callers
-    /// sync the directory above the place and delete nothing through the link.
+    /// For a pinned store the place is its target, wherever the link points
+    /// now: every registration this manager bound was below that target, and
+    /// the way a link spells a place that is gone cannot be compared with the
+    /// way the operating system spelled it while it was there. A manager
+    /// derived after the store went has pinned no target, so there the place is
+    /// read from the link, and from the links behind it. A link's text may end
+    /// in a separator, and a name that ends in one is what is behind a link and
+    /// not the link itself, so each place is taken without it. The callers sync
+    /// the directory above the place and delete nothing through the link.
     ///
     /// # Errors
     ///
     /// The I/O error of a link that can neither be followed nor be said to lead
-    /// nowhere. On Windows that is also the state of a store on its way out,
-    /// which [`barriers_once_handles_close`] waits for.
-    fn store_gone_behind_link(&self) -> Result<Option<PathBuf>, UpstrokeError> {
+    /// nowhere, or of a pinned target that cannot be looked at. On Windows that
+    /// is also the state of a store on its way out, which
+    /// [`barriers_once_handles_close`] waits for.
+    fn store_gone_behind_link(&self) -> Result<Option<Cow<'_, Path>>, UpstrokeError> {
         let mut place = self.common_git_dir.join("worktrees");
         let is_link = |path: &Path| {
             fs::symlink_metadata(path)
@@ -501,21 +509,35 @@ impl WorkspaceManager {
                 });
             }
         }
+        if let RegistrationStore::Pinned(target) = &self.store {
+            return match fs::symlink_metadata(target) {
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(Some(Cow::Borrowed(target.as_path())))
+                }
+                Err(source) => Err(UpstrokeError::Io {
+                    path: target.clone(),
+                    source,
+                }),
+            };
+        }
         for _ in 0..STORE_LINKS {
             if !is_link(&place) {
                 break;
             }
-            let named = fs::read_link(&place).map_err(|source| UpstrokeError::Io {
-                path: place.clone(),
-                source,
-            })?;
-            place = place.parent().unwrap_or(&place).join(named);
+            let named = match fs::read_link(&place) {
+                Ok(named) => named,
+                Err(source) => {
+                    return Err(UpstrokeError::Io {
+                        path: place,
+                        source,
+                    });
+                }
+            };
+            let from = place.parent().unwrap_or(&place);
+            place = from.join(named).components().collect();
         }
-        let place = canonical_prefix(&place).unwrap_or(place);
-        Ok(match &self.store {
-            RegistrationStore::Pinned(target) if *target != place => None,
-            _ => Some(place),
-        })
+        Ok(Some(Cow::Owned(canonical_prefix(&place).unwrap_or(place))))
     }
 }
 
