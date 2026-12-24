@@ -350,13 +350,29 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path).map(without_verbatim_disk_prefix)
 }
 
+/// Takes `\\?\` off a path on a drive letter and leaves any other path as it is. It reads the
+/// path's own UTF-16 units, because a name on Windows need not be valid Unicode, and a withheld
+/// path that kept its prefix would match no mount of a directory above it.
 #[cfg(windows)]
 fn without_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
-    let plain = path
-        .to_str()
-        .and_then(|spelled| spelled.strip_prefix(r"\\?\"))
-        .filter(|rest| is_drive_absolute(rest))
-        .map(PathBuf::from);
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    const BACKSLASH: u16 = 0x5C;
+    const QUESTION_MARK: u16 = 0x3F;
+    const COLON: u16 = 0x3A;
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let plain = units
+        .strip_prefix(&[BACKSLASH, BACKSLASH, QUESTION_MARK, BACKSLASH])
+        .filter(|rest| {
+            matches!(
+                rest,
+                [letter, COLON, BACKSLASH, ..]
+                    if u8::try_from(*letter).is_ok_and(|letter| letter.is_ascii_alphabetic())
+            )
+        })
+        .map(|rest| PathBuf::from(OsString::from_wide(rest)));
     plain.unwrap_or(path)
 }
 

@@ -468,6 +468,57 @@ fn a_mount_that_reaches_what_a_link_in_the_private_root_names_is_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[cfg(windows)]
+#[test]
+fn a_mount_above_a_withheld_path_that_is_not_unicode_is_refused() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let world = mount_world("mount-not-unicode");
+    let holder = canonical_spelling(&world.root).join("holder");
+    // Windows holds a name with an unpaired surrogate, and no `str` can spell it.
+    let mut name: Vec<u16> = "private-".encode_utf16().collect();
+    name.push(0xD800);
+    let private = holder.join(OsString::from_wide(&name));
+    fs::create_dir_all(&private).expect("a private root whose name is not Unicode");
+    // Compared as the whole string, so that a respelled separator or prefix fails too.
+    assert_eq!(
+        canonical(&private)
+            .expect("the private root resolves")
+            .as_os_str(),
+        private.as_os_str(),
+        "the private root is spelled without the verbatim prefix"
+    );
+
+    let context = MountContext::bind_with(
+        &world.repo,
+        fixtures::plain_checkout(&world.repo.join(".git")),
+        &private,
+        std::slice::from_ref(&world.credentials),
+    )
+    .expect("the context binds a private root whose name is not Unicode");
+    let (runtime, trace) = ready_runtime();
+    let above = mounted_selection(vec![configured(&holder, "/data", true)]);
+    match resolve_container(&runtime, &above, &context) {
+        Err(InspectionRefusal::MountRefused { reason, .. }) => assert!(
+            reason.contains("its source contains")
+                && reason.contains("the private root, which holds"),
+            "{reason}"
+        ),
+        other => panic!("a mount above the private root resolved as {other:?}"),
+    }
+    assert!(
+        trace.ops().is_empty(),
+        "the runtime was asked before the mount was refused: {:?}",
+        trace.rendered()
+    );
+
+    let (runtime, _trace) = ready_runtime();
+    let beside = mounted_selection(vec![configured(&world.shared, "/data", true)]);
+    resolve_container(&runtime, &beside, &context)
+        .expect("the control: the same context accepts a source outside the private root");
+}
+
 #[cfg(unix)]
 #[test]
 fn every_configured_mount_that_could_reach_a_withheld_path_is_refused_before_the_runtime_is_asked()
