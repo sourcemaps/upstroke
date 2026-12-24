@@ -18,14 +18,13 @@ mod reachable;
 pub use allows::{
     GOVERNED_LINTS, GovernedAllow, USED_GOVERNED_LINTS, governed_allows, normalize_lint,
 };
-use blanking::{char_literal_end, code_bytes_only, literal_end};
+use blanking::{code_bytes_only, comment_end, start_of_code, token_at};
 pub use inventory::{
     ALLOWLIST_TOML, CLASSIFIED_MODULES, CLIPPY_TOML, EFFECT_SITES_JSON, FUNNEL_MODULES_JSON,
     REGENERATE, RESIDUE_CLASSES_JSON, RESIDUE_HISTOGRAM_JSON, RESIDUE_SYNTHETIC_JSON,
     SEQUENTIAL_RESIDUE_HISTOGRAM_JSON, TOPOLOGY_MODULES, WRAPPERS_TOML, legacy_growth,
     topology_modules_among,
 };
-use module_scan::is_ident_byte;
 #[allow(unused_imports, reason = "pub(crate) re-export used by effects::tests")]
 pub(crate) use module_scan::{block_comment_end, is_doc_comment};
 #[allow(unused_imports, reason = "pub(crate) re-export used by effects::tests")]
@@ -48,10 +47,10 @@ pub fn is_rustc_whitespace(character: char) -> bool {
     RUSTC_WHITESPACE.contains(&character)
 }
 
-/// `source` with every comment removed and every string literal kept verbatim.
-/// Comment newlines survive so line numbers do, while non-newline comment bytes
-/// are deleted rather than padded (length preservation is
-/// [`blank_comments_and_strings`]'s contract, not this one's).
+/// `source` without its byte-order mark, its `#!` line and its comments, every
+/// string literal verbatim. Comment newlines survive so line numbers do, while
+/// non-newline comment bytes are deleted rather than padded (length preservation
+/// is [`blank_comments_and_strings`]'s contract, not this one's).
 ///
 /// ```text
 /// in: /*why*/let x = "docker";
@@ -61,70 +60,21 @@ pub fn is_rustc_whitespace(character: char) -> bool {
 pub fn blank_comments(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    let mut i = start_of_code(source);
     while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let mut depth = 1usize;
-                i += 2;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        if bytes[i] == b'\n' {
-                            out.push(b'\n');
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            b'r' | b'b' if i == 0 || !is_ident_byte(bytes[i - 1]) => match literal_end(bytes, i) {
-                Some(end) => {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                }
-                None => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            },
-            b'"' => {
-                let end = literal_end(bytes, i).unwrap_or(bytes.len());
-                out.extend_from_slice(&bytes[i..end]);
-                i = end;
-            }
-            b'\'' => match char_literal_end(bytes, i) {
-                Some(end) => {
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                }
-                None => {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            },
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
+        let comment = comment_end(bytes, i);
+        let end = comment.unwrap_or_else(|| token_at(bytes, i).end);
+        let read = bytes.get(i..end).unwrap_or_default().iter();
+        out.extend(read.filter(|byte| comment.is_none() || **byte == b'\n'));
+        i = end;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `source` with every comment and string literal replaced by spaces of the same
-/// length (newlines preserved) and non-ASCII rustc whitespace written as spaces
-/// of its own byte length. Blanking rather than deleting keeps every byte offset
-/// and line number exact.
+/// `source` with its byte-order mark, `#!` line, comments and string literals
+/// replaced by spaces of the same length (newlines preserved) and non-ASCII
+/// rustc whitespace written as spaces of its own byte length. Blanking rather
+/// than deleting keeps every byte offset and line number exact.
 ///
 /// ```text
 /// in: /*why*/let x = "docker";
@@ -413,7 +363,7 @@ pub(crate) mod lint_levels {
         let blanked = super::blank_comments_and_strings(source);
         let bytes = source.as_bytes();
         let mut statements = Vec::new();
-        let mut at = prologue_start(source);
+        let mut at = super::start_of_code(source);
         loop {
             at = past_inner_doc_comments(source, at);
             if bytes.get(at) != Some(&b'#') {
@@ -461,28 +411,6 @@ pub(crate) mod lint_levels {
             at = close + 1;
         }
         (!an_inner_attribute_follows(source, at)).then_some(statements)
-    }
-
-    fn prologue_start(source: &str) -> usize {
-        let start = if source.starts_with('\u{feff}') {
-            '\u{feff}'.len_utf8()
-        } else {
-            0
-        };
-        if !source
-            .get(start..)
-            .is_some_and(|rest| rest.starts_with("#!"))
-        {
-            return start;
-        }
-        let next = past_comments_and_whitespace(source, start + 2, false);
-        if source.as_bytes().get(next) == Some(&b'[') {
-            return start;
-        }
-        source
-            .get(start..)
-            .and_then(|rest| rest.find('\n'))
-            .map_or(source.len(), |line| start + line)
     }
 
     fn past_inner_doc_comments(source: &str, from: usize) -> usize {
