@@ -2130,6 +2130,254 @@ fn a_hook_named_with_an_equals_sign_stops_the_commands_that_could_run_it() {
     );
 }
 
+/// `git worktree add` runs with the configured hooks switched off by name, on
+/// every version of Git: a program Git starts inherits what `-c` set, so the
+/// add itself shows its switches. A commit puts one file under the filter
+/// `probe`, whose smudge command appends the answer of `git config --get
+/// hook.mine.enabled` to a file outside the repository and copies its input.
+/// A slot added at that commit leaves `false` there while the configuration
+/// names the hook `mine`, and an empty file once it does not. The same run
+/// shows that the filters stay on at the managed base.
+#[cfg(unix)]
+#[test]
+fn a_worktree_add_runs_with_the_configured_hooks_switched_off() {
+    let fixture = Fixture::created("add-hook-switches");
+    let base = &fixture.base;
+    git(base, &["checkout", "-q", "--detach", &fixture.head]);
+    write_file(&base.join(".gitattributes"), b"probed filter=probe\n");
+    write_file(&base.join("probed"), b"probed\n");
+    git(base, &["add", "--", ".gitattributes", "probed"]);
+    git(base, &["commit", "-q", "-m", "a file under a filter"]);
+    let commit = git(base, &["rev-parse", "HEAD"]);
+    git(base, &["checkout", "-q", "main"]);
+
+    let answers = fixture.root.join("answers");
+    git(
+        base,
+        &[
+            "config",
+            "filter.probe.smudge",
+            &format!(
+                "git config --get hook.mine.enabled >> '{}'; cat",
+                answers.display()
+            ),
+        ],
+    );
+    git(base, &["config", "hook.mine.command", "true"]);
+    git(base, &["config", "hook.mine.event", "post-commit"]);
+    task_slot_at(&fixture, "alpha", &commit);
+    let answered = fs::read_to_string(&answers).expect("the smudge command ran");
+    assert!(
+        answered.lines().next().is_some() && answered.lines().all(|line| line == "false"),
+        "the hook is switched off in every program the add starts: {answered:?}"
+    );
+
+    super::fixture::remove_file(&answers);
+    git(base, &["config", "--remove-section", "hook.mine"]);
+    task_slot_at(&fixture, "bravo", &commit);
+    assert_eq!(
+        fs::read_to_string(&answers).expect("the smudge command ran"),
+        "",
+        "a hook the configuration does not name gets no switch"
+    );
+}
+
+/// Configure the hook `name` for `event` in the managed base: it appends the
+/// event's name to `marker`.
+#[cfg(unix)]
+fn configure_hook(fixture: &Fixture, name: &str, event: &str, marker: &Path) {
+    let command = format!("echo {event} >> '{}'; :", marker.display());
+    for (key, value) in [("event", event), ("command", command.as_str())] {
+        git(
+            &fixture.base,
+            &["config", &format!("hook.{name}.{key}"), value],
+        );
+    }
+}
+
+/// No hook the configuration names runs for a command of the engine. One is
+/// configured for each of [`HOOK_EVENTS`] and appends its event's name to a
+/// marker outside the repository. Its own name differs from the event's,
+/// because Git 2.55 refuses a hook that is named like an event. Through the
+/// manager two slots are added, a change is staged and written as a
+/// candidate's commit, a ref is created, moved and deleted, and a proposal is
+/// picked: the marker does not exist afterwards. Then plain Git, in the same
+/// repository, stages a file, commits it, adds a worktree and moves a ref: the
+/// marker holds all five events.
+///
+/// Before 2.54 Git runs no configured hook, the marker never exists, and this
+/// test shows nothing about the switches;
+/// [`every_command_that_can_reach_a_hook_switches_the_configured_ones_off`]
+/// and [`a_worktree_add_runs_with_the_configured_hooks_switched_off`] show
+/// them on every version.
+#[cfg(unix)]
+#[test]
+fn no_configured_hook_runs_for_an_engine_command() {
+    let fixture = Fixture::created("engine-runs-no-hook");
+    let manager = &fixture.manager;
+    let base = &fixture.base;
+    let marker = fixture.root.join("hooks-ran");
+    for event in HOOK_EVENTS {
+        configure_hook(&fixture, &format!("on-{event}"), event, &marker);
+    }
+
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    write_file(
+        &manager.slot_path(&slot).join("change.txt"),
+        b"the candidate's change\n",
+    );
+    manager
+        .candidate_stage(&mut NoHooks, &slot, &[])
+        .expect("the staging");
+    let tree = manager
+        .candidate_write_tree(&mut NoHooks, &slot)
+        .expect("the tree");
+    let candidate = manager
+        .candidate_commit_tree(&mut NoHooks, &tree, &fixture.head, "a candidate")
+        .expect("the commit");
+    let candidates = format!("{RUN_REF_ROOT}/run-1/candidates/kalpha/1");
+    manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateCandidates,
+            &candidates,
+            &fixture.head,
+        )
+        .expect("the ref is created");
+    manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &candidates,
+            &fixture.head,
+            &candidate,
+        )
+        .expect("the ref moves");
+    manager
+        .delete_ref_expected_old(
+            &mut NoHooks,
+            RefSite::DeleteCandidatesRef,
+            &candidates,
+            &candidate,
+        )
+        .expect("the ref is deleted");
+    let staging = fixture.add_task(&mut NoHooks, "bravo", 1);
+    manager
+        .proposal_cherry_pick(&mut NoHooks, &staging, &fixture.side)
+        .expect("the pick");
+    assert!(
+        !marker.exists(),
+        "a configured hook ran for the engine: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+
+    write_file(&base.join("plain.txt"), b"plain Git's own\n");
+    git(base, &["add", "--", "plain.txt"]);
+    git(base, &["commit", "-q", "-m", "plain Git's own"]);
+    let beside = fixture.root.join("plain-worktree");
+    git(
+        base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &beside.to_string_lossy(),
+        ],
+    );
+    git(base, &["update-ref", "refs/heads/plain", "HEAD"]);
+    if git_version() < (2, 54) {
+        assert!(
+            !marker.exists(),
+            "Git before 2.54 runs no configured hook: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+        return;
+    }
+    let ran = fs::read_to_string(&marker).expect("the hooks ran for plain Git");
+    let ran: std::collections::BTreeSet<&str> = ran.lines().collect();
+    assert_eq!(
+        ran,
+        HOOK_EVENTS.into_iter().collect(),
+        "each of the five hooks runs for plain Git"
+    );
+}
+
+/// The limit [`HOOK_EVENTS_SWITCHED_OFF`] states, held by a hook that only a
+/// new worktree's configuration names. The managed base's configuration
+/// includes a file on the condition that the Git directory lies below the
+/// repository's `worktrees`, and that file names a hook for post-index-change,
+/// which appends to a marker. So the read of the names at the base, before the
+/// add, answers none, and the add itself reaches the hook. On Git 2.54 the
+/// hook runs then. From 2.55 on the event is switched off and it does not, and
+/// before 2.54 Git runs no configured hook. In the slot that was made, Git
+/// reads the hook's name on every version, and an add by plain Git runs the
+/// hook from 2.54 on.
+#[cfg(unix)]
+#[test]
+fn a_hook_only_the_new_worktree_names_runs_in_no_add_from_git_2_55_on() {
+    let fixture = Fixture::created("hook-named-by-a-new-worktree");
+    let base = &fixture.base;
+    let marker = fixture.root.join("late-hook-ran");
+    let included = fixture.root.join("included");
+    let included_name = included.to_string_lossy();
+    for (key, value) in [
+        ("hook.late.event", "post-index-change".to_owned()),
+        (
+            "hook.late.command",
+            format!("echo ran >> '{}'; :", marker.display()),
+        ),
+    ] {
+        git(base, &["config", "--file", &included_name, key, &value]);
+    }
+    let worktrees = fixture.manager.common_git_dir().join("worktrees");
+    git(
+        base,
+        &[
+            "config",
+            &format!("includeIf.gitdir:{}/.path", worktrees.display()),
+            &included_name,
+        ],
+    );
+    let named = |directory: &Path| -> String {
+        let output = git_out(directory, &["config", "--get", "hook.late.event"]);
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    assert_eq!(named(base), "", "the base's configuration names no hook");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    assert_eq!(
+        marker.exists(),
+        git_version() == (2, 54),
+        "on Git 2.54 alone the hook runs while the engine adds the worktree that names it"
+    );
+    assert_eq!(
+        named(&fixture.manager.slot_path(&slot)),
+        "post-index-change",
+        "the slot's configuration names the hook"
+    );
+
+    if marker.exists() {
+        super::fixture::remove_file(&marker);
+    }
+    let beside = fixture.root.join("plain-worktree");
+    git(
+        base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &beside.to_string_lossy(),
+        ],
+    );
+    assert_eq!(
+        marker.exists(),
+        git_version() >= (2, 54),
+        "plain Git's add runs the hook from 2.54 on"
+    );
+}
+
 /// One input [`a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver`]
 /// picks: a file, and its bytes at the base, on our side and on theirs.
 #[cfg(unix)]
