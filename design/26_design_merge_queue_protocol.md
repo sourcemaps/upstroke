@@ -523,13 +523,17 @@ one is refused, and so is one that is, contains or lies inside the place where t
 also when nothing is there yet. A folder that the way leaves again through `..` counts like
 a link. Git's directories are taken as the checkout spells them
 (its `.git`, what a `.git` file, `GIT_DIR` or `GIT_COMMON_DIR` names, and `commondir`); if
-none of these leads to the directory Git reports, the run is refused, and so it is when
-the system doesn't let the check look at a name on one of these ways. The private root is
+none of these leads to the directory Git reports, the run is refused. It is refused too
+when the check can't follow one of these ways to its end: the system doesn't let it look
+at a name, `..` comes after a name that isn't there or is no directory, there are more
+than 64 links, or, on Windows, a link's text holds `..`. The private root is
 taken as recorded and as `~/.upstroke` names it today. Else the check refuses no link,
 but the program does elsewhere: for example, `workspaces` must be a real directory, and a
 schema-4 run whose own folder in `runs` is a link can't be resumed. A link by which the
 operator came to the checkout is seen only when the system's name for the current
 directory shows it.
+The whole check is made before a run or resume takes its locks, and again for each
+container just before that is created.
 A build for a platform that is neither Unix nor Windows refuses configured mounts.
 The record is digested (a separate v2
 domain, so a record without mounts keeps its v1 digest and its exact bytes), written
