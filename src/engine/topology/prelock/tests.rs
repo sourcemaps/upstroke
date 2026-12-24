@@ -765,13 +765,17 @@ const HOME_FOLDER_TREE: &str = "UPSTROKE_TEST_HOME_FOLDER_TREE";
 #[cfg(unix)]
 const HOME_FOLDER_CASE: &str = "UPSTROKE_TEST_HOME_FOLDER_CASE";
 
-/// The eight cases. Six are a new run's: no home folder and no fallback folder
-/// yet, no home folder and a fallback folder another user could have made
+/// The eleven cases. Eight are a new run's: no home folder and no fallback
+/// folder yet, no home folder and a fallback folder another user could have made
 /// first, a private root given, only USERPROFILE set, HOME set to the empty
-/// text, and HOME set to the folder the process runs in. Two are commands that
-/// only read, with no home folder and a fallback folder another user made: the
-/// planning dry run while it is a link to `/`, and `status` for
-/// [`STOPPED_RUN`] while it holds that run's private half.
+/// text, HOME set to the folder the process runs in, HOME set to the empty text
+/// in a checkout with settings of its own ([`leave_settings_in_the_checkout`]),
+/// and HOME set to the empty text beside a USERPROFILE that names a folder.
+/// Three are commands that only read. Two of them have no home folder and a
+/// fallback folder another user made: the planning dry run while it is a link to
+/// `/`, and `status` for [`STOPPED_RUN`] while it holds that run's private half.
+/// The third is the planning dry run with HOME set to the empty text in a
+/// checkout with settings of its own.
 #[cfg(unix)]
 const FALLBACK_ABSENT: &str = "fallback-absent";
 #[cfg(unix)]
@@ -785,9 +789,15 @@ const HOME_EMPTY: &str = "home-empty";
 #[cfg(unix)]
 const HOME_RELATIVE: &str = "home-relative";
 #[cfg(unix)]
+const HOME_EMPTY_IN_CHECKOUT: &str = "home-empty-in-checkout";
+#[cfg(unix)]
+const HOME_EMPTY_PROFILE_SET: &str = "home-empty-profile-set";
+#[cfg(unix)]
 const PLAN_DRY_RUN: &str = "plan-dry-run";
 #[cfg(unix)]
 const STATUS_OF_A_HUSK: &str = "status-of-a-husk";
+#[cfg(unix)]
+const PLAN_DRY_RUN_IN_CHECKOUT: &str = "plan-dry-run-in-checkout";
 
 /// The run [`leave_a_stopped_run`] leaves, stopped before its first event.
 #[cfg(unix)]
@@ -797,10 +807,26 @@ const STOPPED_RUN: &str = "01KZTPR7B00000000000000004";
 #[cfg(unix)]
 fn home_in(case: &str) -> Option<&'static str> {
     match case {
-        HOME_EMPTY => Some(""),
+        HOME_EMPTY | HOME_EMPTY_IN_CHECKOUT | HOME_EMPTY_PROFILE_SET | PLAN_DRY_RUN_IN_CHECKOUT => {
+            Some("")
+        }
         HOME_RELATIVE => Some("."),
         _ => None,
     }
+}
+
+/// Whether USERPROFILE names the tree's `profile` folder in `case`. In every
+/// other case it is not set.
+#[cfg(unix)]
+fn profile_is_set_in(case: &str) -> bool {
+    matches!(case, PROFILE_ONLY | HOME_EMPTY_PROFILE_SET)
+}
+
+/// Whether the child of `case` works in the checkout, which then has settings
+/// of its own. Every other child works in the scratch tree's root.
+#[cfg(unix)]
+fn works_in_the_checkout(case: &str) -> bool {
+    matches!(case, HOME_EMPTY_IN_CHECKOUT | PLAN_DRY_RUN_IN_CHECKOUT)
 }
 
 /// What a case's scratch tree holds: a checkout with a one-task plan, the
@@ -835,6 +861,29 @@ impl HomeFolderTree {
             root,
         }
     }
+
+    /// The working folder of the child of `case`.
+    fn working_folder(&self, case: &str) -> &Path {
+        if works_in_the_checkout(case) {
+            &self.checkout
+        } else {
+            &self.root
+        }
+    }
+}
+
+/// Leave in `tree` a checkout whose own `.upstroke` holds a machine settings
+/// file that is not valid TOML, so that a command which takes that folder for
+/// the operator's fails on the file.
+#[cfg(unix)]
+fn leave_settings_in_the_checkout(tree: &HomeFolderTree) {
+    crate::workspace_manager::fixture::write_file(
+        &tree
+            .checkout
+            .join(".upstroke")
+            .join(crate::config::MACHINE_SETTINGS),
+        b"this is not TOML\n",
+    );
 }
 
 /// Leave in `tree` what [`STOPPED_RUN`] leaves when it is stopped before its
@@ -919,7 +968,8 @@ fn every_path_under(root: &Path) -> Vec<PathBuf> {
 /// Run [`home_folder_child`] for `case` over a scratch tree of its own, with
 /// this process's variables less HOME, USERPROFILE and every `GIT_` one, plus
 /// those the case sets, and answer every path under the tree before the child
-/// and after it. The child's working folder is the tree.
+/// and after it. The child's working folder is
+/// [`HomeFolderTree::working_folder`].
 #[cfg(unix)]
 fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     use std::ffi::{OsStr, OsString};
@@ -941,7 +991,12 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     match case {
         FALLBACK_PRESENT => fixture::create_dir(&tree.fallback),
         ROOT_GIVEN => fixture::create_dir(&tree.given),
-        PROFILE_ONLY => fixture::create_dir(&tree.profile),
+        PROFILE_ONLY | HOME_EMPTY_PROFILE_SET => fixture::create_dir(&tree.profile),
+        HOME_EMPTY_IN_CHECKOUT => leave_settings_in_the_checkout(&tree),
+        PLAN_DRY_RUN_IN_CHECKOUT => {
+            leave_settings_in_the_checkout(&tree);
+            fixture::write_file(&tree.config, b"");
+        }
         PLAN_DRY_RUN => {
             fixture::link_directory(Path::new("/"), &tree.fallback);
             fixture::write_file(&tree.config, b"");
@@ -969,7 +1024,7 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     base.push(("TMPDIR".into(), tree.temporary.clone().into_os_string()));
     base.push((HOME_FOLDER_TREE.into(), tree.root.clone().into_os_string()));
     base.push((HOME_FOLDER_CASE.into(), case.into()));
-    if case == PROFILE_ONLY {
+    if profile_is_set_in(case) {
         base.push(("USERPROFILE".into(), tree.profile.clone().into_os_string()));
     }
     if let Some(home) = home_in(case) {
@@ -992,7 +1047,7 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
             stdin: Vec::new(),
             settings_file: None,
         },
-        workspace: tree.root.clone(),
+        workspace: tree.working_folder(case).to_path_buf(),
         role: ExecutionRole::Gate,
         timeout: std::time::Duration::from_secs(120),
         agent: None,
@@ -1055,6 +1110,24 @@ fn the_dry_run_accepts_an_output_in_the_checkout(tree: &HomeFolderTree) {
     assert_eq!(prepared.parent(), tree.checkout, "and its own folder");
 }
 
+/// The planning dry run in [`PLAN_DRY_RUN_IN_CHECKOUT`]: with an explicit
+/// configuration file and no pools path it succeeds, so it did not read the
+/// settings in the checkout's own `.upstroke`.
+#[cfg(unix)]
+fn the_dry_run_leaves_the_checkouts_own_settings_alone(tree: &HomeFolderTree) {
+    use crate::planner::prepare::{Brief, Options, prepare};
+
+    let output = tree.checkout.join("draft.md");
+    let prepared = prepare(&Options {
+        output: output.clone(),
+        brief: Brief::Text("Plan the work.".to_owned()),
+        config: Some(tree.config.clone()),
+        pools: None,
+    })
+    .unwrap_or_else(|refusal| panic!("the dry run with an empty HOME was refused: {refusal}"));
+    assert_eq!(prepared.output(), output, "the output that was asked for");
+}
+
 /// `status` in [`STATUS_OF_A_HUSK`]: it says that no home folder is set, and
 /// does not open the pipe in the private half [`STOPPED_RUN`] records.
 #[cfg(unix)]
@@ -1079,14 +1152,17 @@ fn status_says_that_no_home_folder_is_set(tree: &HomeFolderTree) {
     }
 }
 
-/// The child of the four tests below: a new run's preparation, or a command
+/// The child of the seven tests below: a new run's preparation, or a command
 /// that only reads, under the case its parent names.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawned by a_new_run_without_a_home_folder_is_refused_and_creates_nothing, \
             a_new_run_under_a_home_that_is_not_an_absolute_path_is_refused_and_creates_nothing, \
-            a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable \
-            and without_a_home_folder_the_dry_run_and_status_leave_the_shared_folder_alone"]
+            a_new_run_with_an_empty_home_does_not_read_the_checkouts_own_settings, \
+            a_run_starts_under_a_private_root_it_is_given_or_under_either_home_variable, \
+            a_run_starts_under_the_other_variable_when_the_first_is_empty, \
+            without_a_home_folder_the_dry_run_and_status_leave_the_shared_folder_alone \
+            and the_dry_run_with_an_empty_home_does_not_read_the_checkouts_own_settings"]
 fn home_folder_child() {
     use crate::engine::topology::entry::prepare_fresh;
     use crate::engine::{Harness, RunOptions};
@@ -1109,17 +1185,32 @@ fn home_folder_child() {
     let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     assert_eq!(
         profile,
-        (case == PROFILE_ONLY).then(|| tree.profile.clone()),
-        "`{case}`: USERPROFILE is set in its own case alone"
+        profile_is_set_in(&case).then(|| tree.profile.clone()),
+        "`{case}`: USERPROFILE is set in its own two cases alone"
     );
     if home.is_some() {
         assert_eq!(
             std::env::current_dir().expect("the child has a working folder"),
-            tree.root,
-            "`{case}`: the premise is a working folder in which a folder made shows"
+            tree.working_folder(&case),
+            "`{case}`: the premise is a working folder in which a folder made shows, and which is \
+             the checkout in the two cases about its own settings"
         );
     }
-    if profile.is_none() {
+    if works_in_the_checkout(&case) {
+        // The private root is not asked for here, so that where an empty HOME counts these two
+        // cases fail on what the command itself then reads.
+        assert!(
+            Path::new(".upstroke")
+                .join(crate::config::MACHINE_SETTINGS)
+                .is_file(),
+            "`{case}`: the premise is a settings file where an empty HOME would lead"
+        );
+        assert_eq!(
+            std::env::temp_dir(),
+            tree.temporary,
+            "`{case}`: the premise is a folder for temporary files in this case's scratch tree"
+        );
+    } else if profile.is_none() {
         assert_eq!(
             crate::rundir::default_private_root(),
             tree.fallback,
@@ -1131,6 +1222,10 @@ fn home_folder_child() {
     let only_reads = match case.as_str() {
         PLAN_DRY_RUN => {
             the_dry_run_accepts_an_output_in_the_checkout(&tree);
+            true
+        }
+        PLAN_DRY_RUN_IN_CHECKOUT => {
+            the_dry_run_leaves_the_checkouts_own_settings_alone(&tree);
             true
         }
         STATUS_OF_A_HUSK => {
@@ -1151,7 +1246,11 @@ fn home_folder_child() {
     let adapters = RecordingAdapters::default();
     let prepared = prepare_fresh(&opts, &Harness::new(&adapters));
     match case.as_str() {
-        FALLBACK_ABSENT | FALLBACK_PRESENT | HOME_EMPTY | HOME_RELATIVE => {
+        FALLBACK_ABSENT
+        | FALLBACK_PRESENT
+        | HOME_EMPTY
+        | HOME_RELATIVE
+        | HOME_EMPTY_IN_CHECKOUT => {
             match prepared {
                 Err(UpstrokeError::Refused { message }) => assert_eq!(
                     message, NO_HOME_REFUSAL,
@@ -1170,7 +1269,7 @@ fn home_folder_child() {
                 "`{case}`: an adapter was asked for before the refusal"
             );
         }
-        ROOT_GIVEN | PROFILE_ONLY => {
+        ROOT_GIVEN | PROFILE_ONLY | HOME_EMPTY_PROFILE_SET => {
             let prepared = prepared
                 .unwrap_or_else(|error| panic!("`{case}`: the run was not prepared: {error}"));
             let expected = if case == ROOT_GIVEN {
@@ -1232,6 +1331,33 @@ fn without_a_home_folder_the_dry_run_and_status_leave_the_shared_folder_alone() 
             "`{case}`: a command that only reads changed what is under its scratch tree"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_run_with_an_empty_home_does_not_read_the_checkouts_own_settings() {
+    let (before, after) = home_folder_case(HOME_EMPTY_IN_CHECKOUT);
+    assert_eq!(
+        after, before,
+        "`{HOME_EMPTY_IN_CHECKOUT}`: the refused run changed what is under its scratch tree"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_dry_run_with_an_empty_home_does_not_read_the_checkouts_own_settings() {
+    let (before, after) = home_folder_case(PLAN_DRY_RUN_IN_CHECKOUT);
+    assert_eq!(
+        after, before,
+        "`{PLAN_DRY_RUN_IN_CHECKOUT}`: a command that only reads changed what is under its \
+         scratch tree"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_starts_under_the_other_variable_when_the_first_is_empty() {
+    home_folder_case(HOME_EMPTY_PROFILE_SET);
 }
 
 /// The run whose recorded folder the tests below compare.

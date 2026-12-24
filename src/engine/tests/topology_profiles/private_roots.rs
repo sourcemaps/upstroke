@@ -266,6 +266,101 @@ pub(super) fn run_linked_private_folder_child() {
     );
 }
 
+/// The variable [`run_empty_home_resume_child`] is told its scratch tree by. The
+/// checkout is the tree's `repo`.
+#[cfg(unix)]
+const EMPTY_HOME_TREE: &str = "UPSTROKE_EMPTY_HOME_TREE";
+
+/// The refusal of `prelock::home_private_root`, word for word.
+#[cfg(unix)]
+const EMPTY_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE holds an absolute path, so this \
+                                  run has no private folder for its worktrees and logs. Set HOME \
+                                  (on Windows USERPROFILE) to your home folder and run the \
+                                  command again. Nothing was locked or created.";
+
+/// `engine::resume` with HOME and USERPROFILE both empty, asked in the root of a
+/// checkout whose own `.upstroke` holds a settings file that is not valid TOML.
+/// An empty value that counted would name that folder as the operator's.
+#[cfg(unix)]
+pub(super) fn run_a_schema_4_resume_with_an_empty_home_does_not_read_the_checkouts_own_settings() {
+    let (tree, repo) = temp_engine_repo("topology-empty-home");
+    let private = tree.path().join("private");
+    fs_create_dir(&private).expect("the private root the run is given");
+    let mut opts = topology_options(&repo);
+    opts.private_root = Some(private);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run completes");
+    until_released(&repo, &report.run_id);
+    fs_write(
+        repo.join(".upstroke").join(crate::config::MACHINE_SETTINGS),
+        "this is not TOML\n",
+    )
+    .expect("a settings file in the checkout's own `.upstroke`");
+
+    let empty = std::ffi::OsStr::new("");
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::tests::topology_profiles::empty_home_resume_child",
+        &[
+            ("HOME", empty),
+            ("USERPROFILE", empty),
+            (EMPTY_HOME_TREE, tree.path().as_os_str()),
+        ],
+        Duration::from_secs(300),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the resume is refused for want of a home folder and changes nothing: {ended}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_empty_home_resume_child() {
+    let Some(tree) = std::env::var_os(EMPTY_HOME_TREE).map(PathBuf::from) else {
+        return;
+    };
+    for name in ["HOME", "USERPROFILE"] {
+        assert_eq!(
+            std::env::var_os(name),
+            Some(std::ffi::OsString::new()),
+            "the premise: {name} is set to the empty text"
+        );
+    }
+    let repo = tree.join("repo");
+    std::env::set_current_dir(&repo).expect("the checkout is the working folder");
+    assert!(
+        Path::new(".upstroke")
+            .join(crate::config::MACHINE_SETTINGS)
+            .is_file(),
+        "the premise: a settings file stands where an empty HOME would lead"
+    );
+    let runs = rundir::run_dir_names(&repo);
+    let [run_id] = runs.as_slice() else {
+        panic!("the premise: the repository holds the parent's run alone: {runs:?}");
+    };
+    let mut again = resume_options(&repo, run_id);
+    again.private_root = None;
+    // As the command line leaves it, so that the operator's own folder would be looked in.
+    again.pools_path = None;
+
+    let before = every_path_under(&tree);
+    let refused = resume(&again).expect_err("a resume without a home folder is refused");
+    let after = every_path_under(&tree);
+    let UpstrokeError::Refused { message } = &refused else {
+        panic!("refused for another reason: {refused}");
+    };
+    assert_eq!(
+        message, EMPTY_HOME_REFUSAL,
+        "the refusal says why and what to do"
+    );
+    assert_eq!(
+        after, before,
+        "the refused resume made or removed something under the scratch tree"
+    );
+}
+
 #[cfg(unix)]
 const UNSPELLABLE_HOME_REPO: &str = "UPSTROKE_UNSPELLABLE_HOME_REPO";
 

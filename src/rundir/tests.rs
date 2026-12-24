@@ -8494,8 +8494,10 @@ const OLDER_RESUME_ROOT_GIVEN: &str = "root-given";
 #[cfg(unix)]
 const OLDER_RESUME_OTHER_HOME: &str = "other-home";
 
-/// The older run. Its log begins at schema 3 where `commit_run` writes it, and
-/// at schema 1 in the case of the other home.
+/// The older run. In the case with a given root `commit_run` writes its log,
+/// which begins at schema 3 with a line that is not a whole opening event. In
+/// the case without a private root and in the case of the other home
+/// [`write_older_run_log`] writes it, with a whole opening event of schema 1.
 #[cfg(unix)]
 const OLDER_RUN: &str = "01M0000000000000000000HOME";
 
@@ -8592,10 +8594,14 @@ fn older_resume_child() {
         println!("{}", older_resume_line(&case));
         return;
     }
-    if case == OLDER_RESUME_ROOT_GIVEN {
+    let resumed = if case == OLDER_RESUME_ROOT_GIVEN {
         opts.private_root = Some(root.join("given"));
-    }
-    let Err(error) = crate::engine::resume_with(&opts, &NoAdapters) else {
+        crate::engine::resume_with(&opts, &NoAdapters)
+    } else {
+        // The function the command line calls.
+        crate::engine::resume(&opts)
+    };
+    let Err(error) = resumed else {
         panic!("`{case}`: the resume of a run whose log is one first line succeeded");
     };
     let refused = matches!(
@@ -8685,21 +8691,11 @@ fn run_older_resume_child(root: &Path, case: &str, home: Option<&Path>) {
     );
 }
 
-// Delete this test when no log of schema 1 to 3 can be resumed any more.
+/// Write the log of [`OLDER_RUN`] in the checkout of the tree at `root`: one
+/// whole opening event of schema 1, with `private_dir` as the private half it
+/// records.
 #[cfg(unix)]
-#[test]
-fn an_older_run_recorded_under_another_home_is_refused_and_changes_nothing() {
-    let (_tree, root) = older_resume_tree(OLDER_RESUME_OTHER_HOME);
-    let home = older_resume_home(&root);
-    fs::create_dir_all(&home).expect("today's home folder");
-    fs::write(home.join("notes"), b"the user's own").expect("a file in today's home folder");
-    let private_dir = older_resume_recorded_root(&root)
-        .join("runs")
-        .join(OLDER_RUN);
-    let transcripts = private_dir.join(TRANSCRIPTS_DIR);
-    fs::create_dir_all(&transcripts).expect("the recorded private half");
-    fs::write(transcripts.join("00-t1-1.json"), b"a transcript").expect("a file the run left");
-
+fn write_older_run_log(root: &Path, private_dir: &Path) {
     let public = public_dir(&root.join("checkout"), OLDER_RUN);
     fs::create_dir_all(&public).expect("the run's public directory");
     let started = serde_json::json!({
@@ -8722,6 +8718,23 @@ fn an_older_run_recorded_under_another_home_is_refused_and_changes_nothing() {
         },
     });
     fs::write(public.join(EVENT_LOG), format!("{started}\n")).expect("the run's log");
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[cfg(unix)]
+#[test]
+fn an_older_run_recorded_under_another_home_is_refused_and_changes_nothing() {
+    let (_tree, root) = older_resume_tree(OLDER_RESUME_OTHER_HOME);
+    let home = older_resume_home(&root);
+    fs::create_dir_all(&home).expect("today's home folder");
+    fs::write(home.join("notes"), b"the user's own").expect("a file in today's home folder");
+    let private_dir = older_resume_recorded_root(&root)
+        .join("runs")
+        .join(OLDER_RUN);
+    let transcripts = private_dir.join(TRANSCRIPTS_DIR);
+    fs::create_dir_all(&transcripts).expect("the recorded private half");
+    fs::write(transcripts.join("00-t1-1.json"), b"a transcript").expect("a file the run left");
+    write_older_run_log(&root, &private_dir);
 
     let before = (every_path_under(&root), snapshot_tree(&root));
     run_older_resume_child(&root, OLDER_RESUME_OTHER_HOME, Some(&home));
@@ -8745,9 +8758,12 @@ fn a_resume_of_an_older_run_without_a_home_folder_is_refused_and_creates_nothing
         let (_tree, root) = older_resume_tree(case);
         let temporary = root.join("tmp");
         let given = root.join("given");
-        commit_run(&root.join("checkout"), OLDER_RUN);
         if case == OLDER_RESUME_ROOT_GIVEN {
+            commit_run(&root.join("checkout"), OLDER_RUN);
             fs::create_dir_all(&given).expect("the folder given as the private root");
+        } else {
+            let recorded = older_resume_recorded_root(&root);
+            write_older_run_log(&root, &recorded.join("runs").join(OLDER_RUN));
         }
 
         let before = every_path_under(&root);
