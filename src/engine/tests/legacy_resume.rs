@@ -57,6 +57,17 @@ fn legacy_status_still_refuses_a_mismatched_self_reported_plan_hash() {
 }
 
 #[test]
+fn legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_retitled_one() {
+    resume_refusals::run_legacy_readers_accept_an_authentic_schema_3_plan_and_refuse_a_retitled_one(
+    );
+}
+
+#[test]
+fn legacy_readers_accept_an_authentic_schema_2_plan_and_refuse_another_source_hash() {
+    resume_refusals::run_legacy_readers_accept_an_authentic_schema_2_plan_and_refuse_another_source_hash();
+}
+
+#[test]
 fn legacy_upgrade_never_blesses_a_modified_normalized_snapshot() {
     resume_refusals::run_legacy_upgrade_never_blesses_a_modified_normalized_snapshot();
 }
@@ -244,4 +255,55 @@ fn a_legacy_answer_file_with_a_foreign_column_still_parks_rather_than_erroring()
 #[test]
 fn following_waits_out_a_silent_live_run_and_stops_once_it_dies() {
     status_and_follow::run_following_waits_out_a_silent_live_run_and_stops_once_it_dies();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_schema_4_resume_whose_ambient_job_join_errs_runs_nothing_and_the_next_resume_converges() {
+    questions_and_answers::run_schema_4_ambient_job_join_error_resume();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "spawned by the schema 4 ambient join witness"]
+fn schema_4_poisoned_ambient_resume_child() {
+    questions_and_answers::run_schema_4_poisoned_ambient_resume_child();
+}
+
+#[test]
+fn a_schema_4_resume_is_contained_before_it_is_prepared() {
+    questions_and_answers::run_a_schema_4_resume_is_contained_before_it_is_prepared();
+}
+
+#[test]
+fn a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says() {
+    questions_and_answers::run_a_schema_4_resume_reports_the_logged_question_whatever_its_payload_file_says();
+}
+
+#[test]
+fn a_kill_before_a_parked_questions_payload_write_recovers_the_question_from_the_log_without_a_file()
+ {
+    questions_and_answers::run_a_kill_before_a_parked_questions_payload_write_recovers_the_question_from_the_log_without_a_file();
+}
+
+#[test]
+fn a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log()
+ {
+    questions_and_answers::run_a_kill_after_a_parked_questions_payload_write_retains_the_file_and_recovers_the_question_from_the_log();
+}
+
+#[test]
+fn a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file() {
+    questions_and_answers::run_a_schema_4_question_with_a_payload_file_takes_its_answer_from_the_runs_answer_file();
+}
+
+#[test]
+#[ignore = "spawned by the schema 4 question witnesses"]
+fn schema_4_parking_settlement_kill_child() {
+    questions_and_answers::run_schema_4_parking_settlement_kill_child();
+}
+
+#[test]
+fn a_schema_4_run_killed_once_its_question_is_durable_parks_on_it_again_when_resumed() {
+    questions_and_answers::run_a_schema_4_run_killed_once_its_question_is_durable_parks_on_it_again_when_resumed();
 }

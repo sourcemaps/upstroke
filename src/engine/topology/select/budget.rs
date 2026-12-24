@@ -10,6 +10,11 @@ pub struct Spend {
     per_task: BTreeMap<TaskKey, f64>,
 }
 
+/// What one attempt adds to the live totals ([`Spend::attempt_price`]). It borrows nothing from
+/// the attempt's record, so it outlives an append that takes the record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AttemptPrice(f64);
+
 impl Spend {
     pub const fn run_total(&self) -> f64 {
         self.run
@@ -20,64 +25,101 @@ impl Spend {
         Self::default()
     }
 
+    /// [`Self::record_charge`] for an attempt's own record.
     pub fn record(&mut self, key: TaskKey, record: &AttemptRecord) {
-        let attempt = record.cost_usd.unwrap_or(0.0) + record.review_cost_usd().unwrap_or(0.0);
-        self.run += attempt;
-        *self.per_task.entry(key).or_insert(0.0) += attempt;
+        self.record_charge(key, record.cost_usd, &record.reviews);
     }
 
-    pub fn record_reviews(&mut self, key: TaskKey, reviews: &[crate::events::ReviewRecord]) {
-        for review in reviews {
-            self.record_review_cost(key, review.cost_usd);
+    /// Adds what one attempt reported to the run and to its task: [`Self::attempt_price`], then
+    /// [`Self::record_price`].
+    ///
+    /// The `record` methods keep the live totals, from the prices a process holds in memory. A
+    /// price can differ in its last bit once the log gives it back, and [`Self::replay`] adds what
+    /// the log gives back. Every price these methods add has therefore gone through `as_logged`
+    /// first, so a ceiling decides the same live and after a resume.
+    pub fn record_charge(&mut self, key: TaskKey, cost_usd: Option<f64>, reviews: &[ReviewRecord]) {
+        self.record_price(key, Self::attempt_price(cost_usd, reviews));
+    }
+
+    /// What an attempt adds to the live totals: its worker's price plus the sum of its review
+    /// passes, each at the price the log gives back ([`Self::record_charge`] says why). A price
+    /// nobody reported adds nothing.
+    #[must_use]
+    pub fn attempt_price(cost_usd: Option<f64>, reviews: &[ReviewRecord]) -> AttemptPrice {
+        AttemptPrice(attempt_usd(
+            as_logged(cost_usd),
+            prices(reviews).map(as_logged),
+        ))
+    }
+
+    /// Adds an attempt's price to the run and to its task.
+    pub fn record_price(&mut self, key: TaskKey, price: AttemptPrice) {
+        self.add(Some(key), price.0);
+    }
+
+    /// Adds the passes of a verification to the live totals, one after the other, each as
+    /// [`Self::record_review_cost`] does.
+    pub fn record_reviews(&mut self, key: TaskKey, reviews: &[ReviewRecord]) {
+        for cost_usd in prices(reviews) {
+            self.record_review_cost(key, cost_usd);
         }
     }
 
+    /// Adds one pass of a verification to the live totals, at the price the log gives back
+    /// ([`Self::record_charge`] says why).
     pub fn record_review_cost(&mut self, key: TaskKey, cost_usd: Option<f64>) {
-        let cost = cost_usd.unwrap_or(0.0);
-        self.run += cost;
-        *self.per_task.entry(key).or_insert(0.0) += cost;
+        self.add_pass(Some(key), as_logged(cost_usd));
     }
 
-    fn record_unattributed_reviews(&mut self, reviews: &[crate::events::ReviewRecord]) {
-        for review in reviews {
-            self.run += review.cost_usd.unwrap_or(0.0);
+    /// Adds one pass of a verification, to the run alone where the log names no task for it.
+    fn add_pass(&mut self, key: Option<TaskKey>, cost_usd: Option<f64>) {
+        self.add(key, cost_usd.unwrap_or(0.0));
+    }
+
+    fn add(&mut self, key: Option<TaskKey>, usd: f64) {
+        self.run += usd;
+        if let Some(key) = key {
+            *self.per_task.entry(key).or_insert(0.0) += usd;
         }
     }
 
+    /// The totals of a log. Its events hold the prices the log has given back, so they are added
+    /// as they are.
     #[must_use]
     pub fn replay(events: &[TopologyEvent]) -> Self {
         let mut spend = Self::new();
         let mut verifying: Option<(SequenceId, TaskKey)> = None;
         for event in events {
             match &event.body {
-                TopologyEventBody::AttemptFinished { data } => spend.record(data.key, &data.record),
+                TopologyEventBody::AttemptFinished { data } => {
+                    spend.replay_attempt(data.key, data.record.cost_usd, &data.record.reviews);
+                }
+                TopologyEventBody::AttemptCharged { data } => {
+                    spend.replay_attempt(data.key, data.cost_usd, &data.reviews);
+                }
                 TopologyEventBody::CandidatePrepared { data } => {
-                    spend.record(data.key, &data.attempt);
+                    spend.replay_attempt(data.key, data.attempt.cost_usd, &data.attempt.reviews);
                 }
                 TopologyEventBody::MergeVerificationStarted { data } => {
                     verifying = Some((data.sequence, data.candidate.key));
                 }
                 TopologyEventBody::MergeVerificationUnavailable { data } => {
-                    match verifying
+                    let key = verifying
                         .take()
                         .filter(|(sequence, _)| *sequence == data.sequence)
-                    {
-                        Some((_, key)) => spend.record_reviews(key, &data.reviews),
-                        None => spend.record_unattributed_reviews(&data.reviews),
-                    }
+                        .map(|(_, key)| key);
+                    spend.replay_passes(key, &data.reviews);
                 }
                 TopologyEventBody::MergeVerificationCharged { data } => {
-                    match verifying
+                    let key = verifying
                         .as_ref()
                         .filter(|(sequence, _)| *sequence == data.sequence)
-                    {
-                        Some((_, key)) => spend.record_reviews(*key, &data.reviews),
-                        None => spend.record_unattributed_reviews(&data.reviews),
-                    }
+                        .map(|(_, key)| *key);
+                    spend.replay_passes(key, &data.reviews);
                 }
                 TopologyEventBody::MergePrepared { data } => {
                     if let Some(verification) = &data.verification {
-                        spend.record_reviews(data.key, &verification.reviews);
+                        spend.replay_passes(Some(data.key), &verification.reviews);
                     }
                 }
                 TopologyEventBody::MergeRejected { data } => {
@@ -85,13 +127,23 @@ impl Spend {
                         verification,
                     } = &data.disposition
                     {
-                        spend.record_reviews(data.candidate.key, &verification.reviews);
+                        spend.replay_passes(Some(data.candidate.key), &verification.reviews);
                     }
                 }
                 _ => {}
             }
         }
         spend
+    }
+
+    fn replay_attempt(&mut self, key: TaskKey, cost_usd: Option<f64>, reviews: &[ReviewRecord]) {
+        self.add(Some(key), attempt_usd(cost_usd, prices(reviews)));
+    }
+
+    fn replay_passes(&mut self, key: Option<TaskKey>, reviews: &[ReviewRecord]) {
+        for cost_usd in prices(reviews) {
+            self.add_pass(key, cost_usd);
+        }
     }
 
     #[must_use]
@@ -103,6 +155,27 @@ impl Spend {
     pub fn task_usd(&self, key: TaskKey) -> f64 {
         self.per_task.get(&key).copied().unwrap_or(0.0)
     }
+}
+
+/// An attempt whole: its worker's price plus the sum of its passes.
+fn attempt_usd(cost_usd: Option<f64>, passes: impl Iterator<Item = Option<f64>>) -> f64 {
+    let passes: f64 = passes.flatten().sum();
+    cost_usd.unwrap_or(0.0) + passes
+}
+
+/// The price of each pass, in order.
+fn prices(reviews: &[ReviewRecord]) -> impl Iterator<Item = Option<f64>> {
+    reviews.iter().map(|review| review.cost_usd)
+}
+
+/// This price as the log gives it back: written by `serde_json` and read again, which can move its
+/// last bit. A value JSON has no number for is written as `null` and comes back as `None`. An
+/// event with a price that did not read back would not be appended, so such a price is kept as it
+/// is and still counts toward a ceiling.
+fn as_logged(cost_usd: Option<f64>) -> Option<f64> {
+    serde_json::to_string(&cost_usd)
+        .and_then(|text| serde_json::from_str(&text))
+        .unwrap_or(cost_usd)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

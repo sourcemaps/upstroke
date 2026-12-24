@@ -3,6 +3,7 @@
 ```
 upstroke connect                     # discover installed agent CLIs, auth, plans; writes ~/.upstroke/pools.toml
 upstroke design <brief>              # v0.3: interactive design phase (until then: Claude Code plan mode)
+upstroke plan --out <file> [--brief <file> | <prompt>] [--config <path>] --dry-run # checks what drafting a plan would use; asks, writes and spends nothing
 upstroke validate <plan>             # parse, task table, routing + capacity preview
 upstroke run <plan> [--dry-run] [--budget <usd>] [--config <path>]
 upstroke resume <run-id> [--amend <file> [--basis <text>]]
@@ -15,9 +16,45 @@ upstroke capacity serve [--pools <path>] [--dir <path>] # Unix, stage 1 built: l
 upstroke capacity ask --work <token> --class <token> ((--candidate <agent:model> | --candidate-sha256 <agent:hex>)... | --agent <agent> (--model <model> | --model-sha256 <hex>)) [--expected-usd-micros <u64>] [--session <name> | --session-sha256 <hex>] [--socket <path> | --dir <path>] # Unix: request a capacity permit
 upstroke capacity close --grant <token> --outcome held|not-held|limited|not-started|unknown [--cost-usd-micros <u64>] [--input-tokens <u64>] [--output-tokens <u64>] [--cache-creation-input-tokens <u64>] [--cache-read-input-tokens <u64>] [--reasoning-output-tokens <u64>] [--session <name> | --session-sha256 <hex>] [--resets-at <rfc3339|epoch>] [--socket <path> | --dir <path>] # Unix: close a capacity grant
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
+upstroke skill status                                 # where the skill that ships with upstroke is installed, for each agent; writes nothing
+upstroke skill install --agent <agent> [--force]      # opt-in: write it into that agent's skill folder
+upstroke skill uninstall --agent <agent> [--force]    # delete it from there
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
+
+`upstroke plan --out <file> --dry-run` checks what asking an agent to draft a plan would use, and
+asks, writes and spends nothing. It checks the output, the brief and the configuration, in that
+order, and prints the agent, model, effort and pool (when there is one) that would be asked, the
+sizes of the prompt and the brief, the exact output path and its directory, and the future limit of
+two calls within one 30-minute budget. Each configuration warning is printed first, on a `warning:`
+line of its own. Only `--dry-run` is built. Without it the command refuses before it reads anything.
+Drafting a plan and writing it are not built. The brief is the prompt text or the `--brief` file,
+exactly one of them, at most 65,536 bytes of UTF-8 that is not only whitespace, read once. A pipe
+works. A pipe that nobody writes to makes the command wait, as `cat` does; this is intended, and no
+lock is held. The configuration is read as `validate` reads it, and a refusal carries the loader's
+message. The binding and the effort are those of the primary reviewer, even where review is turned
+off. A container runner is refused. The pool is the one a reviewer on that agent would use (§19):
+the agent's first pool, passing over its paid pools while it has an included one. The pool's
+`profile` and the agent's sign-in are not checked. A run checks them before it starts an agent
+(§17), so the dry run can name a pool that a run then refuses.
+
+The output file would be created in an existing directory that is not Upstroke's own state, under a
+name where nothing exists. Upstroke's own state here means four directories, followed where one is a
+link: `~/.upstroke` (or `upstroke` in the temporary directory when no home is set), its `runs`,
+`.upstroke` in the current directory, and its `runs`. Any other place where Upstroke keeps files is
+outside this contract. A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
+refused too. The path reported is the resolved directory and the name, and is the exact path that
+was checked. The route through links, changes made while the command runs, and a second mount are
+outside this contract. Nothing is reserved, so a later writer checks again and creates the file only
+if it is still absent. Both paths are printed in quotes: printable ASCII as it is, except the
+percent sign; every other unit as a percent sign and two uppercase hex digits for a Unix byte or
+four for a Windows UTF-16 unit. The command exits 0 when everything passed and no write or flush of
+the report reported an error, 1 for a refusal or for a write or a flush that reported an error, and
+2 for a command line that does not parse. As with `--windows` below, exit 0 does not show that the
+report was delivered. A standard output that is closed, or open for reading only, reports no error,
+and the command then exits 0 having written nothing. Every refusal is one line that ends in
+`Nothing was asked or spent.`
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
 text, and appends and writes nothing. Without `--dry-run` the command refuses before it reads
@@ -104,6 +141,55 @@ lines; each physical note line is prefixed separately and control characters bec
 note cannot create an unprefixed warning record. A skipped agent's error is reported once. Warnings
 follow the agent summaries, then `wrote <path>`, `unchanged: <path>`, or the refusal with the proposed
 file and what `--force` keeps. §17 describes that file and its rewrite rules.
+
+`upstroke skill` manages the skill that ships with upstroke (`skills/upstroke/SKILL.md`, compiled
+into the binary), which shows an agent you talk to how to plan and supervise runs. It is opt-in: no
+other command writes, updates or deletes it. The three forms need no repository and no configuration
+file, make no network request and start no process, so they are classed `CommandClass::ReadOnly`.
+
+| `--agent` | Folder under the home directory | Agents that read it |
+|---|---|---|
+| `claude-code` | `.claude/skills` | Claude Code |
+| `codex`, `copilot` | `.agents/skills` | Codex, GitHub Copilot, Antigravity (app and CLI) |
+| `antigravity` | `.gemini/config/skills` | Antigravity |
+
+The home directory is the one that holds `~/.upstroke`. It must be an absolute path to an existing
+directory. A setting that moves an agent's own folder, such as `CLAUDE_CONFIG_DIR`, is not followed,
+which is why the full path is always printed. The agent itself does not have to be installed.
+
+In each folder upstroke owns two names, the directory `upstroke` and the file `SKILL.md` inside it,
+and only as an ordinary directory and an ordinary file. A symbolic link, a junction or anything else
+at either name is reported and left alone, with or without `--force`. Everything above those names
+is the user's and is followed as the operating system follows it, links included; missing
+directories are made. Through such a link two of these folders can be one folder, and a change to
+one is then a change to both; upstroke does not look for that, so its report names only the agents
+the table gives for the folder you asked for. `upstroke skill status` afterwards shows every folder
+as it is.
+
+`status` prints one entry per folder: `not installed`, `installed`, `differs` (edited, or written by
+another version of upstroke), `not managed` with the reason, or `cannot be read` with the error.
+Line endings are not compared, and at most one byte more of a file is read than the skill itself
+could fill, which is enough to see that a longer file differs.
+
+`install` writes the file when it is missing and does nothing when it is installed. `uninstall`
+deletes the file, leaves the directory, and does nothing when there is no file. Both refuse a file
+that differs unless `--force` is given, which replaces or deletes it without a backup. Uninstalling
+from a folder that several agents read takes the skill from all of them, and the report names the
+ones in the table above.
+
+`install` writes the text to a new file beside `SKILL.md`, syncs it and renames it over that name,
+so the name holds the old file, no file, or the whole new one. It promises no more than that. It
+takes no lock and looks at the file once: a change another program makes while the command runs can
+be lost, and of two installs at once the last rename stays. If `upstroke` itself is replaced by a
+link during that time, the change lands where the link points. The home directory is taken to be
+writable only by its user, so anything that could interfere could also change `SKILL.md` itself. The
+rename is not synced, so after a power cut the old state may be back. The old file's permissions are
+not carried over. An install that is killed can leave a hidden `.staged-*.tmp` file beside
+`SKILL.md`, which is safe to delete.
+
+Each form exits `0` when it is done or there was nothing to do, `1` when it refused or failed, with
+the reason on stderr, and `2` on a usage error. A failure leaves `SKILL.md` as it was, except when
+only the report could not be printed; the error then says that the change was made.
 
 `capacity` reports every pool from what is on disk: the signals and the self-metered draw folded
 from every run on the machine (§13), or from this repository's alone with `--scope repo` or

@@ -452,12 +452,45 @@ pub(super) fn run_no_read_only_public_entry_point_establishes_containment() {
                 );
             }),
         ),
+        (
+            "planner::prepare::prepare",
+            Box::new(|| {
+                let config = scratch.join("planner.toml");
+                let pinned = concat!(
+                    "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\n",
+                    "model = \"gemini-4-neon\"\neffort = \"low\"\n",
+                );
+                fs_write(&config, pinned).expect("the planner's config");
+                let options = crate::planner::prepare::Options {
+                    output: scratch.join("plan.md"),
+                    brief: crate::planner::prepare::Brief::Text("Plan the work.".to_owned()),
+                    config: Some(config),
+                    pools: Some(no_pools()),
+                };
+                let refused = crate::planner::prepare::prepare(&options).err();
+                assert_eq!(
+                    refused, None,
+                    "the entry is counted on a prepared request, not on a refusal"
+                );
+            }),
+        ),
+        (
+            "skill::status",
+            Box::new(|| {
+                let home = crate::skill::Home::check(Some(scratch.clone()));
+                assert!(
+                    home.is_ok(),
+                    "the entry is counted on a look at a home, not on a refusal: {home:?}"
+                );
+                let _ = home.map(|home| crate::skill::status(&home));
+            }),
+        ),
     ];
     assert_eq!(
         read_only.len(),
-        6,
-        "one library entry point per read-only subcommand — the same six \
-         `src/main.rs` counts on the dispatch side"
+        8,
+        "eight library entry points, where the binary's dispatch table has nine read-only \
+         subcommands and `amend` has no entry here"
     );
 
     for (name, call) in &read_only {

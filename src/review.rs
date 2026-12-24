@@ -9,12 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use self::checks::check_review_efforts;
+pub(crate) use self::checks::{check_primary_effort, primary_binding};
 use self::prompt::{REASK_PROMPT, materialize_prompt};
 use crate::agent::{AgentAdapter, TaskRun};
 use crate::catalog::{self, Family};
 use crate::config::Config;
 use crate::error::UpstrokeError;
-use crate::ir::{Effort, OutcomeStatus, PermissionMode, Plan, Task, Tier, Verdict, WorkerProfile};
+use crate::ir::{
+    Effort, OutcomeStatus, PermissionMode, Plan, Task, Tier, Verdict, WorkerProfile, usable_price,
+};
 use crate::route::ResolvedChain;
 use crate::runner::invocation::InvocationId;
 use crate::runner::{AgentId, Runner};
@@ -328,10 +331,7 @@ pub fn plan_for(
         });
     }
 
-    let primary = match cfg.pins.iter().find(|p| p.tier == tier) {
-        Some(pin) => PassBinding::new(pin.agent.clone(), pin.model.clone()),
-        None => PassBinding::from_entry(catalog::example_binding(tier)),
-    };
+    let primary = primary_binding(cfg);
 
     let primary_family = catalog::lookup(&primary.agent, &primary.model).map(|e| e.family);
     let cross = |family: Family| {
@@ -377,6 +377,7 @@ pub fn plan_for(
         second_opinion.push(Some(binding));
     }
 
+    check_primary_effort(&primary, cfg.review_effort())?;
     let resolved = ReviewPlan {
         enabled: Some(true),
         alternative_available: Some(alternative.is_some()),
@@ -442,6 +443,13 @@ pub struct ReviewCx<'a> {
     pub reviews_dir: &'a Path,
     pub stem: String,
     pub timeout: Duration,
+    /// Where it is set, [`run_review`] calls it each time it has read the price of a process's
+    /// reply, before it judges the reply or runs another process, with the total cost of the pass
+    /// so far: `None` while no reply has reported a usable price. So a caller knows what the
+    /// earlier replies cost also when the pass ends in an error or never returns. A process that
+    /// gave no reply is not told of. A pass whose implementation calls nothing while it runs has
+    /// its price in its [`ReviewOutcome`] alone.
+    pub spent: Option<&'a dyn Fn(Option<f64>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -529,6 +537,7 @@ struct Ask<'a> {
     noun: &'a str,
     pass: &'a str,
     accept: Acceptance,
+    spent: Option<&'a dyn Fn(Option<f64>)>,
 }
 
 enum Judged<T> {
@@ -714,10 +723,7 @@ fn ask_twice<T>(
         };
         if let Err(error) = util::write_text(&last_path, &output.stdout) {
             if let Ok(outcome) = ask.adapter.parse(&output) {
-                cost = add_cost(cost, outcome.cost_usd);
-                if outcome.cost_usd.is_some() {
-                    cost_reports += 1;
-                }
+                count_price(ask, outcome.cost_usd, &mut cost, &mut cost_reports);
             }
             return Ok(unavailable_after_error(
                 &format!("{} transcript write failed", ask.noun),
@@ -744,10 +750,7 @@ fn ask_twice<T>(
                 ));
             }
         };
-        cost = add_cost(cost, outcome.cost_usd);
-        if outcome.cost_usd.is_some() {
-            cost_reports += 1;
-        }
+        count_price(ask, outcome.cost_usd, &mut cost, &mut cost_reports);
         session = outcome.session_id.clone().or(session);
 
         let unavailable = |outcome: crate::ir::Outcome| {
@@ -890,6 +893,7 @@ pub fn run_review(
         noun: "review",
         pass: "review pass",
         accept: Acceptance::AsReturned,
+        spent: cx.spent,
     };
     let mut judge = |answer: &str| match parse_verdict(answer) {
         Some(verdict) => Judged::Accepted(verdict),
@@ -971,6 +975,24 @@ pub(crate) fn complete_diff_error(diff: &str) -> Option<CompleteDiffError> {
         actual: diff.len(),
         limit: MAX_DIFF_BYTES,
     })
+}
+
+/// Adds what one reply reported to its pass's cost and tells `ask.spent` the total. A price that
+/// is no amount ([`usable_price`]) counts as one nobody reported.
+fn count_price(
+    ask: &Ask<'_>,
+    reported: Option<f64>,
+    cost: &mut Option<f64>,
+    cost_reports: &mut u32,
+) {
+    let price = usable_price(reported);
+    *cost = add_cost(*cost, price);
+    if price.is_some() {
+        *cost_reports += 1;
+    }
+    if let Some(spent) = ask.spent {
+        spent(*cost);
+    }
 }
 
 fn add_cost(current: Option<f64>, extra: Option<f64>) -> Option<f64> {
@@ -1289,6 +1311,7 @@ mod effectful_tests {
                 reviews_dir,
                 stem: "unavailable".to_owned(),
                 timeout: Duration::from_secs(60),
+                spent: None,
             };
 
             let outcome = run_review(&cx, &host(), &review_ids())
@@ -1351,6 +1374,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "fate".to_owned(),
             timeout: Duration::from_secs(60),
+            spent: None,
         };
 
         let error = run_review(&cx, &FatedRunner(ProcessFate::Unresolved), &review_ids())
@@ -1429,6 +1453,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "cancelled".to_owned(),
             timeout: Duration::from_secs(60),
+            spent: None,
         };
         let error = run_review(&cx, &CancellingRunner, &review_ids()).expect_err(
             "a process its pipeline's cancellation ended is not an unavailable reviewer",
@@ -1466,6 +1491,7 @@ mod effectful_tests {
             reviews_dir: Path::new("."),
             stem: "00-t1-1".to_owned(),
             timeout: Duration::from_secs(60),
+            spent: None,
         };
         let error =
             run_review(&cx, &host(), &review_ids()).expect_err("oversized review must fail closed");
@@ -1493,6 +1519,7 @@ mod effectful_tests {
             reviews_dir: Path::new("."),
             stem: "00-t1-opaque".to_owned(),
             timeout: Duration::from_secs(60),
+            spent: None,
         };
         let error =
             run_review(&cx, &host(), &review_ids()).expect_err("opaque review must fail closed");
@@ -1518,6 +1545,7 @@ mod effectful_tests {
             reviews_dir: Path::new("."),
             stem: "00-t1-gitlink".to_owned(),
             timeout: Duration::from_secs(60),
+            spent: None,
         };
         let error = run_review(&cx, &host(), &review_ids())
             .expect_err("a gitlink hash is not reviewable content");
@@ -1561,6 +1589,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "reask-identity".to_owned(),
             timeout: Duration::from_secs(30),
+            spent: None,
         };
         let runner = RecordingRunner {
             inner: HostRunner::new(),
@@ -1604,6 +1633,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "deadline".to_owned(),
             timeout: Duration::from_millis(3000),
+            spent: None,
         };
 
         let outcome = run_review(&cx, &host(), &review_ids()).expect("review result");
@@ -2074,6 +2104,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "as-returned".to_owned(),
             timeout: budget,
+            spent: None,
         };
         let outcome = run_review(&cx, &helper, &review_ids()).expect("a judged review");
         match outcome.result {
@@ -2112,6 +2143,7 @@ mod effectful_tests {
             reviews_dir: &root,
             stem: "give-up".to_owned(),
             timeout: budget,
+            spent: None,
         };
         let outcome = run_review(&cx, &helper, &review_ids()).expect("a judged review");
         let reason = "reviewer did not return a parseable JSON verdict after a re-ask";
@@ -2151,6 +2183,7 @@ mod effectful_tests {
                 reviews_dir,
                 stem: "pin".to_owned(),
                 timeout,
+                spent: None,
             };
             run_review(&cx, helper, &review_ids()).expect("a review outcome")
         };
@@ -2253,6 +2286,7 @@ mod effectful_tests {
                 reviews_dir,
                 stem: "pin".to_owned(),
                 timeout: Duration::from_secs(60),
+                spent: None,
             };
             run_review(&cx, helper, &review_ids()).expect("a review outcome")
         };

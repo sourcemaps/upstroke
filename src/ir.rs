@@ -307,6 +307,12 @@ pub struct Outcome {
     pub duration: Duration,
 }
 
+/// The price an [`Outcome`] reports, or unknown where it is not finite or is below zero: that is
+/// no amount, and the fold refuses a charge that holds it.
+pub(crate) fn usable_price(reported: Option<f64>) -> Option<f64> {
+    reported.filter(|price| price.is_finite() && *price >= 0.0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub pass: bool,

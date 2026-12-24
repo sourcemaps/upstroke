@@ -25,8 +25,8 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
         declared, tabled,
         "the dispatch and this table name different commands"
     );
-    assert_eq!(declared.len(), 9, "nine subcommands");
-    assert_eq!(DISPATCH.len(), 9, "nine rows, one per subcommand");
+    assert_eq!(declared.len(), 11, "eleven subcommands");
+    assert_eq!(DISPATCH.len(), 11, "eleven rows, one per subcommand");
 
     for (name, argv, expected) in DISPATCH {
         let cli = Cli::try_parse_from(*argv)
@@ -53,8 +53,22 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
             .iter()
             .filter(|(_, _, class)| *class == CommandClass::ReadOnly)
             .count(),
-        7
+        9
     );
+}
+
+#[test]
+fn every_dispatch_row_parses_as_the_command_it_names() {
+    for (name, argv, _) in DISPATCH {
+        let matches = Cli::command()
+            .try_get_matches_from(*argv)
+            .unwrap_or_else(|error| panic!("`{name}` does not parse from {argv:?}: {error}"));
+        assert_eq!(
+            matches.subcommand_name(),
+            Some(*name),
+            "the row for `{name}` parses as another command: {argv:?}"
+        );
+    }
 }
 
 #[test]
@@ -156,8 +170,8 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
     ));
     assert_eq!(
         argvs.len(),
-        13,
-        "nine subcommands, the dry-run preview, and `capacity serve`/`ask`/`close`"
+        15,
+        "eleven subcommands, the dry-run preview, and `capacity serve`/`ask`/`close`"
     );
 
     let mut joined = 0_usize;
@@ -201,8 +215,29 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
         "`run`, `resume`, the dry-run preview, and `capacity serve`"
     );
     assert_eq!(
-        skipped, 9,
-        "the seven read-only subcommands plus `capacity ask` and `capacity close`"
+        skipped, 11,
+        "the nine read-only subcommands plus `capacity ask` and `capacity close`"
+    );
+}
+
+#[test]
+fn every_skill_form_is_read_only() {
+    let class = |argv: &[&str]| {
+        let cli = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("{argv:?} does not parse: {error}"));
+        command_class(&cli.command)
+    };
+    assert_eq!(
+        class(&["upstroke", "skill", "status"]),
+        CommandClass::ReadOnly
+    );
+    assert_eq!(
+        class(&["upstroke", "skill", "install", "--agent", "codex"]),
+        CommandClass::ReadOnly
+    );
+    assert_eq!(
+        class(&["upstroke", "skill", "uninstall", "--agent", "codex"]),
+        CommandClass::ReadOnly
     );
 }
 
@@ -279,6 +314,14 @@ fn a_read_only_command_does_not_join_the_ambient_job() {
     for argv in [
         vec!["upstroke", "validate", ABSENT_PLAN],
         vec!["upstroke", "capacity", "--config", ABSENT_PLAN],
+        vec![
+            "upstroke",
+            "plan",
+            "draft",
+            "--out",
+            ABSENT_PLAN,
+            "--dry-run",
+        ],
     ] {
         let command = Cli::try_parse_from(&argv).expect("parse").command;
         assert_eq!(command_class(&command), CommandClass::ReadOnly);
@@ -317,6 +360,38 @@ fn amend_without_dry_run_refuses_before_it_reads() {
     assert!(
         !error.contains(file),
         "the refusal names the file, so the command reached it: {error}"
+    );
+}
+
+#[test]
+fn plan_without_dry_run_refuses_before_it_reads() {
+    let brief = "/upstroke-plan-no-such-brief-6b1e04/brief.md";
+    let out = "/upstroke-plan-no-such-output-dir-6b1e04/plan.md";
+    let command = Cli::try_parse_from(["upstroke", "plan", "--brief", brief, "--out", out])
+        .expect("parse")
+        .command;
+    let contained = containment::establish(&command, || Ok(())).expect("containment");
+    let error = execute(command, contained).expect_err("plan without --dry-run refuses");
+    assert!(
+        error.downcast_ref::<prepare::Refusal>().is_none(),
+        "prepare refused, so the command read its input: {error:#}"
+    );
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("--dry-run"),
+        "the refusal must name the one mode that is built: {error}"
+    );
+    assert!(
+        error.ends_with("Nothing was asked or spent."),
+        "the refusal must end by saying nothing was asked or spent: {error}"
+    );
+    assert!(
+        !error.contains(brief),
+        "the refusal names the brief, so the command reached it: {error}"
+    );
+    assert!(
+        !error.contains(out),
+        "the refusal names the output, so the command reached it: {error}"
     );
 }
 

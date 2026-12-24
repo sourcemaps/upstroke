@@ -6,6 +6,25 @@
 
 use super::*;
 
+/// A charge for `attempt`, with no review pass: priced it is a charge the fold takes once for
+/// the attempt in flight, and with no price it is the empty charge the fold always refuses.
+pub(super) fn attempt_charged(
+    key: TaskKey,
+    generation: u32,
+    attempt: AttemptNumber,
+    cost_usd: Option<f64>,
+) -> TopologyEvent {
+    ev(TopologyEventBody::AttemptCharged {
+        data: crate::topology::events::AttemptCharged {
+            key,
+            generation: GenerationId(generation),
+            attempt,
+            cost_usd,
+            reviews: Vec::new(),
+        },
+    })
+}
+
 pub(super) fn classes(fold: &TopologyFold) -> Vec<Candidate> {
     let bounds = CensusBounds::default();
     let mut out = Vec::new();
@@ -156,6 +175,14 @@ pub(super) fn classes(fold: &TopologyFold) -> Vec<Candidate> {
                     .find(|held| held.id.0 == generation)
                     .map(|held| held.class.clone())
             });
+            if let Some(GenerationClass::InFlight { attempt }) = &class {
+                for (tag, cost_usd) in [("empty", None), ("priced", Some(0.25))] {
+                    out.push(Candidate::new(
+                        format!("attempt_charged/{tag}/{name}/g{generation}/a{}", attempt.0),
+                        attempt_charged(key, generation, *attempt, cost_usd),
+                    ));
+                }
+            }
             let mut reasons = Vec::new();
             if let Ok(outcome) = crate::engine::topology::closure::ending_outcome(fold) {
                 reasons.push(("run-ending", GenerationCloseReason::RunEnding { outcome }));

@@ -3,10 +3,10 @@
 //!
 //! An event log speaks about capacity in four ways: a `pool_exhausted`
 //! signal, a settled attempt whose record says which pools served and which
-//! refused, an interrupted attempt that drew on the pool it started on, and a
-//! review pass that drew on a pool. Tracking capacity for the machine means
-//! reading those off every run of every repository, in the order they
-//! happened, and a log's events cannot be interleaved with another log's
+//! refused, an attempt that ended without a record and drew on the pool it
+//! started on, and a review pass that drew on a pool. Tracking capacity for
+//! the machine means reading those off every run of every repository, in the
+//! order they happened, and a log's events cannot be interleaved with another log's
 //! while they are still two different event types. So each log is first
 //! reduced to [`Evidence`], which names pools and nothing else, and [`fold`]
 //! is the one place the rules are applied, whether the evidence came from one
@@ -21,14 +21,15 @@
     clippy::disallowed_macros
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::engine::report::cut_off_pass;
 use crate::events::{AttemptRecord, Event, EventBody, PoolExhausted, ReviewRecord};
 use crate::topology::events::{
-    AttemptNumber, RejectionDisposition, TopologyEvent, TopologyEventBody,
+    AttemptCharged, AttemptNumber, RejectionDisposition, TopologyEvent, TopologyEventBody,
 };
 
-use super::{Observations, draws_of, limited_pool, review_draws, served_pools};
+use super::{Observations, draws_of, limited_pool, served_pools};
 
 /// One attempt or review pass attributed to a pool, with the dollars it
 /// reported, if it reported any.
@@ -36,6 +37,11 @@ use super::{Observations, draws_of, limited_pool, review_draws, served_pools};
 pub struct Draw {
     pub pool: String,
     pub usd: Option<f64>,
+    /// Whether `usd` is a lower bound: the pass may have cost more than it
+    /// reported. Only the cut-off pass of an `attempt_charged` or of a
+    /// `merge_verification_charged` is one, never a draw of a settled attempt
+    /// or of a verification's terminal.
+    pub lower_bound: bool,
 }
 
 /// What one event established.
@@ -125,6 +131,7 @@ fn work(record: &AttemptRecord) -> What {
             .map(|(pool, usd)| Draw {
                 pool: pool.clone(),
                 usd,
+                lower_bound: false,
             })
             .collect(),
     }
@@ -152,20 +159,53 @@ fn unpriced(pool: &str) -> What {
         draws: vec![Draw {
             pool: pool.to_owned(),
             usd: None,
+            lower_bound: false,
         }],
     }
 }
 
-fn reviews(reviews: &[ReviewRecord]) -> What {
+/// What each of `reviews` that names a pool drew. `cut_off` is the one among
+/// them whose price is a lower bound, if one is.
+fn passes(reviews: &[ReviewRecord], cut_off: Option<&ReviewRecord>) -> Vec<Draw> {
+    reviews
+        .iter()
+        .filter_map(|review| {
+            Some(Draw {
+                pool: review.pool.clone()?,
+                usd: review.cost_usd,
+                lower_bound: cut_off.is_some_and(|pass| std::ptr::eq(pass, review)),
+            })
+        })
+        .collect()
+}
+
+/// What the review passes of a merge verification drew, with `cut_off` as
+/// [`passes`] takes it.
+fn reviews(reviews: &[ReviewRecord], cut_off: Option<&ReviewRecord>) -> What {
     What::Work {
         served: Vec::new(),
         limited: None,
-        draws: review_draws(reviews)
-            .map(|(pool, usd)| Draw {
-                pool: pool.clone(),
-                usd,
-            })
-            .collect(),
+        draws: passes(reviews, cut_off),
+    }
+}
+
+/// What a charge says its attempt drew: its worker, priced or not, on `pool`,
+/// the one the attempt started on, and each review pass on its own, the
+/// cut-off one at a lower bound. The attempt ended without a record, so the
+/// charge marks no pool served or refused.
+fn charged(pool: Option<&String>, charge: &AttemptCharged) -> What {
+    let mut draws = passes(&charge.reviews, cut_off_pass(&charge.reviews));
+    if let Some(pool) = pool {
+        draws.push(Draw {
+            pool: pool.clone(),
+            usd: charge.cost_usd,
+            lower_bound: false,
+        });
+    }
+    What::Work {
+        served: Vec::new(),
+        limited: None,
+        draws,
     }
 }
 
@@ -233,12 +273,22 @@ pub fn of_legacy(events: &[Event]) -> Vec<Evidence> {
 ///
 /// Review passes of a merge verification draw on pools without settling an
 /// attempt. They are evidence of spend and of nothing else, on the same four
-/// events `engine::topology::select::Spend::replay` charges.
+/// merge events `engine::topology::select::Spend::replay` charges.
 ///
-/// An interrupted attempt settles with no record, so nothing says what it
-/// cost. It still drew: it is one unpriced draw on the pool its
-/// `attempt_started` named, and none where that start is missing or named no
-/// pool.
+/// An interrupted attempt settles with no record. What it had reported when
+/// it ended is in its `attempt_charged`, if the log has one: one draw at its
+/// worker's price, unpriced where the worker reported none, on the pool its
+/// `attempt_started` named, and one for each review pass. Its interruption
+/// then adds nothing. Without a charge nothing says what the attempt cost,
+/// and it still drew: its interruption is one unpriced draw on that same
+/// pool. Where the start is missing or named no pool, neither event adds a
+/// draw for the worker. A charge is evidence of spend and of nothing else: it says
+/// nothing of whether its attempt succeeded, so it marks no pool served and
+/// retires no refusal.
+///
+/// The price of the pass `cut_off_pass` finds in a charge, an attempt's or a
+/// merge verification's, is a lower bound, as in a run's report: see
+/// [`Draw::lower_bound`].
 ///
 /// A settled or promoted attempt's record is dated by the event that carries
 /// it, `at`, which the run writes after the attempt's gates and its
@@ -249,6 +299,7 @@ pub fn of_topology(events: &[TopologyEvent]) -> Vec<Evidence> {
     let mut out = Vec::new();
     let mut held: Vec<Evidence> = Vec::new();
     let mut started_on = BTreeMap::new();
+    let mut charges = BTreeSet::new();
     for event in events {
         let when = at(&event.ts);
         let dated = |what| Evidence {
@@ -278,10 +329,18 @@ pub fn of_topology(events: &[TopologyEvent]) -> Vec<Evidence> {
                             (data.pool.as_ref(), when),
                         );
                     }
+                    TopologyEventBody::AttemptCharged { data } => {
+                        let attempt = (data.key, data.generation, data.attempt);
+                        let pool = started_on.get(&attempt).and_then(|&(pool, _)| pool);
+                        charges.insert(attempt);
+                        out.push(dated(charged(pool, data)));
+                    }
                     TopologyEventBody::AttemptInterrupted { data } => {
+                        let attempt = (data.key, data.generation, data.attempt);
                         let pool = started_on
-                            .get(&(data.key, data.generation, data.attempt))
-                            .and_then(|&(pool, _)| pool);
+                            .get(&attempt)
+                            .and_then(|&(pool, _)| pool)
+                            .filter(|_| !charges.contains(&attempt));
                         if let Some(pool) = pool {
                             out.push(dated(unpriced(pool)));
                         }
@@ -297,21 +356,21 @@ pub fn of_topology(events: &[TopologyEvent]) -> Vec<Evidence> {
                         });
                     }
                     TopologyEventBody::MergeVerificationUnavailable { data } => {
-                        out.push(dated(reviews(&data.reviews)));
+                        out.push(dated(reviews(&data.reviews, None)));
                     }
                     TopologyEventBody::MergeVerificationCharged { data } => {
-                        out.push(dated(reviews(&data.reviews)));
+                        out.push(dated(reviews(&data.reviews, cut_off_pass(&data.reviews))));
                     }
                     TopologyEventBody::MergePrepared { data } => {
                         if let Some(verification) = &data.verification {
-                            out.push(dated(reviews(&verification.reviews)));
+                            out.push(dated(reviews(&verification.reviews, None)));
                         }
                     }
                     TopologyEventBody::MergeRejected { data } => {
                         if let RejectionDisposition::CodeRejected { verification } =
                             &data.disposition
                         {
-                            out.push(dated(reviews(&verification.reviews)));
+                            out.push(dated(reviews(&verification.reviews, None)));
                         }
                     }
                     _ => {}
@@ -458,7 +517,9 @@ fn serves(evidence: &Evidence, pool: &str) -> bool {
 ///
 /// A draw is counted when its evidence is dated at or after `spend_since`, and
 /// when it is undated: an estimate is a ceiling, and leaving out a draw whose
-/// date is unknown would raise it.
+/// date is unknown would raise it. A draw whose price is a lower bound is one
+/// draw, adds its price, and adds one to its pool's `unpriced` as well, as in
+/// the pool's row of a run's report.
 #[must_use]
 pub fn fold(evidence: &[Evidence], spend_since: u64) -> Observations {
     let mut obs = Observations::default();
@@ -475,10 +536,11 @@ pub fn fold(evidence: &[Evidence], spend_since: u64) -> Observations {
             } => {
                 if item.at.is_none_or(|at| at >= spend_since) {
                     for draw in draws {
-                        obs.self_spend
-                            .entry(draw.pool.clone())
-                            .or_default()
-                            .add(draw.usd);
+                        let spend = obs.self_spend.entry(draw.pool.clone()).or_default();
+                        spend.add(draw.usd);
+                        if draw.lower_bound {
+                            spend.unpriced = spend.unpriced.saturating_add(1);
+                        }
                     }
                 }
                 for pool in served {

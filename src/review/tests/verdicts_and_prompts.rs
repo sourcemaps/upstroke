@@ -157,6 +157,7 @@ fn the_prompt_teaches_needs_human_without_offering_it_as_an_escape_hatch() {
         reviews_dir: Path::new("."),
         stem: "00-t1-1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(prompt.contains("\"needs_human\""), "in the schema");
@@ -188,6 +189,7 @@ fn the_operators_answer_reaches_the_judge_as_a_decision() {
         reviews_dir: Path::new("."),
         stem: "00-t1-1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(
@@ -231,6 +233,7 @@ fn prompt_shows_the_diff_and_demands_the_shape() {
         reviews_dir: Path::new("."),
         stem: "00-t1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(prompt.contains("READ-ONLY"));
@@ -269,6 +272,7 @@ fn broad_diffs_keep_every_file_in_the_review_prompt() {
         reviews_dir: Path::new("."),
         stem: "00-t1-1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(prompt.contains("FIRST_FILE_MARKER"));
@@ -294,6 +298,7 @@ fn quoted_fences_in_the_diff_cannot_close_the_block() {
         reviews_dir: Path::new("."),
         stem: "00-t1-1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(prompt.contains("````diff"), "fence escalated: {prompt}");
@@ -321,6 +326,7 @@ fn the_second_opinion_prompt_is_independent_and_says_so() {
         reviews_dir: Path::new("."),
         stem: "00-t1-1".to_owned(),
         timeout: Duration::from_secs(60),
+        spent: None,
     };
     let prompt = materialize_prompt(&cx).expect("prompt");
     assert!(prompt.contains("two independent reviewers"));

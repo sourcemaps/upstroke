@@ -45,6 +45,14 @@ fn cli_help_lists_every_command_description() {
             "amend",
             "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
         ),
+        (
+            "plan",
+            "Check what asking an agent to draft a plan would use (drafting is not built yet)",
+        ),
+        (
+            "skill",
+            "Show, install or delete the skill that shows an agent how to use upstroke",
+        ),
     ];
     for flag in ["-h", "--help"] {
         let root = rendered_cli_help(&["upstroke", flag]);
@@ -139,6 +147,16 @@ fn cli_help_preserves_argument_meanings() {
                 "Run id, or any unambiguous prefix of one",
                 "Edit file: one section per task in the plan's markdown grammar, each naming its task with id=",
                 "Read the run and the file, print the answer, and append or write nothing",
+            ],
+        ),
+        (
+            "plan",
+            &[
+                "The brief, as text",
+                "Read the brief from this file or pipe instead; at most 65536 bytes",
+                "File the plan would be written to; its directory must exist and the file must not",
+                "Repo config path (default: ./upstroke.toml, optional)",
+                "Check the output, the brief and the configuration, print what would be used, and ask, write and spend nothing. Required: drafting and writing a plan are not built yet",
             ],
         ),
     ];
@@ -1057,6 +1075,7 @@ fn no_command_but_capacity_takes_a_refresh() {
         vec!["upstroke", "validate", "plan.md", "--refresh"],
         vec!["upstroke", "connect", "--refresh"],
         vec!["upstroke", "status", "--refresh"],
+        vec!["upstroke", "plan", "draft", "--out", "out.md", "--refresh"],
     ] {
         assert!(
             Cli::try_parse_from(&argv).is_err(),
@@ -1163,7 +1182,7 @@ fn no_command_but_capacity_takes_windows() {
         .filter(|(name, _, _)| *name != "capacity")
         .map(|(_, argv, _)| *argv)
         .collect();
-    assert_eq!(others.len(), 8, "every subcommand but capacity");
+    assert_eq!(others.len(), 10, "every subcommand but capacity");
     for argv in others {
         assert!(
             Cli::try_parse_from(argv).is_ok(),
@@ -1292,5 +1311,113 @@ fn capacity_serve_parses_flags_conflicts_with_parent_flags_and_is_write_class() 
             capacity_help.contains(expected),
             "`capacity --help` must preserve {expected:?}: {capacity_help}"
         );
+    }
+}
+
+#[test]
+fn plan_takes_one_brief_source_and_an_output() {
+    let prompted = Cli::try_parse_from(["upstroke", "plan", "Draft it", "--out", "out.md"])
+        .expect("a prompt alone parses with --out")
+        .command;
+    let Command::Plan {
+        prompt, brief, out, ..
+    } = prompted
+    else {
+        panic!("`plan <PROMPT> --out` did not parse as plan");
+    };
+    assert_eq!(prompt.as_deref(), Some("Draft it"));
+    assert_eq!(brief, None);
+    assert_eq!(out, PathBuf::from("out.md"));
+
+    let briefed = Cli::try_parse_from(["upstroke", "plan", "--brief", "b.md", "--out", "out.md"])
+        .expect("--brief alone parses with --out")
+        .command;
+    let Command::Plan {
+        prompt, brief, out, ..
+    } = briefed
+    else {
+        panic!("`plan --brief --out` did not parse as plan");
+    };
+    assert_eq!(prompt, None);
+    assert_eq!(brief, Some(PathBuf::from("b.md")));
+    assert_eq!(out, PathBuf::from("out.md"));
+
+    for argv in [
+        vec![
+            "upstroke", "plan", "Draft it", "--brief", "b.md", "--out", "out.md",
+        ],
+        vec!["upstroke", "plan", "--out", "out.md"],
+        vec!["upstroke", "plan", "Draft it"],
+        vec!["upstroke", "plan", "--brief", "b.md"],
+    ] {
+        let Err(refused) = Cli::try_parse_from(&argv) else {
+            panic!("{argv:?} parsed: plan takes one brief source and an output");
+        };
+        assert_eq!(
+            refused.exit_code(),
+            2,
+            "{argv:?} was refused, but not as a parser error"
+        );
+    }
+}
+
+#[test]
+fn every_skill_agent_name_parses_to_that_agent() {
+    for wanted in skill::Agent::ALL {
+        for form in ["install", "uninstall"] {
+            for forced in [false, true] {
+                let mut argv = vec!["upstroke", "skill", form, "--agent", wanted.id()];
+                if forced {
+                    argv.push("--force");
+                }
+                let cli = Cli::try_parse_from(&argv)
+                    .unwrap_or_else(|error| panic!("{argv:?} does not parse: {error}"));
+                let Command::Skill { action } = cli.command else {
+                    panic!("{argv:?} did not parse as skill");
+                };
+                let parsed = match action {
+                    SkillCommand::Status => panic!("{argv:?} parsed as status"),
+                    SkillCommand::Install { agent, force } => ("install", agent.chosen(), force),
+                    SkillCommand::Uninstall { agent, force } => {
+                        ("uninstall", agent.chosen(), force)
+                    }
+                };
+                assert_eq!(parsed, (form, wanted, forced), "{argv:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn skill_without_a_known_agent_or_form_is_a_usage_error() {
+    use clap::error::ErrorKind;
+
+    for (argv, kind) in [
+        (
+            vec!["upstroke", "skill"],
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+        ),
+        (
+            vec!["upstroke", "skill", "install"],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["upstroke", "skill", "uninstall"],
+            ErrorKind::MissingRequiredArgument,
+        ),
+        (
+            vec!["upstroke", "skill", "install", "--agent", "claude"],
+            ErrorKind::InvalidValue,
+        ),
+        (
+            vec!["upstroke", "skill", "uninstall", "--agent", "claude"],
+            ErrorKind::InvalidValue,
+        ),
+    ] {
+        let Err(refused) = Cli::try_parse_from(&argv) else {
+            panic!("{argv:?} parsed: skill takes a form, and a change takes a known agent");
+        };
+        assert_eq!(refused.kind(), kind, "{argv:?}");
+        assert_eq!(refused.exit_code(), 2, "{argv:?}");
     }
 }

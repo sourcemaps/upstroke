@@ -8,7 +8,8 @@
 //! platform's key case).
 //!
 //! Claude Code and Codex report used percentages directly and their numbers
-//! are preserved verbatim; Antigravity is the explicit conversion exception,
+//! are preserved verbatim, except that a Claude Code share below 0.005 is
+//! written as `0`; Antigravity is the explicit conversion exception,
 //! inverting `remaining_fraction` in `[0, 1]` to `used_percent` rounded to
 //! hundredths of a percent (with whole percentages emitted as JSON integers).
 

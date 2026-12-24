@@ -235,6 +235,11 @@ fn prop_14_laminar_shared_coupling_matches_brute_force_and_rejects_crossing_scop
 }
 
 #[test]
+fn astra_6_3_shares_codex_windows_and_efforts_without_adding_capacity() {
+    pooled::run_astra_6_3_shares_codex_windows_and_efforts_without_adding_capacity();
+}
+
+#[test]
 fn burst_readiness_and_xhigh_max_strata_appear_only_when_routes_differ() {
     pooled::run_burst_readiness_and_xhigh_max_strata_appear_only_when_routes_differ();
 }
@@ -280,6 +285,11 @@ fn prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidence_classes() {
 }
 
 #[test]
+fn astra_6_3_prices_disjoint_text_tokens_by_name_or_digest() {
+    pricing::run_astra_6_3_prices_disjoint_text_tokens_by_name_or_digest();
+}
+
+#[test]
 fn pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
     pricing::run_pricing_table_covers_every_catalogued_model_by_text_and_sha256();
 }
@@ -295,13 +305,58 @@ fn every_claude_model_is_priced_at_its_list_rates() {
 }
 
 #[test]
-fn only_claude_models_have_two_cache_write_rates() {
-    pricing::run_only_claude_models_have_two_cache_write_rates();
+fn every_codex_model_is_priced_at_its_list_rates() {
+    pricing::run_every_codex_model_is_priced_at_its_list_rates();
+}
+
+#[test]
+fn a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
+    pricing::run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound();
+}
+
+#[test]
+fn a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have() {
+    pricing::run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have();
+}
+
+#[test]
+fn a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit() {
+    pricing::run_a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit();
+}
+
+#[test]
+fn a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit() {
+    pricing::run_a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit();
+}
+
+#[test]
+fn reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
+    pricing::run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing();
+}
+
+#[test]
+fn every_gemini_model_is_priced_at_its_list_rates() {
+    pricing::run_every_gemini_model_is_priced_at_its_list_rates();
+}
+
+#[test]
+fn every_long_request_rate_is_its_list_price() {
+    pricing::run_every_long_request_rate_is_its_list_price();
+}
+
+#[test]
+fn only_claude_and_codex_models_have_two_cache_write_rates() {
+    pricing::run_only_claude_and_codex_models_have_two_cache_write_rates();
 }
 
 #[test]
 fn cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price() {
     pricing::run_cache_writes_kept_for_an_unknown_time_prove_only_the_five_minute_price();
+}
+
+#[test]
+fn a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount() {
+    pricing::run_a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount();
 }
 
 #[test]

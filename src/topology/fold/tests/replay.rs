@@ -135,6 +135,19 @@ fn settled_trace() -> Vec<TopologyEvent> {
     push(
         &mut live,
         &mut trace,
+        ev(TopologyEventBody::AttemptCharged {
+            data: AttemptCharged {
+                key: ZETA,
+                generation: GenerationId(0),
+                attempt: AttemptNumber(1),
+                cost_usd: Some(0.625),
+                reviews: vec![review_pass("primary", ReviewPassOutcome::Failed)],
+            },
+        }),
+    );
+    push(
+        &mut live,
+        &mut trace,
         ev(TopologyEventBody::AttemptInterrupted {
             data: AttemptInterrupted4 {
                 key: ZETA,

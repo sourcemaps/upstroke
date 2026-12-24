@@ -14,7 +14,7 @@ use crate::topology::registry::TaskKey;
 use crate::workspace_manager::WorkspaceManager;
 
 use super::super::attempt::{
-    AttemptPlans, JudgeError, Judged, Judgement, ReviewInputPolicy, ReviewPasses,
+    AttemptPlans, AttemptSpend, JudgeError, Judged, Judgement, ReviewInputPolicy, ReviewPasses,
 };
 use super::super::closure;
 use super::super::identity::{
@@ -132,6 +132,8 @@ pub enum ToCoordinator {
         pipeline: PipelineId,
         identity: Identity,
         outcome: Result<Box<Judged>, UpstrokeError>,
+        /// What the attempt had been charged when its pipeline ended, whatever the outcome.
+        charged: AttemptSpend,
     },
     Verified {
         pipeline: PipelineId,

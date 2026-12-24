@@ -150,11 +150,13 @@ fn a_legacy_log_reduces_to_its_signals_and_its_settled_work_and_nothing_else() {
                     draws: vec![
                         Draw {
                             pool: "claude-max".to_owned(),
-                            usd: None
+                            usd: None,
+                            lower_bound: false,
                         },
                         Draw {
                             pool: "codex-pro".to_owned(),
-                            usd: Some(0.25)
+                            usd: Some(0.25),
+                            lower_bound: false,
                         },
                     ],
                 },
@@ -349,6 +351,7 @@ fn a_draw_before_the_period_is_not_counted_and_an_undated_one_is() {
                 draws: vec![Draw {
                     pool: "p".to_owned(),
                     usd: Some(5.0),
+                    lower_bound: false,
                 }],
             },
         },
@@ -362,6 +365,7 @@ fn a_draw_before_the_period_is_not_counted_and_an_undated_one_is() {
                 draws: vec![Draw {
                     pool: "p".to_owned(),
                     usd: Some(2.0),
+                    lower_bound: false,
                 }],
             },
         },
@@ -375,6 +379,7 @@ fn a_draw_before_the_period_is_not_counted_and_an_undated_one_is() {
                 draws: vec![Draw {
                     pool: "p".to_owned(),
                     usd: None,
+                    lower_bound: false,
                 }],
             },
         },
