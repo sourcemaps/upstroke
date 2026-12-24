@@ -2212,6 +2212,52 @@ profiel = \"/nowhere\"
     }
 
     #[test]
+    fn every_pool_a_pools_file_loads_reads_back_from_the_window_document() {
+        for agent in ["", " ", "nonexistent", " claude-code"] {
+            let machine = Machine::new(
+                "tracker-windows-reads-back",
+                &format!(
+                    "[pools.p]\nkind = \"credits\"\nagent = \"{agent}\"\n\
+                     [pools.q]\nkind = \"credits\"\nagent = \"claude-code\"\n"
+                ),
+            );
+            let read = read_windows(
+                &windows_options(&machine),
+                Vec::new,
+                |_| -> Unresolving<'static> { panic!("no pool of this kind is asked for its use") },
+                Some(&|| NOON),
+            );
+            match read {
+                Ok(read) => {
+                    let printed = read.document.render_json().expect("the document prints");
+                    crate::capacity::calibrate::decode_cli_windows_json(printed.as_bytes())
+                        .unwrap_or_else(|defect| {
+                            panic!("agent {agent:?}: {defect:?} reading back {printed}")
+                        });
+                    assert!(
+                        ["nonexistent", " claude-code"].contains(&agent),
+                        "a pool with the blank agent {agent:?} loaded"
+                    );
+                    let held: Vec<(&str, &str)> = read
+                        .document
+                        .pools
+                        .iter()
+                        .map(|reading| (reading.pool.as_str(), reading.agent.as_str()))
+                        .collect();
+                    assert_eq!(held, [("p", agent), ("q", "claude-code")]);
+                }
+                Err(refused) => {
+                    assert!(["", " "].contains(&agent), "agent {agent:?}: {refused}");
+                    assert!(
+                        refused.to_string().contains("[pools.p] has no `agent`"),
+                        "agent {agent:?}: {refused}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn read_windows_builds_no_runner_while_an_override_variable_is_present() {
         let machine = Machine::new(
             "tracker-windows-override",

@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use crate::capacity;
-use crate::events::{self, AttemptRecord};
+use crate::events::{self, AttemptRecord, ReviewPassOutcome, ReviewRecord};
 use crate::interaction::QuestionRecord;
 use crate::ir::{Question, TaskId};
 use crate::ladder::FailureKind;
@@ -19,15 +19,24 @@ impl RunReport {
     ) -> Self {
         use crate::events::RunOutcome as Finished;
         use crate::topology::events::{
-            AttemptNumber, AttemptStarted4, GenerationId, PlanAmended, TopologyEventBody,
+            AttemptCharged, AttemptNumber, AttemptStarted4, GenerationId, PlanAmended, SequenceId,
+            TopologyEventBody,
         };
-        use crate::topology::fold::TaskState as Topology;
+        use crate::topology::fold::{GenerationClass, TaskState as Topology};
         use crate::topology::registry::TaskKey;
 
         let mut merged: BTreeMap<TaskKey, String> = BTreeMap::new();
         let mut records: BTreeMap<TaskKey, Vec<AttemptRecord>> = BTreeMap::new();
+        // An attempt's start leaves this map when a row is made for the attempt.
         let mut starts: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptStarted4> =
             BTreeMap::new();
+        let mut charges: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptCharged> =
+            BTreeMap::new();
+        // Every task with a charged attempt, whether or not the log has settled it.
+        let mut charged: BTreeSet<TaskKey> = BTreeSet::new();
+        let mut verifying: Option<(SequenceId, TaskKey)> = None;
+        // Each cut-off pass of a charge, with the task the log charges it to.
+        let mut cut_off: Vec<(Option<TaskKey>, &ReviewRecord)> = Vec::new();
         let mut exceeded = None;
         let mut amended: Vec<&PlanAmended> = Vec::new();
         for event in events {
@@ -41,29 +50,47 @@ impl RunReport {
                     starts.insert((data.key, data.generation, data.attempt), data);
                 }
                 TopologyEventBody::AttemptFinished { data } => {
+                    starts.remove(&(data.key, data.generation, data.attempt));
                     records
                         .entry(data.key)
                         .or_default()
                         .push(data.record.as_ref().clone());
                 }
                 TopologyEventBody::AttemptInterrupted { data } => {
-                    let started = starts
-                        .get(&(data.key, data.generation, data.attempt))
-                        .copied();
+                    let identity = (data.key, data.generation, data.attempt);
+                    let started = starts.remove(&identity);
                     if started.is_none() {
                         warnings.push(format!(
                             "the log settles attempt {} of task key {} (generation {}) \
                              interrupted without recording its start, so its row names no tier \
-                             or model; its spend is unknown and this report's total is a floor",
+                             or model; what it spent beyond any price in that row is unknown and \
+                             this report's total is a floor",
                             data.attempt.0, data.key.0, data.generation.0
                         ));
                     }
+                    let record = interrupted_record(data, started);
                     records
                         .entry(data.key)
                         .or_default()
-                        .push(interrupted_record(data, started));
+                        .push(with_charge(record, charges.remove(&identity)));
+                }
+                TopologyEventBody::AttemptCharged { data } => {
+                    cut_off.extend(cut_off_pass(&data.reviews).map(|pass| (Some(data.key), pass)));
+                    charged.insert(data.key);
+                    charges.insert((data.key, data.generation, data.attempt), data);
+                }
+                TopologyEventBody::MergeVerificationStarted { data } => {
+                    verifying = Some((data.sequence, data.candidate.key));
+                }
+                TopologyEventBody::MergeVerificationCharged { data } => {
+                    let key = verifying
+                        .filter(|(sequence, _)| *sequence == data.sequence)
+                        .map(|(_, key)| key);
+                    cut_off.extend(cut_off_pass(&data.reviews).map(|pass| (key, pass)));
                 }
                 TopologyEventBody::CandidatePrepared { data } => {
+                    let attempt = AttemptNumber(data.attempt.attempt);
+                    starts.remove(&(data.key, data.generation, attempt));
                     records
                         .entry(data.key)
                         .or_default()
@@ -72,6 +99,47 @@ impl RunReport {
                 TopologyEventBody::BudgetExceeded { data } => exceeded = Some(data),
                 TopologyEventBody::PlanAmended { data } => amended.push(data),
                 _ => {}
+            }
+        }
+        // Nothing but its interruption can settle a charged attempt, so a charge the log has not
+        // settled yet already makes the row its interruption will.
+        for (identity, charge) in charges {
+            let started = starts.remove(&identity);
+            if started.is_none() {
+                warnings.push(format!(
+                    "the log charges attempt {} of task key {} (generation {}) without recording \
+                     its start, so its row names no tier or model; what it spent beyond any price \
+                     in that row is unknown and this report's total is a floor",
+                    charge.attempt.0, charge.key.0, charge.generation.0
+                ));
+            }
+            let record = unsettled_record(
+                charge.attempt,
+                "the attempt ended without a record, and the log does not hold its interruption \
+                 yet"
+                .to_owned(),
+                started,
+            );
+            records
+                .entry(charge.key)
+                .or_default()
+                .push(with_charge(record, Some(charge)));
+        }
+        // Only a failed lineage closes a generation over an attempt the log neither settles nor
+        // charges. An attempt that is still running has an open generation and gets no row.
+        for ((key, generation, attempt), started) in starts {
+            let closed = fold.task(key).is_some_and(|task| {
+                task.generations.iter().any(|folded| {
+                    folded.id == generation && folded.class == GenerationClass::Closed
+                })
+            });
+            if closed {
+                records.entry(key).or_default().push(unsettled_record(
+                    attempt,
+                    "the attempt's lineage failed while it ran, and what it spent is unknown"
+                        .to_owned(),
+                    Some(started),
+                ));
             }
         }
 
@@ -182,8 +250,12 @@ impl RunReport {
                     .map(AttemptRecord::review_cost_usd)
                     .chain(integrated.iter().map(|review| review.cost_usd)),
             );
+            // A charge does not say whether a review it does not hold had started, so where the task
+            // has reviews, the reviews' price is a lower bound.
             let review_cost_incomplete = attempts.iter().any(AttemptRecord::review_cost_incomplete)
-                || integration.spend_unknown(entry.key);
+                || (entry.reviews.enabled && charged.contains(&entry.key))
+                || integration.spend_unknown(entry.key)
+                || cut_off.iter().any(|(key, _)| *key == Some(entry.key));
             tasks.push(TaskReport {
                 id: entry.display_id.as_str().to_owned(),
                 title: entry.spec.title.clone(),
@@ -272,6 +344,11 @@ impl RunReport {
                     None => spend.unpriced = spend.unpriced.saturating_add(1),
                 }
             }
+        }
+        // The drain already holds a cut-off pass at its known price; this adds only its mark.
+        for pool in cut_off.iter().filter_map(|(_, pass)| pass.pool.as_ref()) {
+            let spend = drain.entry(pool.clone()).or_default();
+            spend.unpriced = spend.unpriced.saturating_add(1);
         }
         let pool_drain = drain
             .into_iter()
@@ -403,6 +480,37 @@ pub(super) fn interrupted_record(
     interrupted: &crate::topology::events::AttemptInterrupted4,
     started: Option<&crate::topology::events::AttemptStarted4>,
 ) -> AttemptRecord {
+    unsettled_record(interrupted.attempt, interrupted.detail.clone(), started)
+}
+
+/// The last of a charge's passes, if it counts as cut off: recorded as unavailable, with a price.
+/// A pass that was still running is recorded that way, at what its processes had reported so far,
+/// and so is one that had ended without a verdict. The log does not say which it was, so either
+/// one's price is taken for a lower bound. A pass without a price is already marked as unknown.
+pub(crate) fn cut_off_pass(reviews: &[ReviewRecord]) -> Option<&ReviewRecord> {
+    reviews
+        .last()
+        .filter(|pass| pass.outcome == ReviewPassOutcome::Unavailable && pass.cost_usd.is_some())
+}
+
+/// `record` with the price and the review passes its attempt's charge holds. Without a charge it
+/// stays as it is.
+fn with_charge(
+    mut record: AttemptRecord,
+    charge: Option<&crate::topology::events::AttemptCharged>,
+) -> AttemptRecord {
+    if let Some(charge) = charge {
+        record.cost_usd = charge.cost_usd;
+        record.reviews.clone_from(&charge.reviews);
+    }
+    record
+}
+
+fn unsettled_record(
+    attempt: crate::topology::events::AttemptNumber,
+    detail: String,
+    started: Option<&crate::topology::events::AttemptStarted4>,
+) -> AttemptRecord {
     let unobserved = crate::ir::Outcome {
         status: crate::ir::OutcomeStatus::AgentError,
         diff: String::new(),
@@ -413,9 +521,9 @@ pub(super) fn interrupted_record(
         transcript_path: std::path::PathBuf::new(),
         duration: Duration::ZERO,
     };
-    let failure = super::super::classify::interrupted_failure(interrupted.detail.clone());
+    let failure = super::super::classify::interrupted_failure(detail);
     let mut record = super::super::classify::attempt_record(
-        interrupted.attempt.0,
+        attempt.0,
         super::super::classify::AttemptFacts {
             tier: started.map_or(crate::ir::Tier::Small, |started| started.binding.tier),
             model: started.map_or("", |started| started.binding.model.as_str()),

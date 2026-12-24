@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::events::{AttemptRecord, RunOutcome};
+use crate::events::{AttemptRecord, ReviewRecord, RunOutcome};
 use crate::ir::{Effort, Tier};
 use crate::topology::paths::PathSet;
 use crate::topology::registry::{FrozenRung, TaskEntry, TaskKey};
@@ -215,6 +215,23 @@ pub struct AttemptInterrupted4 {
     pub attempt: AttemptNumber,
     pub lease: LeaseDisposition,
     pub detail: String,
+}
+
+/// What an attempt spent, recorded on its own: the price its worker reported and its review
+/// passes, in order. A pass that was still running when the attempt ended is among them, last,
+/// once one of its processes had returned. An `attempt_finished` or a `candidate_prepared`
+/// carries the same spend; this is its record for an attempt whose judgement failed before either
+/// was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptCharged {
+    pub key: TaskKey,
+    pub generation: GenerationId,
+    pub attempt: AttemptNumber,
+    #[serde(deserialize_with = "strict::required")]
+    pub cost_usd: Option<f64>,
+    #[serde(deserialize_with = "strict::list")]
+    pub reviews: Vec<ReviewRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

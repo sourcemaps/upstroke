@@ -1,4 +1,31 @@
+use super::super::attempt::AttemptSpend;
 use super::*;
+
+/// The attempt a charge belongs to, with its known price and its number of passes.
+fn described(charged: &AttemptCharged) -> String {
+    let passes = charged.reviews.iter().filter_map(|review| review.cost_usd);
+    let known: Vec<f64> = charged.cost_usd.into_iter().chain(passes).collect();
+    let price = if known.is_empty() {
+        "unknown price".to_owned()
+    } else {
+        format!("known price of ${:.4}", known.iter().sum::<f64>())
+    };
+    format!(
+        "the {price} and the {} review pass(es) attempt {} of task {} generation {} was charged",
+        charged.reviews.len(),
+        charged.attempt.0,
+        charged.key,
+        charged.generation.0
+    )
+}
+
+/// The sentence a width-one step uses for an attempt.
+fn superseded_attempt(cause: &str) -> String {
+    format!(
+        "the append recording what an attempt was charged failed, so its error ends the command \
+         in place of what had ended the attempt: {cause}"
+    )
+}
 
 impl Coordinator<'_> {
     pub(super) fn retire(&mut self, pipeline: PipelineId) -> Option<Live> {
@@ -84,13 +111,24 @@ impl Coordinator<'_> {
         pipeline: PipelineId,
         identity: &Identity,
         outcome: Result<Box<Judged>, UpstrokeError>,
+        charged: &AttemptSpend,
     ) -> Result<(), UpstrokeError> {
+        // Read before `accepts`, which may retire the pipeline.
+        let reported = origin == Origin::Pipeline
+            && self
+                .live
+                .get(&pipeline)
+                .is_some_and(|live| live.identity == *identity);
         if !self.accepts(origin, pipeline, identity) {
+            if reported {
+                self.keep_attempt_charge(identity, charged);
+            }
             return Ok(());
         }
         let judged = match outcome {
             Ok(judged) => judged,
             Err(error) => {
+                self.keep_attempt_charge(identity, charged);
                 self.fail(error);
                 self.retire(pipeline);
                 return Ok(());
@@ -99,16 +137,76 @@ impl Coordinator<'_> {
         let Some(live) = self.retire(pipeline) else {
             return Ok(());
         };
-        let Some(job) = live.job else {
-            return Err(UpstrokeError::Refused {
+        let settled = if let Some(job) = live.job {
+            let manager = self.seams.manager;
+            super::super::run::settle_judged(self, manager, &job, &judged).map(drop)
+        } else {
+            Err(UpstrokeError::Refused {
                 message: format!(
                     "pipeline {} returned an attempt's completion and holds no attempt",
                     pipeline.0
                 ),
-            });
+            })
         };
-        let manager = self.seams.manager;
-        super::super::run::settle_judged(self, manager, &job, &judged).map(drop)
+        if settled.is_err() {
+            self.keep_attempt_charge(identity, charged);
+        }
+        settled
+    }
+
+    /// Keeps what an attempt that ended in an error, or whose completion was discarded, had been
+    /// charged, for [`finish`](Self::finish) to record.
+    fn keep_attempt_charge(&mut self, identity: &Identity, charged: &AttemptSpend) {
+        if let Identity::Attempt {
+            key,
+            generation,
+            attempt,
+        } = identity
+        {
+            self.charged
+                .get_or_insert_default()
+                .attempts
+                .extend(charged.charge(*key, *generation, *attempt));
+        }
+    }
+
+    fn keep_verification_charge(&mut self, sequence: SequenceId, reviews: Vec<ReviewRecord>) {
+        self.charged.get_or_insert_default().verification = Some(Charged { sequence, reviews });
+    }
+
+    pub(super) fn take_verification_charge(&mut self) -> Option<Charged> {
+        self.charged.as_mut()?.verification.take()
+    }
+
+    /// Records the kept charges in the order they arrived. An append that fails ends the command
+    /// with its own error; no later charge is offered to the log then, and each one it does not
+    /// hold is warned of.
+    fn record_attempts_charged(&mut self) {
+        let Some(unrecorded) = self.charged.as_mut() else {
+            return;
+        };
+        let mut kept = std::mem::take(&mut unrecorded.attempts).into_iter();
+        for charged in kept.by_ref() {
+            let charge = described(&charged);
+            if let Err(append) = self
+                .run
+                .record_attempt_charged_past_the_stop(charged, self.seams, self.hooks)
+            {
+                self.supersede(superseded_attempt, append, None);
+                self.run.warn(format!(
+                    "{charge} are not known to be recorded: the append of that attempt_charged \
+                     failed, and the command's error states what the log holds of it"
+                ));
+                break;
+            }
+        }
+        for charged in kept {
+            self.run.warn(format!(
+                "no attempt_charged records {}: the append of an earlier attempt's charge \
+                 failed, so this one was not offered to the log",
+                described(&charged)
+            ));
+        }
     }
 
     pub(super) fn verified_arrived(
@@ -164,10 +262,7 @@ impl Coordinator<'_> {
             return;
         };
         self.run.charge_reviews(candidate.key, &charged);
-        self.charged = Some(Charged {
-            sequence: *sequence,
-            reviews: charged.clone(),
-        });
+        self.keep_verification_charge(*sequence, charged.clone());
         match verified(outcome, charged, *sequence) {
             Ok(verified) => {
                 self.retire(pipeline);
@@ -194,10 +289,7 @@ impl Coordinator<'_> {
     ) {
         if let Some((sequence, key)) = reported {
             self.run.charge_reviews(key, &charged);
-            self.charged = Some(Charged {
-                sequence,
-                reviews: charged,
-            });
+            self.keep_verification_charge(sequence, charged);
         }
     }
 
@@ -212,13 +304,20 @@ impl Coordinator<'_> {
         self.cancel_all();
     }
 
-    pub(super) fn supersede(&mut self, append: UpstrokeError, ended: Option<&UpstrokeError>) {
+    /// Ends the command with the error of a charge's append. `sentence` states the cause it
+    /// replaces, for the warning that keeps it.
+    pub(super) fn supersede(
+        &mut self,
+        sentence: fn(&str) -> String,
+        append: UpstrokeError,
+        ended: Option<&UpstrokeError>,
+    ) {
         let cause = match self.interrupt.take() {
             Some(Interrupt::Failed(error)) => error.to_string(),
             Some(interrupt) => interrupt.describe().to_owned(),
             None => ended.map_or_else(|| "no recorded cause".to_owned(), ToString::to_string),
         };
-        self.run.warn(super::super::run::superseded(&cause));
+        self.run.warn(sentence(&cause));
         self.interrupt = Some(Interrupt::Failed(append));
         self.cancel_all();
     }
@@ -265,14 +364,17 @@ impl Coordinator<'_> {
         while !self.live.is_empty() {
             self.receive_one();
         }
-        if let Some(charged) = self.charged.take() {
+        if let Some(charged) = self.take_verification_charge() {
             if let Err(append) = self
                 .run
                 .record_charged_past_the_stop(charged, self.seams, self.hooks)
             {
-                self.supersede(append, None);
+                self.supersede(super::super::run::superseded, append, None);
             }
         }
+        // Before anything settles or closes: after an `attempt_interrupted` the fold takes no
+        // charge for that attempt.
+        self.record_attempts_charged();
         let unresolved = std::mem::take(&mut self.unresolved);
         match self.interrupt.take() {
             Some(Interrupt::Halt) if unresolved.is_empty() => {
@@ -297,7 +399,8 @@ impl Coordinator<'_> {
                         "the coordinator was shut down: every pending request was withdrawn, \
                          every live pipeline was cancelled and its completion discarded, \
                          {}nothing was settled, nothing was appended but the record of the review \
-                         passes a verification had charged, and the run is resumable{}",
+                         passes a verification had charged and of what each attempt had been \
+                         charged, and the run is resumable{}",
                         if reserved {
                             "a provisional reservation still held was cancelled, "
                         } else {

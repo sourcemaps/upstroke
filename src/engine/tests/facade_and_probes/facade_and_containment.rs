@@ -474,11 +474,22 @@ pub(super) fn run_no_read_only_public_entry_point_establishes_containment() {
                 );
             }),
         ),
+        (
+            "skill::status",
+            Box::new(|| {
+                let home = crate::skill::Home::check(Some(scratch.clone()));
+                assert!(
+                    home.is_ok(),
+                    "the entry is counted on a look at a home, not on a refusal: {home:?}"
+                );
+                let _ = home.map(|home| crate::skill::status(&home));
+            }),
+        ),
     ];
     assert_eq!(
         read_only.len(),
-        7,
-        "seven library entry points, where the binary's dispatch table has eight read-only \
+        8,
+        "eight library entry points, where the binary's dispatch table has nine read-only \
          subcommands and `amend` has no entry here"
     );
 

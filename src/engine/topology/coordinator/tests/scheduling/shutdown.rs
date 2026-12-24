@@ -194,11 +194,21 @@ pub(super) fn a_shutdown_releases_each_invocation_once_whether_pending_unstarted
     );
     assert!(ledger.balances(), "no registration or slot is left held");
     assert_eq!(wide.run.discarded(), 4, "every completion discarded");
-    let kinds = kinds_of(&wide.env.durable_events());
-    assert_eq!(
-        kinds.last(),
-        Some(&"attempt_started"),
-        "nothing is settled or appended by a shutdown: {kinds:?}"
+    let events = wide.env.durable_events();
+    let kinds = kinds_of(&events);
+    assert!(
+        count(&events, "attempt_charged") == 1
+            && kinds.ends_with(&["attempt_started", "attempt_charged"]),
+        "a shutdown settles nothing and appends one charge: {kinds:?}"
+    );
+    assert!(
+        matches!(events.last().map(|event| &event.body),
+            Some(TopologyEventBody::AttemptCharged { data })
+                if data.key == TaskKey(2)
+                    && data.generation == GenerationId(0)
+                    && data.attempt == AttemptNumber(1)),
+        "it is the finished worker's: {:?}",
+        events.last()
     );
     replay_equals_live(&wide);
 }

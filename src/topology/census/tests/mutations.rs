@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn every_plan_transition_arm_is_executed_by_the_census() {
     let arms = production_arms();
-    assert_eq!(arms.len(), 26, "{arms:?}");
+    assert_eq!(arms.len(), 27, "{arms:?}");
     let members = family();
     let executed: BTreeSet<&'static str> = members
         .iter()

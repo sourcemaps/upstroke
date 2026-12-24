@@ -1,10 +1,13 @@
 use crate::agent::proc::ProcessOutput;
 use crate::error::UpstrokeError;
 use crate::events::ReviewRecord;
-use crate::ir::WorkerProfile;
+use crate::ir::{WorkerProfile, usable_price};
 use crate::review;
 use crate::runner::{AgentId, CommandSpec, Runner};
-use crate::topology::events::{AttemptNumber, Materialization, RungBinding, SessionId};
+use crate::topology::events::{
+    AttemptCharged, AttemptNumber, GenerationId, Materialization, RungBinding, SessionId,
+};
+use crate::topology::registry::TaskKey;
 use crate::workspace_manager::ComposedCommonDir;
 
 use super::super::identity::AttemptIdentities;
@@ -104,14 +107,64 @@ pub trait ReviewPasses {
     ) -> Result<review::ReviewOutcome, UpstrokeError>;
 }
 
+/// Where the review passes of a judgement are charged, in the order they run.
 pub trait ReviewAccount {
+    /// Charges a pass that returned.
     fn charge(&mut self, review: &ReviewRecord);
+
+    /// Charges what the pass now running has cost so far. The next `charge` or `charge_so_far`
+    /// takes its place.
+    fn charge_so_far(&mut self, review: &ReviewRecord);
 }
 
 pub struct NoReviewAccount;
 
 impl ReviewAccount for NoReviewAccount {
     fn charge(&mut self, _review: &ReviewRecord) {}
+
+    fn charge_so_far(&mut self, _review: &ReviewRecord) {}
+}
+
+/// The review passes that were charged, in order, each with its price as unknown if it is no
+/// amount. A pass that is still running is the last of them, at what it has cost so far.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpendAccount {
+    passes: Vec<ReviewRecord>,
+    last_is_running: bool,
+}
+
+impl SpendAccount {
+    #[must_use]
+    pub fn passes(&self) -> &[ReviewRecord] {
+        &self.passes
+    }
+
+    #[must_use]
+    pub fn into_passes(self) -> Vec<ReviewRecord> {
+        self.passes
+    }
+
+    /// Keeps a copy of `review` as the last pass, in place of one that was still running.
+    fn keep(&mut self, review: &ReviewRecord, running: bool) {
+        if self.last_is_running {
+            self.passes.pop();
+        }
+        self.passes.push(ReviewRecord {
+            cost_usd: usable_price(review.cost_usd),
+            ..review.clone()
+        });
+        self.last_is_running = running;
+    }
+}
+
+impl ReviewAccount for SpendAccount {
+    fn charge(&mut self, review: &ReviewRecord) {
+        self.keep(review, false);
+    }
+
+    fn charge_so_far(&mut self, review: &ReviewRecord) {
+        self.keep(review, true);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +196,55 @@ pub struct AttemptRun {
     pub identities: AttemptIdentities,
     pub worker: ProcessOutput,
     pub worker_common_dir: ComposedCommonDir,
+}
+
+/// What an attempt has been charged so far: its worker's price and its review passes, in order. A
+/// pass that is still running is among them, last, once one of its processes has returned.
+/// [`attempt_body`](super::attempt_body) fills it for its caller, which still holds it when the
+/// attempt ends in an error.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttemptSpend {
+    worker_usd: Option<f64>,
+    reviews: SpendAccount,
+}
+
+impl AttemptSpend {
+    /// Keeps the price the worker reported, as unknown if it is no amount.
+    pub fn worker_reported(&mut self, cost_usd: Option<f64>) {
+        self.worker_usd = usable_price(cost_usd);
+    }
+
+    /// The record of this spend for one attempt; `None` when there is neither a price nor a
+    /// review pass to record.
+    #[must_use]
+    pub fn charge(
+        &self,
+        key: TaskKey,
+        generation: GenerationId,
+        attempt: AttemptNumber,
+    ) -> Option<AttemptCharged> {
+        let reviews = self.reviews.passes();
+        if self.worker_usd.is_none() && reviews.is_empty() {
+            return None;
+        }
+        Some(AttemptCharged {
+            key,
+            generation,
+            attempt,
+            cost_usd: self.worker_usd,
+            reviews: reviews.to_vec(),
+        })
+    }
+}
+
+impl ReviewAccount for AttemptSpend {
+    fn charge(&mut self, review: &ReviewRecord) {
+        self.reviews.charge(review);
+    }
+
+    fn charge_so_far(&mut self, review: &ReviewRecord) {
+        self.reviews.charge_so_far(review);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

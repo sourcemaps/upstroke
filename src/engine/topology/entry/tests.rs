@@ -4,6 +4,7 @@ use super::case_policy::{
     CaseObservation, IgnoreCase, case_policy_holds, observe_case_at, resolve_case_fold,
 };
 use super::checks::effective_common_dir;
+use super::drive::error_with_warnings;
 use super::*;
 use crate::rundir::scratch_tree::{ScratchTree, acquire};
 use crate::runner::container::FakeRuntime;
@@ -202,6 +203,48 @@ fn a_resume_takes_the_recorded_shell_whichever_way_todays_config_moved() {
     assert!(
         warnings.is_empty(),
         "an unchanged shell is no drift: {warnings:?}"
+    );
+}
+
+/// A command's error carries the entry's warnings first and the run's after them, whichever of
+/// the two lists is empty; with no warning at all it is the error itself, not a bundle around it.
+#[test]
+fn a_commands_error_carries_the_entrys_warnings_and_then_the_runs() {
+    let ended = || UpstrokeError::Agent {
+        message: "the drive ended".to_owned(),
+    };
+    let both: [&str; 2] = ["entry one", "entry two"];
+    let runs: [&str; 2] = ["run one", "run two"];
+    let table: [(&[&str], &[&str], &[&str]); 3] = [
+        (
+            &both,
+            &runs,
+            &["entry one", "entry two", "run one", "run two"],
+        ),
+        (&both, &[], &both),
+        (&[], &runs, &runs),
+    ];
+    let owned = |list: &[&str]| -> Vec<String> { list.iter().map(|&one| one.to_owned()).collect() };
+    for (entry, run, expected) in table {
+        let error = error_with_warnings(ended(), owned(entry), &owned(run));
+        let UpstrokeError::WithWarnings(bundle) = error else {
+            panic!("entry {entry:?} and run {run:?} accompany the error: {error:?}");
+        };
+        assert!(
+            matches!(
+                bundle.error.as_ref(),
+                UpstrokeError::Agent { message } if message == "the drive ended"
+            ),
+            "the error keeps its own kind and text: {:?}",
+            bundle.error
+        );
+        assert_eq!(bundle.warnings, expected, "entry {entry:?}, run {run:?}");
+    }
+
+    let bare = error_with_warnings(ended(), Vec::new(), &[]);
+    assert!(
+        matches!(&bare, UpstrokeError::Agent { message } if message == "the drive ended"),
+        "with no warning the error comes back as it was: {bare:?}"
     );
 }
 

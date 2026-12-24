@@ -15,15 +15,16 @@ use crate::events::AttemptRecord;
 use crate::interaction::{self, Notifier};
 use crate::ir::{Answer, Question, QuestionId, QuestionKind, Tier};
 use crate::topology::events::{
-    Answer4, CandidateLeaseEffect, CandidateRef, CommitSha, DeferWaitElapsed4, FrozenQuestion,
-    GenerationId, Materialization, MergeVerificationCharged, QuestionRaised4, RunStarted4,
-    SessionId, TopologyEvent, TopologyEventBody,
+    Answer4, AttemptCharged, CandidateLeaseEffect, CandidateRef, CommitSha, DeferWaitElapsed4,
+    FrozenQuestion, GenerationId, Materialization, MergeVerificationCharged, QuestionRaised4,
+    RunStarted4, SessionId, TopologyEvent, TopologyEventBody,
 };
 use crate::topology::fold::{FrozenInputs, QuestionOrigin, TaskState, TopologyFold};
 use crate::topology::registry::{TaskEntry, TaskKey};
 
 use super::attempt::{
-    AttemptContext, AttemptJob, AttemptPlans, AttemptSite, Judged, PlanRequest, Work, attempt_body,
+    AttemptContext, AttemptJob, AttemptPlans, AttemptSite, AttemptSpend, Judged, PlanRequest, Work,
+    attempt_body,
 };
 use super::candidate::JudgedTree;
 use super::closure;
@@ -51,6 +52,7 @@ pub(super) use self::operator::{
 };
 use self::types::{AwaitedReset, OpenAsked, Produced, Retained, RunAs, chosen_index};
 pub use self::types::{Brief, Progress, Retrying, RunSeams};
+use self::verification::superseded_attempt;
 pub(super) use self::verification::{Charged, DrivenJournal, superseded};
 pub use self::verification::{SpendAccount, VerificationJob, verification_body, verified};
 
@@ -224,8 +226,12 @@ impl TopologyRun {
                 let manager = seams.manager;
                 match begin_retry(&mut self.stepping(seams, hooks), manager, key, generation)? {
                     Retrying::Started(job) => {
-                        let judged = self.judge_inline(&job, seams, hooks)?;
-                        settle_judged(&mut self.stepping(seams, hooks), manager, &job, &judged)
+                        let mut spend = AttemptSpend::default();
+                        let judged = self.judge_inline(&job, &mut spend, seams, hooks);
+                        let settled = judged.and_then(|judged| {
+                            settle_judged(&mut self.stepping(seams, hooks), manager, &job, &judged)
+                        });
+                        self.attempt_ended(&job, &spend, settled, seams, hooks)
                     }
                     Retrying::Closed { key } => Ok(Progress::GenerationClosed { key }),
                 }
@@ -248,8 +254,12 @@ impl TopologyRun {
                     generation,
                     continuing,
                 )?;
-                let judged = self.judge_inline(&job, seams, hooks)?;
-                settle_judged(&mut self.stepping(seams, hooks), manager, &job, &judged)
+                let mut spend = AttemptSpend::default();
+                let judged = self.judge_inline(&job, &mut spend, seams, hooks);
+                let settled = judged.and_then(|judged| {
+                    settle_judged(&mut self.stepping(seams, hooks), manager, &job, &judged)
+                });
+                self.attempt_ended(&job, &spend, settled, seams, hooks)
             }
             Admitted::HardBlock { questions } => {
                 hard_block(&mut self.stepping(seams, hooks), seams, &questions)
@@ -573,7 +583,6 @@ impl TopologyRun {
                 },
             );
         }
-        self.spend.record(site.key, &settled.event.record);
         self.brief.record(site.key, &settled.event.record);
         crate::capacity::retire_served_pools(&mut self.exhausted_pools, &settled.event.record);
         if failure.kind == crate::ladder::FailureKind::RateLimited {
@@ -597,6 +606,8 @@ impl TopologyRun {
             settled.event.settlement,
             crate::topology::events::AttemptSettlement::Closed { .. }
         );
+        let price =
+            Spend::attempt_price(settled.event.record.cost_usd, &settled.event.record.reviews);
         self.emit(
             TopologyEventBody::AttemptFinished {
                 data: Box::new(settled.event),
@@ -604,6 +615,7 @@ impl TopologyRun {
             seams,
             hooks,
         )?;
+        self.spend.record_price(site.key, price);
         Ok((closed, settled.spent_attempt))
     }
 }
