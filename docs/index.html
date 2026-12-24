@@ -3,212 +3,436 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>upstroke: Run coding agents through a written plan</title>
+<title>upstroke: Nothing passes on the agent’s word</title>
 <meta name="description" content="upstroke is a command-line tool that runs the coding agents you already use through a written plan. It commits a task only after your build and test commands pass, if there are any, and by default after a model review.">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#fdfcff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#14121f" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#1f3fbd">
 <link rel="canonical" href="https://upstroke.rs/">
 <link rel="icon" href="upstroke-avatar.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://upstroke.rs/">
 <meta property="og:site_name" content="upstroke">
-<meta property="og:title" content="Run coding agents through a written plan.">
+<meta property="og:title" content="Nothing passes on the agent’s word.">
 <meta property="og:description" content="upstroke is a command-line tool that runs the coding agents you already use through a written plan. It commits a task only after your build and test commands pass, if there are any, and by default after a model review.">
 <meta property="og:image" content="https://upstroke.rs/preview.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The upstroke wordmark above the words: Run coding agents through a written plan.">
+<meta property="og:image:alt" content="The words “Nothing passes on the agent’s word.” above one line that is stopped at the third of three gates, goes back, and then passes all three.">
 <meta name="twitter:card" content="summary_large_image">
 <style>
 :root{
   --paper:#fdfcff; --tint:#f4f2fc; --ink:#1b1830; --soft:#544f6d; --line:#dad5ee;
-  --blue:#1f3fbd; --violet:#6b2fd6; --stop:#b02a1f; --stop-bg:#fdeeec; --plate:transparent;
+  --blue:#1f3fbd; --violet:#6b2fd6; --stop:#b02a1f; --stop-bg:#fdeeec;
+  --passed:#1f3fbd; --refused:#b02a1f; --asked:#6b2fd6; --on-bar:#fff;
+  --field:#1f3fbd; --field-ink:#fdfcff; --first:#aebcff; --back:#ffb3a6; --gate:#dde3ff;
   --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Liberation Sans",Arial,sans-serif;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
 }
 @media (prefers-color-scheme:dark){:root{
   --paper:#14121f; --tint:#1e1b2e; --ink:#efedf8; --soft:#b5afcc; --line:#3a3551;
-  --blue:#a9b8ff; --violet:#c9adff; --stop:#ffa396; --stop-bg:#371d23; --plate:#f4f2fc;
+  --blue:#a9b8ff; --violet:#c9adff; --stop:#ffa396; --stop-bg:#371d23;
+  --passed:#6f86f5; --refused:#ec6552; --asked:#a07af0; --on-bar:#14121f;
 }}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
 body{margin:0;background:var(--paper);color:var(--ink);font:400 1.0625rem/1.6 var(--sans)}
-.page{max-width:69rem;margin:0 auto;padding:0 1.5rem}
+.page{max-width:79rem;margin:0 auto;padding:0 1.5rem}
 a{color:var(--blue);text-underline-offset:.18em;text-decoration-thickness:.07em}
 a:hover{text-decoration-thickness:.14em}
 :focus-visible{outline:3px solid var(--violet);outline-offset:3px;border-radius:3px}
 .skip{position:absolute;left:-999rem}
-.skip:focus{left:1.5rem;top:.5rem;background:var(--paper);padding:.5rem .75rem;z-index:1}
-h1,h2,h3{text-wrap:balance;line-height:1.2;letter-spacing:-.018em;margin:0}
-h1{font-size:clamp(1.9rem,1.25rem + 2.75vw,3.1rem);line-height:1.12;font-weight:650;max-width:21em}
-h2{font-size:clamp(1.5rem,1.3rem + .9vw,2rem);font-weight:650}
-h3{font-size:1.125rem;font-weight:650;letter-spacing:-.008em}
-p{margin:0 0 1rem;max-width:38rem}
+.skip:focus{left:1.5rem;top:.5rem;background:var(--paper);padding:.5rem .75rem;z-index:3}
+h1,h2,h3{text-wrap:balance;margin:0}
+h2{font-size:clamp(1.75rem,1.35rem + 1.8vw,2.75rem);font-weight:750;line-height:1.12;letter-spacing:-.025em}
+h3{font-size:1.1875rem;font-weight:700;line-height:1.3;letter-spacing:-.01em}
+p{margin:0 0 1rem;max-width:40rem}
+figure{margin:0}
 code,pre{font-family:var(--mono);font-size:.875em}
 p code,li code,dd code,td code{overflow-wrap:anywhere}
 pre{margin:0;padding:1rem 1.125rem;background:var(--tint);border-radius:.5rem;overflow-x:auto;line-height:1.6}
 pre code{font-size:.875rem}
-
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 2rem;padding:1.5rem 0 0}
-.logo{display:block;background:var(--plate);border-radius:.6rem}
-@media (prefers-color-scheme:dark){.logo{padding:.3rem .6rem}}
-.logo img{display:block;height:4rem;width:auto}
-nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}
-nav a{color:var(--ink);text-decoration:none;padding:.35rem 0}
-nav a:hover{text-decoration:underline}
-
-.hero{padding:3.25rem 0 4.5rem;display:grid;gap:2.5rem 4rem}
-.hero .say p{font-size:1.1875rem;line-height:1.55}
-.go{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 1.5rem;margin-top:1.75rem}
-.button{display:inline-block;background:var(--blue);color:var(--paper);text-decoration:none;font-weight:600;padding:.7rem 1.35rem;border-radius:2rem}
-.button:hover{background:var(--violet)}
-
-/* The recorded task: one stroke down the left, a stop where the review said no. */
-.record{margin:0;min-width:0}
-.record figcaption{color:var(--soft);font-size:.9375rem;margin-bottom:1rem}
-.track{list-style:none;margin:0;padding:0;position:relative}
-.track li:not(:last-child)::before{content:"";position:absolute;left:.6rem;top:.8rem;bottom:-.3rem;width:.3rem;background:var(--blue)}
-.track li:nth-child(n+4)::before{background:var(--violet)}
-.track li.refused::before{top:100%;bottom:-1.3rem}
-.track li{position:relative;padding:0 0 .95rem 2.6rem}
-.track li:last-child{padding-bottom:0}
-.track svg{position:absolute;left:0;top:.1rem;width:1.5rem;height:1.5rem;background:var(--paper);border-radius:50%}
-.track svg *{fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-width:2.6}
-.yes *{stroke:var(--blue)} .no *{stroke:var(--stop)} .up *{stroke:var(--violet)}
-.track .turn{font-weight:650;padding-top:.35rem}
-.track .refused{background:var(--stop-bg);border-radius:.6rem;padding:.7rem 1rem .8rem 2.6rem;margin:0 0 .95rem}
-.track .refused svg{top:.75rem;background:transparent}
-.track .refused strong{color:var(--stop)}
-
-section{padding:4rem 0;border-top:1px solid var(--line)}
-section>h2{margin-bottom:1.75rem}
-.split{display:grid;gap:2rem 4rem}
-.split h3{margin-bottom:.6rem}
-.second{margin-top:2.5rem}
-.split>*{min-width:0}
-
-.steps{list-style:none;counter-reset:s;margin:0;padding:0}
-.steps li{counter-increment:s;position:relative;padding:0 0 1.5rem 2.75rem}
-.steps li::before{content:counter(s);position:absolute;left:0;top:-.1rem;font-size:1.375rem;font-weight:650;line-height:1.3;color:var(--violet)}
-.steps p{margin:.25rem 0 0;color:var(--soft)}
-figure{margin:0}
-figcaption{color:var(--soft);font-size:.9375rem;line-height:1.5}
-.plan{margin-top:1rem;display:grid;gap:.75rem 4rem;align-items:center}
-.plan>*{min-width:0}
-
-.second p{color:var(--soft)}
-.lead{max-width:46rem;margin-bottom:1.75rem}
 .hide{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 
-table{border-collapse:collapse;width:100%;font-size:.9375rem;line-height:1.45;margin:.25rem 0 0}
+/* First screen: the logo's blue, the headline and the run in the logo's stroke. */
+.top{background:var(--field);color:var(--field-ink)}
+.top a{color:inherit}
+.top :focus-visible{outline-color:var(--field-ink)}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.25rem 2rem;padding-top:1.25rem}
+.logo img{display:block;height:3.75rem;width:auto;margin-left:-.15rem;filter:brightness(0) invert(1)}
+nav{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem}
+nav a{text-decoration:none;padding:.35rem 0}
+nav a:hover{text-decoration:underline}
+.say{padding-top:2rem}
+h1{font-size:clamp(2.6rem,1.2rem + 6vw,4.6rem);line-height:1;letter-spacing:0;text-wrap:wrap}
+h1 svg{overflow:visible;height:1.397em;margin:0 .16em -.05em 0;vertical-align:top;fill:none;stroke:currentColor;stroke-width:22;stroke-linecap:round;stroke-linejoin:round;max-width:100%}
+h1 br{display:none}
+.say p{font-size:1.1875rem;line-height:1.5;max-width:33rem;margin:1.1rem 0 0}
+.go{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem 1.25rem;margin-top:1.5rem}
+.top .button{background:var(--field-ink);color:var(--field);text-decoration:none;font-weight:650;padding:.7rem 1.4rem;border-radius:2rem}
+.top .button:hover{background:#dde3ff}
+.run{display:block;width:100%;height:auto;fill:none;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
+.run.wide{display:none}
+.run.narrow{max-width:34rem;margin:1.75rem auto 0}
+.gate{stroke:var(--gate);stroke-width:4}
+.one,.back,.two{stroke-width:9}
+.one{stroke:var(--first)} .back{stroke:var(--back)} .two{stroke:var(--field-ink)}
+.tick,.cross{stroke-width:3.2}
+.tick{stroke:var(--field-ink)} .cross{stroke:var(--back)}
+.run text{font-family:var(--sans);font-size:14px;stroke:none;fill:var(--field-ink)}
+.run .name{font-weight:700}
+.run .one-t{fill:#c9d3ff} .run .back-t{fill:var(--back)} .run .hash{font-family:var(--mono);font-weight:700}
+.story{list-style:none;margin:1.25rem 0 0;padding:0;display:grid;gap:.7rem}
+.story li{position:relative;padding-left:2.4rem;line-height:1.45}
+.story li::before{content:"";position:absolute;left:0;top:.5em;width:1.6rem;height:.5rem;border-radius:1rem;background:var(--c)}
+.about{font-size:.9375rem;line-height:1.45;margin-top:1.25rem;padding-bottom:2.25rem}
+.about p{margin:0;color:#dde3ff}
+.replay{font:inherit;font-weight:650;color:inherit;background:none;border:2px solid currentColor;border-radius:2rem;padding:.4rem 1rem;margin-top:.8rem;cursor:pointer}
+.replay:hover{background:var(--field-ink);color:var(--field)}
+.replay[hidden]{display:none}
+
+section{padding:4rem 0;border-top:1px solid var(--line)}
+section:first-of-type{border-top:0}
+section>h2{margin-bottom:1.75rem;max-width:20em}
+.lead{max-width:46rem;margin-bottom:1.75rem}
+.split{display:grid;gap:2rem 4rem}
+.split>*{min-width:0}
+.split h3{margin-bottom:.6rem}
+
+/* 722 small strokes, and the number none of the tests covered. */
+.count{display:grid;gap:2rem 4rem;margin-bottom:3rem}
+.count svg{display:block;width:100%;height:auto;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.count .tests{color:var(--passed)} .count .case{color:var(--refused)}
+.count .case svg{stroke:currentColor;stroke-width:22}
+.count figcaption{color:var(--ink);font-size:1.1875rem;line-height:1.45;margin-top:1rem;max-width:30rem}
+
+/* The agent's line wanders, upstroke's line is straight. */
+.sides{display:grid;gap:2.5rem 4rem;margin-bottom:3.5rem}
+.sides svg{display:block;width:100%;height:auto;fill:none;stroke-width:11;stroke-linecap:round;stroke-linejoin:round;margin-bottom:.75rem}
+.sides .loose{color:var(--violet)} .sides .fixed{color:var(--blue)}
+.sides svg path{stroke:currentColor}
+.sides h3{font-size:1.5rem;color:var(--ink)}
+.sides ul{list-style:none;margin:.75rem 0 0;padding:0;font-size:1.1875rem;line-height:1.45;color:var(--ink)}
+.sides li{padding:.55rem 0}
+.steps{list-style:none;counter-reset:s;margin:0;padding:0}
+.steps li{counter-increment:s;position:relative;padding:1.1rem 0 1.1rem 2.75rem;border-top:1px solid var(--line)}
+.steps li::before{content:counter(s);position:absolute;left:0;top:1rem;font-size:1.25rem;font-weight:700;line-height:1.4;color:var(--violet)}
+.steps p{margin:.25rem 0 0;color:var(--soft)}
+.plan{align-self:start}
+.plan figcaption{color:var(--soft);font-size:.9375rem;line-height:1.5;margin-top:.9rem}
+
+/* Five tasks: one piece of a bar for each attempt, drawn to cost. */
+.key{list-style:none;display:flex;flex-wrap:wrap;gap:.4rem 1.75rem;margin:0 0 1.25rem;padding:0;font-size:.9375rem}
+.key li{display:flex;align-items:center;gap:.5rem}
+.bar i,.key i{display:block;height:1.375rem;font:700 .8125rem/1.375rem var(--sans);text-align:center;color:var(--on-bar);background:var(--c);overflow:hidden}
+.key i{width:1.75rem}
+.p{--c:var(--passed)} .r{--c:var(--refused)} .q{--c:var(--asked)}
+.bar{display:flex;gap:2px;margin:.15rem 0 .45rem}
+.bar i{flex:var(--v) 0 0;min-width:0}
+.bar i:last-child,.key i{border-radius:0 4px 4px 0}
+table{border-collapse:collapse;width:100%;font-size:.9375rem;line-height:1.45}
 caption{text-align:left;color:var(--soft);padding-bottom:.75rem}
 th,td{text-align:left;vertical-align:top;padding:.6rem .75rem .6rem 0;border-top:1px solid var(--line)}
-thead td{border-top:0}
-thead th{border-top:0;font-weight:600;color:var(--soft)}
-tbody th{font-weight:400;font-family:var(--mono);font-size:.8125rem;line-height:1.6;white-space:nowrap}
-th:last-child,td:last-child{text-align:right;padding-right:0;font-variant-numeric:tabular-nums}
-tfoot td{font-weight:650}
+thead td,thead th{border-top:0}
+thead th{font-weight:600;color:var(--soft)}
+.runs tbody th{font:600 .875rem/1.7 var(--mono);white-space:nowrap}
+.runs tr>:last-child{text-align:right;padding-right:0;font-variant-numeric:tabular-nums;font-weight:650}
+.runs thead tr>:last-child{font-weight:600}
+.runs tfoot td{font-weight:650}
+.runs tfoot tr>:last-child{font-size:1.75rem;line-height:1.1;letter-spacing:-.02em}
 
 .commands{margin:0;display:grid;gap:1.35rem}
 .commands dt{margin-bottom:.4rem}
 .commands dt code{display:block;background:var(--tint);border-radius:.5rem;padding:.7rem 1rem;font-size:.9375rem;white-space:pre-wrap;overflow-wrap:anywhere}
 .commands dd{margin:0;color:var(--soft)}
-.needs{margin:.9rem 0 0;padding:0 0 0 1.15rem}
+.needs{margin:.9rem 0 1rem;padding:0 0 0 1.15rem}
 .needs li{margin-bottom:.6rem}
 .needs pre{margin-top:.5rem}
-
 .warn{margin:.6rem 0 0;padding:.6rem .9rem;background:var(--stop-bg);color:var(--ink);border-radius:.5rem}
 .warn strong{color:var(--stop)}
 .versions{margin-top:3rem}
 .versions h3{margin-bottom:.6rem}
-.note{color:var(--soft);font-size:.9375rem;margin:1rem 0 0;max-width:46rem}
-.scroll{overflow-x:auto}
 .versions caption{max-width:46rem}
-.versions tbody th{font-family:var(--sans);font-size:inherit;font-weight:600;white-space:normal}
-.versions th:last-child,.versions td:last-child{text-align:left}
+.versions tbody th{font-weight:600}
 .versions code{overflow-wrap:normal}
+.scroll{overflow-x:auto}
+.note{color:var(--soft);font-size:.9375rem;margin:1rem 0 0;max-width:46rem}
 
-.facts{display:grid;gap:2.5rem 3rem}
-.facts ul{margin:.9rem 0 0;padding:0 0 0 1.15rem}
+.facts>div{border-top:1px solid var(--line);padding:1.25rem 0}
+.facts>div:last-child{padding-bottom:0}
+.facts ul{margin:.75rem 0 0;padding:0 0 0 1.15rem;max-width:46rem}
 .facts li{margin-bottom:.7rem}
 .facts li::marker,.needs li::marker{color:var(--violet)}
 
-body>footer{background:var(--tint);margin-top:1rem}
-body>footer .page{padding-top:2.25rem;padding-bottom:2.75rem;display:flex;flex-wrap:wrap;gap:.75rem 2rem;align-items:baseline}
-body>footer p{margin:0 auto 0 0;color:var(--soft)}
+body>footer .page{padding-top:2.25rem;padding-bottom:2.5rem;display:flex;flex-wrap:wrap;gap:.75rem 2rem;align-items:baseline}
+body>footer p{margin:0 auto 0 0}
 
-@media (min-width:56rem){
-  .hero{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
-  .hero h1{grid-column:1/-1}
+@media (min-width:48em){
+  .count,.sides{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .count{align-items:end}
+  .facts>div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.4fr);gap:0 4rem}
+  .facts ul{margin-top:0}
+  .runs tbody th,.runs thead th:first-child{width:10.5rem}
+}
+@media (min-width:56em){
   .split{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
-  .facts{grid-template-columns:repeat(3,minmax(0,1fr))}
-  .steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2rem 3rem}
-  .steps li{padding:2.1rem 0 0}
-  .plan{grid-template-columns:minmax(0,3fr) minmax(0,2fr);margin-top:3rem}
-  .second{grid-template-columns:minmax(0,2fr) minmax(0,3fr);margin-top:3rem}
+  .how{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 4rem}
+  .how>*{min-width:0}
+  .plan{position:sticky;top:1.5rem}
 }
-@media (max-width:30rem){
+@media (min-width:64em){
+  section{padding:5.5rem 0}
+  h1 br{display:inline}
+  .stage{display:grid}
+  .stage>*{grid-area:1/1;min-width:0}
+  .say{z-index:1;align-self:start;justify-self:start;padding-top:1.75rem}
+  h1{font-size:min(5.75vw,4.4rem)}
+  .say p{max-width:40rem}
+  .run.wide{display:block;align-self:end;margin:max(1.5rem,19.8rem - 23.4vw) 0 1.75rem}
+  .run.narrow{display:none}
+  .wide .gate{stroke-width:6}
+  .wide .one,.wide .back,.wide .two{stroke-width:15}
+  .wide .tick,.wide .cross{stroke-width:4.5}
+  .wide text{font-size:18px}
+  .wide .name{font-size:20px}
+  .story{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .stage .about{grid-area:2/1;display:flex;align-items:center;justify-content:space-between;gap:2rem;margin:0}
+  .about p{max-width:none}
+  .replay{margin:0;flex:none}
+}
+@media (min-width:78em){
+  .stage .about{grid-area:1/1;display:block;z-index:1;align-self:end;justify-self:end;width:18.75%;padding-bottom:1.75rem;font-size:.875rem}
+  .replay{margin-top:.7rem;padding:.3rem 1rem}
+}
+@media (max-width:47.99em){
+  .runs thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .runs table,.runs tbody,.runs tfoot{display:block}
+  .runs tr{display:grid;grid-template-columns:1fr auto;border-top:1px solid var(--line);padding:.7rem 0}
+  .runs th,.runs td{border:0;padding:0}
+  .runs tbody td:nth-child(2){grid-area:2/1/3/3;padding-top:.3rem}
+}
+@media (max-width:30em){
   .page{padding:0 1.15rem}
-  nav{gap:.25rem 1.15rem;font-size:1rem}
-  body>footer .page{gap:.6rem 1.15rem;font-size:1rem}
-  body>footer p{flex-basis:100%}
-  .logo img{height:3.5rem}
-  .hero{padding:2.25rem 0 3rem}
+  nav{gap:.1rem 1.1rem;font-size:1rem}
+  .logo img{height:3.25rem}
+  .say{padding-top:.75rem}
+  .say p,.go{font-size:1rem}
+  .say p{margin-top:.9rem}
+  .go{margin-top:1.1rem}
+  .top .button{padding:.6rem 1.1rem}
+  .run.narrow{margin-top:.5rem}
   section{padding:3rem 0}
+  body>footer p{flex-basis:100%}
 }
+@media (max-width:24em){
+  nav{column-gap:.75rem}
+  .go{column-gap:.75rem}
+  .go .button{padding-left:.85rem;padding-right:.85rem}
+}
+@media (forced-colors:active){
+  .logo img{filter:none;background:#f4f2fc}
+  .one,.back,.two,.gate,.tick,.cross,h1 svg,.count svg{stroke:CanvasText}
+  .bar i,.key i{border:1px solid CanvasText}
+}
+@media print{.replay{display:none}}
 </style>
 </head>
 <body>
 <a class="skip" href="#main">Skip to the text</a>
 
+<main id="main">
+<div class="top">
 <div class="page">
 <header>
-  <a class="logo" href="https://upstroke.rs/"><img src="upstroke-wordmark.svg" alt="upstroke" width="164" height="64"></a>
+  <a class="logo" href="https://upstroke.rs/"><img src="upstroke-wordmark.svg" alt="upstroke" width="153" height="60"></a>
   <nav aria-label="Main">
-    <a href="#how">How it works</a>
     <a href="#evidence">Evidence</a>
+    <a href="#how">How it works</a>
     <a href="#install">Install</a>
     <a href="https://github.com/sourcemaps/upstroke">GitHub</a>
   </nav>
 </header>
 
-<main id="main">
-
-<div class="hero">
-  <h1>Run coding agents through a written plan.</h1>
-
+<div class="stage">
   <div class="say">
-    <p>upstroke is a command-line tool for people who already use Claude Code, Codex, GitHub Copilot or Antigravity.</p>
-    <p>You write the plan. upstroke starts the agents, runs your build and test commands on each change, and by default has a model review it. If your repository has no such commands, only the review checks the work. Work that fails goes back to be fixed. Work that passes is committed to a branch of its own, and your branch is not touched.</p>
+    <h1><span class="hide">Nothing passes on the agent’s word.</span><span aria-hidden="true"><svg viewBox="-12 -48 713.5 194" style="width:5.1370000000000005em"><path d="M0 89V-29L78 89V-29"/><path d="M40 9a40 40 0 1 1-.01 0Z" transform="translate(119.5)"/><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48" transform="translate(234.5)"/><path d="M0 -35V89M0 47A38 38 0 0 1 76 47V89" transform="translate(324)"/><path d="M0 9V89M0 -26v.01" transform="translate(446)"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(492)"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V94A38 38 0 0 1 42 132H16" transform="translate(609.5)"/></svg> <svg viewBox="-12 -48 619.5 194" style="width:4.46em"><path d="M0 9V132M40 9a40 40 0 1 1-.01 0Z"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V89" transform="translate(117)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(236.5)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(329.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(422.5)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(537.5)"/></svg> <br><svg viewBox="-12 -48 221.5 194" style="width:1.595em"><path d="M40 9a40 40 0 1 1-.01 0Z"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(121.5)"/></svg> <svg viewBox="-12 -48 311 194" style="width:2.239em"><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48"/><path d="M0 -35V89M0 47A38 38 0 0 1 76 47V89" transform="translate(89.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(207)"/></svg> <svg viewBox="-12 -48 662 194" style="width:4.766em"><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V89"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V94A38 38 0 0 1 42 132H16" transform="translate(121.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(243)"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(364.5)"/><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48" transform="translate(480)"/><path d="M4 -35L0 -12" transform="translate(549)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(580)"/></svg> <svg viewBox="-12 -48 496.5 194" style="width:3.575em"><path d="M0 9V59A30 30 0 0 0 60 59V9M60 59A30 30 0 0 0 120 59V9"/><path d="M40 9a40 40 0 1 1-.01 0Z" transform="translate(160.5)"/><path d="M0 9V89M0 47A38 38 0 0 1 38 9H42" transform="translate(282)"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 -35V89" transform="translate(353)"/><path d="M0 87v.01" transform="translate(472.5)"/></svg></span></h1>
+    <p>upstroke is a command-line tool for people who already use Claude Code, Codex, GitHub Copilot or Antigravity. You write the plan. An agent does each task, and then your build, your tests and, by default, a model’s review decide.</p>
     <div class="go">
       <a class="button" href="#install">Install it</a>
       <a href="https://github.com/sourcemaps/upstroke">Read the code on GitHub</a>
     </div>
   </div>
-
-  <figure class="record">
-    <figcaption>One task from a real run on a published .NET library, recorded on 10 August 2026</figcaption>
-    <ol class="track">
-      <li><svg class="yes" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-7"/></svg>Build passed</li>
-      <li><svg class="yes" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-7"/></svg>All 722 tests passed</li>
-      <li class="refused"><svg class="no" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8.5 8.5l7 7M15.5 8.5l-7 7"/></svg><strong>Review rejected it.</strong> The fix could break the build of a project that uses the library. <a href="#evidence">See why</a></li>
-      <li class="turn"><svg class="yes" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12a7 7 0 1 0 2.4-5.3M7.6 2.8v4.2h4.2"/></svg>Sent back with the reviewer’s reasons</li>
-      <li><svg class="yes" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-7"/></svg>Build, tests and review passed</li>
-      <li><svg class="up" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18L18 6M9 6h9v9"/></svg>Committed as <code>54a5909</code> on its own branch</li>
+    <svg class="run wide" viewBox="0 0 1216 684" aria-hidden="true" focusable="false">
+      <path class="gate" d="M590 394V424M590 468V530M590 574V608"/><path class="gate" data-k="hide" data-t="7.8 .2" opacity="0" d="M590 424V468"/><path class="gate" data-k="hide" data-t="2.5 .2" opacity="0" d="M590 530V574"/>
+      <path class="gate" d="M780 394V424M780 468V530M780 574V608"/><path class="gate" data-k="hide" data-t="8.35 .2" opacity="0" d="M780 424V468"/><path class="gate" data-k="hide" data-t="3.9 .2" opacity="0" d="M780 530V574"/>
+      <path class="gate" d="M970 394V424M970 468V608"/><path class="gate" data-k="hide" data-t="8.9 .2" opacity="0" d="M970 424V468"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="0 2.1" d="M66 606C66.4 599 65.3 577 68.2 564.1C71.2 551.1 74.8 537.9 83.9 528.2C93.1 518.5 108.7 509.3 123.1 505.7C137.6 502.2 156.5 502.8 170.6 507C184.7 511.2 199.3 521.1 207.7 530.9C216.2 540.7 221.1 555.1 221.4 565.8C221.7 576.5 216.1 588.5 209.5 595.1C202.9 601.7 190.9 606 182 605.4C173.1 604.8 161.8 599 156.1 591.7C150.3 584.5 146.3 572.1 147.4 561.8C148.5 551.4 154.4 538.3 162.6 529.7C170.8 521 184.4 513.1 196.8 509.8C209.1 506.5 224.9 506.8 236.7 509.9C248.5 513 260.3 520.8 267.3 528.3C274.4 535.7 278.3 546.8 278.9 554.8C279.5 562.9 275.4 571.8 270.9 576.6C266.5 581.5 258.3 583.9 252 583.8C245.7 583.7 237.7 581 233.4 576C229 571.1 225.2 562.1 226 554.1C226.7 546.1 230.8 535.4 237.8 528.1C244.8 520.8 256.5 513.4 267.9 510.5C279.4 507.6 294.6 507.4 306.5 510.6C318.3 513.9 331.2 521.5 339.1 529.8C346.9 538 352.4 550.4 353.5 560.2C354.6 569.9 350.9 581.4 345.6 588.2C340.4 595 329.7 600.8 322 600.9C314.3 601 304.2 595.2 299.5 589C294.8 582.8 292.3 572.1 294 563.6C295.7 555.1 301.9 544.5 309.5 537.9C317.2 531.3 329.4 525.7 340 523.8C350.5 521.8 361.9 522.5 373 526C384.2 529.5 397 537.2 407 545C417 552.8 423.5 566.2 433 573C442.5 579.8 452.2 583.7 464 586C475.8 588.3 490 590.7 504 587C518 583.3 533.7 569.8 548 564C562.3 558.2 575.7 555.7 590 552"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="2.7 .6" d="M590 552C604.3 548.3 618.7 539.7 634 542C649.3 544.3 665.3 561.7 682 566C698.7 570.3 717.7 570.3 734 568C750.3 565.7 764.7 557 780 552"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="4.1 .6" d="M780 552C795.3 547 810.3 537 826 538C841.7 539 858 554 874 558C890 562 908.5 563 922 562C935.5 561 949.5 553.7 955 552"/>
+      <path class="back" pathLength="1" data-k="draw" data-t="5.6 1.4" d="M955 552C954.2 560 956.5 584.7 950 600C943.5 615.3 933.3 633.7 916 644C898.7 654.3 882 658.7 846 662C810 665.3 751 664.5 700 664C649 663.5 593.3 659 540 659C486.7 659 433.3 664 380 664C326.7 664 267.3 660.3 220 659C172.7 657.7 126.7 661.8 96 656C65.3 650.2 50 641.3 36 624C22 606.7 13.3 575.3 12 552C10.7 528.7 16 501.7 28 484C40 466.3 74.7 452.3 84 446"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="7.1 .7" d="M84 446C96.7 444 132.3 433 160 434C187.7 435 218.3 450.5 250 452C281.7 453.5 313.3 443.5 350 443C386.7 442.5 430 448.5 470 449C510 449.5 553.3 446.7 590 446"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="8.0 .35" d="M590 446C626.7 445.3 658.3 445 690 445C721.7 445 748.3 445.7 780 446"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="8.55 .35" d="M780 446C811.7 446.3 848.3 447 880 447C911.7 447 955 446.2 970 446"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="9.1 1.0" d="M970 446H996A24 24 0 0 1 1020 470V474A44 44 0 0 0 1108 474V232A46 46 0 0 1 1124.4 196.8L1196 136.7M1134.2 131.3L1196 136.7L1190.6 198.5"/>
+      <text class="name" x="590" y="376" text-anchor="middle">Build</text><text class="name" x="780" y="376" text-anchor="middle">Tests</text><text class="name" x="970" y="376" text-anchor="middle">Review</text>
+      <text class="one-t" x="440" y="534">First try</text>
+      <g data-k="show" data-t="2.5 0.25"><path class="tick" d="M607 594l6.5 6.5 12 -14"/><text class="one-t" x="634" y="600">Passed</text></g>
+      <g data-k="show" data-t="3.2 0.25"><text class="one-t" x="824" y="600"><tspan data-k="count" data-t="3.2 .7">722</tspan> passed</text></g><g data-k="show" data-t="3.9 0.25"><path class="tick" d="M797 594l6.5 6.5 12 -14"/></g>
+      <g data-k="show" data-t="4.8 0.25"><path class="cross" d="M991.6 543.6l20.8 20.8M1012.4 543.6l-20.8 20.8"/><text class="back-t" x="1026" y="561">Rejected</text></g>
+      <g data-k="show" data-t="5.6 0.25"><text class="back-t" x="262" y="642">Sent back with the reviewer’s reasons</text></g>
+      <g data-k="show" data-t="7.1 0.25"><text class="two-t" x="440" y="424">Second try</text></g>
+      <g data-k="show" data-t="7.8 0.25"><path class="tick" d="M607 422l6.5 6.5 12 -14"/></g><g data-k="show" data-t="8.35 0.25"><path class="tick" d="M797 422l6.5 6.5 12 -14"/></g><g data-k="show" data-t="8.9 0.25"><path class="tick" d="M987 422l6.5 6.5 12 -14"/></g>
+      <g data-k="show" data-t="9.9 0.25"><text class="two-t" x="1084" y="268" text-anchor="end"><tspan>Committed as</tspan><tspan x="1084" dy="1.3em"><tspan class="hash">54a5909</tspan></tspan><tspan x="1084" dy="1.3em">on its own branch</tspan></text></g>
+    </svg>
+    <svg class="run narrow" viewBox="0 0 360 252" aria-hidden="true" focusable="false">
+      <path class="gate" d="M152 76V94M152 122V166M152 194V212"/><path class="gate" data-k="hide" data-t="7.8 .2" opacity="0" d="M152 94V122"/><path class="gate" data-k="hide" data-t="2.5 .2" opacity="0" d="M152 166V194"/>
+      <path class="gate" d="M216 76V94M216 122V166M216 194V212"/><path class="gate" data-k="hide" data-t="8.35 .2" opacity="0" d="M216 94V122"/><path class="gate" data-k="hide" data-t="3.9 .2" opacity="0" d="M216 166V194"/>
+      <path class="gate" d="M280 76V94M280 122V212"/><path class="gate" data-k="hide" data-t="8.9 .2" opacity="0" d="M280 94V122"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="0 2.1" d="M24 205C24.9 201.3 26.6 188.6 29.3 182.7C31.9 176.8 34.8 172.6 39.8 169.6C44.7 166.6 52.7 164.5 59 164.8C65.3 165.1 73 167.9 77.7 171.2C82.4 174.6 86.1 180.5 87.3 184.9C88.4 189.4 86.9 194.9 84.7 197.8C82.4 200.6 77.4 202.6 74 202.1C70.6 201.7 65.9 198.7 64 195.2C62.2 191.8 61.4 185.8 62.8 181.3C64.1 176.8 68.1 171.3 72.4 168.1C76.8 164.9 83.6 162.7 89 162.4C94.4 162.1 100 163.8 104.7 166.2C109.3 168.7 113.3 173.2 117 177C120.7 180.8 123.2 186.7 127 189C130.8 191.3 135.8 192.5 140 191C144.2 189.5 147.3 183 152 180"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="2.7 .6" d="M152 180C156.7 177 162.3 171.7 168 173C173.7 174.3 180.3 185.5 186 188C191.7 190.5 197 189.3 202 188C207 186.7 211 182.5 216 180"/>
+      <path class="one" pathLength="1" data-k="draw" data-t="4.1 .6" d="M216 180C221 177.5 226.3 172 232 173C237.7 174 243.5 184.8 250 186C256.5 187.2 267.5 181 271 180"/>
+      <path class="back" pathLength="1" data-k="draw" data-t="5.6 1.4" d="M271 180C269.5 185.3 266.5 203 262 212C257.5 221 252.3 229.3 244 234C235.7 238.7 227.7 238.8 212 240C196.3 241.2 170.3 241.2 150 241C129.7 240.8 108.3 239.8 90 239C71.7 238.2 52.7 240.5 40 236C27.3 231.5 19.7 223 14 212C8.3 201 6 184 6 170C6 156 8 138.3 14 128C20 117.7 37.3 111.3 42 108"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="7.1 .7" d="M42 108C46.7 107.3 59 103.5 70 104C81 104.5 94.3 110.3 108 111C121.7 111.7 139 108.7 152 108"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="8.0 .35" d="M152 108C165 107.3 175.3 107 186 107C196.7 107 205.3 107.8 216 108"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="8.55 .35" d="M216 108C226.7 108.2 239.3 108 250 108C260.7 108 275 108 280 108"/>
+      <path class="two" pathLength="1" data-k="draw" data-t="9.1 1.0" d="M280 108H294A10 10 0 0 1 304 118V122A13 13 0 0 0 330 122V54A14 14 0 0 1 335 43.3L352 29M327.1 26.8L352 29L349.8 53.9"/>
+      <text class="name" x="152" y="62" text-anchor="middle">Build</text><text class="name" x="216" y="62" text-anchor="middle">Tests</text><text class="name" x="280" y="62" text-anchor="middle">Review</text>
+      <g data-k="show" data-t="2.5 0.25"><path class="tick" d="M162.7 204l4.6 4.6 8.4 -9.8"/></g><g data-k="show" data-t="3.9 0.25"><path class="tick" d="M226.7 204l4.6 4.6 8.4 -9.8"/></g>
+      <g data-k="show" data-t="4.8 0.25"><path class="cross" d="M292.4 173.4l15.2 15.2M307.6 173.4l-15.2 15.2"/></g>
+      <g data-k="show" data-t="7.8 0.25"><path class="tick" d="M162.7 91l4.6 4.6 8.4 -9.8"/></g><g data-k="show" data-t="8.35 0.25"><path class="tick" d="M226.7 91l4.6 4.6 8.4 -9.8"/></g><g data-k="show" data-t="8.9 0.25"><path class="tick" d="M290.7 91l4.6 4.6 8.4 -9.8"/></g>
+    </svg>
+    <ol class="story">
+      <li style="--c:var(--first)">First try: the build passed and all 722 tests passed.</li>
+      <li style="--c:var(--back)">Review rejected it. It was sent back with the reviewer’s reasons.</li>
+      <li style="--c:var(--field-ink)">Second try: the build, the tests and the review passed. It was committed as <code>54a5909</code> on its own branch.</li>
     </ol>
-  </figure>
+  <div class="about">
+    <p>One task from a real run on a published .NET library, recorded on 10 August 2026.</p>
+    <button class="replay" type="button" hidden>Replay the run</button>
+  </div>
 </div>
+</div>
+</div>
+<script>
+(() => {
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const button = document.querySelector('.replay');
+  const parts = [...document.querySelectorAll('.run [data-t]')].map(e => {
+    const [start, length] = e.dataset.t.split(' ').map(Number);
+    return { e, kind: e.dataset.k, start, length };
+  });
+  const end = Math.max(...parts.map(p => p.start + p.length));
+  let now = end, last = 0, frame = 0;
+
+  // Show the drawing as it stands t seconds into the replay. At the end it is the still picture.
+  function draw(t) {
+    for (const { e, kind, start, length } of parts) {
+      const k = Math.min(1, Math.max(0, (t - start) / length));
+      if (kind === 'draw') {
+        e.style.visibility = k > 0 ? '' : 'hidden';
+        e.style.strokeDasharray = k < 1 ? '1 1' : '';
+        e.style.strokeDashoffset = k < 1 ? 1 - k : '';
+      } else if (kind === 'show') e.style.opacity = k;
+      else if (kind === 'hide') e.style.opacity = 1 - k;
+      else e.textContent = Math.round(722 * k);
+    }
+  }
+  function step(time) {
+    now += last ? Math.min(time - last, 100) / 1000 : 0;
+    last = time;
+    if (now >= end) return finish();
+    draw(now);
+    frame = requestAnimationFrame(step);
+  }
+  function play() {
+    cancelAnimationFrame(frame);
+    now = last = 0;
+    draw(0);
+    button.textContent = 'Skip to the end';
+    frame = requestAnimationFrame(step);
+  }
+  function finish() {
+    cancelAnimationFrame(frame);
+    now = end;
+    draw(end);
+    button.textContent = 'Replay the run';
+  }
+
+  button.addEventListener('click', () => now < end ? finish() : play());
+  addEventListener('beforeprint', finish);
+  still.addEventListener('change', () => { finish(); button.hidden = still.matches; });
+  button.hidden = still.matches;
+  if (still.matches || !('IntersectionObserver' in window)) return;
+
+  // Play it once, when most of the drawing is on the screen.
+  draw(0);
+  now = 0;
+  button.textContent = 'Skip to the end';
+  const seen = new IntersectionObserver(entries => {
+    if (!entries.some(x => x.isIntersecting)) return;
+    seen.disconnect();
+    if (now < end) play();
+  }, { threshold: .4 });
+  document.querySelectorAll('.run').forEach(e => seen.observe(e));
+})();
+</script>
+
+<div class="page">
+<section id="evidence">
+  <h2>The tests passed and the fix was wrong</h2>
+  <div class="count">
+    <figure>
+      <svg class="tests" viewBox="0 0 608 304" role="img" aria-label="722 small strokes in 19 rows of 38"><defs><pattern id="t" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M4.5 12L11.5 4" stroke="currentColor" stroke-width="3.6"/></pattern></defs><path fill="url(#t)" d="M0 0H608V304H0Z"/></svg>
+      <figcaption>722 strokes, one for each test that passed on the first try.</figcaption>
+    </figure>
+    <figure>
+      <div class="case"><svg viewBox="-12 -41 373 142" role="img" aria-label="The number minus zero, drawn large"><path d="M0 32H62"/><path d="M42 -29A42 42 0 0 1 84 13V47A42 42 0 0 1 0 47V13A42 42 0 0 1 42 -29Z" transform="translate(103)"/><path d="M0 87v.01" transform="translate(226)"/><path d="M42 -29A42 42 0 0 1 84 13V47A42 42 0 0 1 0 47V13A42 42 0 0 1 42 -29Z" transform="translate(265)"/></svg></div>
+      <figcaption>What none of them covered, and the reviewer found: −0.0 as a constant.</figcaption>
+    </figure>
+  </div>
+  <p class="lead">FluentRoslyn is a published .NET library. The task was to fix a finding from its own code review log. The first attempt built cleanly and passed all 722 tests. The reviewer rejected it, because the fix could break the build of a project that uses the library. The retry got it right. The drawing at the top shows the order of events, not how long each one took.</p>
+  <div class="split">
+    <div>
+      <h3>What was wrong</h3>
+      <p>The fix wrote the number −0.0 as a method call. C# does not accept a method call where it needs a constant. The library itself still compiled, but a project that used it to make a constant of −0.0 would have stopped with a compiler error, <code>CS0133</code>. Before the change, that project would have compiled. The tests did not cover the case.</p>
+    </div>
+    <div>
+      <h3>What happened next</h3>
+      <p>upstroke gave the reviewer’s reasons back to the same agent session. The retry wrote the number in a form that C# accepts as a constant. It passed the build, the tests and the review, and it was committed.</p>
+      <p>The plan had two tasks. Only this one was committed before the run stopped at its budget, after $12.44.</p>
+    </div>
+  </div>
+</section>
 
 <section id="how">
-  <h2>How it works</h2>
+  <h2>The agent does the work. It does not decide when the work is good.</h2>
+  <div class="sides">
+    <div>
+      <svg class="loose" viewBox="0 0 560 72" preserveAspectRatio="xMinYMid meet" aria-hidden="true"><path d="M11 40.8C12.2 40.7 16 40.7 18.4 40.4C20.8 40 23.2 39.6 25.7 38.9C28.1 38.2 30.5 37.2 33.2 36C35.9 34.8 38.6 33.2 41.9 31.6C45.1 30.1 48.8 28.1 52.9 26.7C57 25.3 61.7 23.8 66.5 23.2C71.2 22.6 76.7 22.4 81.5 23.1C86.4 23.8 91.6 25.4 95.6 27.6C99.6 29.7 103.2 32.9 105.5 36C107.8 39.1 109.1 42.9 109.3 45.9C109.6 48.9 108.4 52 106.9 53.9C105.5 55.7 102.7 56.8 100.6 56.9C98.4 57 95.7 55.9 94 54.2C92.2 52.5 90.5 49.7 90 46.6C89.5 43.6 89.6 39.6 90.8 36C92 32.4 94.3 28.2 97.5 24.8C100.6 21.5 105 18.2 109.6 16.1C114.3 14 120.1 12.5 125.4 12.3C130.8 12 136.8 12.9 141.7 14.8C146.7 16.7 151.6 19.9 155 23.4C158.4 26.9 161 31.7 162.1 36C163.2 40.3 162.9 45.3 161.6 49.1C160.3 52.9 157.4 56.7 154.2 59C151.1 61.2 146.6 62.6 142.7 62.6C138.9 62.6 134.4 61.2 131.2 58.9C128.1 56.7 125.2 52.9 123.9 49C122.6 45.2 122.3 40.2 123.4 36C124.6 31.8 127.2 27.1 130.6 23.6C134 20.2 138.8 17.1 143.7 15.4C148.5 13.7 154.4 12.9 159.6 13.2C164.8 13.5 170.4 15 174.9 17.1C179.3 19.2 183.5 22.4 186.5 25.5C189.6 28.7 191.8 32.6 193.1 36C194.4 39.4 194.6 43 194.4 45.8C194.1 48.5 192.9 51 191.6 52.6C190.3 54.1 188.2 55.1 186.5 55C184.9 54.9 182.8 53.9 181.7 52.3C180.7 50.6 179.9 47.8 180.3 45.1C180.7 42.3 182 38.8 184.2 36C186.5 33.2 189.9 30.2 193.6 28.2C197.4 26.1 202.2 24.6 206.8 23.8C211.3 23.1 216.4 23.2 221 23.7C225.5 24.1 230 25.5 234 26.8C237.9 28.1 241.4 30 244.6 31.5C247.8 33 250.4 34.7 253 36C255.5 37.3 257.7 38.4 260 39.3C262.2 40.2 264.3 40.7 266.5 41.1C268.6 41.5 270.8 41.7 273 41.7C275.2 41.7 277.3 41.4 279.7 40.9C282.1 40.4 284.5 39.6 287.3 38.8C290 38 293 36.9 296.3 36C299.6 35.1 303.2 34 306.9 33.3C310.7 32.5 314.8 31.8 318.9 31.4C323 31 327.3 30.7 331.5 30.8C335.7 30.8 340 31.1 344.1 31.6C348.1 32 352.1 32.8 355.9 33.5C359.6 34.2 363.1 35.2 366.4 36C369.7 36.8 372.8 37.7 375.7 38.4C378.5 39.1 381.2 39.7 383.8 40.1C386.4 40.5 388.8 40.7 391.3 40.8C393.8 40.8 396.3 40.7 398.7 40.4C401.1 40.1 403.4 39.8 405.7 39C408.1 38.3 410.2 37.3 412.8 36C415.3 34.7 417.8 32.9 421 31.1C424.2 29.4 427.7 27.1 431.8 25.5C435.9 23.8 440.7 22 445.7 21.3C450.6 20.5 456.3 20.2 461.3 21C466.4 21.8 471.8 23.6 475.9 26.1C479.9 28.6 483.6 32.4 485.7 36C487.7 39.6 488.6 44.2 488.1 47.7C487.7 51.2 485.7 54.9 483.2 57.1C480.8 59.3 476.9 60.7 473.6 60.7C470.4 60.7 466.4 59.3 463.9 57.1C461.4 54.9 459.2 51.2 458.6 47.7C458.1 44.2 458.8 39.6 460.6 36C462.4 32.4 465.9 28.6 469.7 26.1C473.5 23.6 478.6 21.8 483.4 21C488.1 20.2 493.5 20.5 498.1 21.3C502.8 22 507.3 23.8 511.1 25.5C514.9 27.1 518.1 29.4 521 31.1C524 32.9 526.2 34.7 528.6 36C530.9 37.3 532.8 38.3 535.1 39C537.3 39.8 539.4 40.1 541.8 40.4C544.1 40.7 547.8 40.7 549 40.8"/></svg>
+      <h3>The agent</h3>
+      <ul>
+        <li>Edits the files for one task, in a Git worktree made for that task.</li>
+        <li>Asks when it needs a decision.</li>
+        <li>May say that the work is done. upstroke does not go by that.</li>
+      </ul>
+    </div>
+    <div>
+      <svg class="fixed" viewBox="0 0 560 72" preserveAspectRatio="xMinYMid meet" aria-hidden="true"><path d="M8 41H552"/></svg>
+      <h3>upstroke</h3>
+      <ul>
+        <li>Captures the change itself, and does the Git work.</li>
+        <li>Runs your build and test commands on the change, and by default has a model review it.</li>
+        <li>Commits work that passes, and sends back work that fails.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="how">
     <ol class="steps">
       <li><h3>You write a plan</h3><p>It is a Markdown file with one section per task. Say what done means for each task, and settle the open choices while you are still there to settle them.</p></li>
       <li><h3>Each task gets its own worktree</h3><p>The agent edits files in a separate Git worktree. upstroke does the Git work, and it never pushes.</p></li>
-      <li><h3>Your own commands run on the change</h3><p>These are your build and test commands. If you list none, upstroke works them out from <code>Cargo.toml</code>, <code>go.mod</code> or a <code>package.json</code> test script. Any other repository has none, and then no command checks the work, until you add some to <code>upstroke.toml</code>.</p></li>
-      <li><h3>A model reviews the change</h3><p>Review is on by default, and you can turn it off. The reviewer gets the diff that upstroke captured, not the agent’s word for it. If the task ran on the reviewer’s own model, a model from another family reviews it instead. <a href="#limits">That has limits</a>.</p></li>
+      <li><h3>Your own commands run on the change</h3><p>These are your build and test commands. If you list none, upstroke works them out from <code>Cargo.toml</code>, <code>go.mod</code> or a <code>package.json</code> test script. Any other repository has none, and then only the review checks the work, until you add some to <code>upstroke.toml</code>.</p></li>
+      <li><h3>A model reviews the change</h3><p>Review is on by default, and you can turn it off. With no commands and no review, nothing checks the work. The reviewer gets the diff that upstroke captured, not the agent’s word for it. If the task ran on the reviewer’s own model, a model from another family reviews it instead. <a href="#limits">That has limits</a>.</p></li>
       <li><h3>Failed work goes back</h3><p>It returns with the test log or the reviewer’s required changes, and later goes to a stronger model. If that runs out, upstroke asks you. Tasks that do not depend on the answer keep going.</p></li>
-      <li><h3>Passed work lands on its own branch</h3><p>The branch is named <code>upstroke/run-&lt;id&gt;</code>. You read it and decide what to do with it.</p></li>
+      <li><h3>Passed work lands on its own branch</h3><p>The branch is named <code>upstroke/run-&lt;id&gt;</code>, and your own branch is not touched. You read it and decide what to do with it.</p></li>
     </ol>
     <figure class="plan">
       <pre tabindex="0" role="region" aria-label="Example plan"><code>## Design the pagination API
@@ -221,41 +445,31 @@ body>footer p{margin:0 auto 0 0;color:var(--soft)}
      paths=src/api/** --&gt;</code></pre>
       <figcaption>Two tasks from the README’s example plan. The comments are optional. They set things like the order, and the smallest model tier a task may use. They do not show when the plan is rendered.</figcaption>
     </figure>
+  </div>
 </section>
 
-<section id="evidence">
-  <h2>The tests passed and the fix was wrong</h2>
-  <p class="lead">FluentRoslyn is a published .NET library. The task was to fix a finding from its own code review log. The first attempt built cleanly and passed all 722 tests. The reviewer rejected it, and the retry got it right.</p>
-  <div class="split">
-    <div>
-      <h3>What was wrong</h3>
-      <p>The fix wrote the number −0.0 as a method call. C# does not accept a method call where it needs a constant. The library itself still compiled, but a project that used it to make a constant of −0.0 would have stopped with a compiler error, <code>CS0133</code>. Before the change, that project would have compiled. The tests did not cover the case.</p>
-    </div>
-    <div>
-      <h3>What happened next</h3>
-      <p>upstroke gave the reviewer’s reasons back to the same agent session. The retry wrote the number in a form that C# accepts as a constant. It passed the build, the tests and the review, and it was committed.</p>
-      <p>The plan had two tasks. Only this one was committed before the run stopped at its budget, after $12.44.</p>
-    </div>
-  </div>
-  <div class="split second">
-    <div>
-      <h3>A whole plan, task by task</h3>
-      <p>This is a five-task plan from the same day. It ran on a scratch repository made for the test. Review sent three tasks back. One of those also stopped twice to ask the same question. The second time was a defect in upstroke: the reviewer was not shown the answer. That was fixed during the run. All five tasks were committed.</p>
-    </div>
-    <div>
-      <table>
-        <caption class="hide">What happened to each task in the five-task plan, and what it cost</caption>
-        <thead><tr><th scope="col">Task</th><th scope="col">What happened</th><th scope="col">Cost</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">readme</th><td>Passed first time</td><td>$0.53</td></tr>
-          <tr><th scope="row">parse-basic</th><td>Rejected in review, passed on the retry</td><td>$1.20</td></tr>
-          <tr><th scope="row">parse-edges</th><td>Rejected in review, passed on a stronger model</td><td>$1.82</td></tr>
-          <tr><th scope="row">format-policy</th><td>Asked a question, asked it again because of the defect, was rejected in review, then passed on the fourth attempt</td><td>$2.16</td></tr>
-          <tr><th scope="row">changelog</th><td>Passed first time, while <code>format-policy</code> waited for an answer</td><td>$0.33</td></tr>
-        </tbody>
-        <tfoot><tr><td colspan="2">Total at API prices, reviews included</td><td>$6.04</td></tr></tfoot>
-      </table>
-    </div>
+<section id="costs">
+  <h2>A whole plan, task by task</h2>
+  <p class="lead">This is a five-task plan from the same day. It ran on a scratch repository made for the test. Review sent three tasks back. One of those also stopped twice to ask the same question. The second time was a defect in upstroke: the reviewer was not shown the answer. That was fixed during the run. All five tasks were committed.</p>
+  <ul class="key" aria-label="What the bars show">
+    <li><i class="p" aria-hidden="true">✓</i>Passed</li>
+    <li><i class="r" aria-hidden="true">✕</i>Rejected in review</li>
+    <li><i class="q" aria-hidden="true">?</i>Stopped to ask</li>
+    <li>One piece for each attempt. Its length is its cost, review included.</li>
+  </ul>
+  <div class="runs">
+  <table role="table">
+    <caption class="hide">What happened to each task in the five-task plan, and what it cost</caption>
+    <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Task</th><th scope="col" role="columnheader">What happened</th><th scope="col" role="columnheader">Cost</th></tr></thead>
+    <tbody role="rowgroup">
+      <tr role="row"><th scope="row" role="rowheader">readme</th><td role="cell"><span class="bar" aria-hidden="true" style="width:24.5%"><i class="p" style="--v:0.5293">✓</i></span>Passed first time</td><td role="cell">$0.53</td></tr>
+      <tr role="row"><th scope="row" role="rowheader">parse-basic</th><td role="cell"><span class="bar" aria-hidden="true" style="width:55.4%"><i class="r" style="--v:0.6238">✕</i><i class="p" style="--v:0.5739">✓</i></span>Rejected in review, passed on the retry</td><td role="cell">$1.20</td></tr>
+      <tr role="row"><th scope="row" role="rowheader">parse-edges</th><td role="cell"><span class="bar" aria-hidden="true" style="width:84%"><i class="r" style="--v:0.5961">✕</i><i class="p" style="--v:1.2218">✓</i></span>Rejected in review, passed on a stronger model</td><td role="cell">$1.82</td></tr>
+      <tr role="row"><th scope="row" role="rowheader">format-policy</th><td role="cell"><span class="bar" aria-hidden="true" style="width:100%"><i class="q" style="--v:0.0753">?</i><i class="q" style="--v:0.6436">?</i><i class="r" style="--v:0.7143">✕</i><i class="p" style="--v:0.7296">✓</i></span>Asked a question, asked it again because of the defect, was rejected in review, then passed on the fourth attempt</td><td role="cell">$2.16</td></tr>
+      <tr role="row"><th scope="row" role="rowheader">changelog</th><td role="cell"><span class="bar" aria-hidden="true" style="width:15.2%"><i class="p" style="--v:0.3286">✓</i></span>Passed first time, while <code>format-policy</code> waited for an answer</td><td role="cell">$0.33</td></tr>
+    </tbody>
+    <tfoot role="rowgroup"><tr role="row"><td colspan="2" role="cell">Total at API prices, reviews included</td><td role="cell">$6.04</td></tr></tfoot>
+  </table>
   </div>
 </section>
 
@@ -332,11 +546,10 @@ review = { cross_family = false }</code></pre></li>
     </div>
   </div>
 </section>
-
-</main>
 </div>
+</main>
 
-<footer>
+<footer class="top">
   <div class="page">
     <p>upstroke on <code>master</code> is under the Apache License 2.0.</p>
     <a href="https://github.com/sourcemaps/upstroke">GitHub</a>

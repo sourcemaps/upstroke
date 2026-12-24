@@ -11,7 +11,7 @@ use crate::events::{CapacitySnapshot, DesignDefect, PoolExhausted};
 use crate::topology::registry::TaskKey;
 
 pub use self::attempts::{
-    AttemptFinished4, AttemptInterrupted4, AttemptSettlement, AttemptStarted4,
+    AttemptCharged, AttemptFinished4, AttemptInterrupted4, AttemptSettlement, AttemptStarted4,
     CandidateLeaseEffect, CandidatePrepared, DeferWaitElapsed4, FrozenSpawn, GenerationCloseReason,
     GenerationClosed, LeaseDisposition, LeaseGrant, Materialization, RungBinding,
     SettlementTransition, SpawnAdmission, TaskCandidateCreated, TaskDispatched, TaskSpawned,
@@ -67,9 +67,10 @@ pub enum TopologyEventBody {
     DesignDefect { data: DesignDefect },
     MergeVerificationCharged { data: MergeVerificationCharged },
     PlanAmended { data: PlanAmended },
+    AttemptCharged { data: AttemptCharged },
 }
 
-pub const TOPOLOGY_EVENT_KINDS: [&str; 26] = [
+pub const TOPOLOGY_EVENT_KINDS: [&str; 27] = [
     "run_started",
     "run_resumed",
     "task_spawned",
@@ -96,9 +97,10 @@ pub const TOPOLOGY_EVENT_KINDS: [&str; 26] = [
     "design_defect",
     "merge_verification_charged",
     "plan_amended",
+    "attempt_charged",
 ];
 
-pub const TOPOLOGY_TRANSACTION_KINDS: usize = 23;
+pub const TOPOLOGY_TRANSACTION_KINDS: usize = 24;
 
 impl TopologyEventBody {
     pub fn kind(&self) -> &'static str {
@@ -129,6 +131,7 @@ impl TopologyEventBody {
             Self::DesignDefect { .. } => "design_defect",
             Self::MergeVerificationCharged { .. } => "merge_verification_charged",
             Self::PlanAmended { .. } => "plan_amended",
+            Self::AttemptCharged { .. } => "attempt_charged",
         }
     }
 
@@ -155,6 +158,7 @@ impl TopologyEventBody {
             Self::QuestionRaised { data } => Some(data.question.key),
             Self::QuestionAnswered { data } => Some(data.key),
             Self::BudgetExceeded { data } => data.key,
+            Self::AttemptCharged { data } => Some(data.key),
             Self::MergeVerificationUnavailable { .. }
             | Self::MergeVerificationInterrupted { .. }
             | Self::MergeVerificationCharged { .. }
@@ -186,6 +190,7 @@ impl TopologyEventBody {
             | Self::AttemptStarted { .. }
             | Self::AttemptFinished { .. }
             | Self::AttemptInterrupted { .. }
+            | Self::AttemptCharged { .. }
             | Self::GenerationClosed { .. }
             | Self::DeferWaitElapsed { .. }
             | Self::CandidatePrepared { .. }

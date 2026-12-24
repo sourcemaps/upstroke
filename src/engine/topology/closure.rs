@@ -90,7 +90,8 @@ impl InFlight {
                     lease: *lease,
                     detail: "the run halted while this attempt was in flight: the coordinator \
                              cancelled its pipeline and the Runner terminated its processes \
-                             before this was appended; the spend is unknown"
+                             before this was appended; what it spent beyond any \
+                             `attempt_charged` before this is unknown"
                         .to_owned(),
                 },
             },

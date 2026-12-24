@@ -241,6 +241,7 @@ pub(super) fn run_attempt(
                     reviews_dir: &cx.paths.reviews(),
                     stem: format!("{}-{}", cx.stem, cx.attempt),
                     timeout: cx.review_pass_timeout,
+                    spent: None,
                 },
                 cx.runner,
                 &review::ReviewInvocations {

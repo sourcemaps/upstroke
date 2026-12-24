@@ -21,19 +21,19 @@
 #
 #   prefix                     lane           lenses                 review effort                    must fix before ready
 #   -------------------------  -------------  ---------------------  -------------------------------  ---------------------
-#   feature/<slug>             feature        frontier + regression  max                              P0-P1 (+ security-trust P2)
-#   refactor/<slug>            refactor       frontier               max                              P0-P1 (+ security-trust P2)
-#   ci/<slug>                  ci             frontier               max                              P0-P1 (+ security-trust P2)
-#   gate/<slug>                gate           frontier               max                              P0-P1 (+ security-trust P2)
-#   standards/<slug>           standards      frontier               high                             P0-P2
-#   docs/<slug>                docs           frontier               low                              P0-P1 (+ security-trust P2)
-#   findings/<slug>            findings       frontier               low                              P0-P1 (+ security-trust P2)
-#   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
-#   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
-#   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2
-#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2
-#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2, plus the P3
-#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max         rule below
+#   feature/<slug>             feature        frontier + regression  max                              P0-P1 (+ security-trust P2, P3)
+#   refactor/<slug>            refactor       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   ci/<slug>                  ci             frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   gate/<slug>                gate           frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   standards/<slug>           standards      frontier               high                             P0-P2 (+ security-trust P3)
+#   docs/<slug>                docs           frontier               low                              P0-P1 (+ security-trust P2, P3)
+#   findings/<slug>            findings       frontier               low                              P0-P1 (+ security-trust P2, P3)
+#   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2, P3)
+#   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2 (+ security-trust P3)
+#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               high                             P0-P2 (+ security-trust P3)
+#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2 (+ security-trust P3)
+#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category high
 #
 # A `findings/` pull request touches findings/ and nothing else, which is what makes its
 # `low` review safe -- the limit is enforced by validate-pr-branch.sh and not here. THE REVIEW OF A
@@ -41,12 +41,10 @@
 # That is the review's brief rather than an effort level, so it is stated here and carried by the
 # script that writes the brief; `effort_for findings` answers `low` and nothing more.
 #
-# THE P3 RULE (owner, 2026-09-08). A P3 lane is ready when its review carries no P0, P1 or P2 and
-# three P3s or fewer -- and a P3 carrying a failing test, reproduction or mutation witness is fixed
-# whatever the count (MAINTAINING.md step 5), so the tolerance is three UNWITNESSED P3s. It replaces
-# "ready only on a PASS", which could only ever be reached by looping reviews. It is a count and not
-# a severity, so it is not in `must_fix_for`'s answer; scripts/pr-ready-audit.sh applies it to the
-# `fix-p3` lane and is the only place it is applied.
+# THE P3 RULE (owner, 2026-12-22). In every lane a `security-trust` P3 is fixed before the merge and
+# any other P3 is not recorded, with the exceptions MAINTAINING.md step 5 names. It turns on a
+# category and not on a severity, so it is not in `must_fix_for`'s answer; scripts/pr-ready-audit.sh
+# applies it.
 #
 # ELEVEN LANES, ONE PER ROW. `fix-P0/` and `fix-P1/` share a row and so share the lane `fix-p0p1`;
 # `fix-P3/` and `bulk-fix-P3/` share a row and so share `fix-p3`. Thirteen prefixes, eleven lanes,
@@ -100,9 +98,9 @@ lane_list() {
 # space-separated list, tested by the caller as `[[ " $must_fix " == *" $sev "* ]]`.
 #
 # This function returns the unconditional severity set alone (`P0 P1` vs `P0 P1 P2`). Category-
-# conditional blocking -- specifically that every `security-trust` P2 is must-fix in every lane
-# (owner, 2026-12-15) -- is enforced in `scripts/pr-ready-audit.sh`, so callers such as fix-brief
-# generators must not read `P0 P1` here as permission to defer a `security-trust` P2.
+# conditional blocking -- specifically that every `security-trust` P2 or P3 is must-fix in every lane
+# (owner, 2026-12-15 and 2026-12-22) -- is enforced in `scripts/pr-ready-audit.sh`, so callers such as
+# fix-brief generators must not read this set as permission to defer a `security-trust` P2 or P3.
 #
 # A LANE THIS DOES NOT KNOW IS NOT A LANE WITH NOTHING TO FIX IN IT. An empty must-fix set makes
 # EVERY severity deferrable -- `[[ "  " == *" P1 "* ]]` is false -- which is the permissive answer,
@@ -118,18 +116,13 @@ must_fix_for() {
 
 # may_accept_for <lane>: the severities that may be recorded as `accepted-risk` and accepted with
 # no manual read -- accepted only when the ledger row records the review's severity and matches any
-# category the review recorded, with a findings/ file omitted ONLY for a P3 when both the review
-# JSON and the ledger row classify the finding in one of the seven non-`security-trust` categories
-# -- as a space-separated list, tested by the caller the way `must_fix_for`'s is:
+# category the review recorded, with exactly one findings/ file -- as a space-separated list,
+# tested by the caller the way `must_fix_for`'s is:
 # `[[ " $may_accept " == *" $sev "* ]]`.
 #
-# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14 and 2026-12-15):
-# - A P3, in every lane, recorded with `disposition: accepted-risk` in the pull request body's
-#   ledger table, is accepted without the owner's read when its row records the review's severity
-#   (and agrees with any category the review JSON records). When both the review JSON and the
-#   ledger row classify that P3 in one of the seven non-`security-trust` categories, the ledger row
-#   is the sole record and no file under `findings/` is required; uncategorised reviews,
-#   `security-trust` findings, and `deferred` findings still require one file each.
+# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14, 2026-12-15 and 2026-12-22):
+# - No P3, in any lane: the audit drops or blocks one the review categorises, and one it does not
+#   waits for a person.
 # - A non-`security-trust` P2, in lanes whose `must_fix_for` is `P0 P1` (`feature`, `refactor`,
 #   `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), recorded with `disposition: accepted-risk`, is
 #   accepted without the owner's read when BOTH the review JSON and the ledger row classify it in
@@ -141,20 +134,20 @@ must_fix_for() {
 #   by `must_fix_for` (and excluded from `may_accept_for` here as defence in depth).
 # - A `rejected` row is never answered here at all.
 #
-# THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a finding
-# carrying a failing test, reproduction or mutation witness, and a `MUST` deviation, are fixed
-# whatever their severity (MAINTAINING.md step 5). scripts/pr-ready-audit.sh blocks both, and moves
-# on to the next finding, before it ever asks this -- so a witnessed or `MUST` P2/P3 is never
-# accepted here, and a caller that consulted this first would be accepting what step 5 says is
-# fixed.
+# THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a `MUST`
+# deviation at any severity, and a finding the audit does not drop that carries a failing test,
+# reproduction or mutation witness, are fixed (MAINTAINING.md step 5). scripts/pr-ready-audit.sh
+# blocks both, and moves on to the next finding, before it ever asks this -- so a witnessed or `MUST`
+# P2 is never accepted here, and a caller that consulted this first would be accepting what step 5
+# says is fixed.
 #
 # A LANE THIS DOES NOT KNOW IS REFUSED, for `must_fix_for`'s reason turned round: an answer invented
 # for a caller that cannot be answered is an acceptance nobody ruled on. Every lane `lane_for`
 # returns is answered below; anything else is non-zero, and the audit blocks on it.
 may_accept_for() {
   case "${1:-}" in
-    feature|refactor|ci|gate|docs|findings|fix-p0p1) echo "P2 P3" ;;
-    standards|fix-p2|bulk-fix-p2|fix-p3)             echo "P3" ;;
+    feature|refactor|ci|gate|docs|findings|fix-p0p1) echo "P2" ;;
+    standards|fix-p2|bulk-fix-p2|fix-p3)             echo "" ;;
     *) return 1 ;;
   esac
 }
@@ -186,17 +179,18 @@ lenses_for() {
 # documentation contract and a P3 anywhere else is code.
 #
 # FAIL EXPENSIVE, NEVER CHEAP. `effort_for fix-p3` with no branch answers `max`. A caller that
-# forgets to pass the branch must not be CHEAPENED into a low review by its own omission; the only
-# way to reach `low` here is to name a branch that says `docs-contract`.
+# forgets to pass the branch must not be CHEAPENED into a lower review by its own omission; the only
+# way to reach `low` here is to name a branch that says `docs-contract`, and the only way to reach
+# `high` is to name one that starts with `fix-P3/` or `bulk-fix-P3/`. Any other name answers `max`.
 #
 # THE CATEGORY IS THE ONE THE NAME BEGINS WITH, and it is one rule for both P3 prefixes.
 # `fix-P3/` names always carry a category -- the grammar is `<category>_<desc>` -- and a
 # `bulk-fix-P3/` slug is hyphen-joined words that may begin with one and may not:
 #
 #   fix-P3/docs-contract_stale-comment     docs-contract   low
-#   fix-P3/correctness_a-bad-thing         correctness     max
+#   fix-P3/correctness_a-bad-thing         correctness     high
 #   bulk-fix-P3/docs-contract-sweep        docs-contract   low
-#   bulk-fix-P3/misc-cleanup               none            max
+#   bulk-fix-P3/misc-cleanup               none            high
 #
 # THE CATEGORY ENDS AT A WORD BOUNDARY -- a `_`, a `-`, or the end of the name -- and not at an
 # arbitrary byte. `<slug>` is lower-case words joined by single hyphens, so "begins with a category
@@ -206,7 +200,7 @@ lenses_for() {
 # word nobody chose, and the cheap review is the answer that has to be earned.
 #
 # Only `docs-contract` is tested, because it is the only category the table treats differently: a
-# name that begins with any of the other seven and a name that begins with none both answer `max`,
+# P3 name that begins with any of the other seven and one that begins with none both answer `high`,
 # and writing the seven out would be seven arms that change no answer. The eight are the ones
 # .github/scripts/validate-pr-branch.sh, .github/scripts/validate-pr-body.sh, and
 # scripts/pr-review-parse.py already share -- `correctness`, `crash-consistency`, `security-trust`,
@@ -215,9 +209,9 @@ lenses_for() {
 effort_for() {
   local lane="${1:-}" branch="${2:-}" rest
   case "$lane" in
-    feature|refactor|ci|gate|fix-p0p1|bulk-fix-p2) echo max ;;
-    standards|fix-p2)                              echo high ;;
-    docs|findings)                                 echo low ;;
+    feature|refactor|ci|gate|fix-p0p1) echo max ;;
+    standards|fix-p2|bulk-fix-p2)      echo high ;;
+    docs|findings)                     echo low ;;
     fix-p3)
       if [[ -z "$branch" ]]; then
         echo max
@@ -226,7 +220,12 @@ effort_for() {
       rest="${branch#*/}"
       case "$rest" in
         docs-contract|docs-contract_*|docs-contract-*) echo low ;;
-        *) echo max ;;
+        *)
+          case "$branch" in
+            fix-P3/*|bulk-fix-P3/*) echo high ;;
+            *) echo max ;;
+          esac
+          ;;
       esac
       ;;
     *) return 1 ;;
@@ -262,17 +261,17 @@ lane_vocabulary() {
     "    fix-P0/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
     "    fix-P1/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
     "    fix-P2/<category>_<desc>   fix-p2       lenses frontier             review high  fix P0-P2" \
-    "    bulk-fix-P2/<slug>         bulk-fix-p2  lenses frontier             review max   fix P0-P2" \
+    "    bulk-fix-P2/<slug>         bulk-fix-p2  lenses frontier             review high  fix P0-P2" \
     "    fix-P3/<category>_<desc>   fix-p3       lenses frontier             review by category, below" \
     "    bulk-fix-P3/<slug>         fix-p3       lenses frontier             review by category, below" \
     "" \
     "  A fix-P3 or bulk-fix-P3 name that BEGINS WITH the category docs-contract is reviewed at" \
-    "  low effort; every other category, and a name carrying none, is reviewed at max. The" \
+    "  low effort; every other category, and a name carrying none, is reviewed at high. The" \
     "  category ends at a word boundary, so docs-contract-sweep begins with it and" \
     "  docs-contractual does not." \
     "" \
-    "  Both P3 rows fix P0-P2, plus the P3 rule: a review carrying no P0, P1 or P2 and three" \
-    "  UNWITNESSED P3s or fewer. A P3 carrying a witness is fixed whatever the count." \
+    "  Both P3 rows fix P0-P2, and in every lane a security-trust P3 is fixed and any other P3" \
+    "  is not recorded, with the exceptions MAINTAINING.md step 5 names." \
     "" \
     "  There is no default lane. .github/scripts/validate-pr-branch.sh refuses a head branch" \
     "  outside this vocabulary, and MAINTAINING.md states the rule."

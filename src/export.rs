@@ -1953,6 +1953,23 @@ mod tests {
             self.push(stamped(ts, body));
         }
 
+        #[track_caller]
+        fn interrupt(&mut self, ts: &str, key: TaskKey, generation: u32) {
+            use crate::topology::events::{
+                AttemptInterrupted4, AttemptNumber, GenerationId, LeaseDisposition,
+            };
+            let body = TopologyEventBody::AttemptInterrupted {
+                data: AttemptInterrupted4 {
+                    key,
+                    generation: GenerationId(generation),
+                    attempt: AttemptNumber(1),
+                    lease: LeaseDisposition::PredictedReleased,
+                    detail: "the attempt ended before it settled".to_owned(),
+                },
+            };
+            self.push(stamped(ts, body));
+        }
+
         fn exported(&self) -> (String, String, Vec<String>) {
             let loaded = load(&self.root, RUN_ID).expect("the schema-4 run exports");
             let text = |format: Format| {
@@ -1991,6 +2008,134 @@ mod tests {
             (UNAMENDED_JSONL, UNAMENDED_CSV)
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    fn charged_at(
+        ts: &str,
+        key: TaskKey,
+        generation: u32,
+        cost_usd: Option<f64>,
+        review_usd: Option<f64>,
+    ) -> TopologyEvent {
+        use crate::topology::events::{AttemptCharged, AttemptNumber, GenerationId};
+        let body = TopologyEventBody::AttemptCharged {
+            data: AttemptCharged {
+                key,
+                generation: GenerationId(generation),
+                attempt: AttemptNumber(1),
+                cost_usd,
+                reviews: vec![events::ReviewRecord {
+                    pass: "review".to_owned(),
+                    agent: "copilot".to_owned(),
+                    model: "gpt".to_owned(),
+                    adapter: None,
+                    preflight_cli_version: None,
+                    effort: Some(Effort::Medium),
+                    pool: Some("copilot-pro".to_owned()),
+                    cost_usd: review_usd,
+                    outcome: ReviewPassOutcome::Passed,
+                }],
+            },
+        };
+        stamped(ts, body)
+    }
+
+    #[test]
+    fn a_schema_4_charge_prices_its_interrupted_row_and_nothing_else() {
+        use crate::topology::events::SettlementTransition::Retry;
+        let export = |charged: bool| {
+            let mut run = Schema4Export::started("2026-11-02T09:00:00Z");
+            run.dispatch("2026-11-02T09:01:00Z", BETA, 0);
+            run.start_attempt("2026-11-02T09:01:05Z", BETA, 0, 0);
+            run.fail_closed("2026-11-02T09:13:00Z", BETA, 0, 0, Retry);
+            run.dispatch("2026-11-02T09:13:05Z", ALPHA, 0);
+            run.start_attempt("2026-11-02T09:13:10Z", ALPHA, 0, 0);
+            if charged {
+                let ts = "2026-11-02T09:20:00Z";
+                run.push(charged_at(ts, ALPHA, 0, Some(0.5), Some(0.25)));
+            }
+            run.interrupt("2026-11-02T09:20:05Z", ALPHA, 0);
+            run.dispatch("2026-11-02T09:21:00Z", ALPHA, 1);
+            run.start_attempt("2026-11-02T09:21:05Z", ALPHA, 1, 0);
+            run.interrupt("2026-11-02T09:30:00Z", ALPHA, 1);
+            run.dispatch("2026-11-02T09:31:00Z", BETA, 1);
+            run.start_attempt("2026-11-02T09:31:05Z", BETA, 1, 0);
+            if charged {
+                let ts = "2026-11-02T09:40:00Z";
+                run.push(charged_at(ts, BETA, 1, Some(1.5), None));
+            }
+            let (jsonl, csv, warnings) = run.exported();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let rows = jsonl
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("a JSONL row"))
+                .collect::<Vec<_>>();
+            (rows, csv_records(&csv))
+        };
+        let (mut expected, plain_table) = export(false);
+        let (rows, table) = export(true);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(table.first(), plain_table.first(), "no column is added");
+
+        let settled_at = json!("2026-11-02T09:20:05Z");
+        for (index, finished_at, usd, review_usd) in [
+            (1, settled_at, json!(0.5), json!(0.25)),
+            (3, Value::Null, json!(1.5), Value::Null),
+        ] {
+            let row = &mut expected[index];
+            assert_eq!(row["outcome"], "interrupted", "{row}");
+            assert_eq!(row["attempt_finished_at"], finished_at, "{row}");
+            for unknown in ["cost_usd", "usage", "duration_ms"] {
+                assert_eq!(row[unknown], Value::Null, "{unknown}: {row}");
+            }
+            assert_eq!(row["reviews"], json!([]), "{row}");
+            row["cost_usd"] = usd;
+            row["reviews"] = json!([{
+                "pass": "review",
+                "adapter_id": "copilot",
+                "adapter_cli_version": null,
+                "model": "gpt",
+                "effort": "medium",
+                "pool": "copilot-pro",
+                "cost_usd": review_usd,
+                "outcome": "passed",
+            }]);
+        }
+        assert_eq!(
+            rows, expected,
+            "a charge changes the price and the reviews of its own row alone"
+        );
+    }
+
+    #[test]
+    fn a_log_with_a_second_charge_for_one_attempt_is_not_exported() {
+        let mut run = run_l();
+        let charge = charged_at("2026-11-02T09:30:00Z", ALPHA, 1, Some(0.5), Some(0.25));
+        run.push(charge.clone());
+        let (jsonl, _, _) = run.exported();
+        assert_eq!(
+            jsonl.lines().count(),
+            3,
+            "the premise: one charge exports: {jsonl}"
+        );
+
+        let path = rundir::public_dir(&run.root, RUN_ID).join(rundir::EVENT_LOG);
+        let mut log = fs::read(&path).expect("read the run's log");
+        serde_json::to_writer(&mut log, &charge).expect("the charge serializes");
+        log.push(b'\n');
+        fs::write(&path, log).expect("write the second charge");
+        let refusal = match load(&run.root, RUN_ID) {
+            Ok(loaded) => panic!(
+                "a log that charges one attempt twice exported {} row(s)",
+                loaded.rows.len()
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refusal.contains("an `attempt_charged` already records")
+                && refusal.contains("count it twice"),
+            "{refusal}"
+        );
     }
 
     fn amended_at(ts: &str, id: &str, edits: &[(TaskKey, &str, usize, &str)]) -> TopologyEvent {

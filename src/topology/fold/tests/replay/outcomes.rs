@@ -123,6 +123,7 @@ fn grid_state(
             lease: GenerationLease::Own,
             attempts: 1,
             candidate: None,
+            spend_recorded: None,
         };
         let generations = &mut run.tasks[MID.index()].generations;
         match blocker {

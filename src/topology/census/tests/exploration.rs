@@ -522,3 +522,67 @@ fn a_verification_deferred_candidate_is_a_deferred_state_with_a_way_out() {
         );
     }
 }
+
+#[test]
+fn a_verification_and_a_declined_question_reach_one_state_in_either_order() {
+    const STARTED: &str = "merge_verification_started/bet/g0";
+    const DECLINED: &str = "question_answered/declined/aleph";
+    let mut trace = vec![run_started_event_for(PlanShape::Join)];
+    for key in [ALEPH, BET] {
+        let fold = replayed_for(PlanShape::Join, &trace);
+        trace.extend([
+            dispatch(key, 0),
+            attempt_started(&fold, key, 0, 1),
+            candidate_prepared(key, 0, 1),
+            candidate_created(key, 0),
+        ]);
+    }
+    trace.push(raised_question(ALEPH));
+    let census = Census::explore(
+        replayed_for(PlanShape::Join, &trace),
+        trace,
+        CensusBounds::default(),
+        |_| {
+            vec![
+                Candidate::new(
+                    STARTED,
+                    verification_started(
+                        0,
+                        BET,
+                        0,
+                        "prepared/0",
+                        sha("moved-head"),
+                        sha("proposal-bet"),
+                    ),
+                ),
+                Candidate::new(
+                    DECLINED,
+                    answer(
+                        ALEPH,
+                        &QuestionId::from("q-raised-aleph"),
+                        crate::topology::events::Answer4::Declined {
+                            decline_halts_run: false,
+                        },
+                    ),
+                ),
+            ]
+        },
+    );
+    assert!(!census.truncated());
+
+    let after = |id: usize, label: &str| {
+        census
+            .outgoing(id)
+            .find(|transition| &*transition.label == label)
+            .and_then(|transition| match transition.outcome {
+                TransitionOutcome::Accepted { to } => Some(to),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("state {id} does not accept {label}"))
+    };
+    assert_eq!(
+        after(after(0, STARTED), DECLINED),
+        after(after(0, DECLINED), STARTED)
+    );
+    assert_eq!(census.states().len(), 4);
+}

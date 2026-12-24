@@ -41,6 +41,11 @@ impl RunState {
                 self.charged = Some(data.sequence);
             }
             TopologyEventBody::PlanAmended { data } => self.apply_plan_amended(data),
+            TopologyEventBody::AttemptCharged { data } => {
+                if let Some(generation) = self.open_generation_mut(data.key) {
+                    generation.spend_recorded = Some(data.attempt);
+                }
+            }
             TopologyEventBody::MergePrepared { data } => self.apply_merge_prepared(data),
             TopologyEventBody::MergeRejected { data } => self.apply_merge_rejected(data),
             TopologyEventBody::TaskMerged { data } => self.apply_task_merged(data),
@@ -143,6 +148,7 @@ impl RunState {
                 lease,
                 attempts: 0,
                 candidate: None,
+                spend_recorded: None,
             });
         }
     }

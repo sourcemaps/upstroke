@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::capacity::protocol::Token;
+use crate::catalog::known_models;
 
 fn tok(text: &str) -> Token {
     Token::new(text).expect("valid test token")
@@ -163,7 +164,7 @@ pub(super) fn run_prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidenc
             &codex_model,
             &close_msg(Outcome::Held, None, Some(partial_no_cw))
         ),
-        BurnEvidence::LowerBound(675_000)
+        BurnEvidence::LowerBound(2_500_000)
     );
     // Both None -> Unknown
     assert_eq!(
@@ -172,8 +173,35 @@ pub(super) fn run_prop_01_burn_evidence_e2_fixtures_disjoint_pricing_and_evidenc
     );
 }
 
+pub(super) fn run_astra_6_3_prices_disjoint_text_tokens_by_name_or_digest() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    let usage = |cache_write| {
+        TokenUsage::new(tc(1_000), tc(10), cache_write, tc(100), tc(5)).expect("valid token usage")
+    };
+    let row = codex_rates("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000);
+    for name in [Name::of("gpt-6.3-astra"), digest_of("gpt-6.3-astra")] {
+        assert_eq!(lookup_model_rates("codex", &name), Some(row));
+        for (cost, tokens, expected) in [
+            // The writes are worth 500 micros at the low rate and 1,000 at the high one.
+            (None, Some(usage(tc(50))), LowerBound(8_940)),
+            (None, Some(usage(tc(0))), Complete(8_440)),
+            (None, Some(usage(None)), LowerBound(8_440)),
+            (None, None, Unknown),
+            (Some(77), Some(usage(tc(50))), Complete(77)),
+        ] {
+            let close = close_msg(Outcome::Held, cost, tokens);
+            assert_eq!(
+                burn_evidence("codex", &name, &close),
+                expected,
+                "{name:?}, cost {cost:?}, {tokens:?}"
+            );
+        }
+    }
+}
+
 pub(super) fn run_pricing_table_covers_every_catalogued_model_by_text_and_sha256() {
-    assert_eq!(MODEL_RATES.len(), 19);
+    assert_eq!(MODEL_RATES.len(), 20);
     let mut seen = BTreeSet::new();
     for entry in MODEL_RATES {
         assert!(seen.insert(entry.model), "duplicate model {}", entry.model);
@@ -281,11 +309,250 @@ pub(super) fn run_every_claude_model_is_priced_at_its_list_rates() {
     );
 }
 
-pub(super) fn run_only_claude_models_have_two_cache_write_rates() {
+/// Model, input, lowest cache write, highest cache write, cache read, output and
+/// `short_request_max`.
+type ListedRow = (&'static str, u64, u64, u64, u64, u64, Option<u64>);
+
+fn listed_rows(wanted: impl Fn(&str) -> bool) -> Vec<ListedRow> {
+    MODEL_RATES
+        .iter()
+        .filter(|row| wanted(row.model))
+        .map(|row| {
+            (
+                row.model,
+                row.input_nano,
+                row.cache_write_min_nano,
+                row.cache_write_nano,
+                row.cache_read_nano,
+                row.output_nano,
+                row.short_request_max,
+            )
+        })
+        .collect()
+}
+
+pub(super) fn run_every_codex_model_is_priced_at_its_list_rates() {
+    let codex = known_models("codex");
+    let limit = Some(272_000);
+    // Input, 30-minute cache write, 12-hour cache write, cache read and output.
+    assert_eq!(
+        listed_rows(|model| codex.contains(&model)),
+        [
+            ("gpt-5.6-sol", 5_000, 6_250, 12_500, 500, 30_000, limit),
+            ("gpt-6-astra", 10_000, 12_500, 25_000, 1_000, 50_000, limit),
+            ("gpt-6.2-sol", 2_000, 2_500, 5_000, 100, 10_000, limit),
+            ("gpt-6.2-astra", 8_000, 10_000, 20_000, 400, 40_000, limit),
+            ("gpt-6.3-astra", 8_000, 10_000, 20_000, 400, 40_000, limit),
+        ]
+    );
+}
+
+pub(super) fn run_a_codex_close_that_may_hold_a_long_request_is_a_lower_bound() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let evidence = |agent, model, (input, cache_read), cost| {
+        let tokens = TokenUsage::new(tc(input), tc(10), tc(0), tc(cache_read), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, cost, Some(tokens));
+        burn_evidence(agent, &Name::of(model), &close)
+    };
+    // Input and cache reads: 272,000 tokens in all, then one more.
+    let (at_limit, over_limit) = ((271_900, 100), (271_901, 100));
+    for (counts, cost, expected) in [
+        (at_limit, None, Complete(2_175_640)),
+        (over_limit, None, LowerBound(2_175_648)),
+        ((1_000, 271_000), None, Complete(116_800)),
+        ((1_000, 271_001), None, LowerBound(116_800)),
+        (over_limit, Some(77), Complete(77)),
+    ] {
+        let actual = evidence("codex", "gpt-6.3-astra", counts, cost);
+        assert_eq!(actual, expected, "{counts:?}, cost {cost:?}");
+    }
+    for model in known_models("codex") {
+        let pair = [at_limit, over_limit].map(|counts| evidence("codex", model, counts, None));
+        assert!(
+            matches!(pair, [Complete(_), LowerBound(_)]),
+            "{model}: {pair:?}"
+        );
+    }
+    // This row has no limit.
+    let unlimited = evidence("copilot", "gpt-5.3-codex", over_limit, None);
+    assert_eq!(unlimited, Complete(475_984));
+}
+
+pub(super) fn run_a_reported_cost_is_capped_at_the_highest_price_its_counts_can_have() {
+    use BurnEvidence::Complete;
+
+    // Model, input, output, cache reads, cost and evidence.
+    for (model, input, output, cache_read, cost, expected) in [
+        // Within the request limit the cap is at the listed rates.
+        ("gpt-6.3-astra", 200_000, 1_000, 0, 1_640_000, 1_640_000),
+        ("gpt-6.3-astra", 200_000, 1_000, 0, 1_640_001, 1_640_000),
+        // One request may have held all 300,000 tokens, at long-request rates.
+        ("gpt-6.3-astra", 300_000, 1_000, 0, 4_860_000, 4_860_000),
+        ("gpt-6.3-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
+        ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_000, 4_860_000),
+        ("gpt-6.2-astra", 300_000, 1_000, 0, 4_860_001, 4_860_000),
+        // One cache read is worth a fifth of a micro-dollar, which rounds down.
+        ("claude-opus-5-6", 0, 0, 1, 1, 0),
+        ("claude-opus-5-6", 0, 0, 1, 2, 0),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(output), tc(0), tc(cache_read), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(cost), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of(model), &close),
+            Complete(expected),
+            "{model}, cost {cost}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_a_cost_is_dropped_only_when_the_lowest_price_of_its_counts_is_over_the_limit() {
+    use BurnEvidence::{Complete, Unknown};
+
+    // Model and cost.
+    let gemini = ("gemini-3.1-pro", 600_000_000_000);
+    let opus = ("claude-opus-5-6", 800_000_000_000);
+    // Input, cache writes and evidence.
+    for ((model, cost), input, writes, expected) in [
+        // A million input tokens cost $2 in short requests and $4 in long ones.
+        (gemini, 300_000_000_000, 0, Complete(600_000_000_000)),
+        (gemini, 500_000_000_000, 0, Complete(600_000_000_000)),
+        (gemini, 500_000_000_001, 0, Unknown),
+        // A million writes cost $5 if kept for five minutes and $8 for an hour.
+        (opus, 0, 150_000_000_000, Complete(800_000_000_000)),
+        (opus, 0, 200_000_000_000, Complete(800_000_000_000)),
+        (opus, 0, 200_000_000_001, Unknown),
+    ] {
+        let tokens =
+            TokenUsage::new(tc(input), tc(0), tc(writes), tc(0), None).expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(cost), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of(model), &close),
+            expected,
+            "{model}, cost {cost}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_a_lowest_price_is_rounded_down_before_it_is_compared_with_the_limit() {
+    use BurnEvidence::{Complete, Unknown};
+
+    // Input, cache writes, cache reads and evidence.
+    for (input, writes, reads, expected) in [
+        // The input or the writes alone are worth exactly $1,000,000 at the lowest
+        // rates, and each cache read adds 0.2 micro-dollars.
+        (250_000_000_000, 0, 4, Complete(800_000_000_000)),
+        (250_000_000_000, 0, 5, Unknown),
+        (0, 200_000_000_000, 4, Complete(800_000_000_000)),
+        (0, 200_000_000_000, 5, Unknown),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(0), tc(writes), tc(reads), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, Some(800_000_000_000), Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of("claude-opus-5-6"), &close),
+            expected,
+            "{tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_reasoning_tokens_are_priced_as_output_only_when_the_total_is_missing() {
+    use BurnEvidence::{Complete, LowerBound, Unknown};
+
+    // Agent, model and input.
+    let codex = ("codex", "gpt-6.2-sol", tc(160_000));
+    let opus = ("claude-code", "claude-opus-5-6", tc(1_000));
+    // Cost, output, reasoning and evidence.
+    for ((agent, model, input), cost, output, reasoning, expected) in [
+        // The input is worth 320,000 micros and 8,000 output tokens are worth 80,000.
+        (codex, None, None, tc(8_000), LowerBound(400_000)),
+        (codex, None, tc(8_000), tc(8_000), Complete(400_000)),
+        (codex, None, tc(8_000), None, Complete(400_000)),
+        // The counts are worth at least 24,000 micros, so a lower cost contradicts them.
+        (opus, Some(23_999), None, tc(1_000), Unknown),
+        (opus, Some(24_000), None, tc(1_000), Complete(24_000)),
+    ] {
+        let tokens =
+            TokenUsage::new(input, output, tc(0), tc(0), reasoning).expect("valid token usage");
+        let close = close_msg(Outcome::Held, cost, Some(tokens));
+        assert_eq!(
+            burn_evidence(agent, &Name::of(model), &close),
+            expected,
+            "{model}, cost {cost:?}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_every_gemini_model_is_priced_at_its_list_rates() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    let limit = Some(200_000);
+    // Input, the one cache-write rate twice, cache read and output.
+    assert_eq!(
+        listed_rows(|model| model.starts_with("gemini-")),
+        [
+            ("gemini-3.1-pro", 2_000, 2_000, 2_000, 200, 12_000, limit),
+            ("gemini-4-hydrogen", 1_500, 1_500, 1_500, 75, 7_500, None),
+            ("gemini-4-carbon", 4_000, 4_000, 4_000, 200, 20_000, None),
+            ("gemini-4-neon", 3_000, 3_000, 3_000, 150, 15_000, None),
+        ]
+    );
+    for (input, cache_write, expected) in [
+        (200_000, 0, Complete(400_120)),
+        (200_001, 0, LowerBound(400_122)),
+        // Cache writes count towards the limit too.
+        (100_000, 100_001, LowerBound(400_122)),
+    ] {
+        let tokens = TokenUsage::new(tc(input), tc(10), tc(cache_write), tc(0), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, None, Some(tokens));
+        assert_eq!(
+            burn_evidence("copilot", &Name::of("gemini-3.1-pro"), &close),
+            expected,
+            "{tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_every_long_request_rate_is_its_list_price() {
+    let long: Vec<_> = MODEL_RATES
+        .into_iter()
+        .filter(|row| row.short_request_max.is_some())
+        .map(long_request_rates)
+        .map(|row| {
+            (
+                row.model,
+                row.input_nano,
+                row.cache_write_min_nano,
+                row.cache_write_nano,
+                row.cache_read_nano,
+                row.output_nano,
+            )
+        })
+        .collect();
+    // Input, lowest cache write, highest cache write, cache read and output.
+    assert_eq!(
+        long,
+        [
+            ("gpt-5.6-sol", 10_000, 12_500, 25_000, 1_000, 45_000),
+            ("gpt-6-astra", 20_000, 25_000, 50_000, 2_000, 75_000),
+            ("gpt-6.2-sol", 4_000, 5_000, 10_000, 200, 15_000),
+            ("gpt-6.2-astra", 16_000, 20_000, 40_000, 800, 60_000),
+            ("gpt-6.3-astra", 16_000, 20_000, 40_000, 800, 60_000),
+            ("gemini-3.1-pro", 4_000, 4_000, 4_000, 400, 18_000),
+        ]
+    );
+}
+
+pub(super) fn run_only_claude_and_codex_models_have_two_cache_write_rates() {
+    let codex = known_models("codex");
     for row in MODEL_RATES {
         assert_eq!(
             row.cache_write_min_nano != row.cache_write_nano,
-            row.model.starts_with("claude-"),
+            row.model.starts_with("claude-") || codex.contains(&row.model),
             "{}",
             row.model
         );
@@ -320,6 +587,27 @@ pub(super) fn run_cache_writes_kept_for_an_unknown_time_prove_only_the_five_minu
             burn_evidence("claude-code", &Name::of("claude-opus-5-6"), &close),
             expected,
             "cost {cost:?}, {tokens:?}"
+        );
+    }
+}
+
+pub(super) fn run_a_cache_write_is_a_lower_bound_even_if_its_prices_round_to_the_same_amount() {
+    use BurnEvidence::{Complete, LowerBound};
+
+    // Cache writes and evidence.
+    for (writes, expected) in [
+        // Worth 105,000.8 micros.
+        (0, Complete(105_000)),
+        // Worth 105,002.05 micros if kept for five minutes and 105,002.8 for an hour.
+        (1, LowerBound(105_002)),
+    ] {
+        let tokens = TokenUsage::new(tc(100_000), tc(1_000), tc(writes), tc(8), None)
+            .expect("valid token usage");
+        let close = close_msg(Outcome::Held, None, Some(tokens));
+        assert_eq!(
+            burn_evidence("claude-code", &Name::of("claude-haiku-4-5"), &close),
+            expected,
+            "{writes} cache writes"
         );
     }
 }

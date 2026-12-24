@@ -332,6 +332,18 @@ fn assert_checkout_is(worktree: &Path, expected: &BTreeMap<String, Vec<u8>>, lab
 /// The budget is `fixture::KillBudget`: the median of three probe picks
 /// after a discarded warm-up, re-aimed inside every pick that completed
 /// before its kill (sized against macOS slow-child observations).
+///
+/// From the ninth spawn on, while no kill so far has landed while the pick
+/// was writing, the kill is not timed: it waits for the worktree's
+/// `index.lock`, which git takes at the start of the pick, before it changes
+/// anything (`KillableGitChild::run_until_exists`). The ladder alone cannot
+/// promise such a kill on hosted macOS, where the pick writes for less time
+/// than two picks differ by, so every fraction can miss the write. Nor on
+/// Windows, where only a pick that finishes before its kill lengthens the
+/// ladder, so once the ladder is short every kill lands before the first
+/// write and nothing lengthens it again. The floor therefore shows that a
+/// pick killed under way, with its own state left behind, was recovered. It
+/// does not show that the ladder reached one, nor how far that pick had got.
 #[test]
 fn sampled_repair_materialization_child_kills_every_residue_classified_and_recovered() {
     use crate::workspace_manager::fixture::{KillBudget, KillableGitChild, died_by_kill, time_git};
@@ -399,8 +411,16 @@ fn sampled_repair_materialization_child_kills_every_residue_classified_and_recov
             .expect("sample worktree");
 
         let aim = budget.aim(sample % SAMPLING_N, SAMPLING_N);
+        let index_lock = (sample >= SAMPLING_N && !kills.iter().any(KilledSample::while_writing))
+            .then(|| {
+                crate::workspace_manager::fixture::registration_of(&run.fixture.manager, &worktree)
+                    .join("index.lock")
+            });
         let mut child = KillableGitChild::spawn(&worktree, &argv);
-        let ran = child.run_until(aim);
+        let ran = match &index_lock {
+            Some(lock) => child.run_until_exists(lock),
+            None => child.run_until(aim),
+        };
         let running_at_kill = ran.is_none();
         let status = child.wait();
         let killed = died_by_kill(&status);
@@ -484,7 +504,11 @@ fn sampled_repair_materialization_child_kills_every_residue_classified_and_recov
             .expect("scrub the sample intent");
 
         timeline.push(format!(
-            "sample {sample}: aimed at {aim:?}, {}{}",
+            "sample {sample}: {}, {}{}",
+            match index_lock {
+                Some(_) => "aimed at its index lock".to_owned(),
+                None => format!("aimed at {aim:?}"),
+            },
             match (ran, child.kill_error()) {
                 (Some(ran), _) => format!("completed in {ran:?}"),
                 (None, _) if killed => format!("killed, the kill returned at {fired}"),

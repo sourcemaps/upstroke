@@ -10,6 +10,8 @@ struct StoppedInItsWait {
     at: TearAt,
     torn: Torn,
     finish_at_shutdown: bool,
+    /// The tasks whose attempts have a charge recorded after the shutdown, in order.
+    charged: &'static [u32],
 }
 
 fn stopped_in_its_wait(
@@ -70,11 +72,23 @@ fn stopped_in_its_wait(
             "no wait of a registry access the coordinator made slept on its thread"
         );
         let events = wide.run.events();
+        let after = events
+            .get(at_shutdown..)
+            .expect("the log holds what it held at the shutdown");
+        let appended: Vec<Result<u32, &str>> = after
+            .iter()
+            .map(|event| match &event.body {
+                TopologyEventBody::AttemptCharged { data } => Ok(data.key.0),
+                other => Err(other.kind()),
+            })
+            .collect();
+        let expected: Vec<Result<u32, &str>> = stop.charged.iter().copied().map(Ok).collect();
         assert_eq!(
-            events.len(),
-            at_shutdown,
-            "nothing was appended after the wait answered the shutdown: {:?}",
-            kinds_of(events.get(at_shutdown..).unwrap_or_default())
+            appended,
+            expected,
+            "nothing but these tasks' charges was appended after the wait answered the \
+             shutdown: {:?}",
+            kinds_of(after)
         );
         published_as_the_log_authorizes(&wide);
         assert!(wide.run.invocations_balance(), "{warnings}");
@@ -122,6 +136,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_dispatchs_head_check_dispatches_a
             at: TearAt::Fold(attempt_started_of(0)),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         two_held,
         first_released,
@@ -150,6 +165,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_dispatchs_intent_starts_no_attemp
             at: TearAt::Fold(task_dispatched_of(1)),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         two_held,
         first_released,
@@ -242,6 +258,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_slow_dispatchs_intent_starts_no_a
             at: TearAt::Fold(task_dispatched_of(1)),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         move |tag| {
             let wide = two_held(tag);
@@ -299,6 +316,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_continued_dispatchs_wait_starts_n
             at: TearAt::Access(attempt_started_of(0), 1),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         |tag| {
             let tasks = [
@@ -376,6 +394,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_retrys_wait_starts_no_retry() {
             at: TearAt::Fold(retained_attempt_finished_of_beta),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[1],
         },
         two_held_gated(&[(0, 1)]),
         beta_settles_first,
@@ -398,6 +417,8 @@ pub(super) fn run_a_shutdown_answered_inside_a_settlements_wait_promotes_nothing
             at: TearAt::Access(attempt_started_of(1), 1),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            // Beta's settlement is the transition that stopped, and alpha was at its first gate.
+            charged: &[0, 1],
         },
         two_held_gated(&[]),
         beta_settles_first,
@@ -426,6 +447,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_verifications_wait_starts_no_retr
             at: TearAt::Access(retained_attempt_finished_of_beta, 2),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[1],
         },
         two_held_gated(&[(0, 1)]),
         |hooks| alpha_waits_for_the_tear(hooks.planted()),
@@ -448,6 +470,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_repairs_wait_starts_no_repair_att
             at: TearAt::Access(repair_dispatched, 4),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         |tag| {
             let tasks = [
@@ -493,6 +516,7 @@ pub(super) fn run_a_shutdown_answered_inside_an_integrations_decision_prepares_a
             at: TearAt::Access(candidate_created_of_beta, 3),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[1],
         },
         two_held_gated(&[]),
         beta_settles_first,
@@ -511,6 +535,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_publications_wait_publishes_nothi
             at: TearAt::Fold(merge_prepared_of_beta),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[1],
         },
         two_held_gated(&[]),
         beta_settles_first,
@@ -529,6 +554,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_publications_swap_recheck_publish
             at: TearAt::Access(merge_prepared_of_beta, 2),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[1],
         },
         two_held_gated(&[]),
         beta_settles_first,
@@ -547,6 +573,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_stale_picks_wait_classifies_nothi
             at: TearAt::Access(candidate_created_of_gamma, 7),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         |tag| {
             let tasks = [
@@ -573,6 +600,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_closures_wait_closes_nothing_furt
             at: TearAt::Fold(attempt_interrupted),
             torn: Torn::GitdirMissing,
             finish_at_shutdown: true,
+            charged: &[],
         },
         halting_on_gamma,
         |_| Box::new(gamma_halts_while_alpha_gates),
@@ -596,6 +624,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_finalizations_wait_finalizes_noth
             at: TearAt::Fold(run_finished),
             torn: Torn::CommondirEmpty,
             finish_at_shutdown: true,
+            charged: &[],
         },
         two_held,
         first_released,
@@ -618,6 +647,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_finalizations_scrub_discovery_fin
             at: TearAt::Access(run_finished, 1),
             torn: Torn::GitdirUnreadable,
             finish_at_shutdown: true,
+            charged: &[],
         },
         two_held,
         first_released,
@@ -639,6 +669,7 @@ pub(super) fn run_a_shutdown_answered_inside_a_final_sweeps_wait_removes_nothing
             at: TearAt::Access(run_finished, 6),
             torn: Torn::GitdirUnreadable,
             finish_at_shutdown: true,
+            charged: &[],
         },
         two_held,
         first_released,

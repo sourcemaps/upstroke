@@ -8,7 +8,7 @@ mod classify;
 mod coordinator;
 mod options;
 mod preflight;
-mod report;
+pub(crate) mod report;
 mod resume;
 mod run_exclusion;
 pub(crate) mod topology;
