@@ -58,10 +58,11 @@
   its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
   A program that applies a target to another folder than the link's own is not covered. An absolute
   target always counts as outside, the null device too. A link that takes more than 64 links to come
-  to its end always counts, whoever made it, and so does one that goes round in a loop with a `..`
-  on its way, unless each of its links leads straight to the next. So does one whose way meets the
-  same link twice in the same text, or has more than 4,095 bytes of targets on it (1,023 on macOS):
-  older versions of `realpath -m` go wrong there. A folder or a link in that checkout whose path is
+  to its end always counts, whoever made it, and so does one that goes round in a loop, and one
+  whose way meets a link under another spelling than the checkout has, meets the same link twice in
+  the same text, or has more than 4,095 bytes of targets on it (1,023 on macOS): programs go wrong
+  there. While such a link is in the repository, every change with gates fails. The failure names
+  it, and you have to correct it or take it out. A folder or a link in that checkout whose path is
   too long for the system to look at fails the change too, whoever made it. Any other link you
   committed yourself does not count while no change alters it or a name on its way. Where that
   cannot be told, it does: when the change holds a file name with a backslash or without UTF-8,

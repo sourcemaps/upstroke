@@ -64,14 +64,15 @@ meant: a few links that each go through the next one twice take more steps than 
 In a repository that holds such a link, every change fails until the link is taken out or made to
 take fewer.
 
-The same holds for a link that goes round in a loop when a target on its way has a `..` and
-something comes after a link on it, such as `loop/../file.txt` where `loop` is a link to itself.
-Programs leave a loop at different links, so the check cannot know which names they pass after it.
-No system opens such a link, except one that goes round only by the text of its targets: with
-`current` a link to `releases/v2` and `config` one to `current/../config/prod`, the system opens
-`config`, but Node's `realpathSync` does not come to an end (tried with Node 22). A loop whose links
-each lead straight to the next does not count. In a repository that holds one that counts, every
-change that has gates fails until the operator takes it out.
+The same holds for a link that goes round in a loop, also for one that leads to itself. Programs
+leave a loop at different links, and Python's `realpath` takes what comes after a double slash there
+for a whole path: `packages` as a link to `packages//home/x` ends at `/home/x` (Python 3.12). No
+system opens such a link, except one that goes round only by the text of its targets: with `current`
+a link to `releases/v2` and `config` one to `current/../config/prod`, the system opens `config`, but
+Node's `realpathSync` does not come to an end (tried with Node 22). In a repository that holds a
+loop, every change that has gates fails until the operator takes it out. The failure lists the links
+of the loop and those that lead to it, ten at most, each with its target. The ones to take out are
+those that lead back to themselves.
 
 The same holds for a link whose way meets one link twice in the same text, which is one target with
 what was still to come after it. `realpath -m` of GNU coreutils 8.32 takes that for a loop, keeps
@@ -82,6 +83,13 @@ macOS. That program keeps the text it still has to read in a buffer as long as a
 When a text does not fit, it loses what was still to come, and can take a link for one of a loop
 after that. The check adds up whole targets, so it also counts a link whose texts would each have
 fit.
+
+The same holds for a link whose way meets another link under a spelling the checkout does not list:
+another case, another Unicode form, a short name of Windows. Spell the target as the checkout lists
+it. A folder or a file under another spelling is no reason. On a volume that stores names in another
+form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled
+right. On Windows a target with `"`, `*`, `:`, `<`, `>`, `?`, `|` or a control character counts as
+leading out. What the programs of Cygwin and MSYS do with such names was read, not tried.
 
 ## A path that is too long to look at
 
