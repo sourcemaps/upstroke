@@ -10,7 +10,8 @@ use crate::gates::{self, ShellGate, ShellKind};
 use crate::ir::Plan;
 use crate::rundir::RunPaths;
 use crate::runner::container::resolve::{
-    MountContext, RepositoryGit, mount_label, refuse_excluded, refuse_recorded_targets,
+    MountContext, MountExclusion, RepositoryGit, canonical_spelling, mount_label, refuse_excluded,
+    refuse_recorded_targets,
 };
 use crate::topology::events::RunStarted4;
 use crate::topology::fold::FrozenInputs;
@@ -279,14 +280,63 @@ fn checkout_mount_context(
         &git_dir,
         std::env::var_os(crate::workspace_manager::COMMON_DIR).as_deref(),
     )?;
-    MountContext::bind(
+    let context = MountContext::bind(
         repo_root,
         RepositoryGit {
             git_dir: &git_dir,
             common_dir: &common_dir,
         },
         private_root,
-    )
+    )?;
+    // The program follows a link in `runs`, so what it leads to is a run's private half that lies
+    // outside every entry the context has.
+    let linked_runs = linked_entries(&private_root.join("runs"))?
+        .iter()
+        .map(|link| canonical_spelling(link))
+        .collect();
+    Ok(context.withholding(LINKED_RUN, linked_runs))
+}
+
+const LINKED_RUN: MountExclusion = MountExclusion::PrivateEntry(
+    "a run's private half, which a link in the private root's `runs` names",
+);
+
+/// The paths of the direct entries of `directory` that are links, by the listing's own file type,
+/// which follows nothing and counts a Windows junction as a link.
+///
+/// A directory that does not exist has no entries, and an entry that vanishes during the listing
+/// counts as none.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Io`] for `directory` when it cannot be listed to its end, or for an entry
+/// whose type cannot be read, so that a partial listing never reads as a complete one.
+fn linked_entries(directory: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
+    let unlisted = |source| UpstrokeError::Io {
+        path: directory.to_path_buf(),
+        source,
+    };
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unlisted(error)),
+    };
+    let mut links = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(unlisted)?;
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => links.push(entry.path()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpstrokeError::Io {
+                    path: entry.path(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(links)
 }
 
 pub(super) fn effective_common_dir(

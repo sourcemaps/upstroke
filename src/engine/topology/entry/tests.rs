@@ -490,3 +490,79 @@ const _: () = {
     const fn assert_sync<T: ?Sized + Sync>() {}
     assert_sync::<container_runtime::Armed>();
 };
+
+/// A run's folder in the private root's `runs` may be a link to storage elsewhere, and what it
+/// leads to is that run's private half: a mount that is it, lies inside it or contains it is
+/// refused, and one beside it is not.
+#[test]
+fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
+    use crate::runner::container::resolve::{canonical_spelling, refuse_excluded};
+    use crate::workspace_manager::fixture::{create_dir, git, link_directory};
+
+    let tree = scratch("entry-linked-run-folder");
+    // On Windows the canonical spelling leaves out the verbatim prefix, which the command behind
+    // `link_directory` does not take.
+    let root = canonical_spelling(tree.path());
+    let repo = root.join("repo");
+    let private_root = root.join("private");
+    let runs = private_root.join("runs");
+    let elsewhere = root.join("elsewhere");
+    let kept = elsewhere.join("kept");
+    let inside = kept.join("inside");
+    let beside = elsewhere.join("beside");
+    for directory in [&repo, &private_root, &inside, &beside] {
+        create_dir(directory);
+    }
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let selection = config::RunnerSelection {
+        kind: RunnerKind::Container,
+        image: Some("ghcr.io/example/upstroke-runner:entry".to_owned()),
+        credential_volumes: BTreeMap::new(),
+        mounts: vec![config::RunnerMount {
+            source: kept.clone(),
+            target: "/data".to_owned(),
+            read_only: true,
+        }],
+        from_config: true,
+    };
+
+    let mut wrong = Vec::new();
+    let mut ask = |stage: &str, relations: [Option<&str>; 4]| {
+        let context = mount_context(&selection, &repo, &private_root)
+            .unwrap_or_else(|error| panic!("{stage}: the mount context binds: {error}"));
+        for (source, relation) in [&kept, &inside, &elsewhere, &beside]
+            .into_iter()
+            .zip(relations)
+        {
+            let expected = relation.map(|relation| {
+                format!(
+                    "its source {relation} `{}`, a run's private half, which a link in the \
+                     private root's `runs` names",
+                    canonical_spelling(&kept).display()
+                )
+            });
+            let got = refuse_excluded(source, context.excluded());
+            let right = match (&got, &expected) {
+                (Ok(()), None) => true,
+                (Err(reason), Some(expected)) => reason.contains(expected),
+                _ => false,
+            };
+            if !right {
+                wrong.push(format!(
+                    "{stage}: `{}` was to get {expected:?} and got {got:?}",
+                    source.display()
+                ));
+            }
+        }
+    };
+
+    ask("no `runs`", [None; 4]);
+    create_dir(&runs.join("01ORDINARYRUN"));
+    ask("an ordinary run folder", [None; 4]);
+    link_directory(&kept, &runs.join("01LINKEDRUN"));
+    ask(
+        "a linked run folder",
+        [Some("is"), Some("lies inside"), Some("contains"), None],
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

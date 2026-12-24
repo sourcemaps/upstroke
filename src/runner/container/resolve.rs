@@ -283,6 +283,16 @@ impl MountContext {
         })
     }
 
+    /// Adds an entry of `exclusion` for each of `paths` to a bound context, after the entries it
+    /// has. A context that is not bound stays so: it accepts no mount at all.
+    #[must_use]
+    pub(crate) fn withholding(mut self, exclusion: MountExclusion, paths: Vec<PathBuf>) -> Self {
+        if let Some(excluded) = &mut self.excluded {
+            excluded.extend(paths.into_iter().map(|path| (exclusion, path)));
+        }
+        self
+    }
+
     #[must_use]
     pub fn excluded(&self) -> &[(MountExclusion, PathBuf)] {
         self.excluded.as_deref().unwrap_or_default()
