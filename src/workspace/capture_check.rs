@@ -21,6 +21,10 @@ const GITLINK_MODE: &[u8] = b"160000";
 /// The name of the entry that makes a directory a Git repository.
 const DOT_GIT: &str = ".git";
 
+/// The longest name, in bytes, that Linux and macOS state (`NAME_MAX`).
+#[cfg(unix)]
+const LONGEST_NAME: usize = 255;
+
 /// What [`Workspace::repository_problem`] found in a worktree.
 pub(crate) enum RepositoryAnswer {
     /// A repository, or a place that cannot be looked at: the sentence for
@@ -92,10 +96,10 @@ impl Workspace {
     ///    leading directory at a time from the root and never through a link,
     ///    as Git itself walks it. Only two failures of a look on that walk
     ///    mean that nothing stands at a place: that it does not exist
-    ///    (`NotFound`, `NotADirectory`), and that a name in it is longer than
-    ///    the file system can hold, because nothing can stand under such a
-    ///    name. Every other failure is refused as well, naming the recorded
-    ///    path and the failure, because what stands behind it cannot be told:
+    ///    (`NotFound`, `NotADirectory`), and that its last name, of more than
+    ///    255 bytes, is too long, because nothing can stand at such a name.
+    ///    Every other failure is refused as well, naming the recorded path and
+    ///    the failure, because what stands behind it cannot be told:
     ///    a place the engine may not look at (`PermissionDenied`), a path too
     ///    long as a whole for the system, which Git reaches from the
     ///    worktree's root and so something can stand there, and any other.
@@ -238,24 +242,24 @@ impl Workspace {
     }
 
     /// The third question's walk over the paths the index records, each path
-    /// once however many stages record it. Each leading directory is looked
-    /// at with `symlink_metadata`, from the root down, and a leading directory
+    /// once however many stages record it. Each leading directory is looked at
+    /// with `symlink_metadata`, from the root down, and a leading directory
     /// found real is remembered and not looked at again, so no path is ever
     /// resolved through a link. A path is gone when a leading directory is
     /// missing or is no real directory, when nothing stands at it, or when a
-    /// real directory stands in its place; that directory is looked into for
-    /// an entry named `.git`, and the first path where one stands is the
-    /// answer. Anything else at the path, a link among them, is there, and
-    /// the paths still there are the answer when no repository stands at any
-    /// path. Two failures of a look alone mean that nothing stands at a place,
-    /// as [`looked_at`] reads them: the place does not exist (`NotFound`,
-    /// `NotADirectory`), or a name in it is longer than the file system can
-    /// hold, so nothing can stand under it. The first look that fails in any
-    /// other way, on the way to a path, at the path or into the directory
-    /// that stands at it, ends the walk, naming the recorded path and the
-    /// failure; a path too long as a whole for the system is among them,
-    /// because Git reaches it from the worktree's root and something can
-    /// stand there. No failed look ends the run.
+    /// real directory stands in its place; that directory is looked into for an
+    /// entry named `.git`, and the first path where one stands is the answer.
+    /// Anything else at the path, a link among them, is there, and the paths
+    /// still there are the answer when no repository stands at any path. Two
+    /// failures of a look alone mean that nothing stands at a place, as
+    /// [`looked_at`] reads them: the place does not exist (`NotFound`,
+    /// `NotADirectory`), or its last name, of more than 255 bytes, is too long,
+    /// so nothing can stand there. The first look that fails in any other way,
+    /// on the way to a path, at the path or into the directory that stands at
+    /// it, ends the walk, naming the recorded path and the failure; a path too
+    /// long as a whole for the system is among them, because Git reaches it
+    /// from the worktree's root and something can stand there. No failed look
+    /// ends the run.
     fn repository_in_a_recorded_place<'a>(
         &self,
         recorded: &[Recorded<'a>],
@@ -351,8 +355,8 @@ enum Looked {
     /// Something, a link read as a link.
     Found(Metadata),
     /// Nothing, from one of two failures alone: the place does not exist
-    /// (`NotFound`, `NotADirectory`), or a name in it is longer than the file
-    /// system can hold, so nothing can stand under it.
+    /// (`NotFound`, `NotADirectory`), or its last name, of more than 255 bytes,
+    /// is too long, so nothing can stand there.
     Nothing,
     /// The look failed with this error, and the failure does not say that
     /// nothing stands there: the engine may not look (`PermissionDenied`),
@@ -418,14 +422,15 @@ fn recorded_entries(listing: &[u8]) -> Result<Vec<Recorded<'_>>, UpstrokeError> 
 
 /// What stands at `path` itself, a link read as a link (`symlink_metadata`).
 /// Two failures of the look alone are [`Looked::Nothing`]: that nothing
-/// stands at `path` (`NotFound`, `NotADirectory`), and that a name in it is
-/// longer than the file system can hold, because nothing can stand under
-/// such a name. Every other failure is [`Looked::Refused`] with its error,
-/// which the walk asks about and never reads as "nothing": the engine may not
-/// look (`PermissionDenied`, a sentence of its own), `path` is too long as a
-/// whole for the system, which is not "nothing" because Git reaches the
-/// recorded path from the worktree's root and something can stand there, or
-/// the look failed in another way. No failure is an error of the run.
+/// stands at `path` (`NotFound`, `NotADirectory`), and that its last name, of
+/// more than 255 bytes, is too long, because nothing can stand at such a name
+/// (`a_name_is_too_long`). Every other failure is [`Looked::Refused`] with
+/// its error, which the walk asks about and never reads as "nothing": the
+/// engine may not look (`PermissionDenied`, a sentence of its own), `path` is
+/// too long as a whole for the system, which is not "nothing" because Git
+/// reaches the recorded path from the worktree's root and something can stand
+/// there, or the look failed in another way. No failure is an error of the
+/// run.
 fn looked_at(path: &Path) -> Looked {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => Looked::Found(metadata),
@@ -438,22 +443,27 @@ fn looked_at(path: &Path) -> Looked {
     }
 }
 
-/// Whether `failed`, a failed look at `path`, failed because a name in
-/// `path` is longer than the file system can hold. A name too long and a path
-/// too long as a whole fail with one code, whose number differs between Unix
-/// systems, so the code is read from a look at 128 KiB of slashes: a path of
-/// slashes alone holds no name, and what is refused there is the path as a
-/// whole. A failure with another code, or with none, is no name's. A failure
-/// with that code is told apart by a look at as many slashes as `path` has
-/// bytes, which no name can make fail: refused with the same code, `path` is
-/// too long as a whole and the answer is no; otherwise a name in `path` alone
-/// is at fault and the answer is yes. When the look at 128 KiB of slashes
-/// gives no code, the answer is no, and on a system other than Unix it is
-/// always no.
+/// Whether `failed`, a failed look at `path`, means that nothing can stand at
+/// `path` because its last name is too long. The walk looks at one name at a
+/// time below a folder it found real, so no earlier name can be at fault. The
+/// answer is yes only when that last name is longer than 255 bytes, the
+/// longest name Linux and macOS state (`NAME_MAX`), and the path as a whole is
+/// not too long. A shorter name that a file system refuses is a refused look.
+///
+/// A name too long and a path too long as a whole fail with one code, whose
+/// number differs between Unix systems, so the code is read from a look at
+/// 128 KiB of slashes: a path of slashes alone holds no name, and what is
+/// refused there is the path as a whole. A failure with another code, or with
+/// none, is no name's. A failure with that code is told apart by a look at as
+/// many slashes as `path` has bytes, which no name can make fail: refused
+/// with the same code, `path` is too long as a whole and the answer is no.
+/// When the look at 128 KiB of slashes gives no code, the answer is no, and
+/// on a system other than Unix it is always no.
 #[cfg(unix)]
-fn a_name_is_too_long(path: &Path, failed: &std::io::Error) -> bool {
+pub(super) fn a_name_is_too_long(path: &Path, failed: &std::io::Error) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
+    let last_name = path.file_name().map_or(0, |name| name.as_bytes().len());
     let code_of_slashes = |count: usize| {
         std::fs::symlink_metadata("/".repeat(count))
             .err()
@@ -463,6 +473,7 @@ fn a_name_is_too_long(path: &Path, failed: &std::io::Error) -> bool {
         return false;
     };
     failed.raw_os_error() == Some(too_long)
+        && last_name > LONGEST_NAME
         && code_of_slashes(path.as_os_str().as_bytes().len()) != Some(too_long)
 }
 

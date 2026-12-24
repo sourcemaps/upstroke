@@ -1580,6 +1580,51 @@ fn a_capture_passes_a_recorded_name_no_folder_can_hold() {
     );
 }
 
+/// A look that fails as too long means that nothing can stand at the path
+/// only when the path's last name is longer than 255 bytes and the path as a
+/// whole is not too long. Each path is handed with the error the system itself
+/// gives for a name of 300 bytes, because a file system with a shorter limit
+/// than the system's is no part of a test machine.
+#[cfg(unix)]
+#[test]
+fn a_too_long_look_means_nothing_only_for_a_last_name_over_255_bytes() {
+    use crate::workspace::capture_check::a_name_is_too_long;
+
+    let (_tree, repo) = temp_repo("capture-too-long-look");
+    let too_long = fs::symlink_metadata(repo.join("a".repeat(300)))
+        .expect_err("no folder holds a name of 300 bytes");
+    let folders = "/d".repeat(64 * 1024);
+    for (what, path, nothing) in [
+        ("short names", "/tracked/inside.txt".to_owned(), false),
+        (
+            "a folder's name of 300 bytes and a short last name",
+            format!("/{}/inside.txt", "b".repeat(300)),
+            false,
+        ),
+        (
+            "a last name of 255 bytes",
+            format!("/tracked/{}", "a".repeat(255)),
+            false,
+        ),
+        (
+            "a last name of 256 bytes",
+            format!("/tracked/{}", "a".repeat(256)),
+            true,
+        ),
+        (
+            "a last name of 300 bytes on a path too long as a whole",
+            format!("{folders}/{}", "a".repeat(300)),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            a_name_is_too_long(Path::new(&path), &too_long),
+            nothing,
+            "{what}"
+        );
+    }
+}
+
 /// A recorded path that only its absolute form makes too long for the system:
 /// Git reaches it from the worktree's root, writes it and would run its
 /// filter, so the capture asks about it.
