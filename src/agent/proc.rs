@@ -8472,7 +8472,7 @@ mod termination {
             assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
             let stopped = waited_within(pid, libc::WUNTRACED, ISOLATED_CHILD_COLLECTION_BOUND);
             assert!(
-                stopped.is_some_and(|status| libc::WIFSTOPPED(status)),
+                matches!(stopped, Some(status) if libc::WIFSTOPPED(status)),
                 "the reaper {pid} stopped: {stopped:?}"
             );
             report(&format!("stopped reaper {pid}"));
@@ -8625,7 +8625,7 @@ mod termination {
             assert_eq!(unsafe { libc::kill(stand_in, libc::SIGSTOP) }, 0);
             let stopped = waited_within(stand_in, libc::WUNTRACED, ISOLATED_CHILD_COLLECTION_BOUND);
             assert!(
-                stopped.is_some_and(|status| libc::WIFSTOPPED(status)),
+                matches!(stopped, Some(status) if libc::WIFSTOPPED(status)),
                 "the stand-in {stand_in} stopped: {stopped:?}"
             );
             let reaper = a_container_reaper_that_acknowledges(stand_in);
@@ -8660,7 +8660,7 @@ mod termination {
             assert_eq!(unsafe { libc::kill(stand_in, libc::SIGSTOP) }, 0);
             let stopped = waited_within(stand_in, libc::WUNTRACED, ISOLATED_CHILD_COLLECTION_BOUND);
             assert!(
-                stopped.is_some_and(|status| libc::WIFSTOPPED(status)),
+                matches!(stopped, Some(status) if libc::WIFSTOPPED(status)),
                 "the stand-in {stand_in} stopped: {stopped:?}"
             );
             let mut reaper = a_container_reaper_that_acknowledges(stand_in);

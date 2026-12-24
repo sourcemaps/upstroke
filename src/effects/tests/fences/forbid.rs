@@ -61,6 +61,15 @@ fn fences_that_deny_where_forbid_would_compile(sources: &[(String, String)]) -> 
         .collect();
     let mut wrong = Vec::new();
     for (path, source) in sources {
+        for lint in USED_GOVERNED_LINTS {
+            if crate::effects::lint_levels::file_level_lint_resolution(source, lint).undecided {
+                wrong.push(format!(
+                    "{path}: the file-level attributes leave the level of `{lint}` undecided, so no \
+                     census can read this file as fenced; write the lint with `clippy::`, under no \
+                     condition other than `test`"
+                ));
+            }
+        }
         let read: BTreeSet<&'static str> = USED_GOVERNED_LINTS
             .iter()
             .filter(|lint| {
@@ -226,6 +235,31 @@ pub(in crate::effects::tests) fn the_fence_rule_names_a_deny_that_could_forbid_a
             "{spelling:?}: {named:#?}"
         );
     }
+
+    let mut unreported = Vec::new();
+    for path in ["src/a.rs", "src/a/tests.rs", "examples/a.rs"] {
+        for fence in [
+            "#![deny(disallowed_methods)]\n",
+            "#![forbid(disallowed_methods)]\n",
+            "#![deny(all)]\n",
+            "#![forbid(all)]\n",
+            "#![deny(style)]\n",
+            "#![cfg_attr(not(test), deny(disallowed_methods))]\n",
+        ] {
+            let source = format!(
+                "{fence}#[expect(clippy::disallowed_methods, reason = \"site 1 of 1\")]\nfn go() {{}}\n"
+            );
+            let named =
+                fences_that_deny_where_forbid_would_compile(&tree(&[(path, source.as_str())]));
+            if !named.iter().any(|line| line.contains("undecided")) {
+                unreported.push(format!("{path}: {fence}"));
+            }
+        }
+    }
+    assert!(
+        unreported.is_empty(),
+        "a fence one Clippy ignores is no fence, whatever the file allows: {unreported:#?}"
+    );
 
     let mixed = "#![forbid(clippy::disallowed_types)]\n#![deny(clippy::disallowed_methods)]\n";
     let named = fences_that_deny_where_forbid_would_compile(&tree(&[("src/a.rs", mixed)]));
