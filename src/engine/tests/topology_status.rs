@@ -294,6 +294,12 @@ fn a_schema_4_status_prints_the_integration_review_spend_run_reports_and_its_flo
     status_and_questions::a_schema_4_status_prints_the_integration_review_spend_run_reports_and_its_floor_once_cut_off();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_wide_run_stopped_at_its_budget_warns_once_that_started_work_can_add_to_its_total() {
+    status_and_questions::a_wide_run_stopped_at_its_budget_warns_once_that_started_work_can_add_to_its_total();
+}
+
 #[test]
 fn a_completed_schema_4_run_leaves_no_generated_file_for_an_ordinary_git_add_to_take() {
     checkout_and_lease::a_completed_schema_4_run_leaves_no_generated_file_for_an_ordinary_git_add_to_take();

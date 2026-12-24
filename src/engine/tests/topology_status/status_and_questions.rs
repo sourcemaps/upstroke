@@ -412,6 +412,56 @@ pub(super) fn a_schema_4_status_prints_the_integration_review_spend_run_reports_
     );
 }
 
+/// A run at width 2 whose budget the first finished task crosses while the second is at work. The
+/// summary the run prints, the status of the finished run and the status of a log cut just after
+/// the stop each hold the warning once.
+#[cfg(unix)]
+pub(super) fn a_wide_run_stopped_at_its_budget_warns_once_that_started_work_can_add_to_its_total() {
+    const WARNING: &str = "warning: the budget stop did not cut off work already started: with \
+                           `max_parallel` above one, that work, its later review passes and \
+                           re-asks included, can take this run's total above what had been spent \
+                           at the stop, by an amount not known then";
+    let assert_warned_once = |text: &str, case: &str| {
+        let lines = text.lines().filter(|line| *line == WARNING).count();
+        assert_eq!(lines, 1, "{case}:\n{text}");
+    };
+
+    let (_tree, repo) = temp_engine_repo("topology-status-wide-budget");
+    seed(
+        &repo,
+        TWO_INDEPENDENT_TASKS,
+        Some("[engine]\nmax_parallel = 2\n"),
+    );
+    let mut opts = topology_options(&repo);
+    opts.budget_usd = Some(0.015);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        "printf 'edited by the topology stub\\n' > \"out.$$.txt\"",
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run ends");
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded, "{report:#?}");
+    until_released(&repo, &report.run_id);
+    let stop = report
+        .budget_stop
+        .as_ref()
+        .expect("the report holds its budget stop");
+    assert!(
+        report.total_cost_usd > stop.spent_usd,
+        "the premise: the second task was at work at the stop and added to the total: {report:#?}"
+    );
+
+    assert_warned_once(&report.render(), "the run's summary");
+    assert_warned_once(
+        &upstroke_status(&repo, &report.run_id),
+        "the status of the finished run",
+    );
+
+    cut_log_after(&repo, &report.run_id, "budget_exceeded", |_| true);
+    let status = upstroke_status(&repo, &report.run_id);
+    assert!(status.contains("state: interrupted"), "{status}");
+    assert_warned_once(&status, "the status of a run cut off after its stop");
+}
+
 /// P12-W13. A parked schema-4 question has no payload file: `status` names it,
 /// `show` renders it from the fold by an id prefix, `answer` records it once and
 /// refuses a second, the resume ingests it from the file the run polls, and an
