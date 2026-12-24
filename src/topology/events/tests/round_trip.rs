@@ -825,16 +825,16 @@ fn a_line_changed_at_one_place_is_refused_where_the_writer_would_not_write_that(
     type Row = (fn(&str) -> Vec<String>, [usize; 3], &'static str);
     const FORM: &str = "`{}` is not in the form this program writes";
     let table: [Row; 6] = [
-        (an_array_for_an_object, [280, 148, 0], FORM),
-        (a_number_for_a_word, [19448, 78, 0], FORM),
-        (an_object_for_a_word, [748, 158, 0], FORM),
+        (an_array_for_an_object, [286, 150, 0], FORM),
+        (a_number_for_a_word, [20736, 80, 0], FORM),
+        (an_object_for_a_word, [768, 162, 0], FORM),
         (
             a_key_written_twice,
-            [1170, 376, 0],
+            [1204, 394, 0],
             "a key is written twice in one object",
         ),
-        (a_key_left_out, [1170, 122, 122], ""),
-        (a_key_added, [280, 8, 8], ""),
+        (a_key_left_out, [1204, 132, 132], ""),
+        (a_key_added, [286, 8, 8], ""),
     ];
     let mut lines: Vec<String> = every_kind().into_iter().map(as_written).collect();
     lines.extend(canonical_events().iter().map(ToString::to_string));
