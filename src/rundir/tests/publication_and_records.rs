@@ -666,6 +666,35 @@ fn a_staged_partial_is_never_ingested_and_a_published_answer_survives_ingestion(
         "so a second reader gets the same answer as the first"
     );
 }
+/// An answer another run was given is never read through a link: neither a linked folder nor a
+/// linked file, whether or not its target exists yet.
+#[cfg(unix)]
+#[test]
+fn an_answer_is_never_read_through_a_link() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    let tree = scratch("answer-links");
+    let root = tree.path();
+    let (other, linked, own) = (root.join("other"), root.join("linked"), root.join("own"));
+    create_dir(&other).expect("the other run's answers");
+    create_dir(&own).expect("the run's own folder");
+    link_directory(&other, &linked);
+    link_directory(&other.join("q-1.json"), &own.join("q-1.json"));
+    let refused = |answers: &Path, what: &str| {
+        let error = ingest_answer(answers, "q-1", &mut NoHooks).expect_err(what);
+        assert!(error.to_string().contains("no answer was read"), "{error}");
+    };
+    refused(&linked, "a linked folder with no answer in it");
+    refused(&own, "a link to a file that is not there yet");
+    let staged = stage_answer(&other, "q-1", &serde_json::json!({}), &mut NoHooks).expect("stage");
+    publish_answer(staged, &mut NoHooks).expect("publish");
+    refused(&linked, "a linked folder with the other run's answer in it");
+    refused(&own, "a link to the other run's answer");
+    let read = |answers: &Path, id: &str| ingest_answer(answers, id, &mut NoHooks).expect("a read");
+    assert!(read(&other, "q-1").is_some(), "a run's own answer");
+    assert_eq!(read(&own, "q-2"), None, "no answer yet");
+    assert_eq!(read(&root.join("none"), "q-1"), None, "no folder yet");
+}
 /// Two publishers of one answer publish exactly one
 /// (`PR381-ANSWER-PUBLISH-RACE`).
 ///

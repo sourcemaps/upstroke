@@ -148,7 +148,9 @@ pub fn publish_answer(
     )
 }
 
-/// `Answer.Ingest` — read-only observation, no effect.
+/// `Answer.Ingest` — read-only observation, no effect. Reads only the run's own
+/// folder and only a regular file there: an answer reached through a link can be
+/// one given to another run.
 ///
 /// Hooked all the same: the site is in the frozen inventory with
 /// `is_read_only()`, and a read-only site that never calls its hooks cannot be
@@ -160,10 +162,33 @@ pub fn ingest_answer(
 ) -> Result<Option<String>, UpstrokeError> {
     funnel(hooks, EffectSiteId::Answer(AnswerSite::Ingest), || {
         let path = answers.join(format!("{component}.json"));
+        if !own_entry(answers, fs::Metadata::is_dir)? || !own_entry(&path, fs::Metadata::is_file)? {
+            return Ok(None);
+        }
         match fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(UpstrokeError::Io { path, source }),
         }
     })
+}
+
+/// Whether `path` is there, refusing anything of another kind than `kind`. A link is never
+/// followed.
+fn own_entry(path: &Path, kind: fn(&fs::Metadata) -> bool) -> Result<bool, UpstrokeError> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) if kind(&entry) => Ok(true),
+        Ok(_) => Err(UpstrokeError::Refused {
+            message: format!(
+                "{} is a link or not what a run keeps there, so an answer in it could be another \
+                 run's; no answer was read or written. Remove it and try again",
+                path.display()
+            ),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(UpstrokeError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
