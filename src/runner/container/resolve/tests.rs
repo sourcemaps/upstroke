@@ -818,6 +818,220 @@ fn a_mount_of_what_a_link_in_the_checkout_leads_to_is_refused() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The system goes a way one name at a time, however long it gets and however often it turns back,
+/// so a container that can change any folder on it chooses what the host reads.
+#[cfg(unix)]
+#[test]
+fn a_mount_that_can_change_a_long_or_winding_way_is_refused() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    /// What lies around the link at the withheld path.
+    struct Layout {
+        folders: Vec<PathBuf>,
+        file: Option<PathBuf>,
+        /// Each other link's text and own path.
+        links: Vec<(PathBuf, PathBuf)>,
+        /// The text of the link at the withheld path, which is made last.
+        leads_to: PathBuf,
+        /// Each mount source, accepted until the last link is there, and the place inside it that
+        /// it is refused for afterwards.
+        refused: Vec<(PathBuf, PathBuf)>,
+    }
+
+    /// The longest text of a link, in bytes.
+    const LIMIT: usize = if cfg!(target_os = "macos") {
+        1_023
+    } else {
+        4_095
+    };
+    // Spelled out here rather than read from the module, so that a word changed there fails.
+    const SETTINGS: &str = "the file the private root's `upstroke.toml` names, which holds the \
+                            operator's settings for every repository";
+    const CHECKOUT: &str = "the file the checkout's `upstroke.toml` names, which holds the \
+                            settings and gate commands of its runs";
+
+    /// A text that goes in and out of the folder `d` beside its link until only `rest` fits. It is
+    /// less than five bytes shorter than `length`.
+    fn winding(length: usize, rest: &str) -> PathBuf {
+        const ROUND: &str = "d/../";
+        PathBuf::from(ROUND.repeat((length - rest.len()) / ROUND.len()) + rest)
+    }
+
+    fn bind(world: &MountWorld) -> Result<MountContext, UpstrokeError> {
+        MountContext::bind_with(
+            &world.repo,
+            fixtures::plain_checkout(&world.repo.join(".git")),
+            &world.private,
+            std::slice::from_ref(&world.credentials),
+        )
+    }
+
+    let mut failures = Vec::new();
+    let mut check = |case: &str, words: &str, lay_out: fn(&Path) -> Layout| {
+        let world = mount_world(&format!("mount-winding-{case}"));
+        let withheld = if words == CHECKOUT {
+            canonical_spelling(&world.repo).join("upstroke.toml")
+        } else {
+            canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS)
+        };
+        let layout = lay_out(&canonical_spelling(&world.root));
+        for folder in &layout.folders {
+            fs::create_dir_all(folder).expect("a folder outside every withheld path");
+        }
+        if let Some(file) = &layout.file {
+            fs::write(file, "file\n").expect("a file outside every withheld path");
+        }
+        for (_, link) in &layout.links {
+            fs::create_dir_all(link.with_file_name("d")).expect("the folder beside a link");
+        }
+        fs::create_dir_all(withheld.with_file_name("d")).expect("the folder beside the last link");
+        for (text, link) in &layout.links {
+            link_directory(text, link);
+        }
+
+        let ask = |stage: &str, context: &MountContext, linked: bool| -> Vec<String> {
+            layout
+                .refused
+                .iter()
+                .map(|(source, place)| (source, linked.then_some(place)))
+                .chain([(&world.shared, None)])
+                .filter_map(|(source, place)| {
+                    let (runtime, trace) = ready_runtime();
+                    let mounted = mounted_selection(vec![configured(source, "/data", false)]);
+                    let expected = place
+                        .map(|place| format!("its source contains `{}`, {words}", place.display()));
+                    let got = resolve_container(&runtime, &mounted, context).map(|_| ());
+                    let right = match (&got, &expected) {
+                        (Ok(()), None) => true,
+                        (Err(InspectionRefusal::MountRefused { reason, .. }), Some(expected)) => {
+                            reason == expected && trace.ops().is_empty()
+                        }
+                        _ => false,
+                    };
+                    (!right).then(|| {
+                        format!(
+                            "`{case}`, {stage}: `{}` was to get {expected:?} and got {got:?}; the \
+                             runtime was asked {:?}",
+                            source.display(),
+                            trace.rendered()
+                        )
+                    })
+                })
+                .collect()
+        };
+
+        failures.extend(ask("before the last link", &world.context(), false));
+        link_directory(&layout.leads_to, &withheld);
+        match bind(&world) {
+            Ok(context) => failures.extend(ask("after the last link", &context, true)),
+            Err(error) => failures.push(format!("`{case}`: no context was bound: {error}")),
+        }
+    };
+
+    check("long-text", SETTINGS, |root| Layout {
+        folders: vec![root.join("elsewhere")],
+        file: None,
+        links: vec![(root.join("elsewhere"), root.join("way/step"))],
+        leads_to: winding(LIMIT, "../../way/step"),
+        refused: vec![(root.join("way"), root.join("way/step"))],
+    });
+    check("two-long-texts", CHECKOUT, |root| Layout {
+        folders: vec![root.join("way")],
+        file: None,
+        links: vec![(
+            winding(LIMIT * 3 / 4, "../way/gone"),
+            root.join("first/one"),
+        )],
+        leads_to: winding(LIMIT * 3 / 4, "../first/one"),
+        refused: vec![
+            (root.join("first"), root.join("first/one")),
+            (root.join("way"), root.join("way/gone")),
+        ],
+    });
+    check("ten-long-texts", SETTINGS, |root| {
+        let link = |index: usize| root.join(format!("hop-{index}")).join("link");
+        Layout {
+            folders: vec![root.join("elsewhere")],
+            file: None,
+            links: (0..10)
+                .map(|index| {
+                    let rest = if index == 9 {
+                        "../elsewhere".to_owned()
+                    } else {
+                        format!("../hop-{}/link", index + 1)
+                    };
+                    (winding(LIMIT * 3 / 4, &rest), link(index))
+                })
+                .collect(),
+            leads_to: link(0),
+            refused: (0..10)
+                .map(|index| (root.join(format!("hop-{index}")), link(index)))
+                .collect(),
+        }
+    });
+    // `..` leaves the folder the link leads to, and not the one that holds the link.
+    check("back-out-of-a-linked-folder", SETTINGS, |root| Layout {
+        folders: vec![root.join("elsewhere/inner"), root.join("elsewhere/next")],
+        file: None,
+        links: vec![(root.join("elsewhere/inner"), root.join("way/folder"))],
+        leads_to: root.join("way/folder/../next/gone"),
+        refused: vec![(
+            root.join("elsewhere/next"),
+            root.join("elsewhere/next/gone"),
+        )],
+    });
+    check("back-out-of-a-missing-name", SETTINGS, |root| Layout {
+        folders: vec![root.join("way")],
+        file: None,
+        links: Vec::new(),
+        leads_to: PathBuf::from("../../way/gone/../end"),
+        refused: vec![(root.join("way"), root.join("way/gone/../end"))],
+    });
+    check("back-out-of-a-file", SETTINGS, |root| Layout {
+        folders: vec![root.join("way")],
+        file: Some(root.join("way/file")),
+        links: Vec::new(),
+        leads_to: PathBuf::from("../../way/file/../end"),
+        refused: vec![(root.join("way"), root.join("way/file/../end"))],
+    });
+    check("back-out-of-a-folder", SETTINGS, |root| Layout {
+        folders: vec![root.join("way/dir"), root.join("elsewhere/end")],
+        file: None,
+        links: Vec::new(),
+        leads_to: root.join("way/dir/../../elsewhere/end"),
+        refused: vec![(root.join("way"), root.join("way/dir"))],
+    });
+
+    // No system takes a name of 300 bytes, so what the way leads to can't be known.
+    let world = mount_world("mount-winding-long-name");
+    let withheld = canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS);
+    let way = canonical_spelling(&world.root).join("way");
+    let place = way.join("x".repeat(300));
+    fs::create_dir_all(&way).expect("a folder outside every withheld path");
+    link_directory(&place, &withheld);
+    let begins = format!(
+        "[runner] mounts are configured, and `{}` cannot be looked at (",
+        place.display()
+    );
+    let ends = format!(
+        "). It lies on the way to `{}`, {SETTINGS}. So whether a mount reaches that path cannot be \
+         decided",
+        withheld.display()
+    );
+    let got = bind(&world).map(|_| ());
+    let refused = matches!(
+        &got,
+        Err(UpstrokeError::Refused { message })
+            if message.starts_with(&begins) && message.ends_with(&ends)
+    );
+    if !refused {
+        failures.push(format!(
+            "`long-name`: the context was to be refused with \"{begins}...{ends}\" and got {got:?}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[cfg(windows)]
 #[test]
 fn a_mount_above_a_withheld_path_that_is_not_unicode_is_refused() {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::case_policy::{
     CaseObservation, IgnoreCase, case_policy_holds, observe_case_at, resolve_case_fold,
 };
-use super::checks::{effective_common_dir, spelled_git_paths};
+use super::checks::effective_common_dir;
 use super::*;
 use crate::rundir::scratch_tree::{ScratchTree, acquire};
 use crate::runner::container::FakeRuntime;
@@ -766,6 +766,7 @@ fn a_mount_that_holds_a_link_on_the_way_to_gits_folder_is_refused() {
 /// to Git's answer. Anything else is refused: a wrong spelling would leave its links unlisted.
 #[test]
 fn gits_folder_is_found_as_the_checkout_spells_it_or_the_check_refuses() {
+    use super::checks::spelled_git_paths;
     use crate::runner::container::resolve::canonical_spelling;
     use crate::workspace_manager::fixture::create_dir;
     use std::ffi::OsStr;

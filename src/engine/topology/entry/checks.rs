@@ -298,20 +298,20 @@ fn checkout_mount_context(
         private_root,
     )?
     // Git's answer has every link resolved, so it names none of those on the way to it.
-    .withholding(MountExclusion::AuthoritativeGit, &spelled_git)
-    .withholding(LINKED_RUN, &linked_runs);
+    .withholding(MountExclusion::AuthoritativeGit, &spelled_git)?
+    .withholding(LINKED_RUN, &linked_runs)?;
     // A resumed run gives its private root resolved, as its record holds it, while the program
     // reads the operator's settings by today's spelling, which may go through links.
     let todays_root = rundir::default_private_root();
     if todays_root != private_root {
         let linked_runs = linked_entries(&todays_root.join("runs"))?;
         context = context
-            .withholding_private_root(&todays_root)
-            .withholding(LINKED_RUN, &linked_runs);
+            .withholding_private_root(&todays_root)?
+            .withholding(LINKED_RUN, &linked_runs)?;
     }
     // The program reads a run's event log through a link in the checkout's own `runs` too.
     let linked_logs = linked_entries(&rundir::runs_root(repo_root))?;
-    Ok(context.withholding(LINKED_EVENT_LOG, &linked_logs))
+    context.withholding(LINKED_EVENT_LOG, &linked_logs)
 }
 
 const LINKED_RUN: MountExclusion = MountExclusion::PrivateEntry(
