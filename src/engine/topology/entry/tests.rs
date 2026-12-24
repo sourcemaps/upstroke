@@ -577,6 +577,24 @@ fn a_mount_of_a_run_folder_kept_elsewhere_through_a_link_is_refused() {
         "a linked run folder that was removed",
         [is, lies_inside, contains, None, contains_removed],
     );
+    // A link that leads to a second one: who can write the folder of the second can replace it.
+    let way = root.join("way");
+    let step = way.join("step");
+    create_dir(&way);
+    link_directory(&kept, &step);
+    wrong.extend(misjudged(
+        "a second link that no run folder leads to",
+        &repo,
+        &private_root,
+        &[(&way, None)],
+    ));
+    link_directory(&step, &runs.join("01TWICELINKEDRUN"));
+    wrong.extend(misjudged(
+        "a run folder that leads to a second link",
+        &repo,
+        &private_root,
+        &[(&way, Some((&step, LINKED_RUN_WORDS)))],
+    ));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -631,6 +649,8 @@ fn misjudged(
 }
 
 const GIT_WORDS: &str = "authoritative Git, which never crosses the boundary";
+const LINKED_RUN_WORDS: &str =
+    "a run's private half, which a link in the private root's `runs` names";
 
 /// Makes the repository `main` with one commit in `root`, and has Git add the linked worktree
 /// `checkout` beside it. Returns both.
@@ -913,23 +933,60 @@ fn the_links_on_the_way_to_todays_private_root_and_git_dir_are_withheld() {
 
     let tree = scratch("entry-todays-links");
     let root = canonical_spelling(tree.path());
-    let [home, home_way, git_way, repo, private_root, beside] =
-        ["home", "home-way", "git-way", "repo", "private", "beside"].map(|name| root.join(name));
-    for directory in [&home, &home_way, &git_way, &repo, &private_root, &beside] {
+    let [
+        home,
+        home_way,
+        git_way,
+        repo,
+        private_root,
+        beside,
+        today,
+        today_runs_kept,
+    ] = [
+        "home",
+        "home-way",
+        "git-way",
+        "repo",
+        "private",
+        "beside",
+        "today",
+        "today-runs-kept",
+    ]
+    .map(|name| root.join(name));
+    for directory in [
+        &home,
+        &home_way,
+        &git_way,
+        &repo,
+        &private_root,
+        &beside,
+        &today,
+        &today_runs_kept,
+    ] {
         create_dir(directory);
     }
     git(&repo, &["init", "-q", "-b", "main"]);
-    link_directory(&private_root, &home_way.join("step"));
+    link_directory(&today, &home_way.join("step"));
     // Behind `.upstroke` and not on the way to `home`, where the credential locations below a
     // linked home would be withheld with it.
     link_directory(&home_way.join("step"), &home.join(".upstroke"));
     link_directory(&repo, &git_way.join("step"));
+    // The recorded private root has no `runs`, so only today's leads to this one.
+    let kept = today_runs_kept.join("kept");
+    create_dir(&kept);
+    create_dir(&today.join("runs"));
+    link_directory(&kept, &today.join("runs").join("01LINKEDRUN"));
 
     let wrong = misjudged(
         "without the variables",
         &repo,
         &private_root,
-        &[(&home_way, None), (&git_way, None), (&beside, None)],
+        &[
+            (&home_way, None),
+            (&git_way, None),
+            (&today_runs_kept, None),
+            (&beside, None),
+        ],
     );
     let ended = crate::agent::proc::test_support::run_test_isolated(
         "engine::topology::entry::tests::todays_links_child",
@@ -957,6 +1014,7 @@ fn todays_links_child() {
         return;
     };
     let [home_way, git_way] = ["home-way", "git-way"].map(|name| root.join(name));
+    let today_runs_kept = root.join("today-runs-kept");
     let private_words = "the private root, which holds every run's private artifacts";
     let wrong = misjudged(
         "with the variables",
@@ -965,6 +1023,10 @@ fn todays_links_child() {
         &[
             (&home_way, Some((&home_way.join("step"), private_words))),
             (&git_way, Some((&git_way.join("step"), GIT_WORDS))),
+            (
+                &today_runs_kept,
+                Some((&today_runs_kept.join("kept"), LINKED_RUN_WORDS)),
+            ),
             (&root.join("beside"), None),
         ],
     );
@@ -1030,4 +1092,30 @@ fn a_mount_of_an_event_log_kept_elsewhere_through_a_link_in_the_checkout_is_refu
         );
     }
     assert_eq!(neighbour, None, "a folder beside it stays free");
+
+    // A link that leads to a second one: who can write the folder of the second can replace it.
+    let way = root.join("way");
+    let step = way.join("step");
+    create_dir(&way);
+    link_directory(&kept, &step);
+    let mut wrong = misjudged(
+        "a second link that no run folder leads to",
+        &repo,
+        &private_root,
+        &[(&way, None)],
+    );
+    link_directory(&step, &runs.join("01TWICELINKEDRUN"));
+    wrong.extend(misjudged(
+        "a run folder that leads to a second link",
+        &repo,
+        &private_root,
+        &[(
+            &way,
+            Some((
+                &step,
+                "a run's event log, which a link in the checkout's `.upstroke/runs` names",
+            )),
+        )],
+    ));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
