@@ -23,9 +23,11 @@
 //! `realpath -m` and Perl's `abs_path` take a target name by name too, but go on there, and a `..`
 //! takes them up again. So a walk goes on past each of these: only a link changes where it stands.
 //!
-//! Programs leave a loop of links at different places, so a `..` after a loop leads each of them
-//! somewhere else. No walk can say where, so a link that goes round in a loop and then up counts,
-//! whoever made it.
+//! Programs leave a loop of links at different links: such a program takes one of them as a plain
+//! name and goes on with what comes after it. Where no target on the way has a `..`, none can go
+//! up. Where nothing comes after any link on the way, each is at its end where it leaves. Every
+//! other link that goes round in a loop counts, whoever made it, because no walk can say where a
+//! program goes.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -133,9 +135,10 @@ pub(super) fn failure(
     } else {
         String::new()
     };
-    let by_loop = if one_counts_for(Reason::LoopThenUp) {
-        " A link also counts, whoever made it, when it goes round in a loop and then up: programs \
-         leave a loop at different places."
+    let by_loop = if one_counts_for(Reason::Loop) {
+        " A link also counts, whoever made it, when it goes round in a loop with a `..` on its way, \
+         unless each link there leads straight to the next: programs leave a loop at different \
+         links."
     } else {
         ""
     };
@@ -534,9 +537,11 @@ enum Way {
 /// leads. The walk does not just go on, because links that each go through the next one twice take
 /// more steps than there is time for.
 ///
-/// Programs that go on past a loop leave it at different places, so a `..` after it leads each of
-/// them somewhere else. Such a link counts too, whoever made it and wherever it leads. Without a
-/// `..` after the loop all of them stay below it, and the link stays inside.
+/// Programs that go on past a loop leave it at different links: each takes one of them as a plain
+/// name and goes on with what comes after it. So a link that goes round in a loop counts too,
+/// whoever made it and wherever it leads, but for two kinds. Where no target on the way has a `..`,
+/// no program can go up. Where nothing was still ahead at any link on the way, every program is at
+/// its end where it leaves the loop.
 ///
 /// A link the change added or altered counts when its own target has a `..` after a name, wherever
 /// it leads. Programs read that in more ways than the two that are walked, and the change can write
@@ -561,9 +566,9 @@ enum Reason {
     Leaves,
     /// The walk would have followed more than [`LINKS_FOLLOWED`] links.
     TooManyLinks,
-    /// The walk met a link again while it was still in that link's own target, and a `..` was still
-    /// ahead.
-    LoopThenUp,
+    /// The walk met a link again while it was still in that link's own target. A target it followed
+    /// has a `..`, and something was still ahead at a link it met.
+    Loop,
     /// The change added or altered the link, and its own target has a `..` after a name.
     UpAfterAName,
 }
@@ -601,12 +606,12 @@ fn steps_back_from(target: &Path, way: Way) -> Vec<Step> {
 
 /// Follows `link`, reading each target on the way as `way` says. When the walk leaves `checkout`,
 /// the first name it passed until then that counts, the link's own included. When it would follow
-/// more than [`LINKS_FOLLOWED`] links, or comes to a loop with a `..` still ahead, that name too, or
-/// the link's own where none counts. Nothing when it stays inside, and nothing when it leaves with
-/// none of those names counting.
+/// more than [`LINKS_FOLLOWED`] links, or comes to a loop that counts, that name too, or the link's
+/// own where none counts. Nothing when it stays inside, and nothing when it leaves with none of
+/// those names counting.
 ///
 /// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
-/// a link, past a missing name, past a name the system refuses and past a loop with no `..` ahead,
+/// a link, past a missing name, past a name the system refuses and past a loop that does not count,
 /// as some programs do. The name of such a place can count. Below it nothing is looked up and no
 /// name counts, until a `..` goes up again.
 fn way_out(
@@ -629,6 +634,10 @@ fn way_out(
     // The last file, missing name, refused name or loop the walk went past. One is enough: another
     // name at the same depth is not below it, so it is asked for anew.
     let mut dead_end: Option<PathBuf> = None;
+    // Whether a target the walk followed has a `..`, and whether something was still ahead at a
+    // link it met.
+    let mut up_in_a_target = false;
+    let mut ahead_of_a_link = false;
     let leaves = |counted: Option<OsString>| {
         counted.map(|counted| WayOut {
             counted,
@@ -667,7 +676,8 @@ fn way_out(
                 // Only a link puts steps ahead, so here is soon enough to drop those that are done.
                 within.retain(|(_, steps)| ahead.len() >= *steps);
                 let looped = within.iter().any(|(met, _)| *met == at);
-                if looped && !ahead.iter().any(|step| matches!(step, Step::Up)) {
+                ahead_of_a_link |= !ahead.is_empty();
+                if looped && !(up_in_a_target && ahead_of_a_link) {
                     // A program can go on here as past a missing name, so the walk does.
                     dead_end = Some(at.clone());
                     continue;
@@ -677,7 +687,7 @@ fn way_out(
                         counted: counted.unwrap_or_else(|| slashed(link)),
                         way: Some(way),
                         reason: if looped {
-                            Reason::LoopThenUp
+                            Reason::Loop
                         } else {
                             Reason::TooManyLinks
                         },
@@ -685,6 +695,9 @@ fn way_out(
                 }
                 followed += 1;
                 let target = target_of(&checkout.join(&at))?;
+                up_in_a_target |= target
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir));
                 within.push((at.clone(), ahead.len()));
                 at.pop();
                 ahead.extend(steps_back_from(&target, way));
@@ -732,6 +745,12 @@ mod tests {
     const BY_STEP_UP: &str = "A link this change made also counts when its target has a `..` after \
                               a name, wherever it leads: programs read that in different ways. \
                               Write the target without it.";
+
+    /// What the worker reads when a link counts for a loop.
+    #[cfg(unix)]
+    const BY_LOOP: &str = "A link also counts, whoever made it, when it goes round in a loop with \
+                           a `..` on its way, unless each link there leads straight to the next: \
+                           programs leave a loop at different links.";
 
     /// A checkout with a file in it, and a folder with a file beside it.
     fn checkout_beside_a_folder(tag: &str) -> (ScratchTree, PathBuf, PathBuf) {
@@ -1232,9 +1251,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_way_that_goes_round_in_a_loop_and_then_up_counts() {
-        const BY_LOOP: &str = "A link also counts, whoever made it, when it goes round in a loop \
-                               and then up: programs leave a loop at different places.";
-
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-loop-then-up");
         create_dir(&checkout.join("a/b"));
         create_dir(&checkout.join("c/d"));
@@ -1255,6 +1271,9 @@ mod tests {
             ("past-one-depth", "a/b/one/../up/../outside"),
             ("python", "p/m/../../outside"),
             ("stays-inside", "loop/../file.txt"),
+            // These two are never listed: nothing is ahead at any link on their way.
+            ("a/to-ring", "b/one"),
+            ("c/to-loop", "../loop"),
         ] {
             link_directory(Path::new(target), &checkout.join(link));
         }
@@ -1309,10 +1328,119 @@ mod tests {
             );
         }
         let failed = found(&checkout, &PathSet::RepoWide).expect("eight links count");
+        assert_eq!(list_in(&failed).len(), 8, "{failed:?}");
         let between = format!(
             " but some programs do. {BY_LOOP} {BY_STEP_UP} The change holds a file whose name has "
         );
         assert!(failed.log_tail.contains(&between), "{failed:?}");
+    }
+
+    // A program that takes one link of such a loop as a plain name can go up from there, though no
+    // `..` is ahead where the walk meets a link again.
+    #[cfg(unix)]
+    #[test]
+    fn a_loop_that_a_program_can_leave_upwards_counts() {
+        // A folder, the file in it if there is one, the links, the path that changed and the list.
+        let trees = [
+            (
+                "p/q",
+                Some("p/q/keep"),
+                &[
+                    ("Y", "."),
+                    ("Z", "p/q"),
+                    ("O", "Y/Z/../../C"),
+                    ("n1", "C"),
+                    ("C", "O"),
+                ][..],
+                "C",
+                &[
+                    r#""C" -> "O""#,
+                    r#""O" -> "Y/Z/../../C" (the change altered "C", on its way)"#,
+                    r#""n1" -> "C" (the change altered "C", on its way)"#,
+                ][..],
+            ),
+            (
+                "c",
+                Some("c/keep"),
+                &[("a", "b/../../../a"), ("b", "c/a/../a/a"), ("s1", "a")],
+                // It is not there any more.
+                "c/a",
+                &[
+                    r#""a" -> "b/../../../a" (the change altered "c/a", on its way)"#,
+                    r#""s1" -> "a" (the change altered "c/a", on its way)"#,
+                ],
+            ),
+            (
+                "a/a",
+                None,
+                &[
+                    ("c", "a/.."),
+                    ("a/a/c", "../../c/b/../../a"),
+                    ("b", "a/a"),
+                    ("s1", "a/b"),
+                    ("a/b", "a/c/b"),
+                ],
+                "a/b",
+                &[
+                    r#""a/b" -> "a/c/b""#,
+                    r#""s1" -> "a/b" (the change altered "a/b", on its way)"#,
+                ],
+            ),
+            (
+                "sub/dir",
+                None,
+                &[
+                    ("L", "Y/Z"),
+                    ("Y", "sub/dir"),
+                    ("sub/dir/Z", "../../L"),
+                    ("s1", "L"),
+                ],
+                "L",
+                &[
+                    r#""L" -> "Y/Z""#,
+                    r#""s1" -> "L" (the change altered "L", on its way)"#,
+                    r#""sub/dir/Z" -> "../../L" (the change altered "L", on its way)"#,
+                ],
+            ),
+        ];
+
+        // Each case that is wrong is told, not only the first one.
+        let mut wrong = Vec::new();
+        for (folder, file, links, changed, lines) in trees {
+            let (_tree, checkout, _outside) = checkout_beside_a_folder("links-loop-left-upwards");
+            create_dir(&checkout.join(folder));
+            if let Some(file) = file {
+                write_file(&checkout.join(file), b"left alone\n");
+            }
+            for (link, target) in links {
+                link_directory(Path::new(target), &checkout.join(link));
+            }
+
+            let on_its_way = format!(r#" (the change altered "{changed}", on its way)"#);
+            let without: Vec<&str> = lines
+                .iter()
+                .map(|line| line.strip_suffix(on_its_way.as_str()).unwrap_or(line))
+                .collect();
+            for (changed, edited, expected) in [
+                (changed, &[][..], lines),
+                ("file.txt", &["file.txt"], &without),
+            ] {
+                let failed = found_edited(&checkout, &paths(&[changed]), edited);
+                let right = failed.as_ref().is_some_and(|failed| {
+                    list_in(failed) == expected
+                        && failed
+                            .log_tail
+                            .ends_with(&format!(" on its way. {BY_LOOP}"))
+                        && failed.log_tail.matches(BY_LOOP).count() == 1
+                });
+                if !right {
+                    wrong.push(format!(
+                        "{links:?}, {changed} changed: not {expected:?} but {failed:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // Not every other system takes a target as long as this one.
@@ -1930,7 +2058,7 @@ mod tests {
             // More than 64 links.
             ('H', format!("{}{folder}", "same/".repeat(64))),
             ('I', format!("{}{folder}", "same/".repeat(64))),
-            // A loop and then up.
+            // A loop that counts.
             ('J', long('E')),
         ] {
             link_directory(Path::new(&target), &checkout.join(long(first)));
@@ -1950,7 +2078,8 @@ mod tests {
         for sentence in [
             BY_TEXT,
             "A link also counts when it takes more than 64 links to come to its end, ",
-            "A link also counts, whoever made it, when it goes round in a loop and then up: ",
+            "A link also counts, whoever made it, when it goes round in a loop with a `..` on its \
+             way, unless each link there leads straight to the next: ",
             BY_STEP_UP,
             "The change holds a file whose name has a backslash in it or is not UTF-8, ",
         ] {
