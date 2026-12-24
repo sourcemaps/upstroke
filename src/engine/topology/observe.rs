@@ -448,7 +448,8 @@ pub struct FoundOpen {
 }
 
 pub struct OpenCandidates {
-    pub exact: Option<FoundOpen>,
+    /// Every open question with exactly that id: a copied run folder brings its questions along.
+    pub exact: Vec<FoundOpen>,
     pub prefixed: Vec<FoundOpen>,
     pub settled: Vec<SettledQuestion>,
     pub unread: Vec<String>,
@@ -473,7 +474,7 @@ pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str)
     let wanted_upper = wanted.to_ascii_uppercase();
     let answers_to = |id: &str| id.to_ascii_uppercase().starts_with(&wanted_upper);
     let mut candidates = OpenCandidates {
-        exact: None,
+        exact: Vec::new(),
         prefixed: Vec::new(),
         settled: Vec::new(),
         unread: Vec::new(),
@@ -514,7 +515,7 @@ pub fn open_question_candidates(repo_root: &Path, runs: &[String], wanted: &str)
                 asked,
             };
             if id.eq_ignore_ascii_case(wanted) {
-                candidates.exact = Some(found);
+                candidates.exact.push(found);
             } else if answers_to(&id) {
                 candidates.prefixed.push(found);
             }

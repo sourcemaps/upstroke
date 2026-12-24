@@ -129,8 +129,10 @@ fn census(repo_root: &Path) -> Census {
         unclassified: Vec::new(),
     };
     for run_id in rundir::run_dir_names(repo_root) {
-        match rundir::classify_run_dir(&rundir::public_dir(repo_root, &run_id)) {
+        let public = rundir::public_dir(repo_root, &run_id);
+        match rundir::classify_run_dir(&public) {
             RunDirClass::Committed => census.committed.push(run_id),
+            RunDirClass::Husk if may_hold_a_log(&public) => census.unclassified.push(run_id),
             RunDirClass::Husk => {}
             RunDirClass::Indeterminate => census.unclassified.push(run_id),
         }
@@ -138,24 +140,47 @@ fn census(repo_root: &Path) -> Census {
     census
 }
 
+/// Whether something stands where this run's log would, or cannot be looked for. A log that is there
+/// and could not be read may hold a question, so its run is named and not passed over.
+fn may_hold_a_log(public: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(public.join(rundir::EVENT_LOG)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 struct LegacyCandidates {
-    exact: Option<FoundQuestion>,
+    exact: Vec<FoundQuestion>,
     prefixed: Vec<FoundQuestion>,
+    /// The runs whose question files could not be listed.
+    unlisted: Vec<String>,
+}
+
+/// The names in a run's `questions` folder. A run without one has asked nothing.
+fn question_files(questions: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_dir(questions) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect(),
+        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyCandidates {
     let wanted_upper = wanted.to_ascii_uppercase();
     let mut candidates = LegacyCandidates {
-        exact: None,
+        exact: Vec::new(),
         prefixed: Vec::new(),
+        unlisted: Vec::new(),
     };
     for run_id in runs {
         let public = rundir::public_dir(repo_root, run_id);
-        let Ok(entries) = std::fs::read_dir(public.join("questions")) else {
+        let Ok(names) = question_files(&public.join("questions")) else {
+            candidates.unlisted.push(run_id.clone());
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for name in names {
             let Some(question_id) = name.strip_suffix(".json") else {
                 continue;
             };
@@ -165,7 +190,7 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
                 question_id: question_id.to_owned(),
             };
             if question_id.eq_ignore_ascii_case(wanted) {
-                candidates.exact = Some(found);
+                candidates.exact.push(found);
             } else if question_id.to_ascii_uppercase().starts_with(&wanted_upper) {
                 candidates.prefixed.push(found);
             }
@@ -200,27 +225,53 @@ fn decide(
     unclassified: &[String],
 ) -> Result<Located, UpstrokeError> {
     let refused = |message: String| UpstrokeError::Refused { message };
-    match (legacy.exact, topology.exact) {
-        (Some(found), None) => return Ok(Located::Legacy(found)),
-        (None, Some(open)) => return Ok(Located::Topology(open)),
-        (Some(found), Some(open)) => {
-            return Err(refused(format!(
-                "`{wanted}` is the id of question {} in run {} and of question {} in run {}; an \
-                 answer to one id cannot say which run it is for, so nothing was written",
-                found.question_id, found.run_id, open.asked.question.id, open.run_id
-            )));
-        }
-        (None, None) => {}
-    }
-    if let Some(settled) = topology
+    let settled: Vec<&observe::SettledQuestion> = topology
         .settled
         .iter()
-        .find(|settled| settled.question_id.eq_ignore_ascii_case(wanted))
-    {
+        .filter(|settled| settled.question_id.eq_ignore_ascii_case(wanted))
+        .collect();
+    let holders: Vec<String> = legacy
+        .exact
+        .iter()
+        .map(|found| (found.question_id.as_str(), found.run_id.as_str()))
+        .chain(
+            topology
+                .exact
+                .iter()
+                .map(|open| (open.asked.question.id.as_str(), open.run_id.as_str())),
+        )
+        .chain(
+            settled
+                .iter()
+                .map(|settled| (settled.question_id.as_str(), settled.run_id.as_str())),
+        )
+        .map(|(id, run_id)| format!("{id} in run {run_id}"))
+        .collect();
+    if holders.len() > 1 {
+        return Err(refused(format!(
+            "`{wanted}` is the id of {} questions ({}); an answer to one id cannot say which run it \
+             is for, so nothing was written. If one of these run folders is a copy, move it out \
+             of {} first",
+            holders.len(),
+            holders.join(", "),
+            runs_root.display()
+        )));
+    }
+    if let Some(settled) = settled.first() {
         return Err(refused(no_longer_open(settled)));
     }
+    if let Some(found) = legacy.exact.pop() {
+        return Ok(Located::Legacy(found));
+    }
+    if let Some(open) = topology.exact.pop() {
+        return Ok(Located::Topology(open));
+    }
     let matched = legacy.prefixed.len() + topology.prefixed.len() + topology.settled.len();
-    if matched == 1 && unclassified.is_empty() && topology.unread.is_empty() {
+    if matched == 1
+        && unclassified.is_empty()
+        && topology.unread.is_empty()
+        && legacy.unlisted.is_empty()
+    {
         if let Some(found) = legacy.prefixed.pop() {
             return Ok(Located::Legacy(found));
         }
@@ -231,7 +282,7 @@ fn decide(
             return Err(refused(no_longer_open(settled)));
         }
     }
-    let note = unread_note(unclassified, &topology.unread);
+    let note = unread_note(unclassified, &topology.unread, &legacy.unlisted);
     let mut named: Vec<&str> = legacy
         .prefixed
         .iter()
@@ -254,7 +305,7 @@ fn decide(
             "no question with that id under {}{note}",
             runs_root.display()
         ),
-        [only] if topology.unread.is_empty() => format!(
+        [only] if topology.unread.is_empty() && legacy.unlisted.is_empty() => format!(
             "that prefix matches one question ({only}) among the runs that classified, and a \
              run that did not may hold another; use the full question id{note}"
         ),
@@ -278,7 +329,7 @@ fn no_longer_open(settled: &observe::SettledQuestion) -> String {
     )
 }
 
-fn unread_note(unclassified: &[String], unobserved: &[String]) -> String {
+fn unread_note(unclassified: &[String], unobserved: &[String], unlisted: &[String]) -> String {
     let unclassified = match unclassified {
         [] => String::new(),
         [only] => format!(
@@ -307,7 +358,16 @@ fn unread_note(unclassified: &[String], unobserved: &[String]) -> String {
             several.join(", ")
         ),
     };
-    format!("{unclassified}{unobserved}")
+    let unlisted = if unlisted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; and the question files of run {} could not be listed, so whether that id is among \
+             them is unknown",
+            unlisted.join(" and run ")
+        )
+    };
+    format!("{unclassified}{unobserved}{unlisted}")
 }
 
 fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError> {
@@ -680,7 +740,11 @@ mod tests {
     }
 
     fn legacy(exact: Option<FoundQuestion>, prefixed: Vec<FoundQuestion>) -> LegacyCandidates {
-        LegacyCandidates { exact, prefixed }
+        LegacyCandidates {
+            exact: exact.into_iter().collect(),
+            prefixed,
+            unlisted: Vec::new(),
+        }
     }
 
     fn schema_4(
@@ -690,7 +754,7 @@ mod tests {
         unread: &[&str],
     ) -> observe::OpenCandidates {
         observe::OpenCandidates {
-            exact,
+            exact: exact.into_iter().collect(),
             prefixed,
             settled,
             unread: unread.iter().map(|run_id| (*run_id).to_owned()).collect(),
@@ -896,7 +960,7 @@ mod tests {
 
     /// Where only legacy runs answer, the composed path refuses in the legacy
     /// finder's own sentences: checked against `rundir::find_question` itself for
-    /// the two refusals a fixture can reach (no fixture classifies a directory
+    /// the three refusals a fixture can reach (no fixture classifies a directory
     /// `Indeterminate`; see `RunDirClass`).
     #[test]
     fn the_composed_refusals_are_the_legacy_finders_sentences_where_only_legacy_runs_answer() {
@@ -904,7 +968,10 @@ mod tests {
         let repo = tree.path().join("repo");
         seed(&repo, "01RUN", "q-1A");
         seed(&repo, "02RUN", "q-1B");
-        for wanted in ["q-1", "q-nope"] {
+        for run in ["01RUN", "02RUN"] {
+            seed(&repo, run, "q-2");
+        }
+        for wanted in ["q-1", "q-2", "q-nope"] {
             let committed = census(&repo).committed;
             let composed = decide(
                 wanted,
@@ -920,6 +987,95 @@ mod tests {
                 .map(|refused| refused.to_string());
             assert!(composed.is_some(), "{wanted}: refused");
             assert_eq!(composed, today, "{wanted}");
+        }
+    }
+
+    /// A run folder copied beside itself brings its questions along, and their ids say nothing about
+    /// which of the two is meant.
+    #[test]
+    fn an_id_two_runs_hold_is_refused_and_names_both() {
+        let tree = scratch("copied-run");
+        let repo = tree.path().join("repo");
+        for run in ["01RUN", "02RUN"] {
+            seed(&repo, run, "q-01ABC");
+        }
+        for refused in [
+            answer(&repo, "q-01ABC", Reply::Option(1)).map(|_| ()),
+            show(&repo, "q-01ABC").map(|_| ()),
+        ] {
+            let message = refused.expect_err("one id in two runs").to_string();
+            assert!(
+                message.contains("cannot say which run it is for"),
+                "{message}"
+            );
+            assert!(
+                message.contains("q-01ABC in run 01RUN, q-01ABC in run 02RUN"),
+                "{message}"
+            );
+        }
+        for run in ["01RUN", "02RUN"] {
+            assert!(!rundir::public_dir(&repo, run).join("answers").exists());
+        }
+        let settled_elsewhere = decided(
+            "q-1",
+            legacy(None, Vec::new()),
+            schema_4(
+                Some(open_at("01A", "q-1")),
+                Vec::new(),
+                vec![settled_at("01B", "q-1")],
+                &[],
+            ),
+            &[],
+        );
+        assert!(
+            settled_elsewhere
+                .as_ref()
+                .is_err_and(|message| message.contains("cannot say which run it is for")),
+            "{settled_elsewhere:?}"
+        );
+    }
+
+    /// A run that is there and cannot be read may hold the question a prefix means, so it is named
+    /// and the prefix refused. A full id still answers.
+    #[test]
+    fn a_prefix_is_refused_beside_a_run_that_cannot_be_read() {
+        type Break = fn(&Path);
+        let cases: &[(&str, Break, &str)] = &[
+            (
+                "log",
+                |run| {
+                    let log = run.join(rundir::EVENT_LOG);
+                    std::fs::remove_file(&log).expect("the log");
+                    std::fs::create_dir(&log).expect("no file any more");
+                },
+                "`01RUN` could not be classified",
+            ),
+            #[cfg(unix)]
+            (
+                "list",
+                |run| {
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::fs::write(&questions, "").expect("no folder any more");
+                },
+                "the question files of run 01RUN could not be listed",
+            ),
+        ];
+        for (case, broken, named) in cases {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "01RUN", "q-01ABC");
+            seed(&repo, "02RUN", "q-01XYZ");
+            broken(&rundir::public_dir(&repo, "01RUN"));
+            let refused = answer(&repo, "q-01", Reply::Option(1))
+                .expect_err(case)
+                .to_string();
+            assert!(refused.contains(named), "{case}: {refused}");
+            assert!(
+                refused.contains("matches one question (q-01XYZ)"),
+                "{case}: {refused}"
+            );
+            answer(&repo, "q-01XYZ", Reply::Option(1)).expect("by its full id");
         }
     }
 }

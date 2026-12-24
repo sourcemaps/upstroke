@@ -649,3 +649,48 @@ pub(super) fn a_settled_schema_4_question_still_counts_against_a_prefix_and_take
         "{shown}"
     );
 }
+
+/// A copied schema-4 run folder reads once the copy's name stands in its log, and then two runs hold
+/// each open question. Nobody takes the answer.
+#[test]
+fn an_id_two_schema_4_runs_hold_is_refused() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-copied");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let copy = rundir::public_dir(&repo, "00COPY");
+    fs_create_dir_all(&copy).expect("the copy's folder");
+    let plan = "plan.normalized.json";
+    fs_copy(public.join(plan), copy.join(plan)).expect("the frozen plan");
+    let log = fs::read_to_string(public.join("events.jsonl")).expect("the log");
+    let renamed = log.replacen(
+        &format!("\"run_id\":\"{}\"", parked.run_id),
+        "\"run_id\":\"00COPY\"",
+        1,
+    );
+    assert_ne!(renamed, log);
+    fs_write(copy.join("events.jsonl"), renamed).expect("the copy's log");
+    assert!(
+        crate::engine::topology::observe::observe(&repo, "00COPY").is_ok_and(|read| read.is_some()),
+        "the premise: the copy reads"
+    );
+    for refused in answer_and_show(&repo, &id) {
+        let message = refused.expect_err("one id in two runs").to_string();
+        assert!(
+            message.contains("cannot say which run it is for"),
+            "{message}"
+        );
+        for run in ["00COPY", parked.run_id.as_str()] {
+            assert!(message.contains(run), "{run}: {message}");
+        }
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+}
