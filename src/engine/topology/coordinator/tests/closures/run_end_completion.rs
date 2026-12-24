@@ -425,3 +425,258 @@ pub(super) fn run_retained_generation_closed_at_run_end_at_width_three() {
     );
     replay_equals_live(&wide);
 }
+
+fn steps_to_the_last_merge(
+    wide: &mut Wide,
+    merges: usize,
+    parks: bool,
+) -> (String, String, Vec<String>) {
+    let mut hooks = CasFailing::over(wide);
+    let seams = wide.env.seams();
+    let mut steps = 0_u32;
+    while count(&wide.env.durable_events(), "task_merged") < merges
+        || wide.run.fold().questions_open() != parks
+    {
+        steps += 1;
+        assert!(steps < 20, "the run does not reach its last merge");
+        let progress = wide
+            .run
+            .step(&seams, &mut hooks)
+            .unwrap_or_else(|error| panic!("a step before the last merge: {error}"));
+        assert!(
+            !matches!(progress, Progress::Finished { .. }),
+            "the run ended before the test moved its branch: {progress:?}"
+        );
+    }
+    let started = wide.run.fold().started().expect("started");
+    let merged = wide
+        .env
+        .durable_events()
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskMerged { data } => Some(data.merged_sha.0.clone()),
+            _ => None,
+        })
+        .collect();
+    (
+        started.integration_ref.0.clone(),
+        format!(
+            "{}candidates/",
+            crate::engine::topology::candidate::run_namespace(&started.run_id)
+        ),
+        merged,
+    )
+}
+
+pub(super) fn run_a_run_whose_branch_moved_back_after_its_last_merge_is_not_recorded_complete() {
+    let tasks = [
+        WideTask::independent("alpha"),
+        WideTask::independent("beta"),
+    ];
+    let mut wide = Wide::durable(
+        "coordinator-branch-moved-back",
+        &tasks,
+        3,
+        WidePlans::default(),
+        RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+    );
+    let (branch, namespace, merged) = steps_to_the_last_merge(&mut wide, 2, false);
+    let [first, second] = merged.as_slice() else {
+        panic!("two tasks merged: {merged:?}");
+    };
+    assert_ne!(first, second);
+    assert_eq!(&wide.env.head(&wide.run), second);
+    let candidates = wide
+        .env
+        .fixture
+        .manager
+        .refs_under(&namespace)
+        .expect("the candidate refs are readable");
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
+
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["update-ref", &branch, first, second],
+    );
+    let mut hooks = CasFailing::over(&wide);
+    let error = wide
+        .run
+        .step(&wide.env.seams(), &mut hooks)
+        .expect_err("the branch is not where the log put it, so the run does not end");
+    let UpstrokeError::Refused { message } = &error else {
+        panic!("the end is refused: {error:?}");
+    };
+    assert!(
+        message.contains(&branch) && message.contains(first) && message.contains(second),
+        "{message}"
+    );
+    assert_eq!(count(&wide.env.durable_events(), "run_finished"), 0);
+    assert_eq!(
+        &wide.env.head(&wide.run),
+        first,
+        "the refusal moved nothing"
+    );
+    assert_eq!(
+        wide.env
+            .fixture
+            .manager
+            .refs_under(&namespace)
+            .expect("the candidate refs are readable"),
+        candidates,
+        "the candidate refs still name the lost work"
+    );
+
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["update-ref", &branch, second, first],
+    );
+    let (_, mut resumed) = wide
+        .resume(
+            "inc-2",
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+            crate::engine::topology::select::Ceiling::unlimited(),
+        )
+        .expect("the run resumes once its branch is back");
+    let end = drive(&mut resumed, None).expect("the resumed run ends");
+    assert_eq!(outcome_of(&end), RunOutcome::Complete);
+    assert_eq!(count(&resumed.env.durable_events(), "run_finished"), 1);
+    assert_eq!(&resumed.env.head(&resumed.run), second);
+    let left = resumed
+        .env
+        .fixture
+        .manager
+        .refs_under(&namespace)
+        .expect("the candidate refs are readable");
+    assert!(
+        left.is_empty(),
+        "a complete run deletes its candidate refs: {left:?}"
+    );
+    replay_equals_live(&resumed);
+}
+
+pub(super) fn run_a_halted_run_whose_branch_is_gone_is_not_recorded_as_ended() {
+    let tasks = [
+        WideTask::independent("alpha"),
+        WideTask::independent("beta"),
+    ];
+    let runner = RecordingRunner::new().answering(
+        crate::engine::topology::scaffold::wide_responder_asking(&tasks, &[], &[1]),
+    );
+    // What `halted_by_the_last_task` starts, over a durable run: its own cannot be resumed.
+    let mut wide = Wide::durable(
+        "coordinator-halted-branch-gone",
+        &tasks,
+        3,
+        WidePlans::default(),
+        runner,
+    );
+    halting(&mut wide.env);
+    let (branch, namespace, merged) = steps_to_the_last_merge(&mut wide, 1, true);
+    let [merged] = merged.as_slice() else {
+        panic!("one task merged: {merged:?}");
+    };
+    let candidates = wide
+        .env
+        .fixture
+        .manager
+        .refs_under(&namespace)
+        .expect("the candidate refs are readable");
+    assert!(!candidates.is_empty());
+
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["update-ref", "-d", &branch, merged],
+    );
+    let mut hooks = CasFailing::over(&wide);
+    steps_to(
+        &mut wide,
+        &mut hooks,
+        |progress| matches!(progress, Progress::Answered { declined: true, .. }),
+        "the decline is ingested",
+    );
+    let error = wide
+        .run
+        .step(&wide.env.seams(), &mut hooks)
+        .expect_err("the branch is gone, so the halted run does not end");
+    let UpstrokeError::Refused { message } = &error else {
+        panic!("the end is refused: {error:?}");
+    };
+    assert!(
+        message.contains(&branch) && message.contains("names nothing") && message.contains(merged),
+        "{message}"
+    );
+    assert_eq!(count(&wide.env.durable_events(), "run_finished"), 0);
+    assert_eq!(
+        wide.env
+            .fixture
+            .manager
+            .refs_under(&namespace)
+            .expect("the candidate refs are readable"),
+        candidates
+    );
+
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["update-ref", &branch, merged],
+    );
+    let (_, mut resumed) = wide
+        .resume(
+            "inc-2",
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+            crate::engine::topology::select::Ceiling::unlimited(),
+        )
+        .expect("the run resumes once its branch is back");
+    let end = drive(&mut resumed, None).expect("the resumed run ends");
+    assert_eq!(outcome_of(&end), RunOutcome::Halted);
+    assert_eq!(count(&resumed.env.durable_events(), "run_finished"), 1);
+    assert_eq!(&resumed.env.head(&resumed.run), merged);
+    replay_equals_live(&resumed);
+}
+
+pub(super) fn run_a_parked_run_ends_without_the_comparison_and_its_resume_makes_it() {
+    let tasks = [
+        WideTask::independent("alpha"),
+        WideTask::independent("beta"),
+    ];
+    let runner = RecordingRunner::new().answering(
+        crate::engine::topology::scaffold::wide_responder_asking(&tasks, &[], &[1]),
+    );
+    let mut wide = Wide::durable(
+        "coordinator-parked-branch-moved",
+        &tasks,
+        3,
+        WidePlans::default(),
+        runner,
+    );
+    wide.env.adapters =
+        std::sync::Arc::new(crate::engine::topology::scaffold::ScaffoldAdapters::echoing());
+    let (branch, _, merged) = steps_to_the_last_merge(&mut wide, 1, true);
+    let [merged] = merged.as_slice() else {
+        panic!("one task merged: {merged:?}");
+    };
+    let started = wide.run.fold().started().expect("started");
+    let base = started.base_sha.0.clone();
+    assert_ne!(&base, merged);
+
+    crate::workspace_manager::fixture::git(
+        &wide.env.fixture.base,
+        &["update-ref", &branch, &base, merged],
+    );
+    let mut hooks = CasFailing::over(&wide);
+    let end = steps_to(
+        &mut wide,
+        &mut hooks,
+        |progress| matches!(progress, Progress::Finished { .. }),
+        "the parked run ends, its branch not compared",
+    );
+    assert_eq!(outcome_of(&end), RunOutcome::Parked);
+    let error = match wide.resume(
+        "inc-2",
+        RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+        crate::engine::topology::select::Ceiling::unlimited(),
+    ) {
+        Ok(_) => panic!("the resume compares the branch with the log and refuses"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains(&base) && error.contains(merged), "{error}");
+}

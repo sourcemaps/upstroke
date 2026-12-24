@@ -285,3 +285,18 @@ fn promoting_completed_by_the_closure_at_run_end() {
 fn retained_generation_closed_at_run_end_at_width_three() {
     run_end_completion::run_retained_generation_closed_at_run_end_at_width_three();
 }
+
+#[test]
+fn a_run_whose_branch_moved_back_after_its_last_merge_is_not_recorded_complete() {
+    run_end_completion::run_a_run_whose_branch_moved_back_after_its_last_merge_is_not_recorded_complete();
+}
+
+#[test]
+fn a_halted_run_whose_branch_is_gone_is_not_recorded_as_ended() {
+    run_end_completion::run_a_halted_run_whose_branch_is_gone_is_not_recorded_as_ended();
+}
+
+#[test]
+fn a_parked_run_ends_without_the_comparison_and_its_resume_makes_it() {
+    run_end_completion::run_a_parked_run_ends_without_the_comparison_and_its_resume_makes_it();
+}
