@@ -133,16 +133,23 @@ pub(super) fn run_the_engine_facade_exposes_exactly_the_items_the_packet_enumera
     assert_eq!(
         top_level_public_fns(source),
         BTreeSet::new(),
-        "the engine facade declares a public function of its own again; its four entry points \
+        "the engine facade declares a public function of its own again; its six entry points \
          are defined in the conductor modules they drive and re-exported here"
     );
     let entry_points: BTreeSet<String> = public_facade_entry_points().into_iter().collect();
     assert_eq!(
         entry_points,
-        ["run", "run_with", "run_harness", "resume"]
-            .map(str::to_owned)
-            .into_iter()
-            .collect::<BTreeSet<String>>(),
+        [
+            "run",
+            "run_with",
+            "run_harness",
+            "resume",
+            "resume_with",
+            "resume_harness"
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect::<BTreeSet<String>>(),
         "the engine facade's public functions moved away from the packet's list"
     );
 
@@ -296,17 +303,6 @@ fn public_facade_entry_points() -> Vec<String> {
     names
 }
 
-/// The resumes that only this crate can call, in the order of their names. They
-/// go on in the folder the log records when they are given no private root, so
-/// the facade does not export them.
-fn crate_only_resume_entry_points() -> Vec<String> {
-    let production = crate::effects::production_code(include_str!("../../resume.rs"));
-    top_level_fns(&production, "pub(crate) fn ")
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
 pub(super) fn run_every_public_write_coordinator_entry_point_establishes_containment() {
     let (_tree, repo) = temp_engine_repo("containment-facade");
     let mut run_opts = options(&repo);
@@ -325,15 +321,13 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
             Box::new(|| run_harness(&run_opts, &Harness::new(&adapters))),
         ),
         ("resume", Box::new(|| resume(&resume_opts))),
-    ];
-    let crate_only: Vec<(&str, Call<'_>)> = vec![
         (
             "resume_with",
-            Box::new(|| resume_with(&resume_opts, &adapters)),
+            Box::new(|| public_resume_with(&resume_opts, &adapters)),
         ),
         (
             "resume_harness",
-            Box::new(|| resume_harness(&resume_opts, &Harness::new(&adapters))),
+            Box::new(|| public_resume_harness(&resume_opts, &Harness::new(&adapters))),
         ),
     ];
 
@@ -348,19 +342,9 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
         "a public engine entry point is not driven here; every one of them makes its caller a \
          write coordinator"
     );
-    assert_eq!(
-        names(&crate_only),
-        crate_only_resume_entry_points(),
-        "a `pub(crate)` function of `engine::resume` is not driven here; every one of them makes \
-         its caller a write coordinator"
-    );
-    assert_eq!(
-        (public.len(), crate_only.len()),
-        (4, 2),
-        "four public entry points and two that only this crate can call"
-    );
+    assert_eq!(public.len(), 6, "six entry points, and this is the count");
 
-    for (name, call) in public.iter().chain(&crate_only) {
+    for (name, call) in &public {
         let before = crate::runner::host::containment_establishments();
         let outcome = call();
         assert!(
@@ -390,10 +374,13 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
         .to_string();
     let refused_by_the_router: Vec<(&str, Call<'_>)> = vec![
         ("resume", Box::new(|| resume(&unknown))),
-        ("resume_with", Box::new(|| resume_with(&unknown, &adapters))),
+        (
+            "resume_with",
+            Box::new(|| public_resume_with(&unknown, &adapters)),
+        ),
         (
             "resume_harness",
-            Box::new(|| resume_harness(&unknown, &Harness::new(&adapters))),
+            Box::new(|| public_resume_harness(&unknown, &Harness::new(&adapters))),
         ),
     ];
     for (name, call) in &refused_by_the_router {

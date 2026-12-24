@@ -364,6 +364,19 @@ fn linked_private_folder_child() {
 
 #[cfg(unix)]
 #[test]
+fn a_callers_own_adapters_go_on_with_a_parked_run_under_todays_home() {
+    private_roots::run_a_callers_own_adapters_go_on_with_a_parked_run_under_todays_home();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn own_adapters_resume_child() {
+    private_roots::run_own_adapters_resume_child();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_schema_4_resume_with_an_empty_home_does_not_read_the_checkouts_own_settings() {
     private_roots::run_a_schema_4_resume_with_an_empty_home_does_not_read_the_checkouts_own_settings();
 }

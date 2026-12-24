@@ -31,43 +31,54 @@ use super::report::{RunReport, last_reason};
 use super::topology::recover::RootDerived;
 use crate::topology::effects::EventSite;
 
+/// Resumes a run with the built-in adapters.
+///
+/// # Errors
+///
+/// What [`resume_harness`] refuses or fails with.
 pub fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
-    if opts.private_root.is_some() {
-        return resume_with(opts, &BuiltinAdapters);
-    }
-    let (opts, root) = super::topology::prelock::under_todays_home(opts)?;
-    resume_from(&opts, &Harness::new(&BuiltinAdapters), root)
+    resume_with(opts, &BuiltinAdapters)
 }
 
-/// With no private root given, this goes on in the folder the log records. Only [`resume`]
-/// compares that folder with today's home, so nothing outside the crate can call this.
-pub(crate) fn resume_with(
+/// Resumes a run with the caller's own adapters.
+///
+/// # Errors
+///
+/// What [`resume_harness`] refuses or fails with.
+pub fn resume_with(
     opts: &ResumeOptions,
     adapters: &dyn AdapterSource,
 ) -> Result<RunReport, UpstrokeError> {
     resume_harness(opts, &Harness::new(adapters))
 }
 
-/// With no private root given, this goes on in the folder the log records. Only [`resume`]
-/// compares that folder with today's home, so nothing outside the crate can call this.
+/// Resumes a run with the caller's own harness.
 ///
-/// A private root that is given is compared with the recorded one before anything is locked or
-/// written: for a run of schema 4 by [`route_resume`](super::topology::entry::route_resume), and
-/// for an older one here, by
-/// [`older_run_under_given_root`](super::topology::prelock::older_run_under_given_root).
-pub(crate) fn resume_harness(
+/// The folder the run recorded is compared before anything is locked or written: with
+/// [`ResumeOptions::private_root`], or with the folder today's home gives when that is `None`.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] when the run recorded another folder, or when no private root is
+/// given and there is no usable home folder. Otherwise what stops the resume itself: an unknown or
+/// finished run, a changed plan or configuration, a lock another process holds, or a failure of
+/// Git, an agent or the file system.
+pub fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
-    match (
-        super::topology::entry::route_resume(opts)?,
-        &opts.private_root,
-    ) {
-        (None, Some(given)) => {
+    let Some(given) = &opts.private_root else {
+        let (opts, root) = super::topology::prelock::under_todays_home(opts)?;
+        return resume_from(&opts, harness, root);
+    };
+    // `route_resume` compares a run of schema 4 with the given root itself; an older one is
+    // compared here.
+    match super::topology::entry::route_resume(opts)? {
+        None => {
             let opts = super::topology::prelock::older_run_under_given_root(opts, given)?;
             resume_from(&opts, harness, None)
         }
-        (root, _) => resume_from(opts, harness, root),
+        root => resume_from(opts, harness, root),
     }
 }
 
@@ -138,6 +149,21 @@ pub(super) fn resume_harness_inner(
     )
 }
 
+/// The resume as most tests of the engine ask for it. With no private root given it goes on in
+/// the folder the log records and does not compare that folder with today's home, because a test
+/// cannot set a home folder in its own process.
+#[cfg(test)]
+pub(super) fn resume_harness_where_recorded(
+    opts: &ResumeOptions,
+    harness: &Harness<'_>,
+) -> Result<RunReport, UpstrokeError> {
+    if opts.private_root.is_some() {
+        return resume_harness(opts, harness);
+    }
+    let root = super::topology::entry::route_resume(opts)?;
+    resume_from(opts, harness, root)
+}
+
 pub(super) fn resume_harness_inner_on(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
@@ -145,6 +171,18 @@ pub(super) fn resume_harness_inner_on(
     _contained: &crate::runner::host::Contained,
 ) -> Result<(RunReport, RunState), UpstrokeError> {
     let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    // A private root stands here only with the full id of the run it was compared for. When that
+    // run's folder is gone by now, the same id can be the beginning of another run's.
+    if opts.private_root.is_some() && run_id != opts.run_id {
+        return Err(UpstrokeError::Resume {
+            run_id: opts.run_id.clone(),
+            message: format!(
+                "the folder of this run is gone since this resume checked it, and the id now \
+                 leads to the run `{run_id}`. No agent was started and no event was written. To \
+                 go on with that run, resume it by its full id."
+            ),
+        });
+    }
     let public = rundir::public_dir(&opts.repo_root, &run_id);
     let refuse = |message: String| UpstrokeError::Resume {
         run_id: run_id.clone(),

@@ -230,6 +230,12 @@ fn an_older_run_goes_on_only_in_the_private_folder_its_log_records() {
 
 // Delete this test when no log of schema 1 to 3 can be resumed any more.
 #[test]
+fn a_resume_whose_accepted_id_now_leads_to_another_run_is_refused() {
+    run_directories::run_a_resume_whose_accepted_id_now_leads_to_another_run_is_refused();
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[test]
 fn a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind() {
     run_directories::run_a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind();
 }

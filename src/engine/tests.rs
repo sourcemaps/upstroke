@@ -117,14 +117,34 @@ fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
     super::resume(opts)
 }
 
+/// The tests' `resume_with`, in front of the public one in the same way as [`resume_harness`].
 fn resume_with(
+    opts: &ResumeOptions,
+    adapters: &dyn AdapterSource,
+) -> Result<RunReport, UpstrokeError> {
+    resume_harness(opts, &Harness::new(adapters))
+}
+
+/// The tests' `resume_harness`, in front of the public one of the same name. It differs only when
+/// no private root is given: it goes on in the folder the log records, whatever today's home is.
+/// A test of the public function calls [`public_resume_harness`].
+fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
+    super::resume::resume_harness_where_recorded(opts, harness)
+}
+
+/// `engine::resume_with` as a caller of the library reaches it.
+fn public_resume_with(
     opts: &ResumeOptions,
     adapters: &dyn AdapterSource,
 ) -> Result<RunReport, UpstrokeError> {
     super::resume_with(opts, adapters)
 }
 
-fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
+/// `engine::resume_harness` as a caller of the library reaches it.
+fn public_resume_harness(
+    opts: &ResumeOptions,
+    harness: &Harness<'_>,
+) -> Result<RunReport, UpstrokeError> {
     super::resume_harness(opts, harness)
 }
 

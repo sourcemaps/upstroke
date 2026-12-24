@@ -161,6 +161,43 @@ pub(super) fn run_an_older_run_goes_on_only_in_the_private_folder_its_log_record
     );
 }
 
+/// The accepted id is the full id of a run. Here the run it was accepted for has no folder any
+/// more, and the id is the beginning of another run's, whose log records its own folder under the
+/// same private root.
+pub(super) fn run_a_resume_whose_accepted_id_now_leads_to_another_run_is_refused() {
+    let (_tree, repo) = temp_engine_repo("acceptedid");
+    let (other, recorded) = unfinished_older_run(&repo, &private_root_for(&repo));
+    let accepted = other.get(..other.len() - 1).expect("a run id is ASCII");
+    let private_before = private_snapshot(&recorded.private);
+    let log_before = fs::read(recorded.events()).expect("the log before the resume");
+    let source = fake(Effect::EditFile);
+
+    let refused = resume_harness_inner(&resume_options(&repo, accepted), &Harness::new(&source))
+        .expect_err("the accepted id is not the full id of the run it leads to");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "cannot resume run `{accepted}`: the folder of this run is gone since this resume \
+             checked it, and the id now leads to the run `{other}`. No agent was started and no \
+             event was written. To go on with that run, resume it by its full id."
+        )
+    );
+    assert_eq!(
+        (source.adapter.runs().len(), source.adapter.reviews_run()),
+        (0, 0),
+        "the refused resume asked an adapter to build a command"
+    );
+    let moved = moved_entries(&private_before, &private_snapshot(&recorded.private));
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote in the other run's private folder: {moved:?}"
+    );
+    assert!(
+        fs::read(recorded.events()).expect("the log after the resume") == log_before,
+        "the refused resume wrote in the other run's log"
+    );
+}
+
 /// A run of the sequential engine that started under `private_root` and stopped before its first
 /// attempt was settled: its full id and its two folders.
 fn unfinished_older_run(repo: &Path, private_root: &Path) -> (String, RunPaths) {

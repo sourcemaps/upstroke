@@ -160,19 +160,29 @@ pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
 
     let mut again = resume_options(&repo, &report.run_id);
     again.private_root = None;
-    let refused = resume(&again).expect_err("another folder is refused");
-    let UpstrokeError::Refused { message } = &refused else {
-        panic!("refused for another reason: {refused}");
-    };
-    assert!(
-        message.contains(&recorded.display().to_string())
-            && message.contains("A resume goes on only in the folder today's home folder gives."),
-        "the refusal names the recorded folder and the rule: {message}"
-    );
-    assert!(
-        !message.contains("already finished"),
-        "the folder is refused before the run is read: {message}"
-    );
+    for (name, refused) in [
+        ("resume", resume(&again)),
+        ("resume_with", public_resume_with(&again, &source)),
+        (
+            "resume_harness",
+            public_resume_harness(&again, &Harness::new(&source)),
+        ),
+    ] {
+        let refused = refused.expect_err("another folder is refused");
+        let UpstrokeError::Refused { message } = &refused else {
+            panic!("`engine::{name}` refused for another reason: {refused}");
+        };
+        assert!(
+            message.contains(&recorded.display().to_string())
+                && message
+                    .contains("A resume goes on only in the folder today's home folder gives."),
+            "`engine::{name}`: the refusal names the recorded folder and the rule: {message}"
+        );
+        assert!(
+            !message.contains("already finished"),
+            "`engine::{name}`: the folder is refused before the run is read: {message}"
+        );
+    }
 
     again.private_root = Some(private);
     let refused = resume(&again).expect_err("a finished run has nothing to continue");
@@ -263,6 +273,81 @@ pub(super) fn run_linked_private_folder_child() {
         readings.hits(),
         1,
         "the resume goes on from the reading it compared, and does not route the log again"
+    );
+}
+
+/// The variables [`run_own_adapters_resume_child`] is told its repository and its run by.
+#[cfg(unix)]
+const OWN_ADAPTERS_REPO: &str = "UPSTROKE_OWN_ADAPTERS_REPO";
+#[cfg(unix)]
+const OWN_ADAPTERS_RUN: &str = "UPSTROKE_OWN_ADAPTERS_RUN";
+
+/// A caller of the library that brings its own adapters goes on with a parked run through
+/// `engine::resume_with`, given no private root, when today's home gives the folder the run
+/// recorded. The child asks under that home.
+#[cfg(unix)]
+pub(super) fn run_a_callers_own_adapters_go_on_with_a_parked_run_under_todays_home() {
+    let (tree, repo) = temp_engine_repo("topology-own-adapters");
+    let home = tree.path().join("today");
+    let private = home.join(".upstroke");
+    for folder in [&home, &private] {
+        fs_create_dir(folder).expect("a folder of the scratch tree");
+    }
+    let mut opts = topology_options(&repo);
+    opts.private_root = Some(private);
+    let stub = ObservedStub::new(1);
+    let parked = run_with(&opts, &BorrowedObserved(&stub)).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    submit_answer(
+        &repo,
+        &asked.question.id.to_string(),
+        crate::answer::Reply::Text("Go on.".to_owned()),
+    )
+    .expect("the answer is recorded");
+
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::tests::topology_profiles::own_adapters_resume_child",
+        &[
+            ("HOME", home.as_os_str()),
+            ("USERPROFILE", home.as_os_str()),
+            (OWN_ADAPTERS_REPO, repo.as_os_str()),
+            (OWN_ADAPTERS_RUN, std::ffi::OsStr::new(&parked.run_id)),
+        ],
+        Duration::from_secs(300),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the run goes on with the caller's own adapters: {ended}"
+    );
+    let kinds = event_kinds(&repo, &parked.run_id);
+    assert!(
+        kinds.iter().any(|kind| kind == "run_resumed")
+            && kinds.last().is_some_and(|kind| kind == "run_finished"),
+        "the child went on with the parked run and finished it: {kinds:?}"
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn run_own_adapters_resume_child() {
+    let (Some(repo), Ok(run_id)) = (
+        std::env::var_os(OWN_ADAPTERS_REPO).map(PathBuf::from),
+        std::env::var(OWN_ADAPTERS_RUN),
+    ) else {
+        return;
+    };
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let stub = ObservedStub::new(0);
+    let report = public_resume_with(&resume, &BorrowedObserved(&stub))
+        .expect("the run goes on in the folder today's home gives");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    assert!(
+        !stub.workers().is_empty(),
+        "the caller's adapter built the worker"
     );
 }
 
