@@ -202,7 +202,8 @@ impl WorkspaceManager {
     /// # The capture's questions are asked again
     ///
     /// The capture asks its four questions of the worktree before it calls
-    /// this (`Workspace::capture_problem`), and staging the declared
+    /// this (`Workspace::repository_problem`, then `Workspace::filter_problem`
+    /// without the paths declared deleted), and staging the declared
     /// resolutions changes the index they were answered from: a resolution's
     /// `git add` records a conflicted path that a repository now stands in as
     /// one; a path declared deleted leaves the index, and a directory in which
@@ -264,8 +265,9 @@ impl WorkspaceManager {
     /// revising to a deletion; what distinguishes them is whether the
     /// declaration is the current attempt's, and the manifest's presence is
     /// that record exactly when no completed capture leaves one behind. A
-    /// capture that refuses the manifest never reaches this funnel and leaves
-    /// it standing with nothing staged; one that this funnel refuses after the
+    /// capture that refuses the worktree before anything is staged, or
+    /// refuses the manifest, never reaches this funnel and leaves it
+    /// standing with nothing staged; one that this funnel refuses after the
     /// declared resolutions leaves it standing with only those staged; one
     /// that fails inside this funnel before the removal — the declared
     /// staging, the displaced staging or the `add -A` returning a Git error —
@@ -311,7 +313,7 @@ impl WorkspaceManager {
                     self.git_ok(&path, &resolution.argv())?;
                 }
                 let name = self.manifest_name(&path)?;
-                if let Some(problem) = self.problem_after_resolutions(&path, resolutions)? {
+                if let Some(problem) = self.problem_after_resolutions(&path, resolutions, &name)? {
                     return Ok(Some(problem));
                 }
                 if matches!(
@@ -369,6 +371,8 @@ impl WorkspaceManager {
     /// leaves the index, so a directory in which it records no file any more
     /// is a repository to Git when it holds one, and an ignore file or an
     /// attributes file declared deleted no longer hides or unsets anything.
+    /// `name` is what holds the manifest's name, which the filter question
+    /// leaves out exactly when the `add -A` does.
     /// With none it asks only whether the index records a repository of its
     /// own (`Workspace::recorded_repository_problem`), because the capture
     /// has just asked the rest of the same index. None of these reads starts
@@ -380,12 +384,13 @@ impl WorkspaceManager {
         &self,
         path: &Path,
         resolutions: &[DeclaredResolution],
+        name: &ManifestName,
     ) -> Result<Option<String>, UpstrokeError> {
         let worktree = crate::workspace::Workspace::open_work_tree(path, &self.base)?;
         let problem = if resolutions.is_empty() {
             worktree.recorded_repository_problem()?
         } else {
-            worktree.capture_problem()?
+            worktree.capture_problem(name)?
         };
         self.answered_whole(
             path,

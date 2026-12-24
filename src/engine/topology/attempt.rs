@@ -13,8 +13,10 @@ use crate::runner::{InvocationId, Runner};
 use crate::topology::events::{
     AttemptInterrupted4, AttemptNumber, AttemptStarted4, TopologyEventBody,
 };
+use crate::workspace::{RepositoryAnswer, Workspace};
 use crate::workspace_manager::{
-    DeclaredResolution, ObjectId, ResolutionKind, ResolutionManifest, Slot, WorkspaceManager,
+    DeclaredResolution, ManifestName, ObjectId, ResolutionKind, ResolutionManifest, Slot,
+    WorkspaceManager,
 };
 
 use super::dispatch::{self, Dispatched, EventEmitter};
@@ -467,65 +469,105 @@ fn refused_capture(
     })
 }
 
+/// What the worker's manifest resolves in the site's worktree
+/// ([`plan_resolutions`]).
+///
+/// What the manifest governs: the index's unmerged entries, and the entries a
+/// previous capture of this generation resolved (a retained retry revising
+/// one). When the index holds neither, the manifest is not read, and whatever
+/// the file says has no effect on this capture — nor on a later one: the
+/// staging removes the worker's manifest whether or not it was read
+/// (`candidate_stage`), so that a declaration is applied once, by the capture
+/// of the attempt that wrote it.
+fn planned_resolutions(
+    manager: &WorkspaceManager,
+    site: AttemptSite<'_>,
+) -> Result<ResolutionPlan, UpstrokeError> {
+    let unmerged = manager.unresolved_conflicts(site.slot)?;
+    let resolved = manager.resolved_conflicts(site.slot)?;
+    if unmerged.is_empty() && resolved.is_empty() {
+        return Ok(ResolutionPlan::default());
+    }
+    let manifest = manager.resolution_manifest(site.slot)?;
+    Ok(plan_resolutions(&unmerged, &resolved, &manifest))
+}
+
 fn capture_tree(
     manager: &WorkspaceManager,
     hooks: &mut dyn TopologyHooks,
     site: AttemptSite<'_>,
 ) -> Result<Capture, UpstrokeError> {
-    // What a capture reads first is whether a Git repository or a path under
-    // a filter stands in the worktree (`Workspace::capture_problem`); only
-    // then its conflicts, the manifest and the staging. The question comes
-    // before every other Git command because the staging's `git add -A`
-    // starts Git inside each repository it meets there, which obeys that
-    // repository's own configuration, and runs any clean filter that covers
-    // a path, on the host and after the worker is gone; the reads that open
-    // the worktree and the question's own enter no nested repository and run
-    // no filter. A hit stages nothing and reads no manifest. Staging the
-    // declared resolutions changes the index the question was answered from,
-    // so the staging asks it again after them (`candidate_stage`), and a hit
-    // there is refused the same way with only those resolutions staged.
+    // What a capture reads first is whether a Git repository stands in the
+    // worktree (`Workspace::repository_problem`). The question comes before
+    // every other Git command because the staging's `git add -A` starts Git
+    // inside each repository it meets there, which obeys that repository's own
+    // configuration, on the host and after the worker is gone; the reads that
+    // open the worktree and the question's own enter no nested repository. A
+    // hit stages nothing and reads no manifest.
+    let (worktree, answer) = super::dispatch::read_in_whole_checkout(
+        manager,
+        site.worktree,
+        "the capture's read of the repositories in its worktree",
+        Workspace::open_work_tree(site.worktree, manager.base()).and_then(|worktree| {
+            let answer = worktree.repository_problem()?;
+            Ok((worktree, answer))
+        }),
+    )?;
+    let held = match answer {
+        RepositoryAnswer::Problem(refusal) => return refused_capture(manager, site, refusal),
+        RepositoryAnswer::Held(held) => held,
+    };
+    // Then whether a path the staging would read is under a filter
+    // (`Workspace::filter_problem`), because the `git add -A` runs any clean
+    // filter that covers a path. A path the worker declared deleted is only
+    // removed, and the staging leaves the manifest itself out, so the
+    // conflicts and the manifest are read first, and what holds the manifest's
+    // name. A read that fails leaves nothing out, and its error, like a
+    // refusal of what the manifest says, is the answer only when no path is
+    // under a filter. The staging changes the index both answers were read
+    // from, so it asks again (`candidate_stage`), and a hit there is refused
+    // the same way with only the declared resolutions staged.
+    //
+    // Four captures leave a manifest standing: one refused before anything is
+    // staged, for a repository before the manifest is looked for or for a path
+    // under a filter after it was read; one whose manifest is refused, which
+    // stages nothing either; one the staging refuses after the declared
+    // resolutions, which stages only those; and one that fails before the
+    // manifest's removal. A further capture of this worktree would read the
+    // manifest again, and the driver makes none — no refusal is resumable and a
+    // capture error interrupts the attempt, and each closes the generation
+    // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
+    let plan = planned_resolutions(manager, site);
+    let deleted: Vec<&str> = plan
+        .iter()
+        .flat_map(|plan| &plan.staged)
+        .filter(|resolution| resolution.kind == ResolutionKind::Deleted)
+        .map(|resolution| resolution.path.as_str())
+        .collect();
+    let name = manager.manifest_name(site.worktree);
     if let Some(refusal) = super::dispatch::read_in_whole_checkout(
         manager,
         site.worktree,
-        "the capture's read of the repositories and filters in its worktree",
-        crate::workspace::Workspace::open_work_tree(site.worktree, manager.base())
-            .and_then(|worktree| worktree.capture_problem()),
+        "the capture's read of the filters in its worktree",
+        worktree.filter_problem(
+            &held,
+            name.as_ref().unwrap_or(&ManifestName::Absent),
+            &deleted,
+        ),
     )? {
         return refused_capture(manager, site, refusal);
     }
-    // What the manifest governs: the index's unmerged entries, and the
-    // entries a previous capture of this generation resolved (a retained
-    // retry revising one). When the index holds neither, the manifest is
-    // not read, and whatever the file says has no effect on this capture
-    // — nor on a later one: the staging removes the worker's manifest
-    // whether or not it was read (`candidate_stage`), so that a
-    // declaration is applied once, by the capture of the attempt that
-    // wrote it. Four captures leave a manifest standing: one that refuses
-    // the worktree (above) before it looks for the manifest, one that
-    // refuses the manifest — neither stages anything — one that the staging
-    // refuses after the declared resolutions, which stages only those, and
-    // one that fails before that removal; a further capture of this worktree
-    // would read the manifest again, and the driver makes none — no refusal
-    // is resumable and a capture error interrupts the attempt, and each
-    // closes the generation (`RESOLUTION_MANIFEST`'s doc, `design/26`
-    // §26.4).
-    let unmerged = manager.unresolved_conflicts(site.slot)?;
-    let resolved = manager.resolved_conflicts(site.slot)?;
-    let resolutions = if unmerged.is_empty() && resolved.is_empty() {
-        Vec::new()
-    } else {
-        let manifest = manager.resolution_manifest(site.slot)?;
-        let plan = plan_resolutions(&unmerged, &resolved, &manifest);
-        if !plan.refused.is_empty() {
-            return Ok(Capture {
-                tree: base_tree(manager, site)?,
-                parent: site.base.0.clone(),
-                unresolved: plan.refused,
-                refused: None,
-            });
-        }
-        plan.staged
-    };
+    let plan = plan?;
+    name?;
+    if !plan.refused.is_empty() {
+        return Ok(Capture {
+            tree: base_tree(manager, site)?,
+            parent: site.base.0.clone(),
+            unresolved: plan.refused,
+            refused: None,
+        });
+    }
+    let resolutions = plan.staged;
     if let Some(refusal) = manager.candidate_stage(hooks.effects(), site.slot, &resolutions)? {
         return refused_capture(manager, site, refusal);
     }

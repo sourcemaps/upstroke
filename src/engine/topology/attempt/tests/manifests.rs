@@ -1174,7 +1174,7 @@ fn a_capture_over_a_deleted_index_is_refused_at_its_first_read() {
     remove_file(&entry.join("index"));
     match super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site()) {
         Err(UpstrokeError::RegistryRefused { message }) => assert!(
-            message.contains("the capture's read of the repositories and filters in its worktree")
+            message.contains("the capture's read of the repositories in its worktree")
                 && message.contains("index"),
             "{message}"
         ),
@@ -2052,5 +2052,419 @@ fn the_review_input_is_read_for_a_capture_that_was_not_refused_and_for_no_other(
         failure.reason, refusal,
         "the reason is the capture's sentence, not the diff's verdict nor the review-input read's"
     );
+    assert!(process.balances());
+}
+
+/// A repair dispatched where the base changes `d.txt`, the candidate deletes
+/// it, and the candidate's attributes put it under the clean filter `planted`,
+/// which writes to the returned marker when it runs: Git leaves the base's
+/// `d.txt` on disk and the path unmerged. With `beside`, both change `e.txt`
+/// as well, each in its own way, and it is conflicted too.
+#[cfg(unix)]
+fn a_filtered_path_the_candidate_deletes(
+    run: &mut Run,
+    process: &mut Process,
+    attributes: &str,
+    beside: bool,
+    name: &str,
+) -> (Dispatched, std::path::PathBuf) {
+    let head = run.fixture.head.clone();
+    let both = |content| [("d.txt", Some(content)), ("e.txt", Some(content))];
+    let ancestor = run.commit_changing(&head, &both("shared\n"), &format!("{name}-ancestor"));
+    let changed = if beside { 2 } else { 1 };
+    let base = run.commit_changing(
+        &ancestor,
+        &both("published\n")[..changed],
+        &format!("{name}-base"),
+    );
+    let candidate = run.commit_changing(
+        &ancestor,
+        &[
+            ("d.txt", None),
+            (".gitattributes", Some(attributes)),
+            (
+                "e.txt",
+                Some(if beside { "candidate\n" } else { "shared\n" }),
+            ),
+        ],
+        &format!("{name}-candidate"),
+    );
+    let (dispatched, plan) = repair_from(run, &base, &candidate);
+    assert_eq!(
+        unmerged_paths(&dispatched.worktree),
+        ["d.txt", "e.txt"][..changed]
+    );
+    assert!(dispatched.worktree.join("d.txt").is_file());
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    let marker = run.fixture.root.join(format!("{name}-filter-ran"));
+    plant_a_filter(&dispatched.worktree, &marker);
+    (dispatched, marker)
+}
+
+/// Where the index tracks the manifest's name in another case, an untracked
+/// file at the exact name is staged like any other, and is asked about.
+#[cfg(unix)]
+#[test]
+fn an_untracked_file_at_the_manifests_name_beside_a_tracked_one_in_another_case_is_asked_about() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    const UPPER: &str = ".UPSTROKE-RESOLVED";
+    let mut run = Run::started("filtered-name-beside-a-tracked");
+    let head = run.fixture.head.clone();
+    run.fixture.head = run.commit_with(&head, UPPER, "application data\n", "filtered-name-tracks");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    let marker = run.fixture.root.join("name-filter-ran");
+    plant_a_filter(&dispatched.worktree, &marker);
+    write_file(
+        &dispatched.worktree.join(".gitattributes"),
+        format!("{RESOLUTION_MANIFEST} filter=planted\n").as_bytes(),
+    );
+    write_file(&dispatched.worktree.join(RESOLUTION_MANIFEST), b"data\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    let refusal = capture
+        .refused
+        .clone()
+        .unwrap_or_else(|| panic!("the staging would take the file in: {capture:?}"));
+    assert!(
+        refusal.contains("`planted`") && refusal.to_ascii_lowercase().contains(RESOLUTION_MANIFEST),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0);
+    assert!(!marker.exists(), "the filter never ran");
+    assert!(process.balances());
+}
+
+/// The filter question leaves out the file the staging leaves out, under the
+/// spelling the checkout lists it by, and no second file.
+#[cfg(unix)]
+#[test]
+fn a_filtered_file_of_the_manifests_name_in_another_case_is_left_out_only_when_it_is_the_manifest()
+{
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    const VARIANT: &str = ".Upstroke-Resolved";
+    for ignored in [false, true] {
+        let mut run = Run::started(if ignored {
+            "filtered-variant-ignored-manifest"
+        } else {
+            "filtered-variant"
+        });
+        let head = run.fixture.head.clone();
+        let conflicting = run.commit_with(&head, "c.txt", "published\n", "filtered-variant-pub");
+        let (dispatched, plan) = repair_at(&mut run, &conflicting);
+        let mut process = Process::new();
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the repair's attempt starts");
+        let marker = run.fixture.root.join("variant-filter-ran");
+        plant_a_filter(&dispatched.worktree, &marker);
+        write_file(
+            &dispatched.worktree.join(".gitattributes"),
+            format!("{VARIANT} filter=planted\n").as_bytes(),
+        );
+        if ignored {
+            write_file(
+                &dispatched.worktree.join(".gitignore"),
+                format!("{RESOLUTION_MANIFEST}\n").as_bytes(),
+            );
+        }
+        write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+        write_file(&dispatched.worktree.join(VARIANT), b"# written first\n");
+        declare(&dispatched.worktree, "resolved c.txt\n");
+        let folds_case = std::fs::read(dispatched.worktree.join(VARIANT)).expect("the variant")
+            == b"resolved c.txt\n";
+        assert_eq!(folds_case, cfg!(target_os = "macos"));
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .expect("the capture answers");
+        if folds_case {
+            assert_eq!(
+                capture.refused, None,
+                "ignored={ignored}: one file, the manifest"
+            );
+            let names = tree_names(&dispatched.worktree, &capture.tree);
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(RESOLUTION_MANIFEST)),
+                "ignored={ignored}: {names:?}"
+            );
+            assert!(!dispatched.worktree.join(VARIANT).exists());
+        } else {
+            let refusal = capture
+                .refused
+                .clone()
+                .unwrap_or_else(|| panic!("ignored={ignored}: a second file: {capture:?}"));
+            assert!(
+                refusal.contains(VARIANT) && refusal.contains("`planted`"),
+                "ignored={ignored}: {refusal}"
+            );
+        }
+        assert!(!marker.exists(), "ignored={ignored}: the filter never ran");
+        assert!(process.balances());
+    }
+}
+
+/// The engine only removes a path declared deleted, so a filter over it is no
+/// reason to refuse the worktree.
+#[cfg(unix)]
+#[test]
+fn a_declared_deletion_of_a_path_under_a_filter_completes_its_capture() {
+    let mut run = Run::started("filtered-declared-deletion");
+    let mut process = Process::new();
+    let (dispatched, marker) = a_filtered_path_the_candidate_deletes(
+        &mut run,
+        &mut process,
+        "d.txt filter=planted\n",
+        false,
+        "declared",
+    );
+    declare(&dispatched.worktree, "deleted d.txt\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the repair's capture");
+    assert_eq!(capture.refused, None, "the engine only removes the file");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(!names.iter().any(|name| name == "d.txt"), "{names:?}");
+    assert!(!dispatched.worktree.join("d.txt").exists());
+    assert!(!marker.exists(), "the filter never ran");
+    assert!(process.balances());
+}
+
+/// Only a deletion the plan carries out is left out of the filter question: no
+/// path declared resolved, none the manifest does not govern, and none declared
+/// both ways or in another case alone.
+#[cfg(unix)]
+#[test]
+fn a_path_under_a_filter_that_no_plan_deletes_is_refused_whatever_the_manifest_says() {
+    for (name, attributes, manifest, named) in [
+        (
+            "resolved",
+            "d.txt filter=planted\n",
+            "resolved d.txt\n",
+            "d.txt",
+        ),
+        (
+            "beside",
+            "d.txt filter=planted\ne.txt filter=planted\n",
+            "deleted d.txt\nresolved e.txt\n",
+            "e.txt",
+        ),
+        (
+            "ungoverned",
+            "a.txt filter=planted\n",
+            "deleted d.txt\ndeleted a.txt\n",
+            "a.txt",
+        ),
+        (
+            "both-ways",
+            "d.txt filter=planted\n",
+            "deleted d.txt\nresolved d.txt\n",
+            "d.txt",
+        ),
+        (
+            "another-case",
+            "d.txt filter=planted\n",
+            "deleted D.txt\n",
+            "d.txt",
+        ),
+    ] {
+        let mut run = Run::started(&format!("filtered-control-{name}"));
+        let mut process = Process::new();
+        let beside = name == "beside";
+        let (dispatched, marker) =
+            a_filtered_path_the_candidate_deletes(&mut run, &mut process, attributes, beside, name);
+        if beside {
+            write_file(&dispatched.worktree.join("e.txt"), b"resolved\n");
+        }
+        declare(&dispatched.worktree, manifest);
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .expect("a refusal is a capture");
+        let refusal = capture
+            .refused
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: the capture refuses: {capture:?}"));
+        assert!(
+            refusal.contains(&format!("`{named}`")) && refusal.contains("`planted`"),
+            "{name}: {refusal}"
+        );
+        assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0, "{name}");
+        // Before this test's own listing, whose Git runs the filter to compare a
+        // file the checkout has just written.
+        assert!(!marker.exists(), "{name}: the filter never ran");
+        assert_eq!(
+            unmerged_paths(&dispatched.worktree),
+            ["d.txt", "e.txt"][..if beside { 2 } else { 1 }],
+            "{name}"
+        );
+        assert!(process.balances());
+    }
+}
+
+/// Leaving a deletion out of the filter question leaves no repository out: one
+/// at the declared path is refused, and nothing is staged.
+#[test]
+fn a_repository_at_a_path_declared_deleted_is_refused_before_the_declaration_is_read() {
+    let mut run = Run::started("repository-at-a-declared-deletion");
+    let mut process = Process::new();
+    let head = run.fixture.head.clone();
+    let (dispatched, ..) = a_repair_conflicted_at(
+        &mut run,
+        &mut process,
+        &head,
+        "d.txt",
+        "shared\n",
+        "at-repo",
+    );
+    remove_file(&dispatched.worktree.join("d.txt"));
+    leave_a_repository_with_one_commit(&dispatched.worktree.join("d.txt"));
+    declare(&dispatched.worktree, "deleted d.txt\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    let refusal = capture.refused.clone().expect("the capture refuses");
+    assert!(
+        refusal.starts_with(&a_repository_inside_the_worktree("d.txt")),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0);
+    assert!(process.balances());
+}
+
+/// Git's refresh of the index can read a path an earlier capture resolved, and
+/// its removal runs no filter all the same.
+#[cfg(unix)]
+#[test]
+fn a_resolved_path_put_under_a_filter_and_then_declared_deleted_runs_no_filter() {
+    let mut run = Run::started("filtered-revision");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "other side\n", "filtered-revision-other");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's first attempt starts");
+    write_file(&dispatched.worktree.join("c.txt"), b"first resolution\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let first = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the first capture");
+    assert_eq!(first.refused, None);
+    let _second_attempt = retry_in_place(&mut run, &mut process, &dispatched, &first.tree, 2);
+    let marker = run.fixture.root.join("revision-filter-ran");
+    plant_a_filter(&dispatched.worktree, &marker);
+    write_file(
+        &dispatched.worktree.join(".gitattributes"),
+        b"c.txt filter=planted\n",
+    );
+    write_file(&dispatched.worktree.join("c.txt"), b"other resolution\n");
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    let second = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the retry's capture");
+    assert_eq!(second.refused, None, "the engine only removes the file");
+    assert!(second.unresolved.is_empty(), "{:?}", second.unresolved);
+    let names = tree_names(&dispatched.worktree, &second.tree);
+    assert!(!names.iter().any(|name| name == "c.txt"), "{names:?}");
+    assert!(!marker.exists(), "the filter never ran");
+    assert!(process.balances());
+}
+
+/// A filter is asked about before an error of the manifest's read is returned.
+#[cfg(unix)]
+#[test]
+fn a_path_under_a_filter_is_refused_before_a_manifest_that_cannot_be_read() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let mut run = Run::started("filter-before-the-manifest");
+    let mut process = Process::new();
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(
+        &head,
+        RESOLUTION_MANIFEST,
+        "application data\n",
+        "unreadable-tracks",
+    );
+    let (dispatched, ..) = a_repair_conflicted_at(
+        &mut run,
+        &mut process,
+        &tracking,
+        "c.txt",
+        "shared\n",
+        "unreadable",
+    );
+    let marker = run.fixture.root.join("unreadable-filter-ran");
+    plant_a_filter(&dispatched.worktree, &marker);
+    let attributes = dispatched.worktree.join(".gitattributes");
+    write_file(&attributes, b"c.txt filter=planted\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .unwrap_or_else(|error| panic!("the filter is refused first: {error}"));
+    let refusal = capture.refused.clone().expect("the capture refuses");
+    assert!(
+        refusal.contains("`c.txt`") && refusal.contains("`planted`"),
+        "{refusal}"
+    );
+    remove_file(&attributes);
+    let error = context!(run, process)
+        .capture(dispatched.site())
+        .expect_err("the repository's own file is no manifest");
+    assert!(
+        matches!(&error, UpstrokeError::Refused { message }
+            if message.contains("the repository tracks") && message.contains(RESOLUTION_MANIFEST)),
+        "{error}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0);
+    assert!(!marker.exists(), "the filter never ran");
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    assert!(process.balances());
+}
+
+/// Only the declared path itself is left out of the filter question, not what a
+/// folder standing there holds.
+#[cfg(unix)]
+#[test]
+fn a_filtered_file_in_a_folder_at_a_path_declared_deleted_is_refused() {
+    let mut run = Run::started("deletion-now-a-filtered-folder");
+    let mut process = Process::new();
+    let (dispatched, marker) = a_filtered_path_the_candidate_deletes(
+        &mut run,
+        &mut process,
+        "d.txt filter=planted\ninner.txt filter=planted\n",
+        false,
+        "under",
+    );
+    remove_file(&dispatched.worktree.join("d.txt"));
+    write_file(&dispatched.worktree.join("d.txt/inner.txt"), b"inner\n");
+    declare(&dispatched.worktree, "deleted d.txt\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    let refusal = capture
+        .refused
+        .clone()
+        .expect("the staging would take the file in");
+    assert!(
+        refusal.contains("d.txt/inner.txt") && refusal.contains("`planted`"),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::Before), 0);
+    assert!(!marker.exists(), "the filter never ran");
     assert!(process.balances());
 }

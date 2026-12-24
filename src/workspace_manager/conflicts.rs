@@ -510,7 +510,7 @@ impl WorkspaceManager {
     /// A declared resolution's `git add`, which [`Self::candidate_stage`] runs
     /// before this read, writes a deleted `index` again, so the check cannot
     /// see a deletion that landed before it (R-REWRITE-index).
-    pub(super) fn manifest_name(&self, path: &Path) -> Result<ManifestName, UpstrokeError> {
+    pub(crate) fn manifest_name(&self, path: &Path) -> Result<ManifestName, UpstrokeError> {
         let name = self.read_manifest_name(path)?;
         self.answered_whole(path, "the read of the resolution manifest's name", name)
     }

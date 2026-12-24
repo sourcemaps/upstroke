@@ -9,6 +9,7 @@ use std::ffi::OsStr;
 use std::time::Duration;
 
 use crate::agent::proc::test_support::readiness;
+use crate::workspace_manager::ManifestName;
 
 fn make_executable(path: &Path) {
     #[cfg(unix)]
@@ -1034,7 +1035,7 @@ fn a_capture_names_a_repository_its_index_records_at_any_stage() {
     assert_eq!(
         Workspace::open(&files)
             .expect("open")
-            .capture_problem()
+            .capture_problem(&ManifestName::Absent)
             .expect("the capture's question"),
         None,
         "a worktree of files only holds nothing the capture refuses"
@@ -1058,7 +1059,7 @@ fn a_capture_names_a_repository_its_index_records_at_any_stage() {
     assert_eq!(
         Workspace::open(&repo)
             .expect("open")
-            .capture_problem()
+            .capture_problem(&ManifestName::Absent)
             .expect("the capture's question"),
         Some(recorded_as_a_repository("vendored"))
     );
@@ -1080,7 +1081,8 @@ fn a_capture_names_a_repository_its_index_records_at_any_stage() {
             "the index records the repository at stage {stage} and no other: {listed}"
         );
         assert_eq!(
-            ws.capture_problem().expect("the capture's question"),
+            ws.capture_problem(&ManifestName::Absent)
+                .expect("the capture's question"),
             Some(recorded_as_a_repository("conflicted")),
             "an entry at stage {stage} alone is named"
         );
@@ -1095,7 +1097,8 @@ fn a_capture_names_a_repository_git_does_not_ignore_and_passes_an_ignored_one() 
     test_fixture::create_dir(&nested).expect("the nested directory");
     run_git(&nested, &["init", "-q"]);
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(an_unignored_repository("nested")),
         "a repository without a commit is named"
     );
@@ -1103,14 +1106,16 @@ fn a_capture_names_a_repository_git_does_not_ignore_and_passes_an_ignored_one() 
     test_fixture::write_file(nested.join("inner.txt"), "inner\n").expect("the nested file");
     commit_all(&nested, "the nested commit");
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(an_unignored_repository("nested")),
         "a repository with a commit is named"
     );
 
     test_fixture::write_file(repo.join(".gitignore"), "nested/\n").expect("the ignore rule");
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         None,
         "an ignored repository is never entered, and is not named"
     );
@@ -1126,7 +1131,7 @@ fn a_capture_names_a_repository_git_does_not_ignore_and_passes_an_ignored_one() 
             ],
         );
         let answer = ws
-            .capture_problem()
+            .capture_problem(&ManifestName::Absent)
             .expect("the capture's question")
             .expect("the repository whose name holds a line feed is named");
         assert_eq!(answer, an_unignored_repository("line\\nfeed"));
@@ -1157,7 +1162,7 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
         String::from_utf8_lossy(&others)
     );
     let answer = ws
-        .capture_problem()
+        .capture_problem(&ManifestName::Absent)
         .expect("the capture's question")
         .expect("a repository without a commit is named");
     assert_eq!(answer, a_repository_in_a_recorded_place("lib/vendor"));
@@ -1169,7 +1174,8 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
     test_fixture::write_file(place.join("inner.txt"), "inner\n").expect("the nested file");
     commit_all(&place, "the nested commit");
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(a_repository_in_a_recorded_place("lib/vendor")),
         "a repository with a commit is named"
     );
@@ -1191,7 +1197,8 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
         "the directory's `.git` is a file that points at the repository elsewhere"
     );
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(a_repository_in_a_recorded_place("lib/vendor")),
         "a `.git` file is named"
     );
@@ -1202,7 +1209,8 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
         test_fixture::create_dir(&place).expect("a directory in the file's place");
         test_fixture::symlink(&elsewhere, place.join(".git")).expect("a `.git` link");
         assert_eq!(
-            ws.capture_problem().expect("the capture's question"),
+            ws.capture_problem(&ManifestName::Absent)
+                .expect("the capture's question"),
             Some(a_repository_in_a_recorded_place("lib/vendor")),
             "a `.git` link is named"
         );
@@ -1216,7 +1224,8 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
         "a `.git` directory stands in the directory whose files are tracked"
     );
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         None,
         "`git add -A` does not treat a directory whose files are tracked as a repository"
     );
@@ -1226,7 +1235,8 @@ fn a_capture_names_a_repository_in_a_tracked_files_place_and_passes_a_tracked_di
     test_fixture::create_dir(&place).expect("an ordinary directory in its place");
     test_fixture::write_file(place.join("plain.txt"), "plain\n").expect("an ordinary file");
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         None,
         "an ordinary directory in a tracked file's place is no repository"
     );
@@ -1245,7 +1255,7 @@ fn a_capture_looks_for_a_repository_behind_no_link() {
     test_fixture::remove_dir_all(repo.join("deep")).expect("the directory removed");
     test_fixture::symlink("deep", repo.join("deep")).expect("a link to itself");
     assert_eq!(
-        ws.capture_problem()
+        ws.capture_problem(&ManifestName::Absent)
             .expect("a link to itself is no repository and no error"),
         None
     );
@@ -1261,7 +1271,8 @@ fn a_capture_looks_for_a_repository_behind_no_link() {
         "through the link, a repository stands at the recorded name"
     );
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         None,
         "the walk stops at the link, as Git's does"
     );
@@ -1291,7 +1302,8 @@ fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
         .expect("the covered file is under a filter");
     assert!(expected.contains("covered.txt"), "{expected}");
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(expected)
     );
 
@@ -1365,6 +1377,11 @@ fn a_capture_asks_for_a_filter_over_the_paths_it_would_stage() {
         commit_all(&repo, "a tracked link");
     }
     let ws = Workspace::open(&repo).expect("open");
+    let manifest = ManifestName::Manifest {
+        spelling: RESOLUTION_MANIFEST.to_owned(),
+        ignored: false,
+        displaces_directory: false,
+    };
 
     // A deleted path, a path whose directory is gone and the worker's
     // untracked manifest, each under the filter: the staging reads none of
@@ -1387,7 +1404,8 @@ fn a_capture_asks_for_a_filter_over_the_paths_it_would_stage() {
         "the attributes put recorded paths under the filter"
     );
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&manifest)
+            .expect("the capture's question"),
         None,
         "no path the staging would read is under a filter"
     );
@@ -1408,7 +1426,8 @@ fn a_capture_asks_for_a_filter_over_the_paths_it_would_stage() {
         )
         .expect("the attributes");
         assert_eq!(
-            ws.capture_problem().expect("the capture's question"),
+            ws.capture_problem(&manifest)
+                .expect("the capture's question"),
             Some(under_the_capture_filter(path)),
             "`{path}` is named"
         );
@@ -1428,7 +1447,9 @@ fn a_capture_asks_for_a_filter_over_the_paths_it_would_stage() {
     let tracking_ws = Workspace::open(&tracking).expect("open");
     assert_eq!(
         tracking_ws
-            .capture_problem()
+            .capture_problem(&ManifestName::Tracked {
+                spelling: RESOLUTION_MANIFEST.to_owned(),
+            })
             .expect("the capture's question"),
         Some(under_the_capture_filter(RESOLUTION_MANIFEST))
     );
@@ -1485,7 +1506,8 @@ fn a_capture_names_a_recorded_path_it_may_not_look_at() {
         );
 
         assert_eq!(
-            ws.capture_problem().expect("the capture's question"),
+            ws.capture_problem(&ManifestName::Absent)
+                .expect("the capture's question"),
             Some(
                 "`locked/inside.txt` cannot be read, so Upstroke cannot tell whether a Git \
                  repository stands there. Say in your answer that the worker must leave every \
@@ -1551,7 +1573,8 @@ fn a_capture_passes_a_recorded_name_no_folder_can_hold() {
     }
 
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         None,
         "nothing can stand under a name no folder can hold"
     );
@@ -1624,7 +1647,8 @@ fn a_capture_asks_about_a_path_only_its_absolute_form_makes_too_long() {
     // "nothing there" would not reach: the capture would then pass, and the
     // staging's Git would run the filter.
     assert_eq!(
-        ws.capture_problem().expect("the capture's question"),
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
         Some(format!(
             "`{path}` cannot be looked at ({error}), so Upstroke cannot tell whether a Git \
              repository stands there. If the path is too long, shorten it in your repository or \

@@ -13,13 +13,32 @@ use std::path::{Path, PathBuf};
 
 use super::Workspace;
 use crate::error::UpstrokeError;
-use crate::workspace_manager::RESOLUTION_MANIFEST;
+use crate::workspace_manager::ManifestName;
 
 /// The mode the index records a repository of its own under (a gitlink).
 const GITLINK_MODE: &[u8] = b"160000";
 
 /// The name of the entry that makes a directory a Git repository.
 const DOT_GIT: &str = ".git";
+
+/// What [`Workspace::repository_problem`] found in a worktree.
+pub(crate) enum RepositoryAnswer {
+    /// A repository, or a place that cannot be looked at: the sentence for
+    /// the person who is asked.
+    Problem(String),
+    /// Neither, and the paths [`Workspace::filter_problem`] asks about.
+    Held(HeldPaths),
+}
+
+/// The paths a staging of a worktree could read, as
+/// [`Workspace::repository_problem`] listed them.
+pub(crate) struct HeldPaths {
+    /// The recorded paths that are still there, each once, in the index's
+    /// order.
+    recorded: Vec<Vec<u8>>,
+    /// The untracked paths Git does not ignore.
+    untracked: Vec<Vec<u8>>,
+}
 
 impl Workspace {
     /// Whether the worktree holds something the capture's Git must not meet,
@@ -30,7 +49,37 @@ impl Workspace {
     /// in the worktree, and that Git obeys the repository's own configuration,
     /// which can name a program; it also runs the clean filter of any path an
     /// attribute puts under one. So four questions are asked, in this order,
-    /// and the first that finds something is the answer:
+    /// and the first that finds something is the answer: the three of
+    /// [`Self::repository_problem`], then [`Self::filter_problem`] over the
+    /// paths those found, with no path declared deleted. `manifest` is what
+    /// holds the name of the worker's resolution manifest in this worktree.
+    ///
+    /// The staging asks all four at once, after it changed the index. The
+    /// capture asks them in two parts, because it reads the worker's
+    /// declarations between them: the third question must be answered before
+    /// anything of the worktree is read, and the fourth leaves out the paths
+    /// declared deleted.
+    ///
+    /// None of the Git commands asked starts Git inside a nested repository or
+    /// runs a filter.
+    ///
+    /// The limit: the answer is what the worktree held when it was asked. The
+    /// staging asks again after a repair's declared resolutions, which change
+    /// the index the answer was read from; on the host runner a process that
+    /// outlives its worker can still write there between a question and the
+    /// staging.
+    pub(crate) fn capture_problem(
+        &self,
+        manifest: &ManifestName,
+    ) -> Result<Option<String>, UpstrokeError> {
+        match self.repository_problem()? {
+            RepositoryAnswer::Problem(problem) => Ok(Some(problem)),
+            RepositoryAnswer::Held(held) => self.filter_problem(&held, manifest, &[]),
+        }
+    }
+
+    /// The first three of [`Self::capture_problem`]'s questions, in this
+    /// order, the first that finds something being the answer:
     ///
     /// 1. whether the index records a repository of its own (an entry of mode
     ///    160000, at any stage), from `ls-files --stage`;
@@ -49,38 +98,25 @@ impl Workspace {
     ///    path and the failure, because what stands behind it cannot be told:
     ///    a place the engine may not look at (`PermissionDenied`), a path too
     ///    long as a whole for the system, which Git reaches from the
-    ///    worktree's root and so something can stand there, and any other;
-    /// 4. whether a path the staging would read is under a filter: the
-    ///    recorded paths the third question's walk found still there, and the
-    ///    untracked paths of the second question's listing, asked of
-    ///    `filter_problem_for_paths` with no tree, whose text is the answer.
-    ///    A recorded path that is gone, its file deleted or its place taken
-    ///    by a real directory, is only taken out of the index by the staging,
-    ///    which reads no content of it and runs no filter for it; what a
-    ///    directory in its place holds is untracked and in the listing.
+    ///    worktree's root and so something can stand there, and any other.
+    ///
+    /// When none finds anything, the answer is the paths a staging could read:
+    /// the recorded paths the third question's walk found still there, and the
+    /// untracked paths of the second question's listing. A recorded path that
+    /// is gone, its file deleted or its place taken by a real directory, is
+    /// not among them, because the staging only takes it out of the index;
+    /// what a directory in its place holds is untracked and in the listing.
     ///
     /// None of the Git commands asked starts Git inside a nested repository or
     /// runs a filter. An ignored repository is never entered and is not named,
     /// and neither is a `.git` put into a directory in which the index still
     /// records a file: while it records one there, that directory is no
     /// repository to Git, and `git add -A` walks it as the worktree's own.
-    ///
-    /// The worker's resolution manifest (`RESOLUTION_MANIFEST`) is left out of
-    /// the fourth question when it is untracked at exactly that name, because
-    /// the staging leaves that root-level path out and so runs no filter for
-    /// it. A tracked file of that name is the repository's, is staged like any
-    /// other path, and counts like any other.
-    ///
-    /// The limit: the answer is what the worktree held when it was asked. The
-    /// staging asks again after a repair's declared resolutions, which change
-    /// the index the answer was read from; on the host runner a process that
-    /// outlives its worker can still write there between a question and the
-    /// staging.
-    pub(crate) fn capture_problem(&self) -> Result<Option<String>, UpstrokeError> {
+    pub(crate) fn repository_problem(&self) -> Result<RepositoryAnswer, UpstrokeError> {
         let staged = self.git_output_with_private_hooks(&["ls-files", "--stage", "-z"])?;
         let recorded = recorded_entries(&staged)?;
         if let Some(problem) = recorded_repository(&recorded) {
-            return Ok(Some(problem));
+            return Ok(RepositoryAnswer::Problem(problem));
         }
 
         let others = self.git_output_with_private_hooks(&[
@@ -93,7 +129,7 @@ impl Workspace {
             .split(|byte| *byte == 0)
             .find_map(|path| path.strip_suffix(b"/"))
         {
-            return Ok(Some(format!(
+            return Ok(RepositoryAnswer::Problem(format!(
                 "`{}` is a Git repository inside the worktree, and Upstroke's Git does not look \
                  inside one. Say in your answer that the worker must not leave a repository \
                  there, or have Git ignore that path. The next attempt starts in a fresh \
@@ -104,7 +140,7 @@ impl Workspace {
 
         let there = match self.repository_in_a_recorded_place(&recorded)? {
             Walked::Repository(path) => {
-                return Ok(Some(format!(
+                return Ok(RepositoryAnswer::Problem(format!(
                     "`{}` is a Git repository inside the worktree, and Upstroke's Git does not \
                      look inside one. Say in your answer that the worker must not leave a \
                      repository there. The next attempt starts in a fresh worktree.",
@@ -112,7 +148,7 @@ impl Workspace {
                 )));
             }
             Walked::Refused(path, error) if error.kind() == ErrorKind::PermissionDenied => {
-                return Ok(Some(format!(
+                return Ok(RepositoryAnswer::Problem(format!(
                     "`{}` cannot be read, so Upstroke cannot tell whether a Git repository \
                      stands there. Say in your answer that the worker must leave every file and \
                      directory readable. The next attempt starts in a fresh worktree.",
@@ -120,7 +156,7 @@ impl Workspace {
                 )));
             }
             Walked::Refused(path, error) => {
-                return Ok(Some(format!(
+                return Ok(RepositoryAnswer::Problem(format!(
                     "`{}` cannot be looked at ({error}), so Upstroke cannot tell whether a Git \
                      repository stands there. If the path is too long, shorten it in your \
                      repository or say in your answer that the worker must not use it; \
@@ -132,15 +168,59 @@ impl Workspace {
             Walked::There(there) => there,
         };
 
+        Ok(RepositoryAnswer::Held(HeldPaths {
+            recorded: there.into_iter().map(<[u8]>::to_vec).collect(),
+            untracked: others
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect(),
+        }))
+    }
+
+    /// The fourth of [`Self::capture_problem`]'s questions: whether a path the
+    /// staging would read is under a filter, asked of
+    /// `filter_problem_for_paths` with no tree, whose text is the answer. It
+    /// is asked about every path of `held` except the two the staging runs no
+    /// filter for:
+    ///
+    /// - a recorded path among `deleted`, the paths the worker declared
+    ///   deleted and the capture accepted, spelt as the index spells them: the
+    ///   staging only removes such a path and reads no content of it. An
+    ///   untracked path is never left out this way, also when it stands under
+    ///   a path declared deleted, because the staging adds it;
+    /// - the worker's resolution manifest, when `manifest` holds one the
+    ///   ignore rules do not keep out: the staging leaves that one path out by
+    ///   the spelling the checkout lists it by, and so does this. A second
+    ///   file whose name differs only by case is an ordinary path, and so is a
+    ///   tracked file of the name.
+    ///
+    /// Nothing asked runs a filter.
+    pub(crate) fn filter_problem(
+        &self,
+        held: &HeldPaths,
+        manifest: &ManifestName,
+        deleted: &[&str],
+    ) -> Result<Option<String>, UpstrokeError> {
+        let left_out = match manifest {
+            ManifestName::Manifest {
+                spelling,
+                ignored: false,
+                ..
+            } => Some(spelling.as_bytes()),
+            _ => None,
+        };
+        let recorded = held.recorded.iter().filter(|path| {
+            !deleted
+                .iter()
+                .any(|gone| gone.as_bytes() == path.as_slice())
+        });
+        let untracked = held
+            .untracked
+            .iter()
+            .filter(|path| left_out != Some(path.as_slice()));
         let mut paths = Vec::new();
-        for path in there {
-            paths.extend_from_slice(path);
-            paths.push(0);
-        }
-        for path in others
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty() && *path != RESOLUTION_MANIFEST.as_bytes())
-        {
+        for path in recorded.chain(untracked) {
             paths.extend_from_slice(path);
             paths.push(0);
         }
