@@ -176,8 +176,9 @@ fn resolve_policy(
 }
 
 /// The private root a run takes when it is given none: the `.upstroke` folder
-/// in the home folder that HOME or USERPROFILE names. It is refused when
-/// neither variable holds an absolute path.
+/// in the home folder, as [`crate::util::user_upstroke_dir`] finds it. It is
+/// refused when the variable that decides, HOME or on Windows USERPROFILE,
+/// holds no absolute path, or when neither of the two is set.
 ///
 /// The temporary folder that [`crate::rundir::default_private_root`] falls back
 /// to is not used instead, because other local users can write in it and so
@@ -185,12 +186,12 @@ fn resolve_policy(
 ///
 /// # Errors
 ///
-/// [`UpstrokeError::Refused`] when neither variable holds an absolute path.
+/// [`UpstrokeError::Refused`] when there is no home folder by that rule.
 pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
     crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
-        message: "neither HOME nor USERPROFILE holds an absolute path, so this run has no \
-                  private folder for its worktrees and logs. Set HOME (on Windows USERPROFILE) \
-                  to your home folder and run the command again. Nothing was locked or created."
+        message: "HOME (on Windows USERPROFILE) holds no absolute path, so this run has no \
+                  private folder for its worktrees and logs. Set it to your home folder and run \
+                  the command again. Nothing was locked or created."
             .to_owned(),
     })
 }

@@ -273,10 +273,10 @@ const EMPTY_HOME_TREE: &str = "UPSTROKE_EMPTY_HOME_TREE";
 
 /// The refusal of `prelock::home_private_root`, word for word.
 #[cfg(unix)]
-const EMPTY_HOME_REFUSAL: &str = "neither HOME nor USERPROFILE holds an absolute path, so this \
-                                  run has no private folder for its worktrees and logs. Set HOME \
-                                  (on Windows USERPROFILE) to your home folder and run the \
-                                  command again. Nothing was locked or created.";
+const EMPTY_HOME_REFUSAL: &str = "HOME (on Windows USERPROFILE) holds no absolute path, so this \
+                                  run has no private folder for its worktrees and logs. Set it \
+                                  to your home folder and run the command again. Nothing was \
+                                  locked or created.";
 
 /// `engine::resume` with HOME and USERPROFILE both empty, asked in the root of a
 /// checkout whose own `.upstroke` holds a settings file that is not valid TOML.

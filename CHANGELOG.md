@@ -344,17 +344,18 @@
   requires `upstroke-ci` and `upstroke-pr-policy` only; the review obligation stands (2026-08-23).
 - Renamed project from `tactus` to `upstroke`. Binary, crate, env-var prefix (`UPSTROKE_*`), user
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
-- `upstroke run` and `upstroke resume` now need a home folder: `HOME` or `USERPROFILE` must hold an
-  absolute path. With neither set, they kept a run's worktrees and logs in `upstroke` under the
-  system's temporary folder, which on a shared machine another local user can create first.
-  `upstroke resume` also goes on only when the folder the run recorded is the one today's home
-  folder gives, so a run started under another home folder needs that one set. A run started
+- `upstroke run` and `upstroke resume` now need a home folder: `HOME`, on Windows `USERPROFILE`,
+  must hold an absolute path. With neither set, they kept a run's worktrees and logs in `upstroke`
+  under the system's temporary folder, which on a shared machine another local user can create
+  first. `upstroke resume` also goes on only when the folder the run recorded is the one today's
+  home folder gives, so a run started under another home folder needs that one set. A run started
   without a home folder cannot be resumed; start it again.
-- An empty or relative `HOME` or `USERPROFILE` no longer counts as the home folder, and the other
-  of the two is tried. Upstroke used to look for `.upstroke` in the current directory then, and
-  could take a repository's files for your own pools file and machine settings. A command that
-  needs the home folder, such as `upstroke connect` without `--pools` or `upstroke capacity serve`
-  without `--dir`, now refuses if neither holds an absolute path.
+- An empty or relative home folder no longer counts. `HOME`, on Windows `USERPROFILE`, still
+  decides whenever it is set, and the other of the two only when it isn't. Upstroke used to look
+  for `.upstroke` in the current directory then, and could take a repository's files for your own
+  pools file and machine settings. A command that needs the home folder, such as `upstroke connect`
+  without `--pools` or `upstroke capacity serve` without `--dir`, now refuses without a home
+  folder.
 - For users of the library: `engine::resume_with` and `engine::resume_harness` are no longer
   public, because they didn't check the folder a run recorded. Use `engine::resume`, which runs the
   built-in adapters. With `ResumeOptions::private_root` set, it refuses a run that recorded another

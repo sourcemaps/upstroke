@@ -103,21 +103,21 @@ pub fn probe_extensions(base: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The operator's `.upstroke` folder. A variable counts only if it holds an
-/// absolute path; an empty or relative value would name a folder inside the
-/// current directory.
+/// The operator's `.upstroke` folder, in the home folder that HOME names, on
+/// Windows USERPROFILE. The other of the two is asked only when that one isn't
+/// set, because the programs upstroke starts get both as they are: with another
+/// home than theirs, a relative HOME would lead only them into the checkout.
+///
+/// `None` when the variable that decides holds no absolute path. An empty or
+/// relative value would name a folder inside the current directory.
 pub fn user_upstroke_dir() -> Option<PathBuf> {
-    let variables = if cfg!(windows) {
+    let [first, other] = if cfg!(windows) {
         ["USERPROFILE", "HOME"]
     } else {
         ["HOME", "USERPROFILE"]
     };
-    variables
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .find(|home| home.is_absolute())
-        .map(|home| home.join(".upstroke"))
+    let home = PathBuf::from(std::env::var_os(first).or_else(|| std::env::var_os(other))?);
+    home.is_absolute().then(|| home.join(".upstroke"))
 }
 
 pub fn find_program(name: &str) -> Option<PathBuf> {
@@ -787,8 +787,8 @@ mod tests {
         ("empty, empty", "", "", None),
         ("relative, empty", "sub", "", None),
         ("relative, relative", ".", "sub", None),
-        ("empty, first", "", "first", Some("first")),
-        ("relative, first", "sub", "first", Some("first")),
+        ("empty, first", "", "first", None),
+        ("relative, first", "sub", "first", None),
         ("first, second", "first", "second", Some("first")),
     ];
 
