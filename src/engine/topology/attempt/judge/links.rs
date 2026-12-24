@@ -28,6 +28,14 @@
 //! up. Where nothing comes after any link on the way, each is at its end where it leaves. Every
 //! other link that goes round in a loop counts, whoever made it, because no walk can say where a
 //! program goes.
+//!
+//! `realpath -m` of GNU coreutils 8.32 also takes a link for one of a loop when it meets it twice
+//! in the same text, which is one target with what was still to come after it. That can happen on a
+//! way that has an end, when the text is read again from another folder. The program keeps the link
+//! as a plain name then, and reads the next targets from the wrong folder. Until there it goes as
+//! the system does. So the link counts at once, and the walk does not go on. It also loses the rest
+//! of a text that is too long for its buffer, and can take a link for one of a loop after that. So
+//! a link counts too when the targets on its way are longer than that buffer in all.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -49,6 +57,15 @@ use crate::util::head;
 /// How many links one walk follows, the link it starts at included. A link that takes more counts:
 /// see [`WayOut`].
 const LINKS_FOLLOWED: usize = 64;
+
+/// How many bytes the targets on one walk can have in all. `realpath -m` of GNU coreutils 8.32
+/// keeps the text it still has to read in a buffer as long as a path of the system, and loses what
+/// was still to come when a text does not fit. No text is longer than all targets followed so far.
+const TARGET_BYTES: usize = if cfg!(target_os = "macos") {
+    1_023
+} else {
+    4_095
+};
 
 /// How many links the worker is shown. With [`NAME_BYTES`] this keeps the whole text below
 /// [`crate::gates::FEEDBACK_TAIL_BYTES`], so nothing has to cut its end off.
@@ -189,6 +206,15 @@ fn links_out(
     } else {
         ""
     };
+    let by_old_realpath = if one_counts_for(Reason::OldRealpath) {
+        format!(
+            " A link also counts, whoever made it, when its way meets the same link twice in the \
+             same text, or when the targets on it have more than {TARGET_BYTES} bytes in all: \
+             older versions of `realpath -m` go wrong there. Point it straight at its end."
+        )
+    } else {
+        String::new()
+    };
     let by_step_up = if one_counts_for(Reason::UpAfterAName) {
         " A link this change made also counts when its target has a `..` after a name, wherever it \
          leads: programs read that in different ways. Write the target without it."
@@ -220,7 +246,7 @@ fn links_out(
              that follows such a link reads or changes files that are not part of the change. \
              Remove each link this change made, or point it at a path inside the checkout. Leave a \
              link that was there before as it is, and put back what the change altered on its \
-             way.{by_text}{by_limit}{by_loop}{by_step_up}{untold}",
+             way.{by_text}{by_limit}{by_loop}{by_old_realpath}{by_step_up}{untold}",
             lines.join("\n")
         ),
     }))
@@ -590,6 +616,10 @@ enum Way {
 /// no program can go up. Where nothing was still ahead at any link on the way, every program is at
 /// its end where it leaves the loop.
 ///
+/// A link whose way meets the same link twice in the same text counts too, whoever made it and
+/// wherever it leads, also on a way that has an end. So does one whose way has targets of more than
+/// [`TARGET_BYTES`] bytes in all.
+///
 /// A link the change added or altered counts when its own target has a `..` after a name, wherever
 /// it leads. Programs read that in more ways than the two that are walked, and the change can write
 /// the target without it. The target alone tells this, so no walk is made.
@@ -616,6 +646,9 @@ enum Reason {
     /// The walk met a link again while it was still in that link's own target. A target it followed
     /// has a `..`, and something was still ahead at a link it met.
     Loop,
+    /// An older `realpath -m` goes wrong on the way: the walk met a link twice in the same text, or
+    /// the targets on it have more than [`TARGET_BYTES`] bytes in all.
+    OldRealpath,
     /// The change added or altered the link, and its own target has a `..` after a name.
     UpAfterAName,
 }
@@ -651,11 +684,27 @@ fn steps_back_from(target: &Path, way: Way) -> Vec<Step> {
     steps
 }
 
+/// The steps that are ahead as one text, to tell whether two are the same. The last step comes
+/// first. No name has a slash in it, so other steps give another text.
+fn text_of(ahead: &[Step]) -> OsString {
+    let mut text = OsString::new();
+    for step in ahead {
+        match step {
+            Step::Away => {}
+            Step::Up => text.push(".."),
+            Step::Into(name) => text.push(name),
+        }
+        text.push("/");
+    }
+    text
+}
+
 /// Follows `link`, reading each target on the way as `way` says. When the walk leaves `checkout`,
 /// the first name it passed until then that counts, the link's own included. When it would follow
-/// more than [`LINKS_FOLLOWED`] links, or comes to a loop that counts, that name too, or the link's
-/// own where none counts. Nothing when it stays inside, and nothing when it leaves with none of
-/// those names counting.
+/// more than [`LINKS_FOLLOWED`] links, comes to a loop that counts, meets a link twice in the same
+/// text, or has followed targets of more than [`TARGET_BYTES`] bytes in all, that name too, or the
+/// link's own where none counts. Nothing when it stays inside, and nothing when it leaves with none
+/// of those names counting.
 ///
 /// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
 /// a link, past a missing name, past a name the system refuses and past a loop that does not count,
@@ -675,9 +724,14 @@ fn way_out(
     let mut ahead = vec![Step::Into(name.to_owned())];
     let mut counted = None;
     let mut followed = 0;
+    let mut target_bytes = 0;
     // The links whose targets the walk is still in, each with the number of steps that were ahead
     // when it was met.
     let mut within: Vec<(PathBuf, usize)> = Vec::new();
+    // The text the walk reads: what was ahead when the last target was put there. And each link it
+    // followed, with the text it was met in, also when the walk is done with that link.
+    let mut text = text_of(&ahead);
+    let mut met_in: Vec<(PathBuf, OsString)> = Vec::new();
     // The last file, missing name, refused name or loop the walk went past. One is enough: another
     // name at the same depth is not below it, so it is asked for anew.
     let mut dead_end: Option<PathBuf> = None;
@@ -723,31 +777,38 @@ fn way_out(
                 // Only a link puts steps ahead, so here is soon enough to drop those that are done.
                 within.retain(|(_, steps)| ahead.len() >= *steps);
                 let looped = within.iter().any(|(met, _)| *met == at);
+                let read_twice = met_in.iter().any(|(met, read)| *met == at && *read == text);
                 ahead_of_a_link |= !ahead.is_empty();
                 if looped && !(up_in_a_target && ahead_of_a_link) {
                     // A program can go on here as past a missing name, so the walk does.
                     dead_end = Some(at.clone());
                     continue;
                 }
-                if looped || followed == LINKS_FOLLOWED {
+                let target = target_of(&checkout.join(&at))?;
+                target_bytes += target.as_os_str().len();
+                let misread = read_twice || target_bytes > TARGET_BYTES;
+                if looped || misread || followed == LINKS_FOLLOWED {
                     return Ok(Some(WayOut {
                         counted: counted.unwrap_or_else(|| slashed(link)),
                         way: Some(way),
                         reason: if looped {
                             Reason::Loop
+                        } else if misread {
+                            Reason::OldRealpath
                         } else {
                             Reason::TooManyLinks
                         },
                     }));
                 }
                 followed += 1;
-                let target = target_of(&checkout.join(&at))?;
                 up_in_a_target |= target
                     .components()
                     .any(|part| matches!(part, Component::ParentDir));
                 within.push((at.clone(), ahead.len()));
+                met_in.push((at.clone(), text));
                 at.pop();
                 ahead.extend(steps_back_from(&target, way));
+                text = text_of(&ahead);
             }
             LookedAt::Entry(kind) if kind.is_dir() => {}
             // The system stops here, but some programs do not. And where nothing is, a gate can
@@ -798,6 +859,17 @@ mod tests {
     const BY_LOOP: &str = "A link also counts, whoever made it, when it goes round in a loop with \
                            a `..` on its way, unless each link there leads straight to the next: \
                            programs leave a loop at different links.";
+
+    /// What the worker reads when a link counts because an older `realpath -m` goes wrong on its
+    /// way.
+    #[cfg(unix)]
+    fn by_old_realpath() -> String {
+        format!(
+            "A link also counts, whoever made it, when its way meets the same link twice in the \
+             same text, or when the targets on it have more than {TARGET_BYTES} bytes in all: \
+             older versions of `realpath -m` go wrong there. Point it straight at its end."
+        )
+    }
 
     /// A checkout with a file in it, and a folder with a file beside it.
     fn checkout_beside_a_folder(tag: &str) -> (ScratchTree, PathBuf, PathBuf) {
@@ -1488,6 +1560,151 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    // `realpath -m` of GNU coreutils 8.32 ends beside the checkout for `s` in both trees.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_met_twice_in_the_same_text_counts() {
+        // The system comes to `file.txt` by `s`.
+        let with_an_end = (
+            "E",
+            "k/d/e/k",
+            &[
+                ("k/k", "d/e"),
+                ("k/d/e/N", "../../M"),
+                ("k/M", "k/k/N"),
+                ("k/d/e/k/N", "../../../../file.txt"),
+                ("s", "k/k/N"),
+                // The same with something still to come after each target.
+                ("t", "k/k/N/further"),
+            ][..],
+        );
+        // The system leaves the checkout by `s`.
+        let that_leaves = (
+            "F",
+            "k/p/p/k",
+            &[
+                ("k/p/k", "."),
+                ("k/p/M", "k/p/k/M"),
+                ("k/p/p/k/M", "../../../../../outside"),
+                ("s", "k/p/k/M"),
+            ][..],
+        );
+        let by_itself = [r#""s" -> "k/k/N""#, r#""t" -> "k/k/N/further""#];
+        let by_another = [
+            r#""s" -> "k/k/N" (the change altered "k/M", on its way)"#,
+            r#""t" -> "k/k/N/further" (the change altered "k/M", on its way)"#,
+        ];
+        let sentence = by_old_realpath();
+        for ((tree, folder, links), cases) in [
+            (
+                with_an_end,
+                &[
+                    ("s", &[][..], &by_itself[..]),
+                    ("file.txt", &["file.txt"], &by_itself),
+                    ("k/M", &[], &by_another),
+                ][..],
+            ),
+            (that_leaves, &[("s", &[], &[r#""s" -> "k/p/k/M""#])]),
+        ] {
+            let (_tree, checkout, _outside) = checkout_beside_a_folder("links-met-twice");
+            create_dir(&checkout.join(folder));
+            for (link, target) in links {
+                link_directory(Path::new(target), &checkout.join(link));
+            }
+            for &(changed, edited, expected) in cases {
+                let row = format!("{tree}, changed: {changed}, edited: {edited:?}");
+                let failed = found_edited(&checkout, &paths(&[changed]), edited)
+                    .unwrap_or_else(|| panic!("{row}: a link counts"));
+                assert_eq!(list_in(&failed), expected, "{row}");
+                assert!(
+                    failed
+                        .log_tail
+                        .ends_with(&format!(" on its way. {sentence}")),
+                    "{row}: {failed:?}"
+                );
+                assert_eq!(
+                    failed.log_tail.matches(&sentence).count(),
+                    1,
+                    "{row}: {failed:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_met_twice_in_other_texts_does_not_count() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-other-texts");
+        write_file(&checkout.join("docs/v2/home.html"), b"left alone\n");
+        // The last one meets `docs/current` twice, each time with something else still to come.
+        let links = [
+            ("docs/current", "v2"),
+            ("docs/v2/index.html", "../current/home.html"),
+            ("docs/latest", "current/index.html"),
+        ];
+        for (link, target) in links {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+        for changed in [paths(&links.map(|(link, _)| link)), PathSet::RepoWide] {
+            let failed = found(&checkout, &changed);
+            assert!(failed.is_none(), "{changed:?}: {failed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_long_targets_on_its_way_counts() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-long-targets");
+        create_dir(&checkout.join("k/d/e/k"));
+        let first = "./".repeat(50);
+        let rest = "/x".repeat(TARGET_BYTES / 2 - 40);
+        for (link, target) in [
+            ("k/k", "d/e".to_owned()),
+            ("k/d/e/N", format!("../../M{rest}")),
+            ("k/M", format!("{first}k/k/N")),
+            ("k/d/e/k/N", "../../../../file.txt".to_owned()),
+            ("s", format!("{first}k/k/N")),
+        ] {
+            link_directory(Path::new(&target), &checkout.join(link));
+        }
+        let sentence = by_old_realpath();
+        for (changed, edited) in [("s", &[][..]), ("file.txt", &["file.txt"])] {
+            let failed = found_edited(&checkout, &paths(&[changed]), edited)
+                .unwrap_or_else(|| panic!("{changed}: two links count"));
+            assert_eq!(
+                list_in(&failed),
+                ["k/d/e/N", "s"].map(|link| line_of(&checkout, link)),
+                "{changed}"
+            );
+            assert!(
+                failed
+                    .log_tail
+                    .ends_with(&format!(" on its way. {sentence}")),
+                "{changed}: {failed:?}"
+            );
+            assert_eq!(
+                failed.log_tail.matches(&sentence).count(),
+                1,
+                "{changed}: {failed:?}"
+            );
+        }
+
+        // The targets on the way of `exact` have as many bytes as they can have in all, and those
+        // of `over` two more.
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-long-targets-limit");
+        let long = format!("{}x", "x/".repeat((TARGET_BYTES - 5) / 2));
+        for (link, target) in [
+            ("long", long.as_str()),
+            ("exact", "long"),
+            ("over", "./long"),
+        ] {
+            link_directory(Path::new(target), &checkout.join(link));
+        }
+        let failed = found_edited(&checkout, &paths(&["file.txt"]), &["file.txt"])
+            .expect("one link has too long targets on its way");
+        assert_eq!(list_in(&failed), [line_of(&checkout, "over")]);
     }
 
     // Not every other system takes a target as long as this one.
@@ -2182,12 +2399,21 @@ mod tests {
         }
 
         // Ten links with long names, at least one for each reason to count, and no list of the
-        // changed paths. The three with short names do not count.
+        // changed paths. None of those with short names counts.
         let (_tree, checkout, _outside) = checkout_beside_a_folder("links-bounded-reasons");
         create_dir(&checkout.join("a/b"));
+        create_dir(&checkout.join("k/d/e/k"));
         create_dir(&checkout.join(&folder));
         let long = |first: char| format!("{first}{}", "\u{1f}".repeat(254));
-        for (link, target) in [("to-b", "a/b"), ("loop", "loop"), ("same", ".")] {
+        for (link, target) in [
+            ("to-b", "a/b"),
+            ("loop", "loop"),
+            ("same", "."),
+            ("k/k", "d/e"),
+            ("k/d/e/N", "../../M"),
+            ("k/M", "k/k/N"),
+            ("k/d/e/k/N", "../../../../file.txt"),
+        ] {
             link_directory(Path::new(target), &checkout.join(link));
         }
         for (first, target) in [
@@ -2203,7 +2429,8 @@ mod tests {
             ('G', format!("{}/{folder}", long('D'))),
             // More than 64 links.
             ('H', format!("{}{folder}", "same/".repeat(64))),
-            ('I', format!("{}{folder}", "same/".repeat(64))),
+            // A link met twice in the same text.
+            ('I', format!("k/k/N/{folder}")),
             // A loop that counts.
             ('J', long('E')),
         ] {
@@ -2226,6 +2453,7 @@ mod tests {
             "A link also counts when it takes more than 64 links to come to its end, ",
             "A link also counts, whoever made it, when it goes round in a loop with a `..` on its \
              way, unless each link there leads straight to the next: ",
+            &by_old_realpath(),
             BY_STEP_UP,
             "The change holds a file whose name has a backslash in it or is not UTF-8, ",
         ] {
