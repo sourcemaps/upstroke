@@ -327,3 +327,313 @@ pub(super) fn run_topology_signalled_child() {
     let stub = TopologyStub::new(&format!("echo $$ >> '{}'; sleep 30", workers.display()), 0);
     let _ = run_with(&topology_options(&repo), &BorrowedTopologyStub(&stub));
 }
+
+/// What the run of `topology_priced_child` has under way when the signal comes. Each process that
+/// had returned reported a price of 0.01; the held one never does.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The worker has returned and a gate runs.
+    Gate,
+    /// The worker has returned and its reviewer runs.
+    Reviewer,
+    /// A merge check's first reply had no verdict, and its second reviewer runs.
+    MergeCheck,
+}
+
+/// The file in which the held process writes its pid, beside the repository.
+#[cfg(unix)]
+fn held_pid(repo: &Path) -> PathBuf {
+    repo.with_file_name("held-pid")
+}
+
+#[cfg(unix)]
+impl Held {
+    const ALL: [Self; 3] = [Self::Gate, Self::Reviewer, Self::MergeCheck];
+
+    /// The event that keeps the price.
+    fn record(self) -> &'static str {
+        match self {
+            Self::Gate | Self::Reviewer => "attempt_charged",
+            Self::MergeCheck => "merge_verification_charged",
+        }
+    }
+
+    fn plan(self) -> &'static str {
+        match self {
+            Self::Gate | Self::Reviewer => WORKER_ONLY_PLAN,
+            // The second of two tasks that start on one base is checked again when it merges.
+            Self::MergeCheck => TWO_INDEPENDENT_TASKS,
+        }
+    }
+
+    fn config(self, repo: &Path) -> String {
+        let pid = held_pid(repo);
+        match self {
+            Self::Gate => format!(
+                "[[gates]]\nname = \"held\"\ncmd = 'echo $$ > \"{}\"; sleep 30'\n",
+                pid.display()
+            ),
+            Self::Reviewer => "[engine]\nmax_parallel = 1\n".to_owned(),
+            Self::MergeCheck => "[engine]\nmax_parallel = 2\n".to_owned(),
+        }
+    }
+
+    /// One edit a task, inside the paths its plan entry names.
+    fn worker(self) -> String {
+        "case \"${PWD##*/}\" in \
+         k0-*) mkdir -p widget && echo x >> widget/out.txt ;; \
+         *) mkdir -p gadget && echo x >> gadget/out.txt ;; \
+         esac"
+            .to_owned()
+    }
+
+    fn reviewer(self, repo: &Path) -> String {
+        let pid = held_pid(repo);
+        let asked = repo.with_file_name("merge-check-asked");
+        match self {
+            Self::Gate => format!("echo {TOPOLOGY_STUB_REVIEW}"),
+            Self::Reviewer => format!("echo $$ > '{}'; sleep 30", pid.display()),
+            Self::MergeCheck => format!(
+                "case \"${{PWD##*/}}\" in \
+                 s*-review*) if [ -e '{asked}' ]; then echo $$ > '{pid}'; sleep 30; \
+                 else : > '{asked}'; echo no verdict in this reply; fi ;; \
+                 *) echo {TOPOLOGY_STUB_REVIEW} ;; \
+                 esac",
+                asked = asked.display(),
+                pid = pid.display()
+            ),
+        }
+    }
+}
+
+/// The topology stub with a reviewer of its own.
+#[cfg(unix)]
+struct PricedStub {
+    worker: TopologyStub,
+    reviewer: String,
+}
+
+#[cfg(unix)]
+impl AgentAdapter for PricedStub {
+    fn id(&self) -> &'static str {
+        self.worker.id()
+    }
+
+    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
+        self.worker.probe(runner)
+    }
+
+    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        if run.profile.permissions == PermissionMode::ReadOnly {
+            return Ok(shell_spec(&self.reviewer));
+        }
+        self.worker.build(run)
+    }
+
+    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        self.worker.parse(out)
+    }
+}
+
+/// The stub, shareable, so that the concurrent driver runs, as it does for every real run.
+#[cfg(unix)]
+struct SharedPricedStub(std::sync::Arc<PricedStub>);
+
+#[cfg(unix)]
+impl AdapterSource for SharedPricedStub {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
+    }
+
+    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
+        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
+    }
+}
+
+/// Sends `signals` to a run held at `held`, each later one a second after the record that the first
+/// one asks for. The log then holds the one record more, with the one price, the process ended by
+/// the signal `number`, and a resume whose ceiling that price passes starts nothing. Returns how
+/// long the process lived after the first signal was sent.
+#[cfg(unix)]
+fn charged_once(held: Held, signals: &[&str], number: i32) -> Duration {
+    use crate::workspace_manager::fixture::{LinkedChild, await_group_end, process_exists};
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let hold = format!("{held:?}");
+    let what = format!("{hold}, {}", signals.join(" then "));
+    let (_tree, repo) = temp_engine_repo(&format!("topology-priced-{hold}-{}", signals.join("-")));
+    seed(&repo, held.plan(), Some(&held.config(&repo)));
+    let helper = AtomicU32::new(0);
+    let (child, _lines) = LinkedChild::spawn_with(
+        "engine::tests::topology_public::topology_priced_child",
+        &[
+            ("UPSTROKE_TOPOLOGY_PRICED_REPO", repo.as_os_str()),
+            ("UPSTROKE_TOPOLOGY_PRICED_HOLD", std::ffi::OsStr::new(&hold)),
+        ],
+        &repo.with_file_name("priced-child.stderr"),
+        |pid| {
+            helper.store(pid, Ordering::SeqCst);
+            std::thread::Builder::new()
+        },
+    );
+    let mut standing = None;
+    for _ in 0..600 {
+        let holder = fs::read_to_string(held_pid(&repo))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            .filter(|pid| process_exists(*pid));
+        if let (Some(holder), Some(run_id)) = (holder, rundir::latest_run(&repo)) {
+            standing = Some((holder, run_id));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (holder, run_id) =
+        standing.unwrap_or_else(|| panic!("{what}: nothing was held within a minute"));
+    let log = rundir::public_dir(&repo, &run_id).join("events.jsonl");
+    let before = fs::read_to_string(&log).expect("the log");
+    assert!(
+        !before.contains("_charged\""),
+        "{what}: the premise, no record stands before the signal:\n{before}"
+    );
+
+    let pid = helper.load(Ordering::SeqCst).to_string();
+    let sent = std::time::Instant::now();
+    for (nth, signal) in signals.iter().enumerate() {
+        if nth > 0 {
+            // The record first, however slow the machine is. The monitor saw the earlier signal
+            // before that record, so a second later it no longer drops a repeat.
+            let asked = std::time::Instant::now();
+            while asked.elapsed() < crate::agent::proc::stop::RECORD_BOUND
+                && !fs::read_to_string(&log).is_ok_and(|text| text.contains("_charged\""))
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        assert!(
+            deliver_within_its_bound(Path::new("kill"), signal, &pid, &repo),
+            "{what}: kill -s {signal}"
+        );
+    }
+    let ended = child
+        .wait_within(Duration::from_secs(30))
+        .unwrap_or_else(|| panic!("{what}: the process outlived the signal by 30 s"));
+    let lived = sent.elapsed();
+    assert_eq!(
+        ended.signal(),
+        Some(number),
+        "{what}: the process ends by the signal it was sent: {ended:?}"
+    );
+
+    let killed = fs::read_to_string(&log).expect("the log");
+    let added: Vec<serde_json::Value> = killed
+        .strip_prefix(before.as_str())
+        .unwrap_or_else(|| panic!("{what}: the log lost a line:\n{killed}"))
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("an event"))
+        .collect();
+    let [charge] = added.as_slice() else {
+        panic!("{what}: the stop adds one record and settles nothing, and it added {added:?}");
+    };
+    assert_eq!(charge["event"], held.record(), "{what}: {charge}");
+    let known: f64 = charge["data"]["reviews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&charge["data"]))
+        .filter_map(|priced| priced["cost_usd"].as_f64())
+        .sum();
+    assert!(
+        (known - 0.01).abs() < 1e-9,
+        "{what}: the record holds the price that was reported, {known}: {charge}"
+    );
+
+    until_released(&repo, &run_id);
+    let group = i32::try_from(holder).expect("a pid");
+    await_group_end(group).unwrap_or_else(|outlived| panic!("{what}: {outlived}"));
+    let others = crate::topology::fold::TopologyFold::parse_log(before.as_bytes())
+        .expect("the log before the signal parses");
+    let others = crate::engine::topology::select::Spend::replay(&others).run_total();
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    // Without the record the run stands below this ceiling and goes on.
+    resume.budget_usd = Some(others + 0.005);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let report = resume_with(&resume, &source).expect("the resume ends at its ceiling");
+    assert_eq!(
+        report.outcome(),
+        RunOutcome::BudgetExceeded,
+        "{what}: the resume counts the recorded price: {report:#?}"
+    );
+    let resumed = fs::read_to_string(&log).expect("the log");
+    let after = resumed
+        .strip_prefix(killed.as_str())
+        .unwrap_or_else(|| panic!("{what}: the resume rewrote the log it adopted"));
+    for absent in [
+        "\"attempt_started\"",
+        "\"merge_verification_started\"",
+        "_charged\"",
+    ] {
+        assert!(
+            !after.contains(absent),
+            "{what}: the resume starts nothing and charges nothing again, and it appended \
+             {absent}:\n{after}"
+        );
+    }
+    lived
+}
+
+/// SIGNALLED-STOP-DROPS-REPORTED-SPEND: a worker had returned its price and a gate was running
+/// when a signal ended the run, and no event held the price.
+#[cfg(unix)]
+pub(super) fn run_a_signal_while_a_gate_runs_keeps_the_price_its_worker_reported() {
+    for (signal, number) in [("INT", 2), ("TERM", 15)] {
+        let lived = charged_once(Held::Gate, &[signal], number);
+        assert!(
+            lived < crate::agent::proc::stop::RECORD_BOUND,
+            "SIG{signal}: the process ends once the record is written, not at the bound: {lived:?}"
+        );
+    }
+}
+
+/// The same with a reviewer that the signal's kill ends.
+#[cfg(unix)]
+pub(super) fn run_a_signal_while_a_reviewer_runs_keeps_the_price_its_worker_reported() {
+    for (signal, number) in [("INT", 2), ("TERM", 15)] {
+        charged_once(Held::Reviewer, &[signal], number);
+    }
+}
+
+/// The same with the second reviewer of a merge check, whose first reply had a price.
+#[cfg(unix)]
+pub(super) fn run_a_signal_during_a_merge_check_keeps_the_price_its_first_reply_reported() {
+    for (signal, number) in [("INT", 2), ("TERM", 15)] {
+        charged_once(Held::MergeCheck, &[signal], number);
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn run_topology_priced_child() {
+    let Some(repo) = std::env::var_os("UPSTROKE_TOPOLOGY_PRICED_REPO").map(PathBuf::from) else {
+        return;
+    };
+    let hold = std::env::var("UPSTROKE_TOPOLOGY_PRICED_HOLD").expect("the parent names a case");
+    let held = Held::ALL
+        .into_iter()
+        .find(|held| format!("{held:?}") == hold)
+        .expect("a case of these tests");
+    let stub = PricedStub {
+        worker: TopologyStub::new(&held.worker(), 0),
+        reviewer: held.reviewer(&repo),
+    };
+    let _ = run_with(
+        &topology_options(&repo),
+        &SharedPricedStub(std::sync::Arc::new(stub)),
+    );
+}

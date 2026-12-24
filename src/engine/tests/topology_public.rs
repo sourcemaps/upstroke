@@ -312,6 +312,31 @@ fn topology_signalled_child() {
 
 #[cfg(unix)]
 #[test]
+fn a_signal_while_a_gate_runs_keeps_the_price_its_worker_reported() {
+    signal_recovery::run_a_signal_while_a_gate_runs_keeps_the_price_its_worker_reported();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_while_a_reviewer_runs_keeps_the_price_its_worker_reported() {
+    signal_recovery::run_a_signal_while_a_reviewer_runs_keeps_the_price_its_worker_reported();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_during_a_merge_check_keeps_the_price_its_first_reply_reported() {
+    signal_recovery::run_a_signal_during_a_merge_check_keeps_the_price_its_first_reply_reported();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn topology_priced_child() {
+    signal_recovery::run_topology_priced_child();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_schema_4_question_is_announced_before_its_sibling_is_released() {
     parallel_slots_and_announcements::run_a_schema_4_question_is_announced_before_its_sibling_is_released();
 }
