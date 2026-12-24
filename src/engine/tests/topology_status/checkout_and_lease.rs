@@ -217,29 +217,42 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
     }
 }
 
+/// Starts a schema-4 run that parks on its first question, answers that, and gives back the run's id.
+fn parked_and_answered(opts: &RunOptions, source: &SharedTopologyStubs) -> String {
+    let parked = run_with(opts, source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&opts.repo_root, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    submit_answer(
+        &opts.repo_root,
+        &asked.question.id.to_string(),
+        crate::answer::Reply::Text("the first".to_owned()),
+    )
+    .expect("the answer is recorded");
+    parked.run_id
+}
+
+/// A schema-4 run that parked on a question, answered since.
+#[cfg(unix)]
+fn answered_schema_4_run(tag: &str) -> (ScratchTree, PathBuf, SharedTopologyStubs, String) {
+    let (tree, repo) = temp_engine_repo(tag);
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let run_id = parked_and_answered(&topology_options(&repo), &source);
+    (tree, repo, source, run_id)
+}
+
 /// The same defect through a schema-4 resume, with the link put there while the run was parked, and
 /// perhaps committed. Once the link is moved out, as the refusal says, the same resume completes
 /// the run, also when nobody commits that.
 #[cfg(unix)]
 pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked() {
     for tracked in [false, true] {
-        let (tree, repo) = temp_engine_repo("topology-resume-ignore-link");
-        let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
-            TOPOLOGY_STUB_EDIT,
-            1,
-        )));
-        let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
-        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
-        until_released(&repo, &parked.run_id);
-        let [asked] = parked.questions.as_slice() else {
-            panic!("one question: {parked:#?}");
-        };
-        submit_answer(
-            &repo,
-            &asked.question.id.to_string(),
-            crate::answer::Reply::Text("the first".to_owned()),
-        )
-        .expect("the answer is recorded");
+        let (tree, repo, source, run_id) = answered_schema_4_run("topology-resume-ignore-link");
         let target = tree.path().join("notes.txt");
         fs_write(&target, NOTES).expect("the user's file");
         let exclusion = repo.join(".upstroke").join(".gitignore");
@@ -250,7 +263,7 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
             git_in(&repo, &["commit", "-q", "-m", "a link"]);
         }
 
-        let mut resume = resume_options(&repo, &parked.run_id);
+        let mut resume = resume_options(&repo, &run_id);
         resume.private_root = None;
         let refused = resume_with(&resume, &source)
             .expect_err("a link at the ignore file is refused")
@@ -266,54 +279,382 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
             "the resume wrote through the link"
         );
 
-        until_released(&repo, &parked.run_id);
+        until_released(&repo, &run_id);
         fs_rename(&exclusion, tree.path().join("moved")).expect("the link, moved out");
         let report = resume_with(&resume, &source).expect("the resume completes the run");
         assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
-        until_released(&repo, &parked.run_id);
+        until_released(&repo, &run_id);
     }
 }
 
-/// A repository may commit `.upstroke` itself as a link, and a run works through it. An ignore
-/// file without `*` in the folder it leads to is somebody's own, so the run refuses instead of
-/// replacing it.
+/// PR819-UPSTROKE-LINK-OVERWRITES-EMPTY-GITIGNORE and PR819-UPSTROKE-RUNS-LINK-CENSUS-DELETION: a
+/// repository can commit a link where a run's files go. The folder it leads to holds an empty ignore
+/// file, which a run would fill, and folders that the startup census would remove.
 #[cfg(unix)]
-pub(super) fn a_run_through_a_committed_upstroke_link_keeps_the_ignore_file_it_finds_there() {
-    let (tree, repo) = temp_engine_repo("topology-upstroke-link");
-    let folder = tree.path().join("elsewhere");
-    let found = folder.join(".gitignore");
-    fs_create_dir(&folder).expect("the user's folder");
-    fs_write(&found, "target/\n").expect("the user's ignore file");
-    fs_symlink(&folder, repo.join(".upstroke")).expect("the link");
-    commit_all(&repo);
+pub(super) fn a_run_refuses_a_committed_link_at_a_folder_of_its_files_and_changes_nothing_there() {
+    a_run_refuses_these_links(None, &[".upstroke", ".upstroke/runs"]);
+}
 
-    let stub = ObservedStub::new(0);
-    let refused = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
-        .expect_err("an ignore file without `*` is refused")
-        .to_string();
-    assert!(refused.contains("it holds no `*`"), "{refused}");
-    assert_eq!(
-        fs::read_to_string(&found).expect("the user's ignore file"),
-        "target/\n",
-        "the run replaced it"
-    );
-    assert!(stub.built().is_empty(), "no worker was built");
+/// The same for a command started in a folder below the root: the run's files go below that folder,
+/// and its ignore file stays at the root.
+#[cfg(unix)]
+pub(super) fn a_run_started_below_the_root_refuses_a_committed_link_there_and_at_the_root() {
+    a_run_refuses_these_links(Some("below"), &["below/.upstroke", ".upstroke"]);
+}
 
-    fs_remove_file(&found).expect("the user's ignore file, removed");
-    let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
-        .expect("without one the run goes through the link");
+/// Commits a link at each of `links` in turn, starts a run in `below`, and once more without it.
+#[cfg(unix)]
+fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
+    for at in links {
+        let (tree, repo) = temp_engine_repo("topology-folder-link");
+        let mut opts = topology_options(&repo);
+        if let Some(below) = below {
+            opts.repo_root = repo.join(below);
+            opts.plan_path = opts.repo_root.join("plan.md");
+            fs_create_dir(&opts.repo_root).expect("a folder below the root");
+            fs_rename(repo.join("plan.md"), &opts.plan_path).expect("the plan, moved there");
+        }
+        let elsewhere = tree.path().join("elsewhere");
+        for runs in [elsewhere.clone(), elsewhere.join("runs")] {
+            fs_create_dir_all(runs.join("empty")).expect("an empty folder of the user's");
+            fs_create_dir(runs.join("staged")).expect("another folder of the user's");
+            fs_write(runs.join("staged").join(rundir::MARKER_STAGED), "").expect("its one file");
+        }
+        fs_write(elsewhere.join(".gitignore"), "").expect("the user's empty ignore file");
+        let link = repo.join(at);
+        fs_create_dir_all(link.parent().expect("a parent")).expect("the namespace");
+        fs_symlink(&elsewhere, &link).expect("the link");
+        commit_all(&repo);
+
+        let before = private_snapshot(&elsewhere);
+        let stub = ObservedStub::new(0);
+        let answered = run_with(&opts, &BorrowedObserved(&stub));
+        let moved = moved_entries(&before, &private_snapshot(&elsewhere));
+        assert!(moved.is_empty(), "{at}: behind the link: {moved:?}");
+        let refused = answered.expect_err("the link is refused").to_string();
+        assert!(
+            refused.contains(&format!(
+                "{at}` is a link. upstroke keeps a run's files in the checkout and never writes \
+                 or removes them through a link, because a repository can commit one. Put a real \
+                 folder there, or remove the link, and commit that change if Git tracks it. This \
+                 command started no worker and wrote nothing through it."
+            )),
+            "{at}: {refused}"
+        );
+        assert!(stub.built().is_empty(), "{at}: no worker was built");
+
+        fs_remove_file(&link).expect("the link, removed as the refusal says");
+        commit_all(&repo);
+        let report =
+            run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        until_released(&opts.repo_root, &report.run_id);
+    }
+}
+
+/// PR819-RUN-LOCK-SYMLINK-CREATE, the resume of a schema-4 run: its lock files, and the run's folder
+/// itself, as links. Moved out, as the refusal says, the same resume completes the run.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it() {
+    for at in ["run.lock", "cleanup.lock", "answers/planted.json", ""] {
+        let (tree, repo, source, run_id) = answered_schema_4_run("topology-lock-link");
+        let public = rundir::public_dir(&repo, &run_id);
+        let outside = tree.path().join("outside");
+        let folder = at.is_empty();
+        let link = if folder {
+            public.clone()
+        } else {
+            public.join(at)
+        };
+        if folder {
+            fs_rename(&public, &outside).expect("the run's folder, moved");
+        } else if link.exists() {
+            fs_remove_file(&link).expect("the run's lock file");
+        }
+        fs_symlink(&outside, &link).expect("the link");
+        let behind = || match fs::symlink_metadata(&outside) {
+            Ok(found) if found.is_dir() => (true, private_snapshot(&outside)),
+            found => (found.is_ok(), std::collections::BTreeMap::new()),
+        };
+
+        let before = behind();
+        let mut resume = resume_options(&repo, &run_id);
+        resume.private_root = None;
+        let answered = resume_with(&resume, &source);
+        assert_eq!(
+            behind(),
+            before,
+            "`{at}`: the resume wrote through the link"
+        );
+        let refused = answered.expect_err("the link is refused").to_string();
+        assert!(
+            refused.contains(
+                "` is a link at or inside the run's own folder, and upstroke never makes one \
+                 there. Move it out and resume again. If this message comes back, the run's branch \
+                 holds the link and this run can't go on: start a new run. This command started no \
+                 worker and wrote nothing through it."
+            ),
+            "`{at}`: {refused}"
+        );
+
+        fs_remove_file(&link).expect("the link, moved out");
+        if folder {
+            fs_rename(&outside, &public).expect("the run's folder, back");
+        }
+        let report = resume_with(&resume, &source).expect("the resume completes the run");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        until_released(&repo, &run_id);
+    }
+}
+
+/// PR819-LINK-AMONG-RUN-FOLDERS-CENSUS-DELETION: a link among the run folders, and a marker where it
+/// leads that names the link and this repository's key. The startup census takes that folder for a
+/// stopped start and removes what it holds.
+#[cfg(unix)]
+pub(super) fn a_run_refuses_a_committed_link_among_the_run_folders_and_removes_nothing_there() {
+    for leads_nowhere in [false, true] {
+        let (tree, repo) = temp_engine_repo("topology-run-folder-link");
+        let (link, elsewhere) = link_among_the_run_folders(tree.path(), &repo);
+        if leads_nowhere {
+            fs_rename(&elsewhere, tree.path().join("moved")).expect("the folder, moved away");
+        }
+        commit_all(&repo);
+
+        let before = private_snapshot(tree.path());
+        let stub = ObservedStub::new(0);
+        let opts = topology_options(&repo);
+        let answered = run_with(&opts, &BorrowedObserved(&stub));
+        if !leads_nowhere {
+            let kept = fs::read_to_string(elsewhere.join("notes.txt")).ok();
+            assert_eq!(kept.as_deref(), Some(NOTES), "the user's file is as it was");
+        }
+        let refused = answered.expect_err("the link is refused").to_string();
+        assert!(refused.contains(AMONG_THE_RUN_FOLDERS), "{refused}");
+        let moved = moved_entries(&before, &private_snapshot(tree.path()));
+        assert!(
+            !moved.iter().any(|what| what.starts_with("removed ")),
+            "leads nowhere: {leads_nowhere}: {moved:?}"
+        );
+        assert!(stub.built().is_empty(), "no worker was built");
+
+        fs_remove_file(&link).expect("the link, moved out as the refusal says");
+        commit_all(&repo);
+        let report =
+            run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        until_released(&repo, &report.run_id);
+    }
+}
+
+/// The same through the resume of another run.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes_nothing_there() {
+    let (tree, repo, source, run_id) = answered_schema_4_run("topology-resume-run-folder-link");
+    let (link, elsewhere) = link_among_the_run_folders(tree.path(), &repo);
+
+    let before = private_snapshot(&elsewhere);
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let answered = resume_with(&resume, &source);
+    let moved = moved_entries(&before, &private_snapshot(&elsewhere));
+    assert!(moved.is_empty(), "behind the link: {moved:?}");
+    let refused = answered.expect_err("the link is refused").to_string();
+    assert!(refused.contains(AMONG_THE_RUN_FOLDERS), "{refused}");
+
+    fs_remove_file(&link).expect("the link, moved out as the refusal says");
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
     assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
-    assert_eq!(
-        fs::read_to_string(&found).expect("the ignore file the run made"),
-        "*\n"
+    until_released(&repo, &run_id);
+}
+
+#[cfg(unix)]
+const AMONG_THE_RUN_FOLDERS: &str = "/.upstroke/runs/x` is a link among upstroke's run folders. \
+     upstroke never makes one there, and a repository can commit one. A run and a resume clear \
+     away what stopped starts left in these folders, and never go through a link for that. Put \
+     the real folder back, or move the link out of the checkout, and commit that change if Git \
+     tracks it. This command started no worker and wrote nothing through it.";
+
+/// Puts a link `x` among the run folders of `repo`, and gives back that link and the folder it leads
+/// to. The folder holds a file of the user's and the marker of a start of `x` that stopped early.
+#[cfg(unix)]
+fn link_among_the_run_folders(tree: &Path, repo: &Path) -> (PathBuf, PathBuf) {
+    let elsewhere = tree.join("elsewhere");
+    fs_create_dir(&elsewhere).expect("a folder of the user's");
+    fs_write(elsewhere.join("notes.txt"), NOTES).expect("the user's file");
+    let key = rundir::RepoKey::for_repo(repo).expect("the repository's key");
+    let marker = rundir::CreatingMarker {
+        run_id: "x".to_owned(),
+        repo_key: key.as_str().to_owned(),
+        private_dir: tree.join("gone").to_string_lossy().into_owned(),
+        incarnation: "01INC".to_owned(),
+        pid: 4242,
+        runner_policy_sha256: "sha256:00".to_owned(),
+    };
+    let marker = serde_json::to_vec(&marker).expect("the marker");
+    fs_write(elsewhere.join(rundir::MARKER), marker).expect("the marker");
+    let link = rundir::runs_root(repo).join("x");
+    fs_create_dir_all(rundir::runs_root(repo)).expect("the run folders");
+    fs_symlink(&elsewhere, &link).expect("the link");
+    (link, elsewhere)
+}
+
+/// PR819-LINK-IN-A-RUN-FOLDER-DROPS-THE-LEASE: a process that opens and closes the file of its own
+/// lock loses the lock, and `run` and `resume` open files in every run folder while they hold the
+/// checkout's. So the look comes before that lock is taken.
+#[cfg(unix)]
+pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased() {
+    let refusal = |name: &str| {
+        format!(
+            "/.upstroke/runs/x/{name}` is a link in a run's folder, and upstroke never makes one \
+             there. upstroke opens files in these folders, its lock files among them, and a \
+             repository can commit a link to a file it must not open. Delete the link, commit that \
+             change if Git tracks it, then run the command again. This command started no worker \
+             and wrote nothing through it."
+        )
+    };
+    let put = |repo: &Path, name: &str| {
+        let folder = rundir::public_dir(repo, "x");
+        fs_create_dir_all(&folder).expect("another run's folder");
+        let link = folder.join(name);
+        fs_symlink("../../../.git/upstroke-worktree.lock", &link).expect("the link");
+        link
+    };
+    for name in ["cleanup.lock", "run.lock", rundir::MARKER] {
+        let (_tree, repo) = temp_engine_repo("topology-lease-link");
+        let link = put(&repo, name);
+        commit_all(&repo);
+
+        let stub = ObservedStub::new(0);
+        let opts = topology_options(&repo);
+        let refused = run_with(&opts, &BorrowedObserved(&stub))
+            .expect_err("the link is refused")
+            .to_string();
+        assert!(refused.contains(&refusal(name)), "{refused}");
+        assert!(stub.built().is_empty(), "{name}: no worker was built");
+        assert!(
+            !worktree_lock_path(&repo).exists(),
+            "{name}: the refusal comes before the lock on the checkout"
+        );
+
+        fs_remove_file(&link).expect("the link, deleted as the refusal says");
+        fs_write(rundir::runs_root(&repo).join(".DS_Store"), "").expect("a stray file");
+        commit_all(&repo);
+        let report =
+            run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
+        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+        until_released(&repo, &report.run_id);
+    }
+
+    let (_tree, repo, source, run_id) = answered_schema_4_run("topology-resume-lease-link");
+    let link = put(&repo, "cleanup.lock");
+    let log = rundir::public_dir(&repo, &run_id).join(rundir::EVENT_LOG);
+    let before = fs::read(&log).expect("the run's log");
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source)
+        .expect_err("the link is refused")
+        .to_string();
+    assert!(refused.contains(&refusal("cleanup.lock")), "{refused}");
+    assert_eq!(fs::read(&log).expect("the run's log"), before, "no worker");
+    fs_remove_file(&link).expect("the link, deleted as the refusal says");
+    let report = resume_with(&resume, &source).expect("the resume completes the run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    until_released(&repo, &run_id);
+}
+
+/// PR819-SETTINGS-LINK-DROPS-THE-LEASE: the same through a file that `run` reads again under its lock.
+#[cfg(unix)]
+pub(super) fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
+    for shape in ["a link", "a second name"] {
+        let (_tree, repo) = temp_engine_repo("topology-lease-settings");
+        drop(WorktreeLock::acquire(&repo).expect("the lock file of an earlier command"));
+        let settings = repo.join("upstroke.toml");
+        if shape == "a link" {
+            fs_symlink(".git/upstroke-worktree.lock", &settings).expect("the link");
+        } else {
+            // No commit brings one. It stands for a chain of links that `open` follows and
+            // `canonicalize` gives up on, which some builds do earlier than others.
+            fs_hard_link(repo.join(".git/upstroke-worktree.lock"), &settings).expect("the name");
+        }
+        commit_all(&repo);
+
+        let stub = ObservedStub::new(0);
+        let opts = topology_options(&repo);
+        let refused = run_with(&opts, &BorrowedObserved(&stub))
+            .expect_err("what leads to the lock file is refused")
+            .to_string();
+        assert!(
+            refused.contains("/upstroke.toml` leads to `"),
+            "{shape}: {refused}"
+        );
+        assert!(
+            refused.contains(
+                "/.git/upstroke-worktree.lock`, the lock file of this checkout. Reading it would \
+                 let go of the lock this command holds, and a repository can commit such a link. \
+                 Put a file of its own there, or remove the link, and commit that change if Git \
+                 tracks it. This command started no worker and made no run folder."
+            ),
+            "{shape}: {refused}"
+        );
+        assert!(stub.built().is_empty(), "{shape}: no worker was built");
+        assert!(
+            rundir::run_dir_names(&repo).is_empty(),
+            "{shape}: no run folder"
+        );
+
+        fs_remove_file(&settings).expect("it is removed, as the refusal says");
+        commit_all(&repo);
+        let report =
+            run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "{shape}: {report:#?}"
+        );
+        until_released(&repo, &report.run_id);
+    }
+}
+
+/// PR819-RESUME-PRIVATE-FOLDER-IN-THE-CHECKOUT: a repository can commit a run together with the
+/// private folder its log names. Here the checkout is itself the folder `runs` of the private root.
+pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_writes_nothing_there()
+{
+    let (tree, seeded) = temp_engine_repo("topology-private-in-checkout");
+    let repo = tree.path().join("runs");
+    fs_rename(&seeded, &repo).expect("the checkout, renamed");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let mut opts = topology_options(&repo);
+    opts.private_root = Some(tree.path().to_path_buf());
+    let run_id = parked_and_answered(&opts, &source);
+    let private = repo.join(&run_id);
+    let before = private_snapshot(&private);
+    assert!(!before.is_empty(), "the premise: it lies in the checkout");
+
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let answered = resume_with(&resume, &source);
+    let moved = moved_entries(&before, &private_snapshot(&private));
+    assert!(moved.is_empty(), "in the private folder: {moved:?}");
+    let refused = answered.expect_err("the folder is refused").to_string();
+    assert!(refused.contains("this run's log names `"), "{refused}");
+    assert!(
+        refused.contains(&format!(
+            "{run_id}` as its private folder, and that lies in the checkout. upstroke keeps a \
+             run's private folder outside it, because a repository can commit such a folder \
+             together with the log. Start a new run. This command started no worker and wrote \
+             nothing there."
+        )),
+        "{refused}"
     );
-    until_released(&repo, &report.run_id);
 }
 
 /// The look itself, for everything that can stand at the ignore file: whether it has the file made.
 /// It must not where the file serves, because the maker reads it again and replaces it when that
 /// read fails. The look writes nothing in any case, and it answers at a named pipe, where a read
-/// would wait for ever.
+/// would wait for ever. It also refuses a run's folder that can't be looked at.
 pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
     let (tree, repo) = temp_engine_repo("topology-ignore-look");
     let namespace = repo.join(".upstroke");
@@ -324,7 +665,7 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         std::thread::spawn(move || {
             let workspace = Workspace::open(&root).expect("the workspace");
             let made = std::cell::Cell::new(false);
-            let answered = make_missing_run_exclusion(&workspace, "Do this.", || {
+            let answered = make_missing_run_exclusion(&workspace, &root, "Do this.", || {
                 made.set(true);
                 Ok(())
             });
@@ -382,6 +723,8 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
     fs_remove_dir(&exclusion).expect("the folder, removed");
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let made = TestCommand::new("mkfifo")
             .arg(&exclusion)
             .status()
@@ -401,7 +744,26 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         fs_remove_file(&exclusion).expect("the link, removed");
         fs_remove_dir(&namespace).expect("the namespace, removed");
         fs_write(&namespace, "a file\n").expect("a file as the namespace");
-        refused("a file as the namespace", "ignore file: it can't be read: ");
+        refused("a file as the namespace", "runs` can't be looked at: ");
+        fs_remove_file(&namespace).expect("the file, removed");
+        let runs = rundir::runs_root(&repo);
+        fs_create_dir_all(runs.join("closed")).expect("a run's folder");
+        // The runs can be listed, and none of them can be looked at.
+        fs_set_permissions(&runs, fs::Permissions::from_mode(0o600)).expect("search removed");
+        let bound = fs::symlink_metadata(runs.join("closed")).is_err();
+        // No snapshot around this one either: it could not look in there.
+        let answered = answer("a run's folder that can't be looked at");
+        fs_set_permissions(&runs, fs::Permissions::from_mode(0o700)).expect("search given back");
+        assert!(
+            bound,
+            "prerequisite not met: the mode bit did not bind (running as root or with \
+             CAP_DAC_OVERRIDE); this test needs an unprivileged user"
+        );
+        let refusal = answered.expect_err("a run's folder that can't be looked at");
+        assert!(
+            refusal.contains("closed` can't be looked at: "),
+            "a run's folder that can't be looked at: {refusal}"
+        );
     }
     drop(tree);
 }

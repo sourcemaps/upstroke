@@ -29,7 +29,8 @@ use super::preflight::{
 };
 use super::report::{RunReport, last_reason};
 use super::run_exclusion::{
-    BEFORE_A_RESUME, BEFORE_A_SEQUENTIAL_RESUME, make_missing_run_exclusion,
+    BEFORE_A_RESUME, make_missing_run_exclusion, refuse_a_private_folder_in_the_checkout,
+    refuse_links_on_the_way,
 };
 use crate::topology::effects::EventSite;
 
@@ -50,14 +51,30 @@ pub fn resume_harness(
 ) -> Result<RunReport, UpstrokeError> {
     if let Some(root) = super::topology::entry::route_resume(opts)? {
         let _contained = contain_write_command(&mut NoHooks)?;
+        refuse_links_on_the_way(&opts.repo_root, Some(root.run_id()))?;
+        let private_dir = root.private_dir().to_path_buf();
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
         let workspace = Workspace::open(&opts.repo_root)?;
-        make_missing_run_exclusion(&workspace, BEFORE_A_RESUME, || {
+        refuse_a_private_folder_in_the_checkout(&workspace, &private_dir)?;
+        make_missing_run_exclusion(&workspace, &opts.repo_root, BEFORE_A_RESUME, || {
             workspace.ensure_run_exclusions()
         })?;
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
+    }
+    if !opts.resumes_a_legacy_run() {
+        let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+        let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "`{}` isn't the log of a schema 4 run. It is from an older build (event schema 1 \
+                 to 3), and this version doesn't resume such a run. Start a new run. If you \
+                 started this one yourself, the build that wrote it can finish it. This command \
+                 started no worker and wrote nothing.",
+                log.display()
+            ),
+        });
     }
     let repository =
         Workspace::open(&opts.repo_root)?.recorded_objects_scope(opts.private_root.as_deref())?;
@@ -447,9 +464,7 @@ pub(super) fn resume_harness_inner_on(
         ));
     }
     workspace.ensure_execution_prerequisites()?;
-    make_missing_run_exclusion(&workspace, BEFORE_A_SEQUENTIAL_RESUME, || {
-        workspace.ensure_run_exclusions()
-    })?;
+    workspace.ensure_run_exclusions()?;
     if !workspace.branch_exists(&started.branch)? {
         return Err(refuse(format!(
             "the run branch `{}` no longer exists. Its commits are what this run's record \

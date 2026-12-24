@@ -175,58 +175,175 @@ fn a_refused_ceiling_beats_the_lease_rather_than_racing_it() {
     );
 }
 
-/// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the resume of a schema 1 to 3 run, with the ignore
-/// file made by the run and with one the repository tracks. Once the link is moved out and nothing
-/// is committed, as the refusal says, the same resume completes the run and a tracked file is back.
-/// It goes with the engine that drives those runs.
+/// Calls `resume` for a run of schemas 1 to 3 and says what it did other than refuse the run: what
+/// moved under `top`, a containment, or another answer.
+fn beside_the_refusal(
+    top: &Path,
+    opts: &ResumeOptions,
+    resume: impl FnOnce() -> Result<RunReport, UpstrokeError>,
+) -> Vec<String> {
+    let log = rundir::public_dir(&opts.repo_root, &opts.run_id).join(rundir::EVENT_LOG);
+    let refusal = format!(
+        "`{}` isn't the log of a schema 4 run. It is from an older build (event schema 1 to 3), and \
+         this version doesn't resume such a run. Start a new run. If you started this one yourself, \
+         the build that wrote it can finish it. This command started no worker and wrote nothing.",
+        log.display()
+    );
+    let before = private_snapshot(top);
+    let contained = crate::runner::host::containment_establishments();
+    let answered = resume();
+    let mut found = moved_entries(&before, &private_snapshot(top));
+    if crate::runner::host::containment_establishments() != contained {
+        found.push("a containment was established".to_owned());
+    }
+    match answered {
+        Err(UpstrokeError::Refused { message }) if message == refusal => {}
+        other => found.push(format!("the answer: {other:?}")),
+    }
+    found
+}
+
+/// A repository can commit a run of schemas 1 to 3, so no way in goes on with one. The next test
+/// shows what such a run reached. Both go with the engine that drove those runs.
+#[test]
+fn a_resume_refuses_a_run_of_schemas_1_to_3_and_changes_nothing() {
+    for schema in 1..=3 {
+        let (tree, repo, run_id) = parked_run("old-run-refused");
+        until_released(&repo, &run_id);
+        let paths = paths_of(&repo, &run_id);
+        match schema {
+            1 => rewrite_run_started_as_schema_one(&paths, &[]),
+            2 => rewrite_run_started_as_schema_two(&paths),
+            _ => {}
+        }
+        let log = fs::read(paths.events()).expect("the log");
+        let header = crate::topology::schema::probe_header(&log).expect("its first line");
+        assert_eq!(header.schema, schema);
+        for lock in [worktree_lock_path(&repo), paths.lock_file()] {
+            fs_remove_file(lock).expect("a lock file of the fixture's run");
+        }
+        put_include(&private_root_for(&repo), IncludeState::Absent);
+        let mut opts = resume_options(&repo, &run_id);
+        opts.legacy_resume = false;
+        let workers = fake(Effect::EditFile);
+
+        let found = beside_the_refusal(tree.path(), &opts, || resume_with(&opts, &workers));
+        assert!(found.is_empty(), "schema {schema}, resume_with: {found:#?}");
+        let found = beside_the_refusal(tree.path(), &opts, || {
+            resume_harness(&opts, &Harness::new(&workers))
+        });
+        assert!(
+            found.is_empty(),
+            "schema {schema}, resume_harness: {found:#?}"
+        );
+        assert!(
+            workers.adapter.runs().is_empty(),
+            "schema {schema}: a worker ran"
+        );
+        // Without the plan, a resume that goes on after all stops before it starts a real agent.
+        fs_remove_file(repo.join("plan.md")).expect("the plan");
+        let found = beside_the_refusal(tree.path(), &opts, || resume(&opts));
+        assert!(found.is_empty(), "schema {schema}, resume: {found:#?}");
+    }
+
+    let (_tree, repo, run_id) = parked_run("old-run-control");
+    let report = resume_answering(&repo, &run_id, Effect::EditFile);
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+}
+
+/// PR819-OLDER-RESUME-DISCARD-DELETES-RUN-LOGS, PR819-SEQUENTIAL-RESUME-PRIVATE-FOLDER-FROM-THE-LOG,
+/// PR819-RUN-LOCK-SYMLINK-CREATE and PR819-QUESTION-PAYLOAD-SYMLINK-OVERWRITE, in this order: each is
+/// a run that a repository can commit, and a resume that goes on writes or removes other files.
 #[cfg(unix)]
 #[test]
-fn a_sequential_resume_refuses_a_link_at_the_ignore_file_and_leaves_what_it_leads_to() {
-    for tracked in [None, Some("# ours\n*\n")] {
-        let (tree, repo) = temp_engine_repo("sequential-ignore-link");
-        let exclusion = repo.join(".upstroke").join(".gitignore");
-        if let Some(ours) = tracked {
-            fs_create_dir(repo.join(".upstroke")).expect("the namespace");
-            fs_write(&exclusion, ours).expect("the repository's ignore file");
-            git_in(&repo, &["add", "-f", ".upstroke/.gitignore"]);
+fn a_refused_old_run_leaves_every_place_its_log_and_links_name_as_it_was() {
+    let mut found = Vec::new();
+    for shape in [
+        "empty ignore file",
+        "private folder",
+        "run.lock",
+        "question",
+    ] {
+        let (tree, repo, run_id) = parked_run("old-run-shape");
+        until_released(&repo, &run_id);
+        let paths = paths_of(&repo, &run_id);
+        let mut opts = resume_options(&repo, &run_id);
+        opts.legacy_resume = false;
+        match shape {
+            "empty ignore file" => {
+                let ignored = repo.join(".upstroke").join(".gitignore");
+                fs_write(&ignored, "").expect("the empty ignore file");
+                commit_as_the_runs_last(&repo, &paths, &ignored);
+            }
+            "private folder" => {
+                let elsewhere = tree.path().join("elsewhere");
+                let runs = Path::new("runs").join(&run_id);
+                let store = elsewhere.join(&runs).join(rundir::GATE_WORKTREES_DIR);
+                let (intents, snapshots) = (store.join("intents"), store.join("worktrees"));
+                fs_create_dir_all(&intents).expect("the intents");
+                fs_create_dir_all(snapshots.join("upstroke-gates-1")).expect("a snapshot");
+                fs_write(intents.join("upstroke-gates-1.intent"), "").expect("its intent");
+                let link = repo.join("elsewhere");
+                fs_symlink(&elsewhere, &link).expect("the link");
+                commit_as_the_runs_last(&repo, &paths, &link);
+                let recorded = link.join(&runs);
+                let recorded = recorded.to_str().expect("a path in UTF-8");
+                set_in_run_started(&paths, "private_dir", recorded);
+                opts.private_root = None;
+            }
+            "run.lock" => {
+                fs_remove_file(paths.lock_file()).expect("the run's lock file");
+                fs_symlink(tree.path().join("nowhere"), paths.lock_file()).expect("the link");
+            }
+            _ => {
+                let mut asked = fs::read_dir(paths.questions()).expect("the run's questions");
+                let file = asked
+                    .next()
+                    .expect("one question")
+                    .expect("its entry")
+                    .path();
+                let own = fs::read(&file).expect("the question");
+                let target = tree.path().join("notes.txt");
+                fs_write(&target, "notes nobody else has").expect("the user's file");
+                fs_remove_file(&file).expect("the question, away");
+                fs_symlink(&target, &file).expect("the link");
+                commit_as_the_runs_last(&repo, &paths, &file);
+                git_in(&repo, &["checkout", "-q", "main"]);
+                fs_create_dir_all(paths.questions()).expect("the questions' folder");
+                fs_write(&file, own).expect("the question, back");
+            }
         }
-        seed(
-            &repo,
-            "## Doomed\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
-            Some(PARKED_RUN_CONFIG),
-        );
-        let mut opts = options(&repo);
-        opts.config_path = Some(repo.join("upstroke.toml"));
-        let source = source(vec![Effect::NoEdit], vec![ReviewBehavior::Pass]);
-        let parked = run_with(&opts, &source).expect("the run parks");
-        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
-        let target = tree.path().join("notes.txt");
-        fs_write(&target, "notes nobody else has\n").expect("the user's file");
-        fs_remove_file(&exclusion).expect("the ignore file");
-        fs_symlink(&target, &exclusion).expect("the link");
 
-        let refused = resume_err(&repo, &parked.run_id);
-        assert!(refused.contains("it is a link"), "{refused}");
-        assert!(
-            refused.contains(
-                "Otherwise move it out of the checkout, commit nothing, and resume again."
-            ),
-            "{refused}"
-        );
-        assert_eq!(
-            fs::read_to_string(&target).expect("the user's file"),
-            "notes nobody else has\n",
-            "the resume wrote through the link"
-        );
-
-        fs_rename(&exclusion, tree.path().join("moved")).expect("the link, moved out");
-        let report = resume_answering(&repo, &parked.run_id, Effect::EditFile);
-        assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
-        assert_eq!(
-            fs::read_to_string(&exclusion).expect("the ignore file"),
-            tracked.unwrap_or("*\n")
-        );
+        let workers = fake(Effect::EditFile);
+        let here = beside_the_refusal(tree.path(), &opts, || resume_with(&opts, &workers));
+        found.extend(here.into_iter().map(|what| format!("{shape}: {what}")));
+        if !workers.adapter.runs().is_empty() {
+            found.push(format!("{shape}: a worker ran"));
+        }
     }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Commits `path` on the run's branch, which is checked out, and has the log name that commit.
+#[cfg(unix)]
+fn commit_as_the_runs_last(repo: &Path, paths: &RunPaths, path: &Path) {
+    git_in(
+        repo,
+        &["add", "-f", path.to_str().expect("a path in UTF-8")],
+    );
+    git_in(repo, &["commit", "-q", "-m", "a file for the run"]);
+    let tip = git_in(repo, &["rev-parse", "HEAD"]);
+    set_in_run_started(paths, "base_sha", tip.trim());
+}
+
+/// Gives one field of the log's `run_started` record another value.
+#[cfg(unix)]
+fn set_in_run_started(paths: &RunPaths, field: &str, value: &str) {
+    let log = fs::read_to_string(paths.events()).expect("the log");
+    let (first, rest) = log.split_once('\n').expect("the log's first line");
+    let mut started: serde_json::Value = serde_json::from_str(first).expect("the first event");
+    started["data"][field] = value.into();
+    fs_write(paths.events(), format!("{started}\n{rest}")).expect("the log");
 }
 
 #[test]

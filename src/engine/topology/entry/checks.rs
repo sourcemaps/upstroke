@@ -88,7 +88,27 @@ pub(super) fn gate_summary(gate: &ShellGate) -> GateSummary {
 pub(super) fn confirm_unchanged(
     validate_opts: &ValidateOptions,
     captured: &CapturedInputs,
+    worktree_git_dir: &Path,
 ) -> Result<(), UpstrokeError> {
+    let lease = crate::rundir::worktree_lock_file(worktree_git_dir);
+    let held = found_by_opening(&lease).map_err(|source| UpstrokeError::Io {
+        path: lease.clone(),
+        source,
+    })?;
+    for path in captured.paths() {
+        if found_by_opening(&path).is_ok_and(|found| found == held) {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "`{}` leads to `{}`, the lock file of this checkout. Reading it would let go \
+                     of the lock this command holds, and a repository can commit such a link. Put \
+                     a file of its own there, or remove the link, and commit that change if Git \
+                     tracks it. This command started no worker and made no run folder.",
+                    path.display(),
+                    lease.display()
+                ),
+            });
+        }
+    }
     if CapturedInputs::capture(validate_opts) == *captured {
         return Ok(());
     }
@@ -104,6 +124,19 @@ pub(super) fn confirm_unchanged(
                 .join(", ")
         ),
     })
+}
+
+/// The file that opening `path` finds. The system lets go of a lock by the file, not by its name, and
+/// `canonicalize` gives up on some chains of links that `open` still follows.
+#[cfg(unix)]
+fn found_by_opening(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).map(|found| (found.dev(), found.ino()))
+}
+
+#[cfg(not(unix))]
+fn found_by_opening(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 pub(in crate::engine::topology) fn frozen_inputs(

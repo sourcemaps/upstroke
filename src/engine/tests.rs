@@ -213,6 +213,11 @@ fn fs_symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Re
     std::os::unix::fs::symlink(original, link)
 }
 
+#[cfg(unix)]
+fn fs_hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    fs::hard_link(original, link)
+}
+
 fn fs_create_file(path: impl AsRef<Path>) -> std::io::Result<fs::File> {
     fs::File::create(path)
 }
@@ -1228,6 +1233,7 @@ fn resume_options(repo: &Path, run_id: &str) -> ResumeOptions {
     opts.defer_backoff = Duration::ZERO;
     opts.wait_on_block = Some(Duration::ZERO);
     opts.private_root = Some(private_root_for(repo));
+    opts.legacy_resume = true;
     opts
 }
 

@@ -313,7 +313,7 @@ impl FreshLeased {
         let runtime = container_runtime::for_inspection();
         let view = RoleGitView::new(ContainerTrace::off());
 
-        confirm_unchanged(&validate_opts, &captured)?;
+        confirm_unchanged(&validate_opts, &captured, &worktree_git_dir)?;
         let repo_key = RepoKey::for_worktree_git_dir(&worktree_git_dir)?;
         let include_spelling = repository.common_dir().to_path_buf();
         let runner: Arc<dyn Runner> = match image_environment {
