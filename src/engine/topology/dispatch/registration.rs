@@ -1,8 +1,10 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::error::UpstrokeError;
 use crate::topology::events::CommitSha;
-use crate::workspace_manager::{ComposedCommonDir, Slot, VerifyFailure, WorkspaceManager};
+use crate::workspace_manager::{
+    ComposedCommonDir, Slot, VerifyFailure, WorkspaceManager, strip_verbatim,
+};
 
 use super::super::seams::TopologyHooks;
 
@@ -182,9 +184,14 @@ fn registration_found(
     };
     let entry = registration_path(checkout, named, &pointer)?;
     let store = common_git_dir.join("worktrees");
-    let in_store = match entry.parent() {
-        Some(parent) => registration_canonical(parent)? == registration_canonical(&store)?,
-        None => false,
+    // An entry has a name. A path that ends in `..` has none, and the folder
+    // before the `..` says nothing of where it leads: with `link` a link to
+    // the store, `link/..` is no entry of it.
+    let in_store = match (entry.parent(), entry.file_name()) {
+        (Some(parent), Some(_)) => {
+            registration_canonical(parent)? == registration_canonical(&store)?
+        }
+        _ => false,
     };
     if !in_store {
         return Err(format!(
@@ -193,6 +200,22 @@ fn registration_found(
             entry.display(),
             store.display()
         ));
+    }
+    // On Windows the way to the store must also be spelled as the store is, so
+    // that no link stands on it: Git for Windows can follow one by other rules
+    // than the system, whose answer is read here. Git spells it so.
+    if cfg!(windows) {
+        let spelled = entry
+            .parent()
+            .and_then(|parent| std::path::absolute(parent).ok());
+        let real = strip_verbatim(registration_canonical(&store)?);
+        if spelled.as_ref() != Some(&store) && spelled != Some(real) {
+            return Err(format!(
+                "{} names {}, which Git for Windows can read as another path",
+                pointer.display(),
+                entry.display()
+            ));
+        }
     }
     for (name, non_empty) in [
         ("gitdir", true),
@@ -303,17 +326,31 @@ fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, 
             error.valid_up_to()
         )
     })?;
-    if path.is_absolute() {
-        return Ok(path);
-    }
-    // Windows only: a drive without a slash, or a slash without a drive, is
-    // resolved from the folder a program runs in, and Git's is another one.
-    if matches!(
-        path.components().next(),
-        Some(Component::Prefix(_) | Component::RootDir)
-    ) {
+    // Git for Windows and the standard library read some Windows paths as two
+    // different ones, so only three forms go on: a drive letter with its slash,
+    // a share, and a relative path without a `:`. For Git any first character
+    // before a `:` is a drive, for the standard library only a letter. A drive
+    // without its slash, or a slash without a drive, starts from the folder a
+    // program runs in. Behind `\\?\` only Git still rewrites a name. Git
+    // writes none of these.
+    let read_otherwise = match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..))
+        }
+        Some(Component::RootDir) => !path.is_absolute(),
+        _ => cfg!(windows) && named.contains(&b':'),
+    };
+    // Git writes every `..` at the start. One after a name can stand behind a
+    // link: Windows takes both away by text, and Git for Windows follows the
+    // link first when the path is long.
+    let climbs_back = cfg!(windows)
+        && path
+            .components()
+            .skip_while(|part| !matches!(part, Component::Normal(_)))
+            .any(|part| matches!(part, Component::ParentDir));
+    if read_otherwise || climbs_back {
         return Err(format!(
-            "{} names {}, which is neither absolute nor relative",
+            "{} names {}, which Git for Windows can read as another path",
             file.display(),
             path.display()
         ));

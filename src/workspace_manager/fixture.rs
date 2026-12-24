@@ -365,10 +365,19 @@ pub(crate) fn tear_registration(manager: &WorkspaceManager, worktree: &Path) -> 
 /// find the entry, and the line ends both take off; and, where the platform
 /// makes one without privilege, a link in place of `index`.
 pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationConstruction> {
+    // What the check says of a Windows path Git can read as another one. A
+    // whole path behind a blank is one: it holds a `:` and does not begin with
+    // its drive.
+    const READ_OTHERWISE: &str = "can read as another path";
+    let behind_a_blank = if cfg!(windows) {
+        READ_OTHERWISE
+    } else {
+        "cannot be resolved"
+    };
     let manager = &fixture.manager;
     // Every slot is added before any is damaged: Git's worktree list dies on
     // some of the damaged entries, and an add lists the registry first.
-    let mut slots: Vec<(PathBuf, PathBuf)> = (1..=23)
+    let mut slots: Vec<(PathBuf, PathBuf)> = (1..=27)
         .map(|generation| {
             let slot = fixture.add_task(&mut NoHooks, "readers", generation);
             let checkout = manager.slot_path(&slot);
@@ -501,7 +510,7 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
             "two spaces after gitdir:",
             "gitdir:  ",
             "\n",
-            Err("cannot be resolved"),
+            Err(behind_a_blank),
         ),
         (
             "no space after gitdir:",
@@ -557,21 +566,89 @@ pub(crate) fn registration_constructions(fixture: &Fixture) -> Vec<RegistrationC
         constructions.push(RegistrationConstruction {
             label,
             checkout,
-            expected: Err("cannot be resolved"),
+            expected: Err(behind_a_blank),
         });
     }
 
+    // A path that ends in `..` names no entry, also behind a link to the
+    // store. Windows takes the link away again by text and finds these four
+    // files in the checkout.
+    let (checkout, entry) = next();
+    for name in ["gitdir", "HEAD", "index"] {
+        fs::copy(entry.join(name), checkout.join(name)).expect("copy the entry's names");
+    }
+    fs::write(
+        checkout.join("commondir"),
+        format!("{}\n", as_git_writes_it(manager.common_git_dir())),
+    )
+    .expect("name the common directory from the checkout");
+    link_directory(
+        &manager.common_git_dir().join("worktrees"),
+        &checkout.join("link"),
+    );
+    fs::write(checkout.join(".git"), "gitdir: link/..\n").expect("a path that ends above the link");
+    constructions.push(RegistrationConstruction {
+        label: "a path that ends in .. behind a link to the store",
+        checkout,
+        expected: Err(if cfg!(windows) {
+            READ_OTHERWISE
+        } else {
+            "not an entry of this repository's registration store"
+        }),
+    });
+
+    // A link on the way to the store. Linux and macOS follow it for Git and
+    // for the check alike; Git for Windows can follow it by other rules.
+    let (checkout, entry) = next();
+    link_directory(manager.common_git_dir(), &checkout.join("link"));
+    let way = Path::new("link")
+        .join("worktrees")
+        .join(entry.file_name().expect("an entry has a name"));
+    fs::write(
+        checkout.join(".git"),
+        format!("gitdir: {}\n", as_git_writes_it(&way)),
+    )
+    .expect("the entry by way of a link");
+    constructions.push(RegistrationConstruction {
+        label: "a link on the way to the store",
+        checkout,
+        expected: if cfg!(windows) {
+            Err(READ_OTHERWISE)
+        } else {
+            Ok(())
+        },
+    });
+
     #[cfg(windows)]
     {
-        let (checkout, entry) = next();
-        let on_the_drive = as_git_writes_it(&entry).replacen(":/", ":", 1);
-        fs::write(checkout.join(".git"), format!("gitdir: {on_the_drive}\n"))
-            .expect("the entry's path without the slash after its drive");
-        constructions.push(RegistrationConstruction {
-            label: "a drive without its slash",
-            checkout,
-            expected: Err("neither absolute nor relative"),
-        });
+        for label in [
+            "a drive without its slash",
+            "a drive that is no letter",
+            "a verbatim path",
+            "a way back after a name",
+        ] {
+            let (checkout, entry) = next();
+            let whole = as_git_writes_it(&entry);
+            let spelled = match label {
+                "a drive without its slash" => whole.replacen(":/", ":", 1),
+                "a drive that is no letter" => format!(
+                    "1:/../{}",
+                    as_git_writes_it(&relative_between(&checkout, &entry))
+                ),
+                "a verbatim path" => format!("//?/{whole}"),
+                _ => format!(
+                    "a/../{}",
+                    as_git_writes_it(&relative_between(&checkout, &entry))
+                ),
+            };
+            fs::write(checkout.join(".git"), format!("gitdir: {spelled}\n"))
+                .expect("a spelling Git for Windows can read as another path");
+            constructions.push(RegistrationConstruction {
+                label,
+                checkout,
+                expected: Err(READ_OTHERWISE),
+            });
+        }
     }
 
     #[cfg(unix)]

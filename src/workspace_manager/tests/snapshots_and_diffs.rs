@@ -1934,13 +1934,15 @@ fn the_switches_name_each_configured_hook_once() {
 /// five events and then the hook by its name; for `rev-parse` in the slot and
 /// for `worktree list` and `for-each-ref` at the base, nothing. The names a
 /// machine's own configuration gives may stand there too, so the hook's switch
-/// is looked for among them; at the base they are hooks alone. `worktree` is
-/// still seen as the command behind the switches: its environment goes without
-/// [`INDEX_SELECTOR`], and that of `update-ref` does not.
+/// is looked for among them; at the base they are hooks alone. The base is
+/// named as the manager spells it, because a temporary directory can have a
+/// second spelling. `worktree` is still seen as the command behind the
+/// switches: its environment goes without [`INDEX_SELECTOR`], and that of
+/// `update-ref` does not.
 #[test]
 fn every_command_that_can_reach_a_hook_switches_the_configured_ones_off() {
     let fixture = Fixture::created("hook-switches-by-command");
-    let base = &fixture.base;
+    let base = fixture.manager.base();
     let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
     let checkout = fixture.manager.slot_path(&slot);
     git(base, &["config", "hook.mine.command", "true"]);
@@ -1984,7 +1986,7 @@ fn every_command_that_can_reach_a_hook_switches_the_configured_ones_off() {
             "`git {what}`: the hook is switched off by its name: {switches:?}"
         );
         assert!(
-            cwd != base.as_path()
+            cwd != base
                 || named
                     .iter()
                     .all(|switch| switch.len() == 2 && switch[1].starts_with("hook.")),
