@@ -371,7 +371,7 @@ fn root_before_the_run<'a>(run_id: &str, private_dir: &'a Path) -> Option<&'a Pa
 /// verbatim prefix `\\?\` there. A run of schema 4 recorded its folder with that
 /// prefix, and a run of the sequential engine without it. Elsewhere the two are
 /// the same.
-fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool, UpstrokeError> {
+pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool, UpstrokeError> {
     match std::fs::canonicalize(other) {
         Ok(resolved) => {
             Ok(resolved == recorded

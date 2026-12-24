@@ -185,6 +185,40 @@ pub(super) fn run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_
     );
 }
 
+/// A private half that cannot be looked at is not one that is missing: links that
+/// form a loop stand before it here, and the resume ends in the error that says so.
+#[cfg(unix)]
+pub(super) fn run_a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error() {
+    let (_tree, repo) = temp_engine_repo("topology-resume-loop");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let log = rundir::public_dir(&repo, &parked.run_id).join("events.jsonl");
+    let before = fs::read(&log).expect("the log");
+
+    let private = private_dir_of(&repo, &parked.run_id);
+    let runs = private.parent().expect("the folder of the private halves");
+    fs_rename(runs, runs.with_extension("away")).expect("the folder moved away");
+    crate::workspace_manager::fixture::link_directory(runs, runs);
+
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+    let ended = resume_with(&resume, &source).expect_err("the private half cannot be looked at");
+    assert!(
+        matches!(&ended, UpstrokeError::Io { path, .. } if *path == private),
+        "the resume does not say what failed: {ended}"
+    );
+    assert_eq!(
+        fs::read(&log).expect("the log"),
+        before,
+        "the refused resume wrote"
+    );
+}
+
 /// What [`FailingAnswers`] says whenever it is asked.
 const ANSWER_SOURCE_FAILED: &str = "the answer source of this test cannot be read";
 

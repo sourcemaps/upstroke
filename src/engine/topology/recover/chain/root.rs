@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::engine::topology::prelock;
 use crate::error::UpstrokeError;
 use crate::rundir;
 use crate::topology::events::{RunStarted4, TopologyEvent, TopologyEventBody};
@@ -93,8 +94,8 @@ impl RootDerived {
             // The recorded root is compared by its components and never resolved. The log lies in
             // the checkout, so others can have chosen that path, and a link on it can lead to the
             // given root now and elsewhere later. Only the given root's links are resolved.
-            let is_given = private_root == given
-                || std::fs::canonicalize(given).is_ok_and(|resolved| resolved == private_root);
+            let is_given =
+                private_root == given || prelock::is_resolved_form_of(&private_root, given)?;
             if !is_given {
                 return Err(Self::refuse_another_root(&run_id, &private_root, given));
             }

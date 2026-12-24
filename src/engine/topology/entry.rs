@@ -524,7 +524,14 @@ pub fn prepare_resume(
     let started = root.started().clone();
     match std::fs::symlink_metadata(root.private_dir()) {
         Ok(metadata) if metadata.is_dir() => {}
-        _ => {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            return Err(UpstrokeError::Io {
+                path: root.private_dir().to_path_buf(),
+                source,
+            });
+        }
+        // Something else stands there, or nothing does.
+        Ok(_) | Err(_) => {
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "run `{run_id}` records its private half at {}, which is not a directory \

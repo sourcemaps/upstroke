@@ -242,6 +242,12 @@ fn a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_
     resume_refusals_and_proofs::run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_on_limits();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error();
+}
+
 #[test]
 fn a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings() {
     resume_refusals_and_proofs::run_a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings();

@@ -197,6 +197,12 @@ fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
+    records_and_barrier::a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal();
+}
+
 #[test]
 fn malformed_recorded_locator_refused_before_any_lock() {
     records_and_barrier::malformed_recorded_locator_refused_before_any_lock();

@@ -140,6 +140,38 @@ pub(super) fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_
     );
 }
 
+/// A given root whose links form a loop leads nowhere, and that is not the answer that the run
+/// recorded another folder.
+#[cfg(unix)]
+pub(super) fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
+    let fixture = Fixture::healthy("given-root-loop");
+    let looped = fixture.root.join("looped");
+    crate::workspace_manager::fixture::link_directory(&looped, &looped);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    given.explicit_root = Some(looped.clone());
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a given root that cannot be resolved is not the recorded one") {
+        UpstrokeError::Io { path, .. } => {
+            assert_eq!(path, looped, "the error names the given root")
+        }
+        other => panic!("the given root was compared although it cannot be resolved: {other}"),
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the error at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by an error that precedes the acquisition"
+    );
+}
+
 pub(super) fn malformed_recorded_locator_refused_before_any_lock() {
     for (tag, locator) in [
         ("no-runs", format!("/tmp/upstroke-pr7e-root/{RUN_ID}")),
