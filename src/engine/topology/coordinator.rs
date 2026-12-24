@@ -203,10 +203,22 @@ impl TopologyRun {
 // The appends made past the stop are O14(b)'s record of the review passes a
 // verification charged, which an integration's recording point leaves to
 // `finish`, and the record of each kept attempt's charge: `finish` makes them in
-// that order after its last receive, every transition having returned and before
-// anything settles or closes, with the stop lifted for each append alone. A wait
-// that begins with an interrupt recorded does not wait. The run reopens when the
+// that order after its last receive, and after each receive once a terminating
+// signal is requested, every transition having returned and before anything
+// settles or closes, with the stop lifted for each append alone. A wait that
+// begins with an interrupt recorded does not wait. The run reopens when the
 // coordinator is gone.
+//
+// A signal that ends the process (`agent::proc::stop`) is a shutdown the signal
+// monitor asks for before it kills the agents. The handler stores the signal
+// first, and `heed_stop` reads it before each admission pass, before the pipeline
+// of a verification is spawned, before a received message is applied, before the
+// end of `finish` and at each `Before` of a transition, so an end the monitor
+// caused is never settled as a failure. A halt whose closure has not begun is left
+// to the next process. What the monitor waits for is `finish`'s records: at rest no
+// charge is kept that the log would take, so none is owed. After the last one this
+// thread parks until the signal ends the process, so that the command's own exit
+// does not end it first.
 struct Coordinator<'s> {
     run: &'s mut TopologyRun,
     seams: &'s RunSeams<'s>,
@@ -281,7 +293,10 @@ impl Coordinator<'_> {
     }
 
     fn receive_one(&mut self) {
-        match self.next_message() {
+        let received = self.next_message();
+        // Read before the message is acted on: the end it reports may be the signal's doing.
+        self.heed_stop();
+        match received {
             Ok((origin, message)) => {
                 if let Err(error) = self.handle(origin, message) {
                     self.fail(error);

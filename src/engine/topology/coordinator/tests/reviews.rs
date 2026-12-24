@@ -445,6 +445,12 @@ fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
 }
 
 #[test]
+fn a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resume() {
+    attempt_charges::a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resume(
+    );
+}
+
+#[test]
 fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
     attempt_charges::a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded();
 }

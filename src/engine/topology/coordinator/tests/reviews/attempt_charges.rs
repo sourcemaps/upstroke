@@ -1787,6 +1787,120 @@ pub(super) fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
     replay_equals_live(&wide);
 }
 
+pub(super) fn a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resume() {
+    let tasks = three();
+    let (beta, gamma) = (TaskKey(1), TaskKey(2));
+    let mut wide = Wide::durable(
+        "coordinator-halt-then-shutdown",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    let mut scheduler = shutdown_at_first_point(&runner);
+    drive(&mut wide, Some(&mut scheduler)).expect_err("the shutdown ends the command");
+    drop(scheduler);
+
+    // Alpha's attempt settles with a halt, and no process has begun the closure.
+    let seams = wide.env.seams();
+    let mut hooks = wide.env.hooks();
+    wide.run
+        .emit(
+            planted_settlement(
+                TaskKey(0),
+                crate::topology::events::SettlementTransition::Failed {
+                    halts_run: true,
+                    reason: "a halting settlement".to_owned(),
+                },
+            ),
+            &seams,
+            &mut hooks,
+        )
+        .expect("the fold takes the halting settlement");
+    let before = wide.env.durable_events();
+    assert_eq!(count(&before, "attempt_started"), 3);
+    assert_eq!(charged_attempts(&before), Vec::new());
+
+    // The other two in a coordinator that takes each message as the test gives it.
+    let pipelines = wide.env.pipelines();
+    let of = |key: TaskKey| PipelineId(u64::from(key.0) + 1);
+    let live = [beta, gamma]
+        .into_iter()
+        .map(|key| {
+            (
+                of(key),
+                Live {
+                    identity: attempt_identity(key.0),
+                    cancel: Cancellation::new(),
+                    cancelled: false,
+                    busy: Busy::Running,
+                    running: None,
+                    job: None,
+                },
+            )
+        })
+        .collect();
+    let mut reported = crate::engine::topology::attempt::AttemptSpend::default();
+    reported.worker_reported(Some(WORKER_PRICE));
+    {
+        let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, live);
+        coordinator.halt();
+        coordinator
+            .handle(Origin::Injected, ToCoordinator::Shutdown)
+            .expect("a shutdown is no error");
+        for (key, charged) in [
+            (beta, reported),
+            (
+                gamma,
+                crate::engine::topology::attempt::AttemptSpend::default(),
+            ),
+        ] {
+            coordinator
+                .handle(
+                    Origin::Pipeline,
+                    ToCoordinator::Judged {
+                        pipeline: of(key),
+                        identity: attempt_identity(key.0),
+                        outcome: Ok(forged()),
+                        charged,
+                    },
+                )
+                .expect("a discarded completion is no error");
+        }
+        let error = coordinator
+            .finish()
+            .expect_err("the shutdown ends the command")
+            .to_string();
+        assert!(
+            error.contains("shut down") && error.contains("the run is resumable"),
+            "the shutdown takes the place of the halt's closure: {error}"
+        );
+    }
+    let events = wide.env.durable_events();
+    assert_eq!(
+        kinds_of(events.get(before.len()..).unwrap_or_default()),
+        vec!["attempt_charged"],
+        "the record is the one event: nothing is settled and nothing is closed"
+    );
+    assert_eq!(charged_attempts(&events), vec![first_attempt_of(beta, 0)]);
+    replay_equals_live(&wide);
+
+    let (recovered, resumed) = finish_resumed_halted(wide, "halt then shutdown");
+    assert_eq!(
+        recovered.interrupted, 2,
+        "the next process settles beta's and gamma's attempts"
+    );
+    let events = resumed.env.durable_events();
+    assert_eq!(count(&events, "run_finished"), 1);
+    assert_eq!(
+        charged_attempts(&events),
+        vec![first_attempt_of(beta, 0)],
+        "nothing charges beta's attempt again"
+    );
+    replay_equals_live(&resumed);
+}
+
 pub(super) fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
     let tasks = three();
     let mut wide = Wide::started_with(

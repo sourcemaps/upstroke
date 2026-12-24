@@ -294,10 +294,7 @@ impl Coordinator<'_> {
                 Ok(())
             }
             ToCoordinator::Shutdown => {
-                if self.interrupt.is_none() {
-                    self.interrupt = Some(Interrupt::Shutdown);
-                }
-                self.cancel_all();
+                self.shut_down();
                 Ok(())
             }
             ToCoordinator::Wake { .. } => Ok(()),

@@ -230,6 +230,32 @@ pub(super) fn a_shutdown_answered_inside_a_retrys_wait_after_the_result_arrived_
     );
     // Gamma's worker had returned.
     stopped_and_recorded(&wide, &error, at_shutdown, sequence, TaskKey(3), &[2]);
+    // A stop by a signal appends each record as its completion arrives, so gamma's charge may
+    // stand first. The next process then reads the same state and the same spend.
+    let log = wide.env.durable_events();
+    let mut swapped = log.clone();
+    let charge = swapped.pop().expect("gamma's charge ends the log");
+    let record = swapped
+        .pop()
+        .expect("the verification's record is before it");
+    swapped.extend([charge, record]);
+    let kinds = kinds_of(&swapped);
+    assert!(
+        kinds.ends_with(&["attempt_charged", "merge_verification_charged"]),
+        "{kinds:?}"
+    );
+    let replayed = TopologyFold::replay(wide.env.inputs.clone(), &swapped)
+        .expect("the fold takes the two records in either order");
+    assert_eq!(replayed.state(), wide.run.fold().state());
+    let totals = |events: &[TopologyEvent]| {
+        let spend = crate::engine::topology::select::Spend::replay(events);
+        let mut usd = vec![spend.run_usd()];
+        usd.extend((0..4).map(|key| spend.task_usd(TaskKey(key))));
+        usd
+    };
+    for (either, recorded) in totals(&swapped).into_iter().zip(totals(&log)) {
+        assert!((either - recorded).abs() < 1e-9, "{either} and {recorded}");
+    }
     let key = started_key(&wide.env.durable_events(), sequence);
     resumed_to_completion(wide, &tasks, key, sequence);
 }
