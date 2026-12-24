@@ -150,34 +150,10 @@ fn resumed_overlap(tag: &str, extra: &str, worker: fn(&Path) -> String) -> usize
     let markers = tree.path().join("markers");
     fs_create_dir(&markers).expect("the marker directory");
     let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(&worker(&markers), 2)));
-    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
-    assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
-    for entry in fs::read_dir(&markers).expect("the marker directory") {
-        fs_remove_file(entry.expect("a marker").path()).expect("a clean marker directory");
-    }
-
-    assert_eq!(
-        parked.questions.len(),
-        2,
-        "{tag}: both tasks asked: {parked:#?}"
-    );
-    let answers = rundir::public_dir(&repo, &parked.run_id).join("answers");
-    fs_create_dir_all(&answers).expect("the run's answers directory");
-    for asked in &parked.questions {
-        write_answer_file(
-            &answers,
-            &asked.question.id,
-            &interaction::AnswerRecord::unattributed(Answer::Answered {
-                text: "the first".to_owned(),
-            }),
-        )
-        .expect("the answer is delivered");
-    }
-
+    let run_id = parked_on_two_questions(&repo, &markers, &source, tag);
     let today = tree.path().join("today.toml");
     fs_write(&today, format!("[engine]\nmax_parallel = 2\n{extra}")).expect("today's config");
-    until_released(&repo, &parked.run_id);
-    let mut resume = resume_options(&repo, &parked.run_id);
+    let mut resume = resume_options(&repo, &run_id);
     resume.private_root = None;
     resume.config_path = Some(today);
     let report = resume_with(&resume, &source).expect("the resume completes the run");
@@ -546,6 +522,7 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
  {
     const ORDER: &str =
         "A worker must not add or remove the entry named here unless its task says so.";
+    let warned = |warning: &&String| warning.starts_with("nobody measured the stub's ");
 
     for (tag, resumed) in [
         ("start-check-clean", false),
@@ -556,7 +533,6 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
         assert_eq!(report.outcome(), RunOutcome::Complete, "{tag}: {report:#?}");
         let (built, started) = built_and_started(&markers);
         assert_eq!(built, started, "{tag}: nothing was planted, so all start");
-        let warned = |warning: &&String| warning.starts_with("nobody measured the stub's ");
         assert_eq!(
             report.warnings.iter().filter(warned).count(),
             1,
@@ -582,8 +558,16 @@ pub(super) fn run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_s
             (vec!["work.1", "work.2"], vec!["work.1"], Some("work.2\n")),
             "{tag}: the second worker's checkout was refused while it waited: {ended:#?}"
         );
-        match ended {
-            Err(UpstrokeError::Runner { fate, source, .. }) => {
+        let Err(UpstrokeError::WithWarnings(ended)) = ended else {
+            panic!("{tag}: the run did not end in an error with its warnings: {ended:#?}");
+        };
+        assert_eq!(
+            ended.warnings.iter().filter(warned).count(),
+            1,
+            "{tag}: the error has the agent's version warning once: {ended:#?}"
+        );
+        match *ended.error {
+            UpstrokeError::Runner { fate, source, .. } => {
                 assert_eq!(
                     fate,
                     crate::error::ProcessFate::NeverStarted,

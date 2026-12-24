@@ -167,8 +167,8 @@
   the first design task. Antigravity can review but not implement on Windows, or on a file system
   that ignores letter case, as macOS usually has. A run that could give it a task there is refused
   before any agent starts. This entry and the one above were measured on Linux with `agy` 1.6.2 and
-  1.6.3 and nowhere else; a run's report and `upstroke connect` warn when another version is
-  installed.
+  1.6.3 and nowhere else. When another version is installed, a run warns in its report, a schema-4
+  run that ends in an error beside that error, and `upstroke connect` warns too.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic
