@@ -419,7 +419,14 @@ record-before-authoritative-effect plus exact, narrow adoption:
 | Proposed commit exists, no `merge_prepared` or `merge_rejected` terminal event | Settle any dangling merge-verification process as interrupted/unknown-spend, treat the proposal as unverified residue, and rerun verification; a pass or code rejection is never stranded in a separate finished event. |
 | After `merge_prepared`, run ref still equals `expected_head` | Retry the same compare-and-swap to the recorded proposed SHA, then append `task_merged`. For `already_present` the two SHAs are equal, so this is a validation-only no-op followed by the same settlement. A `<ref>.lock` Git left on the ref is reclaimed first when the repository proves it is the engine's own and stale — no process of the run can still be writing (every engine `update-ref` child holds the run's cleanup lease, and a resume is refused while anyone holds it; on Windows the ambient kill-on-close job ends the children with the coordinator, which does not establish that a terminated child's pending ref rename has not landed: a write such a child had begun publishing may land after this reclaim, a window accepted as decision D5(b), under the owner's delegation of 2026-10-11, and filed as `PR330-A-DEAD-COORDINATORS-WINDOWS-REF-WRITE-CAN-LAND-AFTER-ITS-RESUME-RECLAIMED-THE-LOCK`), the ref is not in `packed-refs` (so no `pack-refs --prune` can be holding the lock), and the lock names nothing or exactly the SHA the retry writes. A lock naming any other value, a lock on a packed ref, and `packed-refs.lock` are never removed: the write refuses resumably and leaves them for an operator. The same rule governs every engine ref write under the run's namespace. |
 | After the ref moved, before `task_merged` | If the ref equals the recorded proposed SHA, append `task_merged`; any third SHA is foreign history and resume refuses. |
-| `task_merged` exists but the ref disagrees | Refuse; the log and integration branch no longer describe the same run. The end of a run that is complete or halted is refused in the same way, before `run_finished`. A run that parks or stops at its budget is compared when it resumes. |
+| `task_merged` exists but the ref disagrees | Refuse; the log and integration branch no longer describe the same run. |
+
+A run makes this comparison once more before it records `run_finished`, whatever
+its outcome. The run ref must name the last merged commit, or the run's base
+commit when nothing has merged yet. If it is missing or names another commit,
+the end is refused: `run_finished` is not written and every candidate ref stays,
+so the run can be resumed once the ref is put back. With nothing merged yet, a
+resume creates a missing ref again at the base commit.
 
 Worktree cleanup happens only after the event proving the corresponding state
 is terminal. Internal candidate/prepared refs remain until `run_finished`, then
