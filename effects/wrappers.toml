@@ -2979,10 +2979,6 @@ not_an_effect = [
 #   * The file in `EXTERN_BLOCK_FILES` can declare any function in its block.
 #   * A file outside the scanned sources is not read, and neither is a comment,
 #     so an example in a doc comment is not.
-#   * Strings are blanked before the reading, which takes `r"` for the start of
-#     a raw string also where Rust reads an ordinary one: after a lifetime `'r`
-#     or a literal with a suffix that ends in `r`. A `\"` in such a string can
-#     hide the code behind it.
 # `include!` is no limit: another test of the policy refuses it in every scanned
 # source, and this one refuses a `use` of it, which could rename it.
 #
