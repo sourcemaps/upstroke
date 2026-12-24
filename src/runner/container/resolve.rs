@@ -138,9 +138,49 @@ pub enum MountExclusion {
     RepositoryRoot,
     AuthoritativeGit,
     PrivateRoot,
-    PrivateRuns,
+    PrivateEntry(&'static str),
     CredentialLocation,
 }
+
+/// The names the program keeps directly in the private root, each with the words that refuse a
+/// mount reaching it. The program follows a link at each of these names, so what it leads to lies
+/// outside the private root's own entry; a new name the program keeps there belongs in this list.
+const PRIVATE_ENTRIES: &[(&str, &str)] = &[
+    (
+        "runs",
+        "the directory the private root's `runs` names, which holds every run's private half",
+    ),
+    (
+        "workspaces",
+        "the directory the private root's `workspaces` names, which holds every run's worktrees",
+    ),
+    (
+        "containers",
+        "the directory the private root's `containers` names, which holds every container's intent",
+    ),
+    (
+        super::census::VIEWS_DIR,
+        "the directory the private root's `views` names, which holds every container's Git view",
+    ),
+    (
+        "git",
+        "the directory the private root's `git` names, which holds the settings the engine gives \
+         to Git",
+    ),
+    (
+        crate::config::MACHINE_SETTINGS,
+        "the file the private root's `upstroke.toml` names, which holds the operator's settings \
+         for every repository",
+    ),
+    (
+        "pools.toml",
+        "the file the private root's `pools.toml` names, which holds the operator's pools",
+    ),
+    (
+        "capacity",
+        "the directory the private root's `capacity` names, which holds the capacity state",
+    ),
+];
 
 impl MountExclusion {
     #[must_use]
@@ -154,9 +194,7 @@ impl MountExclusion {
                 "the private root, which holds every run's private artifacts, worktrees and \
                  container intents (DESIGN.md:400)"
             }
-            Self::PrivateRuns => {
-                "the directory the private root's `runs` names, which holds every run's private half"
-            }
+            Self::PrivateEntry(text) => text,
             Self::CredentialLocation => {
                 "a host credential location; a per-agent credential volume is the only \
                  credential channel into a container"
@@ -227,13 +265,13 @@ impl MountContext {
                 MountExclusion::PrivateRoot,
                 canonical_spelling(private_root),
             ),
-            // `runs` may be a link to storage elsewhere, which run creation follows; the private
-            // halves then lie outside the private root's own entry.
-            (
-                MountExclusion::PrivateRuns,
-                canonical_spelling(&private_root.join("runs")),
-            ),
         ];
+        for &(name, text) in PRIVATE_ENTRIES {
+            excluded.push((
+                MountExclusion::PrivateEntry(text),
+                canonical_spelling(&private_root.join(name)),
+            ));
+        }
         for location in credential_locations {
             excluded.push((
                 MountExclusion::CredentialLocation,

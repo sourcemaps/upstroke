@@ -378,56 +378,94 @@ fn the_host_gemini_home_is_a_credential_location_no_configured_mount_reaches() {
 
 #[cfg(any(unix, windows))]
 #[test]
-fn a_mount_that_reaches_a_private_half_through_a_linked_runs_directory_is_refused() {
-    let world = mount_world("mount-linked-runs");
-    // On Windows the world's paths are verbatim (`\\?\`); `link_directory` hands these to `cmd`,
-    // so they are spelled plainly.
-    let elsewhere = canonical_spelling(&world.root).join("elsewhere");
-    let runs = canonical_spelling(&world.private).join("runs");
-    let store = elsewhere.join("store");
-    let another_run = store.join("another-run");
-    fs::create_dir_all(&another_run).expect("a private half outside the private root");
-
-    let (runtime, _trace) = ready_runtime();
-    let unlinked = mounted_selection(vec![configured(&another_run, "/data", true)]);
-    resolve_container(&runtime, &unlinked, &world.context())
-        .expect("the control: until `runs` names the store, the source is an ordinary directory");
-
-    crate::workspace_manager::fixture::link_directory(&store, &runs);
-    let context = world.context();
+fn a_mount_that_reaches_what_a_link_in_the_private_root_names_is_refused() {
+    // Spelled out here rather than read from the module, so that a name dropped there fails.
+    let names = [
+        ("runs", "the directory the private root's `runs` names"),
+        (
+            "workspaces",
+            "the directory the private root's `workspaces` names",
+        ),
+        (
+            "containers",
+            "the directory the private root's `containers` names",
+        ),
+        ("views", "the directory the private root's `views` names"),
+        ("git", "the directory the private root's `git` names"),
+        (
+            "upstroke.toml",
+            "the file the private root's `upstroke.toml` names",
+        ),
+        (
+            "pools.toml",
+            "the file the private root's `pools.toml` names",
+        ),
+        (
+            "capacity",
+            "the directory the private root's `capacity` names",
+        ),
+    ];
     let mut failures = Vec::new();
-    for (source, relation) in [
-        (&runs.join("another-run"), "lies inside"),
-        (&another_run, "lies inside"),
-        (&store, "is"),
-        (&elsewhere, "contains"),
-    ] {
-        let (runtime, trace) = ready_runtime();
-        let mounted = mounted_selection(vec![configured(source, "/data", true)]);
-        let expected = format!(
-            "its source {relation} `{}`, the directory the private root's `runs` names",
-            canonical_spelling(&store).display()
-        );
-        let outcome = resolve_container(&runtime, &mounted, &context);
-        let refused = matches!(
-            &outcome,
-            Err(InspectionRefusal::MountRefused { reason, .. }) if reason.contains(&expected)
-        );
-        if !refused || !trace.ops().is_empty() {
-            failures.push(format!(
-                "`{}` was to be refused with \"{expected}\" and the runtime asked nothing; it \
-                 got {outcome:?} and the runtime was asked {:?}",
-                source.display(),
-                trace.rendered()
-            ));
+    for (name, words) in names {
+        let world = mount_world(&format!("mount-linked-{name}"));
+        // On Windows the world's paths are verbatim (`\\?\`); `link_directory` hands these to
+        // `cmd`, so they are spelled plainly.
+        let elsewhere = canonical_spelling(&world.root).join("elsewhere");
+        let link = canonical_spelling(&world.private).join(name);
+        let store = elsewhere.join("store");
+        let inside = store.join("inside");
+        fs::create_dir_all(&inside).expect("a directory outside the private root");
+
+        let (runtime, _trace) = ready_runtime();
+        let unlinked = mounted_selection(vec![configured(&inside, "/data", true)]);
+        resolve_container(&runtime, &unlinked, &world.context()).unwrap_or_else(|refusal| {
+            panic!(
+                "the control: until `{name}` names the store, the source is an ordinary \
+                 directory: {refusal}"
+            )
+        });
+
+        // The settings files are linked to a directory too: a name is resolved whatever it leads
+        // to.
+        crate::workspace_manager::fixture::link_directory(&store, &link);
+        let context = world.context();
+        for (source, relation) in [
+            (&link.join("inside"), "lies inside"),
+            (&inside, "lies inside"),
+            (&store, "is"),
+            (&elsewhere, "contains"),
+        ] {
+            let (runtime, trace) = ready_runtime();
+            let mounted = mounted_selection(vec![configured(source, "/data", true)]);
+            let expected = format!(
+                "its source {relation} `{}`, {words}",
+                canonical_spelling(&store).display()
+            );
+            let outcome = resolve_container(&runtime, &mounted, &context);
+            let refused = matches!(
+                &outcome,
+                Err(InspectionRefusal::MountRefused { reason, .. }) if reason.contains(&expected)
+            );
+            if !refused || !trace.ops().is_empty() {
+                failures.push(format!(
+                    "`{name}`: `{}` was to be refused with \"{expected}\" and the runtime asked \
+                     nothing; it got {outcome:?} and the runtime was asked {:?}",
+                    source.display(),
+                    trace.rendered()
+                ));
+            }
         }
+
+        let (runtime, _trace) = ready_runtime();
+        let beside = mounted_selection(vec![configured(&world.shared, "/data", true)]);
+        resolve_container(&runtime, &beside, &context).unwrap_or_else(|refusal| {
+            panic!(
+                "the control: with `{name}` a link, the same context accepts a source outside \
+                 the store: {refusal}"
+            )
+        });
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-
-    let (runtime, _trace) = ready_runtime();
-    let beside = mounted_selection(vec![configured(&world.shared, "/data", true)]);
-    resolve_container(&runtime, &beside, &context)
-        .expect("the control: the same context accepts a source outside the store");
 }
 
 #[cfg(unix)]
