@@ -408,7 +408,7 @@ user configured, and that program can be a script a task has changed.
 So a schema 4 capture never lets Git enter a repository. Before any Git runs there, it checks from
 files alone that the worktree's `.git` file, read byte for byte as Git reads it, still names this
 run's registration, because Git obeys the configuration of whatever repository that file names.
-Before it stages anything it asks, with commands that neither look inside a repository nor run a
+Before it stages anything it asks, with commands that start Git in no repository and run no
 filter, whether the slot's index records a repository (a submodule), whether one stands in the
 worktree where Git does not ignore it, in a tracked file's place included, and whether a clean or
 smudge filter covers a path whose content it would stage. If so, it stages nothing. A path a repair
@@ -424,8 +424,9 @@ through a junction or a link to a folder, because Git goes through a junction; o
 relative target, where the index records a link, is taken as it stands. In a tracked file's place,
 any entry named `.git` counts as a repository. It also refuses a
 worktree in which it cannot look at a path the index records, because a folder is closed to it, the
-absolute path is too long for the system, or the look fails in another way. A name of more than 255
-bytes that the system refuses as too long is no such path: nothing can stand there. A repository
+absolute path is too long for the system, or the look fails in another way. On Linux and macOS a
+name of more than 255 bytes that the system refuses as too long is no such path: nothing can stand
+there. A repository
 that Git ignores is neither recorded nor entered. A `.git` in a directory in which the index still
 records a file is no repository to Git, and the capture completes. The review-input read looks for a
 submodule in the captured tree and in the index before it runs `git status`.

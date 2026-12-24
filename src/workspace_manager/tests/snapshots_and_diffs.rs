@@ -1587,6 +1587,104 @@ fn reading_the_unmerged_entries_enters_no_repository() {
     }
 }
 
+/// The read of a slot's unstaged changes starts Git inside no repository the
+/// index records, also where the settings on submodules ask for that look. It
+/// still sees a commit made there, also where the settings hide it.
+#[cfg(unix)]
+#[test]
+fn reading_the_unstaged_changes_enters_no_repository() {
+    let fixture = Fixture::created("unstaged-read-repository");
+    let recorded = |key: &str, marker: &Path| -> (PathBuf, String) {
+        let slot = fixture.add_task(&mut NoHooks, key, 1);
+        let checkout = fixture.manager.slot_path(&slot);
+        let commit = a_repository_with_the_planted_filter(&checkout.join("vendored"), marker);
+        let entry = format!("160000,{commit},vendored");
+        git(&checkout, &["update-index", "--add", "--cacheinfo", &entry]);
+        (checkout, commit)
+    };
+    let ignoring = |checkout: &Path, what: &str| {
+        let modules = format!(
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = {what}\n"
+        );
+        write_file(&checkout.join(".gitmodules"), modules.as_bytes());
+        git(checkout, &["add", ".gitmodules"]);
+        git(&fixture.base, &["config", "diff.ignoreSubmodules", what]);
+    };
+    let plain_status = |checkout: &Path| {
+        git(
+            checkout,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--untracked-files=all",
+            ],
+        )
+    };
+    let read = |checkout: &Path| {
+        classify(
+            EffectSiteId::Object(ObjectSite::CandidateStage),
+            &ResidueTarget::new(&fixture.base).at(checkout),
+        )
+    };
+
+    let plain_marker = fixture.root.join("planted-ran-by-plain-git");
+    let (plain, _) = recorded("bravo", &plain_marker);
+    ignoring(&plain, "none");
+    let seen = plain_status(&plain);
+    assert!(
+        plain_marker.exists(),
+        "plain `git status` starts Git inside the recorded repository, so the marker measures \
+         something: {seen}"
+    );
+
+    let marker = fixture.root.join("planted-ran");
+    let (checkout, commit) = recorded("alpha", &marker);
+    ignoring(&checkout, "none");
+    let changed_files = read(&checkout);
+    assert!(
+        !marker.exists(),
+        "the read started no Git inside the repository"
+    );
+    assert_eq!(
+        changed_files,
+        ObjectResidue::After,
+        "`git add -A` could stage nothing here"
+    );
+
+    // Neither command reads a file of the repository, so neither runs the filter.
+    let vendored = checkout.join("vendored");
+    let next = git(
+        &vendored,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=tests@upstroke.local",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            &commit,
+            "-m",
+            "two",
+        ],
+    );
+    git(&vendored, &["update-ref", "HEAD", &next]);
+    ignoring(&checkout, "all");
+    let new_commit = read(&checkout);
+    assert!(!marker.exists(), "nor did the read of the new commit");
+    assert_ne!(
+        new_commit,
+        ObjectResidue::After,
+        "a commit the index does not record is not staged yet"
+    );
+    let hidden = plain_status(&checkout);
+    assert!(
+        !hidden.contains("M vendored"),
+        "plain `git status` leaves that commit out, so the settings hide something: {hidden}"
+    );
+}
+
 /// `candidate_diff` shows a submodule's change whatever the repository's
 /// settings would hide: the removal and the addition of an entry of mode
 /// 160000, between two trees written with plain Git, under a gitmodules file
