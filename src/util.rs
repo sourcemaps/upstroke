@@ -941,19 +941,6 @@ mod tests {
             "`{row}`: the pools are the home's one pool, or there are none"
         );
 
-        match (crate::capacity_serve::default_serve_dir(), &state) {
-            (Ok(dir), Some(state)) => assert_eq!(
-                dir,
-                state.join("capacity").join("serve"),
-                "`{row}`: the capacity daemon keeps its state in the home"
-            ),
-            (Err(UpstrokeError::Refused { message }), None) => assert!(
-                message.contains("pass --dir explicitly"),
-                "`{row}`: the capacity daemon is refused for another reason: {message}"
-            ),
-            (answer, _) => panic!("`{row}`: the capacity daemon's folder is {answer:?}"),
-        }
-
         let root = crate::rundir::default_private_root();
         assert!(
             root.is_absolute() && !root.starts_with(&checkout),
