@@ -519,7 +519,8 @@ pub fn prepare_resume(
     root: RootDerived,
 ) -> Result<ResumePrepared, UpstrokeError> {
     crate::workspace_manager::refuse_relative_repository_wide_names()?;
-    let run_id = root.run_id().to_owned();
+    let run_id = root.run_id();
+    // `root` goes on into the recovery, which uses it up, and this record is read after that.
     let started = root.started().clone();
     match std::fs::symlink_metadata(root.private_dir()) {
         Ok(metadata) if metadata.is_dir() => {}

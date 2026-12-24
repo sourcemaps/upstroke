@@ -194,8 +194,8 @@ pub(super) fn resume_harness_inner_on(
     // Resume adopts the authoritative log only after both leases are held below.
     let mut header_warnings = Vec::new();
     let header_events = events::read_all(&events_path, &mut header_warnings)?;
-    let header = events::started_of(&header_events, &events_path)?.clone();
-    let header_schema = events::ensure_supported_schema(&header, &header_events, &events_path)?;
+    let header = events::started_of(&header_events, &events_path)?;
+    let header_schema = events::ensure_supported_schema(header, &header_events, &events_path)?;
 
     let mut run_opts = RunOptions::new(
         opts.repo_root.join(&header.plan_path),
@@ -248,8 +248,8 @@ pub(super) fn resume_harness_inner_on(
 
     let mut warnings = Vec::new();
     let events = events::read_all(&events_path, &mut warnings)?;
-    let started = events::started_of(&events, &events_path)?.clone();
-    let effective_schema = events::ensure_supported_schema(&started, &events, &events_path)?;
+    let started = events::started_of(&events, &events_path)?;
+    let effective_schema = events::ensure_supported_schema(started, &events, &events_path)?;
     if started.plan_path != header.plan_path || started.config_path != header.config_path {
         return Err(refuse(
             "this run's opening record changed while the resume was waiting for the worktree \
@@ -281,15 +281,14 @@ pub(super) fn resume_harness_inner_on(
             events::recorded_gates(&events).is_some(),
         ),
     )?;
-    let recorded_normalized_plan_digest =
-        events::recorded_normalized_plan_digest(&events).map(str::to_owned);
+    let recorded_normalized_plan_digest = events::recorded_normalized_plan_digest(&events);
     let frozen_plan_path = public.join(rundir::PLAN);
     let frozen_plan_bytes = fs::read(&frozen_plan_path).map_err(|source| UpstrokeError::Io {
         path: frozen_plan_path.clone(),
         source,
     })?;
     let frozen_plan_digest = events::normalized_plan_digest(&frozen_plan_bytes);
-    if let Some(recorded) = recorded_normalized_plan_digest.as_deref() {
+    if let Some(recorded) = recorded_normalized_plan_digest {
         if frozen_plan_digest != recorded {
             return Err(refuse(format!(
                 "the exact bytes at {} no longer match this run's recorded normalized-plan digest ({recorded}, now {frozen_plan_digest}). Restore the frozen snapshot or start a new run.",
@@ -311,11 +310,21 @@ pub(super) fn resume_harness_inner_on(
             started.schema, failure.attempt, failure.task, failure.rung,
         )));
     }
+    // The preflight takes these by value, and the replay below takes the events, so each is
+    // copied out once.
     let recorded_gates = events::recorded_gates(&events).cloned();
-    let recorded_effort_policy = events::recorded_effort_policy(&events);
-    let recorded_complete_reviews = events::recorded_complete_reviews(&events).cloned();
     let recorded_reviews = events::recorded_reviews(&events).cloned();
     let recorded_chains = events::recorded_chains(&events).cloned();
+    let recorded_structure = started.chains.clone();
+    let recorded_effort_policy = events::recorded_effort_policy(&events);
+    // The preflight takes the recorded values, so what the log lacks is noted before it.
+    let complete_reviews_missing = events::recorded_complete_reviews(&events).is_none();
+    let reviews_missing = recorded_reviews.is_none();
+    let gates_missing = recorded_gates.is_none();
+    let chains_missing = recorded_chains.is_none();
+    let legacy_review_timeout_missing = recorded_reviews
+        .as_ref()
+        .is_some_and(|plan| plan.pass_timeout_secs.is_none());
 
     let Preflight {
         analysis,
@@ -334,20 +343,18 @@ pub(super) fn resume_harness_inner_on(
         runner,
         analysis,
         Recorded {
-            reviews: recorded_reviews.clone(),
-            gates: recorded_gates.clone(),
-            legacy_review_timeout_missing: recorded_reviews
-                .as_ref()
-                .is_some_and(|plan| plan.pass_timeout_secs.is_none()),
+            reviews: recorded_reviews,
+            gates: recorded_gates,
+            legacy_review_timeout_missing,
             gates_from_config: started.gates_from_config,
             routing: Some(RecordedRouting {
                 run_id: run_id.clone(),
-                structure: started.chains.clone(),
-                bindings: recorded_chains.clone(),
+                structure: recorded_structure,
+                bindings: recorded_chains,
             }),
         },
     )?;
-    if recorded_reviews.is_none() {
+    if reviews_missing {
         warnings.push(
             "this run's log predates the review record (step 9), so who reviews was re-derived \
              from today's config rather than read from the run — earlier tasks may have been \
@@ -355,7 +362,7 @@ pub(super) fn resume_harness_inner_on(
                 .to_owned(),
         );
     }
-    if recorded_gates.is_none() {
+    if gates_missing {
         let names_now: Vec<String> = gates.iter().map(|gate| gate.name.clone()).collect();
         if names_now != started.gates {
             warnings.push(format!(
@@ -407,8 +414,7 @@ pub(super) fn resume_harness_inner_on(
     }
     let canonical_plan_bytes = normalized_plan_bytes(&analysis.plan, &frozen_plan_path)?;
     let canonical_plan_digest = events::normalized_plan_digest(&canonical_plan_bytes);
-    let established_normalized_plan_digest = if let Some(recorded) =
-        recorded_normalized_plan_digest.as_deref()
+    let established_normalized_plan_digest = if let Some(recorded) = recorded_normalized_plan_digest
     {
         if canonical_plan_digest != recorded {
             return Err(refuse(format!(
@@ -423,7 +429,7 @@ pub(super) fn resume_harness_inner_on(
                 frozen_plan_path.display()
             )));
         }
-        Some(frozen_plan_digest.clone())
+        Some(frozen_plan_digest)
     };
 
     let task_ids: Vec<String> = analysis
@@ -433,6 +439,7 @@ pub(super) fn resume_harness_inner_on(
         .map(|task| task.id.to_string())
         .collect();
     let replayed = events::replay(events, task_ids, &events_path)?;
+    let started = &replayed.started;
 
     match replayed.state.finished.as_ref().map(|f| &f.outcome) {
         Some(events::RunOutcome::Complete) => {
@@ -528,7 +535,7 @@ pub(super) fn resume_harness_inner_on(
 
     let paths = match &opts.private_root {
         Some(root) => RunPaths::with_private_root(&opts.repo_root, &run_id, root),
-        None => RunPaths::from_parts(public.clone(), PathBuf::from(&started.private_dir)),
+        None => RunPaths::from_parts(public, PathBuf::from(&started.private_dir)),
     };
     paths.create()?;
 
@@ -563,7 +570,8 @@ pub(super) fn resume_harness_inner_on(
         workspace.switch_branch(&started.branch)?;
     }
 
-    let recorded_head = last_committed_sha(&replayed.events).unwrap_or(started.base_sha.clone());
+    let recorded_head =
+        last_committed_sha(&replayed.events).unwrap_or_else(|| started.base_sha.clone());
     let mut head = workspace.head_sha_full()?;
 
     let mut adopted = None;
@@ -611,7 +619,7 @@ pub(super) fn resume_harness_inner_on(
                 )));
             }
             workspace.advance_prepared_commit(&prepared.branch_ref, &prepared)?;
-            head = prepared.commit_sha.clone();
+            head = prepared.commit_sha;
             warnings.push(format!(
                 "published prepared commit {head} for `{task}` after the run stopped between \
                  settlement and the branch update"
@@ -858,9 +866,8 @@ pub(super) fn resume_harness_inner_on(
     );
     let prior_signals = capacity::observe(&replayed.events).exhausted;
     let log = EventLog::open(EventSite::LegacyOpenLog, &paths.events(), &mut warnings)?;
-    let established_reviews = recorded_complete_reviews
-        .is_none()
-        .then(|| review_plan.clone());
+    // The run judges by this plan, and the event below records it.
+    let established_reviews = complete_reviews_missing.then(|| review_plan.clone());
     let mut run = Run {
         state: replayed.state,
         analysis: &analysis,
@@ -885,10 +892,10 @@ pub(super) fn resume_harness_inner_on(
         budgets,
         ask_before: analysis.config.ask_before,
         run_id,
-        branch: started.branch.clone(),
+        branch: replayed.started.branch,
         warnings,
         unanswerable: Vec::new(),
-        exhausted_pools: prior_signals.clone(),
+        exhausted_pools: prior_signals,
         preserved_leftovers: guarded
             .as_ref()
             .is_some_and(|(.., held)| !held.left_in_place.is_empty()),
@@ -961,16 +968,18 @@ pub(super) fn resume_harness_inner_on(
             head_sha: head,
             interrupted_attempts: u32::try_from(interrupted.len()).unwrap_or(u32::MAX),
             discarded,
-            gates: recorded_gates.is_none().then(|| gates.clone()),
+            gates: gates_missing.then_some(gates),
             effort_policy: recorded_effort_policy.is_none().then_some(effort_policy),
             reviews: established_reviews,
-            chains: recorded_chains
-                .is_none()
-                .then(|| chain_summaries(&analysis)),
+            chains: chains_missing.then(|| chain_summaries(&analysis)),
             normalized_plan_digest: established_normalized_plan_digest,
         },
     })?;
+    // The run holds this list, and the call needs the whole run, so the list is taken out for
+    // this one call and given back.
+    let prior_signals = std::mem::take(&mut run.exhausted_pools);
     run.emit_capacity_snapshot(&prior_signals)?;
+    run.exhausted_pools = prior_signals;
     let report = run.drain_and_report()?;
     Ok((report, run.state))
 }
