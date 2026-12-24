@@ -546,7 +546,13 @@ fn capture_tree(
     hooks: &mut dyn TopologyHooks,
     site: AttemptSite<'_>,
 ) -> Result<Capture, UpstrokeError> {
-    // What a capture reads first is whether a Git repository stands in the
+    // Before any Git runs there, the worktree's `.git` file must still name
+    // this run's registration, which is read from files alone. Git obeys the
+    // configuration of whatever repository that file names. The questions below
+    // run no filter, but one can read an ignore file from the index, and for a
+    // blob that is missing there Git starts the program a remote names.
+    super::dispatch::read_in_whole_checkout(manager, site.worktree, "the capture", Ok(()))?;
+    // What a capture asks Git first is whether a Git repository stands in the
     // worktree (`Workspace::repository_problem`). The question comes before
     // every other Git command because the staging's `git add -A` starts Git
     // inside each repository it meets there, which obeys that repository's own

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::error::UpstrokeError;
 use crate::topology::paths::PathSet;
 
+use super::conflicts::INDEX_AGAINST_HEAD_ARGV;
 use super::{
     Again, EffectHooks, InstanceTag, NoHooks, ObjectId, Quiescence, ReadAt, Refusal, RegistryHold,
     Slot, SlotInstance, SnapshotObject, VerifyFailure, Whole, WorkspaceManager, WorktreeRecord,
@@ -1130,7 +1131,7 @@ pub(super) fn index_differs_from_head(
     let output = read_only_git(
         ReadAt::WorkTree { checkout },
         worktree,
-        &["diff", "--cached", "--quiet"],
+        &INDEX_AGAINST_HEAD_ARGV,
     )?;
     Ok(!output.status.success())
 }

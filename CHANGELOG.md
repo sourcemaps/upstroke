@@ -178,16 +178,16 @@
   permissions and resume. A conflict resolved by deletion never removes a file through a link. A
   path declared resolved behind a link goes back to the worker, and on Windows so does one declared
   deleted.
-- In a task's or an integration's worktree, Upstroke's own Git runs no filter and no merge driver of
-  yours, because either can run a script a task has changed. Where your driver would resolve a file,
-  a lock file for instance, the change gets Git's three-way merge: it conflicts and is repaired, or
-  merges and is judged by your gates. The merge strategy is `ort` and the new commit is unsigned,
-  whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge driver whose name contains `=`
-  stops the run with a message; rename it. Rename a filter called `unset` or `unspecified` too:
-  Git's answer for a path under it is its answer for a path without a filter, so where Upstroke
-  meets that answer it refuses to start or parks the task. On Windows, a configuration with so many
-  filters, merge drivers and hooks that the command line grows too long (about a hundred filters
-  with 64-character names) stops the run too.
+- In a task's or an integration's worktree, Upstroke's own Git runs no filter, no merge driver and
+  no diff program of yours, because each can run a script a task has changed. Where your driver
+  would resolve a file, a lock file for instance, the change gets Git's three-way merge: it
+  conflicts and is repaired, or merges and is judged by your gates. The merge strategy is `ort` and
+  the new commit is unsigned, whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge
+  driver whose name contains `=` stops the run with a message; rename it. Rename a filter called
+  `unset` or `unspecified` too: Git's answer for a path under it is its answer for a path without a
+  filter, so where Upstroke meets that answer it refuses to start or parks the task. On Windows, a
+  configuration with so many filters, merge drivers and hooks that the command line grows too long
+  (about a hundred filters with 64-character names) stops the run too.
 - The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
   `diff.ignoreSubmodules` or `diff.submodule` says.
 - Upstroke's own Git commands no longer run hooks from Git's configuration (`hook.<name>.command`,

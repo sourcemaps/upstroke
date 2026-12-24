@@ -24,6 +24,19 @@ use super::{
     Slot, WorkspaceManager, decode_changed_paths, name_spelling, parsers,
 };
 
+/// `git diff --cached --quiet`: whether the index differs from `HEAD`. The two
+/// flags keep out the external diff and the text conversion the configuration
+/// can name. A newer Git starts them to answer `--quiet` and answers by what
+/// they print, and either can be a script a task has changed (measured on Git
+/// 2.50.1 and 2.55.0; 2.43.0 starts none).
+pub(super) const INDEX_AGAINST_HEAD_ARGV: [&str; 5] = [
+    "diff",
+    "--cached",
+    "--quiet",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
 impl WorkspaceManager {
     /// What a failed `Object.ProposalCherryPick` left in its staging worktree,
     /// read after the fact.
@@ -156,14 +169,7 @@ impl WorkspaceManager {
             });
         }
         let index_clean = self
-            .git(
-                path,
-                &[
-                    OsString::from("diff"),
-                    OsString::from("--cached"),
-                    OsString::from("--quiet"),
-                ],
-            )?
+            .git(path, &INDEX_AGAINST_HEAD_ARGV.map(OsString::from))?
             .status
             .success();
         if !index_clean {
@@ -184,11 +190,7 @@ impl WorkspaceManager {
     /// index with `HEAD` and never consults the working tree, so no refresh
     /// applies to it ([`Self::proposal_state`] records the measurement).
     pub(super) fn staged_against_head(&self, cwd: &Path) -> Result<bool, UpstrokeError> {
-        let argv = [
-            OsString::from("diff"),
-            OsString::from("--cached"),
-            OsString::from("--quiet"),
-        ];
+        let argv = INDEX_AGAINST_HEAD_ARGV.map(OsString::from);
         let output = self.git(cwd, &argv)?;
         match output.status.code() {
             Some(0) => Ok(false),

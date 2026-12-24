@@ -1174,8 +1174,7 @@ fn a_capture_over_a_deleted_index_is_refused_at_its_first_read() {
     remove_file(&entry.join("index"));
     match super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site()) {
         Err(UpstrokeError::RegistryRefused { message }) => assert!(
-            message.contains("the capture's read of the repositories in its worktree")
-                && message.contains("index"),
+            message.contains("the capture, in the checkout") && message.contains("index"),
             "{message}"
         ),
         other => panic!("the capture's first read refuses: {other:?}"),
@@ -1184,6 +1183,59 @@ fn a_capture_over_a_deleted_index_is_refused_at_its_first_read() {
         !entry.join("index").exists(),
         "nothing the capture ran wrote the index again"
     );
+}
+
+/// A worktree whose `.git` file names a repository the worker made is refused
+/// before Git runs there. That repository records a `.gitignore` it keeps out
+/// of the worktree and whose object it lacks, and names a remote to fetch it
+/// from: a command that reads the ignore files starts the program that remote
+/// names, as the control shows with plain Git. The capture is refused by the
+/// check that reads files alone, and the program has not run.
+#[test]
+fn a_worktree_whose_git_file_names_another_repository_is_refused_before_git_runs() {
+    let mut run = Run::started("f-capture-git-file");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let worktree = &dispatched.worktree;
+    agent_edits(worktree);
+    let marker = run.fixture.root.join("planted-ran");
+    git(worktree, &["init", "-q", "--bare", ".own"]);
+    let own = |args: &[&str]| {
+        let mut argv = vec!["--git-dir=.own"];
+        argv.extend(args);
+        git(worktree, &argv);
+    };
+    own(&["config", "core.bare", "false"]);
+    own(&["config", "core.worktree", &worktree.display().to_string()]);
+    let recorded = format!("100644,{},.gitignore", "1".repeat(40));
+    own(&["update-index", "--add", "--cacheinfo", &recorded]);
+    own(&["update-index", "--skip-worktree", ".gitignore"]);
+    let itself = worktree.join(".own").display().to_string();
+    own(&["config", "remote.own.url", &itself]);
+    own(&["config", "remote.own.promisor", "true"]);
+    let planted = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    own(&["config", "remote.own.uploadpack", &planted]);
+    write_file(&worktree.join(".git"), b"gitdir: .own\n");
+
+    #[cfg(unix)]
+    {
+        git(
+            worktree,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        );
+        assert!(
+            marker.exists(),
+            "plain Git starts the program the remote names, so the marker measures something"
+        );
+        remove_file(&marker);
+    }
+    match super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site()) {
+        Err(UpstrokeError::RegistryRefused { message }) => assert!(
+            message.starts_with("the capture, in the checkout") && message.contains(".git"),
+            "{message}"
+        ),
+        other => panic!("the capture refuses the worktree: {other:?}"),
+    }
+    assert!(!marker.exists(), "no Git ran in the worker's repository");
 }
 
 #[test]

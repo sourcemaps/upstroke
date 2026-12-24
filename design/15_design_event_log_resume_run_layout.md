@@ -403,7 +403,9 @@ them is more than data, because Git started inside one obeys that repository's c
 can name programs. An attribute is more than data too: it can select a filter or a merge driver the
 user configured, and that program can be a script a task has changed.
 
-So a schema 4 capture never lets Git enter a repository. Before it stages anything it asks, with
+So a schema 4 capture never lets Git enter a repository. Before any Git runs there, it checks from
+files alone that the worktree's `.git` file still names this run's registration, because Git obeys
+the configuration of whatever repository that file names. Before it stages anything it asks, with
 commands that neither look inside a repository nor run a filter, whether the slot's index records a
 repository (a submodule), whether one stands in the worktree where Git does not ignore it, in a
 tracked file's place included, and whether a clean or smudge filter covers a path whose content it
@@ -427,15 +429,17 @@ read in that slot names. No question is asked between two declared resolutions, 
 command that takes an attributes file out of the index, so there these switches alone keep an
 uncovered filter from starting. A file under a filter is then stored as it stands, and the task
 parks because the next question or the captured tree names the filter. A path under a merge driver
-gets Git's three-way merge. A name that holds `=` cannot be switched off, and the command fails
-before Git runs. `git worktree add` runs at the managed base and is not covered: no run starts over
-a path under a filter, and no capture or verification accepts one, so the commits it checks out have
-none. Git prints `unspecified` or `unset` for a path without a filter, and the same word for a path
-under a filter of that name. So while the configuration names a filter `unspecified` or `unset`, a
-path with that answer counts as one under a filter, at a run's start, in a capture and in a
-verification. The configuration is that of the checkout the question is asked in: a filter that only
-another worktree's configuration names is not seen. The engine's cherry-picks use the `ort` strategy
-and are not signed, whatever the configuration says.
+gets Git's three-way merge. Where a command of the engine compares contents, it starts no external
+diff and no text conversion (`--no-ext-diff`, `--no-textconv`): either can be a script a task has
+changed, and Git would answer by what that program says. A name that holds `=` cannot be switched
+off, and the command fails before Git runs. `git worktree add` runs at the managed base and is not
+covered: no run starts over a path under a filter, and no capture or verification accepts one, so
+the commits it checks out have none. Git prints `unspecified` or `unset` for a path without a
+filter, and the same word for a path under a filter of that name. So while the configuration names a
+filter `unspecified` or `unset`, a path with that answer counts as one under a filter, at a run's
+start, in a capture and in a verification. The configuration is that of the checkout the question is
+asked in: a filter that only another worktree's configuration names is not seen. The engine's
+cherry-picks use the `ort` strategy and are not signed, whatever the configuration says.
 
 A container is given a copy of the index (§26) and is gone before the capture starts, so a worker
 there cannot change the answers. On the host runner a process that outlives its worker can still

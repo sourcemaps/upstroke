@@ -2592,6 +2592,109 @@ fn a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver() {
     }
 }
 
+/// No read that asks whether a slot's index differs from `HEAD` starts a diff
+/// program the configuration names: not a text conversion, not a driver's
+/// external diff and not `diff.external`, each planted alone as a program that
+/// appends a line to a marker outside the slots and then says that nothing
+/// changed. In a task's slot `repair_materialize` still sees its clean pick,
+/// `index_differs_from_head` says there is a change, and `proposal_state`
+/// reports one where a `CHERRY_PICK_HEAD` stands; in a staging slot the
+/// proposal's pick succeeds; and no marker stands. From Git 2.50 on the
+/// control shows the hazard: the plain read starts the program and answers
+/// that nothing changed. Every commit and every slot is made before the first
+/// setting.
+#[cfg(unix)]
+#[test]
+fn the_index_reads_of_a_slot_start_no_configured_diff_program() {
+    let fixture = Fixture::created("index-reads-no-program");
+    let marker = fixture.root.join("planted-ran");
+    let planted = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    let ways: [&[(&str, &str)]; 3] = [
+        &[("diff.planted.textconv", &planted)],
+        &[
+            ("diff.planted.command", &planted),
+            ("diff.planted.trustExitCode", "true"),
+        ],
+        &[("diff.external", &planted), ("diff.trustExitCode", "true")],
+    ];
+    let theirs = commit_changing_a(&fixture, &fixture.head, "theirs\n", "theirs");
+    let slots: Vec<_> = (1..)
+        .zip(ways)
+        .map(|(sequence, way)| {
+            let repair = task_slot_at(&fixture, &format!("way{sequence}"), &fixture.head);
+            let staging = Slot::Staging { sequence };
+            fixture
+                .manager
+                .write_intent(&mut NoHooks, &staging)
+                .expect("the staging intent");
+            fixture
+                .manager
+                .add_worktree(&mut NoHooks, &staging, &fixture.head)
+                .expect("the staging worktree");
+            (way, repair, staging)
+        })
+        .collect();
+    let info = fixture.manager.common_git_dir().join("info");
+    write_file(&info.join("attributes"), b"* diff=planted\n");
+
+    for (way, (repair, checkout, entry), staging) in slots {
+        let (named, _) = way[0];
+        for (key, value) in way {
+            git(&fixture.base, &["config", key, value]);
+        }
+        let materialized = fixture
+            .manager
+            .repair_materialize(&mut NoHooks, &repair, &theirs);
+        assert!(
+            matches!(materialized, Ok(Materialized::Clean)),
+            "{named}: the repair's pick is a change: {materialized:?}"
+        );
+        assert!(
+            index_differs_from_head(fixture.manager.base(), &checkout).expect("the index read"),
+            "{named}: the index differs from HEAD"
+        );
+        write_file(
+            &entry.join("CHERRY_PICK_HEAD"),
+            format!("{theirs}\n").as_bytes(),
+        );
+        let state = fixture
+            .manager
+            .proposal_state(&repair, &fixture.head)
+            .expect("the classifier reads the slot");
+        assert!(
+            matches!(
+                &state,
+                ProposalState::Unclassified { detail }
+                    if detail.ends_with("the index differs from HEAD")
+            ),
+            "{named}: the picked change is no empty pick: {state:?}"
+        );
+        let proposal = fixture
+            .manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, &theirs);
+        assert!(
+            proposal.is_ok(),
+            "{named}: the proposal's pick: {proposal:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "{named}: no read of the engine starts the program"
+        );
+
+        if git_version() >= (2, 50) {
+            let plain = git_out(&checkout, &["diff", "--cached", "--quiet"]);
+            assert!(
+                plain.status.success() && marker.exists(),
+                "{named}: the plain read starts the program and takes its word: {plain:?}"
+            );
+            super::fixture::remove_file(&marker);
+        }
+        for (key, _) in way {
+            git(&fixture.base, &["config", "--unset", key]);
+        }
+    }
+}
+
 /// The engine's two picks name their strategy and the proposal signs nothing,
 /// so no setting decides either: with `commit.gpgSign` on and `gpg.program` a
 /// planted executable, the proposal's pick succeeds, its commit carries no
