@@ -2931,9 +2931,10 @@ not_an_effect = [
 #
 # An effect can change a file, another process or process-wide state, reach
 # another process, or open, signal or close a kernel object others can depend
-# on, or take the signal of one. It is judged by what the function can do, not
-# by today's callers or by `clippy.toml`. Reading, querying, cancelling one's
-# own request and setting one's own handle's mode are not effects by themselves.
+# on, or take the signal of one, or cancel a request that another caller made.
+# It is judged by what the function can do, not by today's callers or by
+# `clippy.toml`. Reading and querying are not effects by themselves, and neither
+# is setting one's own handle's mode.
 #
 # The table has three classes:
 #   * `effect`: an effect that `clippy.toml` denies. Each has one
@@ -2984,7 +2985,6 @@ not_an_effect = [
 #
 # Some functions in `not_an_effect` could look like effects:
 #   * `SetNamedPipeHandleState` sets the mode of a handle the caller has.
-#   * `CancelIoEx` cancels the caller's own request.
 #   * `ReadFile` reads.
 #   * `LocalFree` frees memory the caller holds and touches no kernel object.
 [windows_sys]
@@ -3109,7 +3109,6 @@ not_an_effect = [
     "Win32::System::Diagnostics::ToolHelp::THREADENTRY32",
     "Win32::System::Diagnostics::ToolHelp::Thread32First",
     "Win32::System::Diagnostics::ToolHelp::Thread32Next",
-    "Win32::System::IO::CancelIoEx",
     "Win32::System::IO::OVERLAPPED",
     "Win32::System::JobObjects::IsProcessInJob",
     "Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION",
@@ -3274,6 +3273,11 @@ why_not_denied = "Both files in its row have the lint allowance, so a denial wou
 path = "Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot"
 files = ["src/agent/proc.rs"]
 why_not_denied = "Its one caller, `primary_thread`, asks for the thread list alone, to find the first thread of a child its module has just made, and that module has the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::System::IO::CancelIoEx"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Its one caller, `run_overlapped`, names the one operation of its own that it cancels, and other modules reach it only through `PipeListener::accept`, `PipeConnection::receive_line` and `PipeConnection::send_line`, which `clippy.toml` denies as wrappers."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::IO::DeviceIoControl"
