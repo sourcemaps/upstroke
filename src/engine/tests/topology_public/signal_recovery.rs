@@ -339,6 +339,8 @@ enum Held {
     Reviewer,
     /// A merge check's first reply had no verdict, and its second reviewer runs.
     MergeCheck,
+    /// As `Gate`, beside a second task whose pipeline never returns.
+    StuckPipeline,
 }
 
 /// The file in which the held process writes its pid, beside the repository.
@@ -347,14 +349,29 @@ fn held_pid(repo: &Path) -> PathBuf {
     repo.with_file_name("held-pid")
 }
 
+/// What the worker of the pipeline that never returns prints.
+#[cfg(unix)]
+const NEVER_ANSWERED: &str = "UPSTROKE-TOPOLOGY-NEVER-ANSWERED";
+
+/// The file that says the second pipeline is stuck, beside the repository.
+#[cfg(unix)]
+fn stuck_marker(repo: &Path) -> PathBuf {
+    repo.with_file_name("pipeline-stuck")
+}
+
 #[cfg(unix)]
 impl Held {
-    const ALL: [Self; 3] = [Self::Gate, Self::Reviewer, Self::MergeCheck];
+    const ALL: [Self; 4] = [
+        Self::Gate,
+        Self::Reviewer,
+        Self::MergeCheck,
+        Self::StuckPipeline,
+    ];
 
     /// The event that keeps the price.
     fn record(self) -> &'static str {
         match self {
-            Self::Gate | Self::Reviewer => "attempt_charged",
+            Self::Gate | Self::Reviewer | Self::StuckPipeline => "attempt_charged",
             Self::MergeCheck => "merge_verification_charged",
         }
     }
@@ -363,7 +380,7 @@ impl Held {
         match self {
             Self::Gate | Self::Reviewer => WORKER_ONLY_PLAN,
             // The second of two tasks that start on one base is checked again when it merges.
-            Self::MergeCheck => TWO_INDEPENDENT_TASKS,
+            Self::MergeCheck | Self::StuckPipeline => TWO_INDEPENDENT_TASKS,
         }
     }
 
@@ -376,23 +393,34 @@ impl Held {
             ),
             Self::Reviewer => "[engine]\nmax_parallel = 1\n".to_owned(),
             Self::MergeCheck => "[engine]\nmax_parallel = 2\n".to_owned(),
+            Self::StuckPipeline => format!(
+                "[engine]\nmax_parallel = 2\n\n[[gates]]\nname = \"held\"\n\
+                 cmd = 'case \"${{PWD##*/}}\" in k0-*) echo $$ > \"{}\"; sleep 30 ;; esac'\n",
+                pid.display()
+            ),
         }
     }
 
     /// One edit a task, inside the paths its plan entry names.
     fn worker(self) -> String {
-        "case \"${PWD##*/}\" in \
-         k0-*) mkdir -p widget && echo x >> widget/out.txt ;; \
-         *) mkdir -p gadget && echo x >> gadget/out.txt ;; \
-         esac"
-            .to_owned()
+        let second = if self == Self::StuckPipeline {
+            format!(" && echo {NEVER_ANSWERED}")
+        } else {
+            String::new()
+        };
+        format!(
+            "case \"${{PWD##*/}}\" in \
+             k0-*) mkdir -p widget && echo x >> widget/out.txt ;; \
+             *) mkdir -p gadget && echo x >> gadget/out.txt{second} ;; \
+             esac"
+        )
     }
 
     fn reviewer(self, repo: &Path) -> String {
         let pid = held_pid(repo);
         let asked = repo.with_file_name("merge-check-asked");
         match self {
-            Self::Gate => format!("echo {TOPOLOGY_STUB_REVIEW}"),
+            Self::Gate | Self::StuckPipeline => format!("echo {TOPOLOGY_STUB_REVIEW}"),
             Self::Reviewer => format!("echo $$ > '{}'; sleep 30", pid.display()),
             Self::MergeCheck => format!(
                 "case \"${{PWD##*/}}\" in \
@@ -412,6 +440,7 @@ impl Held {
 struct PricedStub {
     worker: TopologyStub,
     reviewer: String,
+    stuck: PathBuf,
 }
 
 #[cfg(unix)]
@@ -432,6 +461,12 @@ impl AgentAdapter for PricedStub {
     }
 
     fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        if out.stdout.contains(NEVER_ANSWERED) {
+            fs_write(&self.stuck, "").expect("the marker of the stuck pipeline");
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         self.worker.parse(out)
     }
 }
@@ -484,7 +519,8 @@ fn charged_once(held: Held, signals: &[&str], number: i32) -> Duration {
             .ok()
             .and_then(|pid| pid.trim().parse::<u32>().ok())
             .filter(|pid| process_exists(*pid));
-        if let (Some(holder), Some(run_id)) = (holder, rundir::latest_run(&repo)) {
+        let stuck = held != Held::StuckPipeline || stuck_marker(&repo).exists();
+        if let (true, Some(holder), Some(run_id)) = (stuck, holder, rundir::latest_run(&repo)) {
             standing = Some((holder, run_id));
             break;
         }
@@ -618,6 +654,26 @@ pub(super) fn run_a_signal_during_a_merge_check_keeps_the_price_its_first_reply_
     }
 }
 
+/// A pipeline that never returns holds neither the record of another nor the process.
+#[cfg(unix)]
+pub(super) fn run_a_signal_beside_a_stuck_pipeline_ends_the_process_at_its_bound() {
+    let lived = charged_once(Held::StuckPipeline, &["TERM"], 15);
+    assert!(
+        lived >= crate::agent::proc::stop::RECORD_BOUND,
+        "the process waits out its bound for the pipeline that never returns: {lived:?}"
+    );
+}
+
+/// Whoever does not want to wait sends the signal again.
+#[cfg(unix)]
+pub(super) fn run_a_second_signal_ends_the_wait_for_a_stuck_pipeline() {
+    let lived = charged_once(Held::StuckPipeline, &["INT", "INT"], 2);
+    assert!(
+        lived < crate::agent::proc::stop::RECORD_BOUND,
+        "the second signal ends the process before the bound: {lived:?}"
+    );
+}
+
 #[cfg(unix)]
 pub(super) fn run_topology_priced_child() {
     let Some(repo) = std::env::var_os("UPSTROKE_TOPOLOGY_PRICED_REPO").map(PathBuf::from) else {
@@ -631,6 +687,7 @@ pub(super) fn run_topology_priced_child() {
     let stub = PricedStub {
         worker: TopologyStub::new(&held.worker(), 0),
         reviewer: held.reviewer(&repo),
+        stuck: stuck_marker(&repo),
     };
     let _ = run_with(
         &topology_options(&repo),
