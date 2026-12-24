@@ -1369,3 +1369,86 @@ fn an_older_link_counts_only_when_the_change_altered_a_name_on_its_way() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// Git writes this path from inside a checkout. With the checkout's folder in front the system does
+// not take it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_change_with_a_path_too_long_to_look_at_fails_before_its_gate() {
+    let mut run = Run::started("long-path");
+    let base = run.fixture.base.clone();
+    let head = git(&base, &["rev-parse", "HEAD"]);
+    let commit = |message: &str| {
+        git(&base, &["commit", "-q", "-m", message]);
+        git(&base, &["rev-parse", "HEAD"])
+    };
+
+    // It goes into the index alone, because nothing can make it on the disk by its whole name.
+    let path = format!(
+        "{}{}",
+        format!("{}/", "n".repeat(99)).repeat(40),
+        "n".repeat(95)
+    );
+    assert_eq!(path.len(), 4_095, "the longest path that Linux takes");
+    let blob = git(&base, &["rev-parse", "HEAD:a.txt"]);
+    git(
+        &base,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{path}"),
+        ],
+    );
+    let added = commit("a long path");
+    write_file(&base.join("a.txt"), b"edited\n");
+    git(&base, &["add", "--", "a.txt"]);
+    let edited = commit("an edit on top of the long path");
+    git(&base, &["reset", "-q", "--hard", &head, "--"]);
+
+    let object = |id: &str| ObjectId::new(id.to_owned()).expect("Git printed an object id");
+    let added_tree = tree_of(&run, &added);
+    // Each checkout is made where the one before it was, so that one could be removed.
+    for (case, snapshot) in [
+        (
+            "the tree with the long path",
+            SnapshotOf::Tree {
+                tree: object(&added_tree),
+                parent: object(&head),
+            },
+        ),
+        (
+            "the commit that adds the long path",
+            SnapshotOf::Commit {
+                commit: object(&added),
+                onto: object(&head),
+            },
+        ),
+        (
+            "an edit where the long path was there before",
+            SnapshotOf::Commit {
+                commit: object(&edited),
+                onto: object(&added),
+            },
+        ),
+    ] {
+        let judgement = judged_with_one_gate(&mut run, snapshot);
+        assert_eq!(judgement.gates.len(), 0, "{case}: no gate runs");
+        assert!(!judgement.accepted(), "{case}");
+        let failure = judgement
+            .failure
+            .unwrap_or_else(|| panic!("{case}: the change fails"));
+        assert_eq!(
+            failure.kind,
+            crate::ladder::FailureKind::GateFailed,
+            "{case}"
+        );
+        assert!(
+            failure.reason.contains(
+                "not run, because a path in its checkout is too long to look at: \"nnnnnnnn"
+            ),
+            "{case}: {}",
+            failure.reason
+        );
+    }
+}

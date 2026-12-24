@@ -63,7 +63,54 @@ const NAME_BYTES: usize = 200;
 /// and names in no other way: they were there before the change, and so were the folders they are
 /// in. Such a path is no altered name, but for a link, which can go somewhere else now, and for one
 /// that `checkout` does not list under exactly that name.
+///
+/// A path that is too long for the system with the checkout's folder in front cannot be looked at,
+/// so the change fails for it too, whoever made it.
 pub(super) fn failure(
+    gate: &str,
+    checkout: &Path,
+    changed: &PathSet,
+    edited: &[GitPath],
+) -> Result<Option<GateFailure>, UpstrokeError> {
+    match links_out(gate, checkout, changed, edited) {
+        Err(UpstrokeError::Io { path, source }) if too_long(checkout, &path, &source) => {
+            Ok(Some(too_long_to_look_at(gate, checkout, &path)))
+        }
+        looked_at => looked_at,
+    }
+}
+
+/// Whether `error`, given for `path`, says that the path is too long as a whole. Git writes a
+/// checkout from inside it, so a path there can be longer than the system takes with the checkout
+/// in front. The error's number is the one the system gives for a path longer than any it takes.
+fn too_long(checkout: &Path, path: &Path, error: &io::Error) -> bool {
+    let number = error.raw_os_error();
+    cfg!(unix)
+        && number.is_some()
+        && path != checkout
+        && kind_at(&checkout.join("n/".repeat(65_536)))
+            .is_err_and(|refusal| refusal.raw_os_error() == number)
+}
+
+/// The failure of `gate` when `path`, which is in `checkout`, is too long to be looked at.
+fn too_long_to_look_at(gate: &str, checkout: &Path, path: &Path) -> GateFailure {
+    let path = shown(&slashed(path.strip_prefix(checkout).unwrap_or(path)));
+    GateFailure {
+        gate: gate.to_owned(),
+        summary: format!("not run, because a path in its checkout is too long to look at: {path}"),
+        log_tail: format!(
+            "Before the first gate every link in its checkout is looked at, to see that none leads \
+             out. With the checkout's own folder in front this path is too long for the system to \
+             look at:\n{path}\nNo gate was run. If this change made the path, or a link that names \
+             it, make it shorter. Leave what was there before as it is: only the operator can make \
+             that shorter."
+        ),
+    }
+}
+
+/// The failure of `gate` when the change leads a link out of `checkout`, as [`failure`] gives it.
+/// A path that cannot be looked at is an error here, one that is too long too.
+fn links_out(
     gate: &str,
     checkout: &Path,
     changed: &PathSet,
@@ -1901,6 +1948,105 @@ mod tests {
 
         let file = real.join("file.txt");
         assert_refused_at(target_of(&file), &file, "target_of an ordinary file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_too_long_to_look_at_fails_the_change() {
+        use crate::workspace_manager::fixture::rename;
+
+        let (tree, checkout, _outside) = checkout_beside_a_folder("links-long-path");
+        // Each folder goes, with all that is in it by then, to the end of the next one's chain, and
+        // the last one into the checkout. So no call here gets a path that is too long.
+        let name = "n".repeat(200);
+        let chain = Path::new(&name).join(&name).join(&name);
+        let folders: Vec<PathBuf> = (1..=8)
+            .map(|number| tree.path().join(format!("folder-{number}")))
+            .collect();
+        for folder in &folders {
+            create_dir(&folder.join(&chain));
+        }
+        let ends = folders
+            .iter()
+            .skip(1)
+            .map(|folder| folder.join(&chain))
+            .chain([checkout.clone()]);
+        for (folder, end) in folders.iter().zip(ends) {
+            rename(folder, &end.join("d"));
+        }
+
+        // Two hundred bytes of it, its first quote included.
+        let path = format!("\"d/{}\u{2026}", "n".repeat(197));
+        for (case, changed, edited) in [
+            ("only edited", paths(&["file.txt"]), &["file.txt"][..]),
+            ("no list", PathSet::RepoWide, &[]),
+        ] {
+            let failed = found_edited(&checkout, &changed, edited)
+                .unwrap_or_else(|| panic!("{case}: a path is too long"));
+            assert_eq!(failed.gate, "check", "{case}");
+            assert_eq!(
+                failed.summary,
+                format!("not run, because a path in its checkout is too long to look at: {path}"),
+                "{case}"
+            );
+            assert_eq!(
+                failed.log_tail,
+                format!(
+                    "Before the first gate every link in its checkout is looked at, to see that \
+                     none leads out. With the checkout's own folder in front this path is too long \
+                     for the system to look at:\n{path}\nNo gate was run. If this change made the \
+                     path, or a link that names it, make it shorter. Leave what was there before \
+                     as it is: only the operator can make that shorter."
+                ),
+                "{case}"
+            );
+        }
+
+        let long = PathBuf::from("n/".repeat(65_536));
+        link_directory(Path::new("loop"), &tree.path().join("loop"));
+        let behind_a_loop = tree.path().join("loop/checkout");
+        let long_itself = tree.path().join(&long);
+        for (case, checkout, error, expected) in [
+            (
+                "target_of the long name",
+                &checkout,
+                target_of(&checkout.join(&long)).err(),
+                true,
+            ),
+            (
+                "look_at the long name",
+                &checkout,
+                look_at(&checkout, &long, false, kind_at).err(),
+                true,
+            ),
+            (
+                "finds_in, for the long name",
+                &checkout,
+                finds_in(&checkout)(long.as_os_str()).err(),
+                true,
+            ),
+            (
+                "look_at a name in a checkout behind a loop",
+                &behind_a_loop,
+                look_at(&behind_a_loop, Path::new("went"), false, kind_at).err(),
+                false,
+            ),
+            (
+                "entries_in a checkout whose own path is too long",
+                &long_itself,
+                entries_in(&long_itself).err(),
+                false,
+            ),
+        ] {
+            let Some(UpstrokeError::Io { path, source }) = error else {
+                panic!("{case}: not the error of a path");
+            };
+            assert_eq!(
+                too_long(checkout, &path, &source),
+                expected,
+                "{case}: {source}"
+            );
+        }
     }
 
     #[cfg(unix)]
