@@ -799,13 +799,14 @@ the 2026-12-20 retirement (*Tech debt sweeps*), which left them in force. Their 
 - `PR454-BULK-EDIT-QUEUE-SCAN`: a fix of its own, which lets the candidate queue
   (`src/topology/queue.rs`) answer for a task without a scan.
 
-The same snapshot records a separate PR12 obligation in `PR11-OVERSHOOT-BOUND-IN-NO-OUTPUT`.
-Before a budget-stopped run at width above one reaches a user, the report or status line must
-explain the possible overspend. It includes the remaining spend of pipelines admitted before
-the stop, including later review passes and re-asks. That amount is unknown at the stop and
-cannot be bounded by counting invocations. A report change requires a schema version and
-validator update. Keep the guidance to use `max_parallel = 1` for a narrow stop in the user
-documentation. See `design/26_design_merge_queue_protocol.md` for the ledger requirement.
+The same snapshot records a separate PR12 obligation, `PR11-OVERSHOOT-BOUND-IN-NO-OUTPUT`,
+which is met: the end-of-run summary and `upstroke status` warn that, at width above one,
+work already started can take the total above what had been spent at a budget stop, later
+review passes and re-asks included. Keep any amount out of that warning: it is unknown at
+the stop and cannot be bounded by counting invocations. A report change requires a schema
+version and validator update. Keep the guidance to use `max_parallel = 1` for a narrow stop
+in the user documentation. See `design/26_design_merge_queue_protocol.md` for the ledger
+requirement.
 
 The 2026-09-01 relicensing requires each archive to carry `LICENSE`, `NOTICE`, and generated
 third-party attributions. The automated archive-attribution gate is now enforced in `release.yml`:

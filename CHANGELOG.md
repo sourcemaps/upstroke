@@ -242,6 +242,10 @@
   `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
   it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
   none prints what it printed before.
+- When a run with `max_parallel` above one stops at its budget, the summary at the end of the run
+  and `upstroke status` now warn that work already started, its later review passes and re-asks
+  included, can take the run's total above what had been spent at the stop. The amount is not known
+  at the stop, so none is given.
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
