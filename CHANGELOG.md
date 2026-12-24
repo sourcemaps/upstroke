@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `upstroke validate --emit-json` no longer writes through a link at `plan.normalized.json`. A
+  repository could commit one, and the command then replaced the content of the file it led to,
+  inside the checkout or outside it, or made a new file where it led. The command now refuses a link
+  there and leaves it as it is.
 - `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
   `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
   change that pool's `kind` to `api-key` and restart the capacity handler.
