@@ -1312,7 +1312,8 @@ identifier: `GetCurrentProcess`, `OpenProcessToken`, `GetTokenInformation`, \
 `IsValidSid`, `GetLengthSid`, `ConvertSidToStringSidW`. Security descriptors, \
 made from text and read back through a handle: \
 `ConvertStringSecurityDescriptorToSecurityDescriptorW`, `GetSecurityInfo`, \
-`GetSecurityDescriptorControl`, `GetAclInformation`, `GetAce`, and \
+`GetSecurityDescriptorControl`, `GetSecurityDescriptorSacl`, \
+`GetAclInformation`, `GetAce`, and \
 `LocalFree` for the blocks Windows allocates. The serve directory: \
 `GetVolumeInformationByHandleW`, `CreateDirectoryW`, `CreateFileW`, \
 `GetFileInformationByHandle`, `GetFinalPathNameByHandleW`. The pipe's server \

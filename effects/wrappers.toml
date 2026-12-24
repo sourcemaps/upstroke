@@ -3042,6 +3042,7 @@ not_an_effect = [
     "Win32::Security::GetAclInformation",
     "Win32::Security::GetLengthSid",
     "Win32::Security::GetSecurityDescriptorControl",
+    "Win32::Security::GetSecurityDescriptorSacl",
     "Win32::Security::IsValidSid",
     "Win32::Security::LABEL_SECURITY_INFORMATION",
     "Win32::Security::OWNER_SECURITY_INFORMATION",

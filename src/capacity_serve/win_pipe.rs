@@ -46,10 +46,10 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
     AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, GetTokenInformation, IsValidSid, LABEL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SID,
-    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
+    GetSecurityDescriptorControl, GetSecurityDescriptorSacl, GetTokenInformation, IsValidSid,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SID, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenOwner, TokenUser,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -82,13 +82,15 @@ use windows_sys::Win32::System::Threading::{
 use super::pipe_model::PipeEndpoint;
 #[cfg(windows)]
 use super::pipe_model::{
-    AcceptEnd, AceKind, AceView, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES,
-    MAX_PIPE_INSTANCES, MakeEnd, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView,
-    SidString, Waited, Win32Class, accept_next, classify_win32, drive, has_colon_after_prefix,
+    AcceptEnd, Anchor, Frame, IoEnd, Issued, LineAccumulator, MAX_FRAME_BYTES, MAX_PIPE_INSTANCES,
+    MakeEnd, OpenEnd, PIPE_BUFFER_BYTES, PIPE_DEFAULT_TIMEOUT_MS, SecurityView, SidString, Waited,
+    Win32Class, accept_next, classify_win32, drive, has_colon_after_prefix,
     has_part_ending_in_dot_or_space, make_where_acls_persist, open_before_deadline,
     owner_only_dir_sddl, owner_only_pipe_sddl, verify_dir_security, verify_pipe_security,
     without_trailing_separators,
 };
+#[cfg(any(windows, test))]
+use super::pipe_model::{AceKind, AceView};
 
 /// Why a call of the Windows named-pipe transport failed.
 #[derive(Debug, Error)]
@@ -889,14 +891,50 @@ unsafe fn acl_entries(acl: *mut ACL) -> Result<Vec<AceView>, PipeError> {
     Ok(entries)
 }
 
+/// The integrity labels of a descriptor, from what `GetSecurityDescriptorSacl`
+/// answered about its system access list.
+///
+/// `returned` is what the call returned, 0 when it failed. `present` is what it
+/// wrote for whether the descriptor has that list, 0 when it has none, and
+/// `list` is the list it wrote. `error` gives the error of the call, and
+/// `entries` reads the entries of a list.
+///
+/// A call that failed is its error, whatever `present` says. A list that is not
+/// present gives no label. A list that is present gives what `entries` answers,
+/// an error too. `entries` gets the list only then, because Windows gives the
+/// pointer a value only then.
+#[cfg(any(windows, test))]
+fn labels_in<L>(
+    returned: i32,
+    present: i32,
+    list: L,
+    error: impl FnOnce() -> PipeError,
+    entries: impl FnOnce(L) -> Result<Vec<AceView>, PipeError>,
+) -> Result<Vec<AceView>, PipeError> {
+    if returned == 0 {
+        return Err(error());
+    }
+    if present == 0 {
+        return Ok(Vec::new());
+    }
+    entries(list)
+}
+
 /// The owner, the access list and the integrity labels of the object `handle`
-/// refers to, read by `GetSecurityInfo` through that handle.
+/// refers to, from the descriptor that `GetSecurityInfo` reads through that
+/// handle.
 ///
 /// A null access list grants everyone everything, and is reported as not
-/// present, as a descriptor without one is. The labels are the entries of the
-/// system access list that comes back, which holds nothing else, because the
-/// integrity label is the only part of that list asked for. An object without a
-/// label gives none.
+/// present, as a descriptor without one is.
+///
+/// The labels are the entries of the descriptor's system access list, which
+/// `GetSecurityDescriptorSacl` takes out of the descriptor. `GetSecurityInfo`
+/// is not asked for a pointer to that list: Windows promises one only to a
+/// caller that asks for the whole list, which needs a privilege the transport
+/// does not have. The integrity label is the only part of the list asked for,
+/// so the list holds nothing else. A list that is not present means that the
+/// object has no label, and a list that is present and null has no entry, so
+/// either gives none.
 #[cfg(windows)]
 fn read_security(
     handle: &OwnedHandle,
@@ -904,12 +942,12 @@ fn read_security(
 ) -> Result<SecurityView, PipeError> {
     let mut owner = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut sacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: `handle` owns a valid handle for the call, and every out pointer
     // that is not null is a local that outlives it. The group is not asked for,
-    // so its out pointer is null. Windows allocates the descriptor that `owner`,
-    // `dacl` and `sacl` point into, which `_descriptor` frees.
+    // and the system access list is taken out of the descriptor below, so the
+    // out pointers of both are null. Windows allocates the descriptor that
+    // `owner` and `dacl` point into, which `_descriptor` frees.
     let code = unsafe {
         GetSecurityInfo(
             handle.as_raw_handle(),
@@ -918,21 +956,22 @@ fn read_security(
             &mut owner,
             std::ptr::null_mut(),
             &mut dacl,
-            &mut sacl,
+            std::ptr::null_mut(),
             &mut descriptor,
         )
     };
-    // Held before anything else can return, so the descriptor is freed on
-    // every path from here. A failed call leaves it null, which `LocalFree`
-    // ignores.
-    let _descriptor = Release::LocalFree(LocalBlock(descriptor));
     // `GetSecurityInfo` returns its error and does not set the last error.
+    // Windows promises nothing about the pointers of a call that failed, so
+    // none of them is read or freed then.
     if code != ERROR_SUCCESS {
         return Err(os_error("GetSecurityInfo", code));
     }
     if descriptor.is_null() {
         return Err(os_error("GetSecurityInfo", ERROR_INVALID_SECURITY_DESCR));
     }
+    // Held before anything else can return, so the descriptor is freed on
+    // every path from here.
+    let _descriptor = Release::LocalFree(LocalBlock(descriptor));
 
     let mut control = 0;
     let mut revision = 0;
@@ -955,9 +994,28 @@ fn read_security(
     // SAFETY: `dacl` is null or points to the access list inside the descriptor
     // `_descriptor` keeps, which Windows wrote whole.
     let aces = unsafe { acl_entries(dacl) }?;
-    // SAFETY: `sacl` is null or points to the system access list inside the
-    // descriptor `_descriptor` keeps, which Windows wrote whole.
-    let labels = unsafe { acl_entries(sacl) }?;
+
+    let mut present = 0;
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = 0;
+    // SAFETY: `descriptor` is the descriptor `GetSecurityInfo` returned, which
+    // `_descriptor` keeps until this function returns, and the three out
+    // pointers are locals that outlive the call. Windows writes to `present`
+    // whether the descriptor has a system access list, and gives `sacl` a value
+    // only when it has one. Not present means that the object has no label.
+    let returned =
+        unsafe { GetSecurityDescriptorSacl(descriptor, &mut present, &mut sacl, &mut defaulted) };
+    let labels = labels_in(
+        returned,
+        present,
+        sacl,
+        || last_error("GetSecurityDescriptorSacl"),
+        // SAFETY: `labels_in` hands the list over only when the call succeeded
+        // and the list is present. It is then null or points to the system
+        // access list inside the descriptor `_descriptor` keeps, which Windows
+        // wrote whole.
+        |list| unsafe { acl_entries(list) },
+    )?;
 
     Ok(SecurityView {
         owner,
@@ -2147,6 +2205,94 @@ mod tests {
         // listener is with no `unsafe impl`.
         fn movable<T: Send>() {}
         movable::<PipeListener>();
+    }
+
+    #[test]
+    fn a_label_is_read_only_from_a_list_that_is_there() {
+        // Stands for the list. `labels_in` only hands it on, so it need not be
+        // a pointer.
+        const LIST: u32 = 0x5AC1;
+
+        // The label of low integrity, `S-1-16-4096`.
+        let low = || {
+            vec![AceView {
+                kind: AceKind::Label,
+                sid: vec![1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0],
+            }]
+        };
+        let call_failed = || PipeError::Os {
+            operation: "GetSecurityDescriptorSacl",
+            code: 1338,
+        };
+        let reader_failed = || PipeError::Os {
+            operation: "GetAce",
+            code: 1336,
+        };
+
+        // What the row is, what the call returned, what it wrote for "present",
+        // what the reader answers, whether the reader is called, and the whole
+        // answer.
+        let rows = [
+            (
+                "the call failed and says present",
+                0,
+                1,
+                Ok(low()),
+                false,
+                Err(call_failed()),
+            ),
+            (
+                "the call failed and says not present",
+                0,
+                0,
+                Ok(low()),
+                false,
+                Err(call_failed()),
+            ),
+            (
+                "the list is not present",
+                1,
+                0,
+                Ok(low()),
+                false,
+                Ok(Vec::new()),
+            ),
+            (
+                "the list is present and has the low label",
+                1,
+                1,
+                Ok(low()),
+                true,
+                Ok(low()),
+            ),
+            (
+                "the list is present and cannot be read",
+                1,
+                1,
+                Err(reader_failed()),
+                true,
+                Err(reader_failed()),
+            ),
+        ];
+        for (what, returned, present, reads, reader_called, expected) in rows {
+            let mut called = false;
+            let answer = labels_in(returned, present, LIST, call_failed, |list| {
+                called = true;
+                assert_eq!(list, LIST, "the reader gets the list itself: {what}");
+                reads
+            });
+            assert_eq!(
+                called, reader_called,
+                "whether the list is handed to the reader: {what}"
+            );
+            // `PipeError` has no equality, so the text of the answers is
+            // compared.
+            assert_eq!(
+                format!("{answer:?}"),
+                format!("{expected:?}"),
+                "the labels, or the error: {what}"
+            );
+        }
     }
 
     /// The production source files under `src`, by repository-relative path,
