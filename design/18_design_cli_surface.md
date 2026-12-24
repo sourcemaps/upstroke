@@ -397,9 +397,16 @@ context keeps its own line feeds as line breaks, and each of its lines is saniti
 Where a question, the line announcing it or the waiting line holds a control character other than a
 tab, line feed or carriage return, a typed `\u{` in it is shown as `\u{5c}u{`, so typed text reads
 apart from an escape.
-The reports of `validate`, `run --dry-run` and `capacity` sanitize each assembled line the same way,
-whoever wrote the text in it: the plan, a settings file, a run's log or an agent's CLI. The widths
-of the preview's columns measure the sanitized cells.
+
+The reports of `validate`, `run --dry-run`, `capacity`, `capacity --refresh` and `connect` sanitize
+each assembled line as `status` sanitizes its lines: a line feed, carriage return or tab becomes a
+space, and any other control character becomes its visible escape, whoever wrote the text: the plan,
+a settings file, a run's log, an agent's CLI or a provider. A typed `\u{` is shown there as it was
+typed. The widths of the preview's columns measure the sanitized cells. Two texts of `connect`
+differ: in a discovery note every control character becomes a space, as said above, and in the
+proposed file of a refusal every one but a line feed is shown as an escape, because the user
+compares that text with the file on disk.
+
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
 one line per record in log order, with its id, `human via` and how it reached the run, the tasks it

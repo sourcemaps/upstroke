@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use crate::agent::Discovery;
 use crate::capacity::{Allowance, Pool};
 use crate::util;
+use crate::util::terminal::TerminalLines;
 
 use super::{AgentReport, ConnectReport, Wrote};
 
@@ -217,7 +218,7 @@ fn toml_number(units: f64) -> String {
 }
 
 pub(super) fn report(report: &ConnectReport) -> String {
-    let mut out = String::new();
+    let mut out = TerminalLines::default();
     for agent in &report.agents {
         match usable(agent) {
             Ok((discovery, pool)) => {
@@ -226,55 +227,69 @@ pub(super) fn report(report: &ConnectReport) -> String {
                 } else {
                     ""
                 };
-                let _ = writeln!(
-                    out,
+                out.push(format_args!(
                     "{}: {} — pool `{}` [{}{default}]",
                     agent.agent, discovery.auth, pool.name, pool.kind
-                );
+                ));
                 for note in &discovery.notes {
                     let mut lines = note.lines();
                     let first = lines.next().unwrap_or("");
                     for line in std::iter::once(first).chain(lines) {
-                        out.push_str("  ");
-                        out.extend(line.chars().map(|c| if c.is_control() { ' ' } else { c }));
-                        out.push('\n');
+                        let line = line.replace(char::is_control, " ");
+                        out.push(format_args!("  {line}"));
                     }
                 }
             }
             Err(reason) => {
-                let _ = writeln!(out, "{}: skipped — {reason}", agent.agent);
+                out.push(format_args!("{}: skipped — {reason}", agent.agent));
             }
         }
     }
     for warning in &report.warnings {
-        let _ = writeln!(out, "warning: {warning}");
+        out.push(format_args!("warning: {warning}"));
     }
     match report.outcome {
         Wrote::Written => {
-            let _ = writeln!(out, "wrote {}", report.path.display());
+            out.push(format_args!("wrote {}", report.path.display()));
         }
         Wrote::Unchanged => {
-            let _ = writeln!(out, "unchanged: {}", report.path.display());
+            out.push(format_args!("unchanged: {}", report.path.display()));
         }
         Wrote::Refused => {
-            let _ = writeln!(
-                out,
+            out.push(format_args!(
                 "{} already exists and differs from what connect would write. That file is \
-                 hand-editable (§17), so it is not overwritten silently.\n\nWhat connect would \
-                 write:\n{}\nRe-run with --force to replace it with the text above. Check that \
-                 text for your own keys first — `profile`, `monthly_allowance` and `endpoint` — \
-                 because connect carries them from pools of the same name only when it can parse \
-                 the existing file, and anything of yours that is not in the text above is lost.",
-                report.path.display(),
-                indent(&report.content)
-            );
+                 hand-editable (§17), so it is not overwritten silently.",
+                report.path.display()
+            ));
+            out.push(format_args!(""));
+            out.push(format_args!("What connect would write:"));
+            indent(&mut out, &report.content);
+            out.push(format_args!(""));
+            out.push(format_args!(
+                "Re-run with --force to replace it with the text above. Check that text for your \
+                 own keys first — `profile`, `monthly_allowance` and `endpoint` — because connect \
+                 carries them from pools of the same name only when it can parse the existing \
+                 file, and anything of yours that is not in the text above is lost."
+            ));
         }
     }
-    out
+    out.into_string()
 }
 
-fn indent(text: &str) -> String {
-    text.lines().map(|line| format!("  {line}\n")).collect()
+// The reader compares this text with their own file, so a tab or carriage return is shown as its
+// escape too, and not as the space `TerminalLines` would make of it.
+fn indent(out: &mut TerminalLines, text: &str) {
+    for line in text.split_terminator('\n') {
+        let mut shown = String::with_capacity(line.len());
+        for c in line.chars() {
+            if c.is_control() {
+                shown.extend(c.escape_default());
+            } else {
+                shown.push(c);
+            }
+        }
+        out.push(format_args!("  {shown}"));
+    }
 }
 
 #[cfg(test)]
@@ -646,6 +661,89 @@ mod tests {
             );
             assert_eq!(summary.contains("[credits]"), !marked, "{summary}");
         }
+    }
+
+    #[test]
+    fn the_summary_keeps_each_text_on_its_line_and_shows_its_controls() {
+        for (outcome, says) in [(Wrote::Written, "wrote"), (Wrote::Unchanged, "unchanged:")] {
+            let summary = report(&ConnectReport {
+                path: PathBuf::from("odd\nwrote other\u{1b}[1m"),
+                outcome,
+                content: String::new(),
+                agents: vec![
+                    usable_agent(
+                        "claude\nwrote other\u{1b}[2m",
+                        signed_in(
+                            None,
+                            &[
+                                "first\nwrote other\u{1b}[3m\r\nthird\rpart\tend\u{9b}2J",
+                                "",
+                            ],
+                        ),
+                        Pool::discovered(
+                            "work\nwrote other\u{1b}[4m",
+                            PoolKind::Credits,
+                            "claude",
+                            vec![Source::Signals],
+                        ),
+                    ),
+                    AgentReport {
+                        agent: "codex\nwrote other\u{1b}[5m".to_owned(),
+                        outcome: Err("no answer\r\nwrote other\u{1b}[6m".to_owned()),
+                        pool: None,
+                    },
+                ],
+                warnings: vec!["pool `work\nwrote other\u{1b}[7m`".to_owned()],
+            });
+
+            assert_eq!(
+                summary,
+                format!(
+                    "claude wrote other\\u{{1b}}[2m: signed in — pool `work wrote \
+                     other\\u{{1b}}[4m` [credits, a default — not detected]\n\
+                     \x20 first\n\
+                     \x20 wrote other [3m\n\
+                     \x20 third part end 2J\n\
+                     \x20 \n\
+                     codex wrote other\\u{{1b}}[5m: skipped — no answer  wrote \
+                     other\\u{{1b}}[6m\n\
+                     warning: pool `work wrote other\\u{{1b}}[7m`\n\
+                     {says} odd wrote other\\u{{1b}}[1m\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_shows_each_control_character_of_the_proposed_text_as_an_escape() {
+        let summary = report(&ConnectReport {
+            path: PathBuf::from("odd\nwrote other\u{1b}[1m"),
+            outcome: Wrote::Refused,
+            content: "# a\ttab\n\nthe middle\rreturn\nthe last return\r\n\
+                      next\u{85}line\u{9b}2J\nescape\u{1b}[2J\n"
+                .to_owned(),
+            agents: Vec::new(),
+            warnings: Vec::new(),
+        });
+
+        assert_eq!(
+            summary,
+            "odd wrote other\\u{1b}[1m already exists and differs from what connect would write. \
+             That file is hand-editable (§17), so it is not overwritten silently.\n\
+             \n\
+             What connect would write:\n\
+             \x20 # a\\ttab\n\
+             \x20 \n\
+             \x20 the middle\\rreturn\n\
+             \x20 the last return\\r\n\
+             \x20 next\\u{85}line\\u{9b}2J\n\
+             \x20 escape\\u{1b}[2J\n\
+             \n\
+             Re-run with --force to replace it with the text above. Check that text for your own \
+             keys first — `profile`, `monthly_allowance` and `endpoint` — because connect carries \
+             them from pools of the same name only when it can parse the existing file, and \
+             anything of yours that is not in the text above is lost.\n"
+        );
     }
 
     #[test]
