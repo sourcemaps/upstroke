@@ -1544,7 +1544,7 @@ def parse_workflow_yaml_text(raw_text, source_name="<memory>"):
                     item, idx = parse_block(idx + 1, base + 1)
                     items.append(item)
                 elif KEY_VAL_RE.match(after_dash):
-                    k, v, idx = parse_mapping_entry(after_dash, idx, item_indent, base)
+                    k, v, idx = parse_mapping_entry(after_dash, idx, item_indent, item_indent)
                     mapping = {k: v}
                     while idx < n:
                         idx = next_sig(idx)
@@ -4476,6 +4476,32 @@ def run_release_cache_negative_controls(rel_raw_text):
             binaries_step,
             "      - uses: actions/download-artifact@0000000000000000000000000000000000000000\n",
             (no_download_rule,),
+        ),
+        (
+            "download-after-folded-name",
+            binaries_step,
+            (
+                "      - name: >-\n"
+                "          Fetch the archives\n"
+                "        uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          name: upstroke-tests-windows\n"
+                "          path: ${{ runner.temp }}\n"
+            ),
+            (no_download_rule,),
+        ),
+        (
+            "allowed-download-after-folded-name",
+            "      - name: Test, and witness that the suite ran\n",
+            (
+                "      - name: >-\n"
+                "          Fetch the archives\n"
+                "        uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          name: upstroke-tests-windows\n"
+                "          path: ${{ runner.temp }}\n"
+            ),
+            (),
         ),
     ]
     for case_name, anchor, added, rules in cases:
