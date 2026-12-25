@@ -203,6 +203,12 @@ fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal
     records_and_barrier::a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root() {
+    records_and_barrier::a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root();
+}
+
 #[test]
 fn malformed_recorded_locator_refused_before_any_lock() {
     records_and_barrier::malformed_recorded_locator_refused_before_any_lock();
@@ -222,6 +228,12 @@ fn resume_refuses_missing_private_half() {
 #[test]
 fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error() {
     records_and_barrier::a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks() {
+    records_and_barrier::a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks();
 }
 
 #[test]

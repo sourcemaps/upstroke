@@ -322,9 +322,9 @@ fn recorded_root_in_home(
             message: format!(
                 "run `{run_id}` recorded `{}` as the folder for its worktrees and logs, and \
                  today's home folder gives `{}`. A resume goes on only in the folder today's home \
-                 folder gives. Nothing was locked, created or changed. If you started this run \
-                 under another home folder, set HOME (on Windows USERPROFILE) to that one and \
-                 resume it again. Otherwise start a new run.",
+                 folder gives. Nothing was locked, created or changed. If this run has event \
+                 schema 4 and you started it under another home folder, set HOME (on Windows \
+                 USERPROFILE) to that one and resume it again. Otherwise start a new run.",
                 recorded.display(),
                 home_root.display()
             ),
@@ -392,12 +392,39 @@ pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool,
             Ok(resolved == recorded
                 || crate::workspace_manager::strip_verbatim(resolved) == recorded)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            nothing_stands_at(other)?;
+            Ok(false)
+        }
         Err(source) => Err(UpstrokeError::Io {
             path: other.to_path_buf(),
             source,
         }),
     }
+}
+
+/// For a `path` that was not found: `Ok` when nothing stands there. A link that leads nowhere, at
+/// `path` or above it, answers "not found" as well, and its target may be away for the moment only.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Io`] with the path of such a link, or of a place that cannot be looked at.
+pub(super) fn nothing_stands_at(path: &Path) -> Result<(), UpstrokeError> {
+    let failed = |at: &Path, source| UpstrokeError::Io {
+        path: at.to_path_buf(),
+        source,
+    };
+    for place in path.ancestors() {
+        match std::fs::symlink_metadata(place) {
+            Ok(_) => {
+                std::fs::canonicalize(place).map_err(|source| failed(place, source))?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(failed(place, source)),
+        }
+    }
+    Ok(())
 }
 
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {

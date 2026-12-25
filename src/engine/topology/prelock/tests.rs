@@ -1391,9 +1391,9 @@ fn other_folder_refusal(recorded: &Path, home_root: &Path) -> String {
     format!(
         "run `{RECORDED_RUN}` recorded `{}` as the folder for its worktrees and logs, and \
          today's home folder gives `{}`. A resume goes on only in the folder today's home folder \
-         gives. Nothing was locked, created or changed. If you started this run under another \
-         home folder, set HOME (on Windows USERPROFILE) to that one and resume it again. \
-         Otherwise start a new run.",
+         gives. Nothing was locked, created or changed. If this run has event schema 4 and you \
+         started it under another home folder, set HOME (on Windows USERPROFILE) to that one and \
+         resume it again. Otherwise start a new run.",
         recorded.display(),
         home_root.display()
     )
@@ -1713,6 +1713,56 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
         routed.is_none(),
         "a run of the sequential engine has no topology root: {routed:?}"
     );
+}
+
+/// A link whose target is away answers "not found", like a root that is not there. The root is that
+/// link here, or lies below it.
+#[cfg(unix)]
+#[test]
+fn a_private_root_behind_a_link_that_leads_nowhere_is_an_io_error_and_not_another_folder() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-away");
+    let tree = fixture::canonical(scratch.path());
+    let checkout = tree.join("checkout");
+    let private_dir = tree.join("other").join("runs").join(RECORDED_RUN);
+    let log = rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG);
+    fixture::write_file(&log, older_run_log(&private_dir).as_bytes());
+    let away = tree.join("away");
+    let link = tree.join("link");
+    fixture::link_directory(&away, &link);
+
+    let roots = [
+        ("the root is the link", link.clone()),
+        ("the root lies below the link", link.join(".upstroke")),
+    ];
+    let compare = |root: &Path| {
+        let opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout.clone());
+        [
+            recorded_root_in_home(RECORDED_RUN, &private_dir, root).map(|_| ()),
+            older_run_under_given_root(&opts, root).map(|_| ()),
+        ]
+    };
+    for (what, root) in &roots {
+        for answer in compare(root) {
+            match answer {
+                Err(UpstrokeError::Io { path, .. }) => {
+                    assert_eq!(path, link, "{what}: the error names the link");
+                }
+                other => panic!("{what}: it was taken for another folder: {other:?}"),
+            }
+        }
+    }
+
+    fixture::create_dir(&away);
+    for (what, root) in &roots {
+        for answer in compare(root) {
+            assert!(
+                matches!(answer, Err(UpstrokeError::Refused { .. })),
+                "{what}, and its target is back: this is another folder: {answer:?}"
+            );
+        }
+    }
 }
 
 // Delete this test when no log of schema 1 to 3 can be resumed any more.

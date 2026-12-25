@@ -74,7 +74,7 @@ fn husk_answer(repo_root: &Path, wanted: &str) -> Option<UpstrokeError> {
     };
     let report = rundir::husk_report(repo_root, &husk_id, &repo_key, &private_root);
     let locator = report.locator.as_ref().map_or_else(
-        || " It records no private locator.".to_owned(),
+        || " No private locator could be read from it.".to_owned(),
         |path| format!(" Its private locator is {}.", path.display()),
     );
     Some(UpstrokeError::Refused {
@@ -351,8 +351,8 @@ mod tests {
             "and which of the three it is: {said}"
         );
         assert!(
-            said.contains("records no private locator"),
-            "and its locator, or that there is none: {said}"
+            said.contains("No private locator could be read from it."),
+            "and its locator, or that none could be read: {said}"
         );
     }
 

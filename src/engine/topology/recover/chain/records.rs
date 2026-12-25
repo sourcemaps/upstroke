@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::locks::LocksHeld;
+use crate::engine::topology::prelock;
 use crate::error::UpstrokeError;
 use crate::rundir::{self, CommitRecord, OwnerRecord, RepoKey};
 
@@ -29,7 +30,10 @@ impl RecordsVerified {
                 });
             }
             // Something else stands there, or nothing does.
-            Ok(_) | Err(_) => {
+            looked => {
+                if looked.is_err() {
+                    prelock::nothing_stands_at(private)?;
+                }
                 return Err(UpstrokeError::Refused {
                     message: format!(
                         "run `{run_id}` records its private half at `{}` and there is no \
@@ -141,22 +145,26 @@ fn read_record<T: serde::de::DeserializeOwned>(
     path: &Path,
     run_id: &str,
 ) -> Result<T, UpstrokeError> {
-    let text = std::fs::read_to_string(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            return UpstrokeError::Refused {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            prelock::nothing_stands_at(path)?;
+            return Err(UpstrokeError::Refused {
                 message: format!(
                     "run `{run_id}`'s private half has no `{}`. Without it this process \
                      cannot prove the half is this run's, and an unprovable private half \
                      is never written into.",
                     path.display()
                 ),
-            };
+            });
         }
-        UpstrokeError::Io {
-            path: path.to_path_buf(),
-            source,
+        Err(source) => {
+            return Err(UpstrokeError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
         }
-    })?;
+    };
     serde_json::from_str(&text).map_err(|error| UpstrokeError::Refused {
         message: format!(
             "run `{run_id}`'s record at `{}` is not the record this build understands \

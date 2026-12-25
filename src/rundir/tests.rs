@@ -8581,9 +8581,9 @@ fn older_resume_child() {
             format!(
                 "run `{OLDER_RUN}` recorded `{}` as the folder for its worktrees and logs, and \
                  today's home folder gives `{}`. A resume goes on only in the folder today's home \
-                 folder gives. Nothing was locked, created or changed. If you started this run \
-                 under another home folder, set HOME (on Windows USERPROFILE) to that one and \
-                 resume it again. Otherwise start a new run.",
+                 folder gives. Nothing was locked, created or changed. If this run has event \
+                 schema 4 and you started it under another home folder, set HOME (on Windows \
+                 USERPROFILE) to that one and resume it again. Otherwise start a new run.",
                 older_resume_recorded_root(&root).display(),
                 home.join(".upstroke").display()
             ),

@@ -531,7 +531,10 @@ pub fn prepare_resume(
             });
         }
         // Something else stands there, or nothing does.
-        Ok(_) | Err(_) => {
+        looked => {
+            if looked.is_err() {
+                prelock::nothing_stands_at(root.private_dir())?;
+            }
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "run `{run_id}` records its private half at {}, which is not a directory \

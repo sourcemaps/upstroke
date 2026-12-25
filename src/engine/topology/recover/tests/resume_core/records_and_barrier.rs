@@ -172,6 +172,36 @@ pub(super) fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_no
     );
 }
 
+/// A given root that is a link whose target is away answers "not found", and that is not the answer
+/// that the run recorded another folder either.
+#[cfg(unix)]
+pub(super) fn a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root() {
+    let fixture = Fixture::healthy("given-root-away");
+    let link = fixture.root.join("link");
+    crate::workspace_manager::fixture::link_directory(&fixture.root.join("away"), &link);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    given.explicit_root = Some(link.clone());
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a given root that leads nowhere is not the recorded one") {
+        UpstrokeError::Io { path, .. } => assert_eq!(path, link, "the error names the link"),
+        other => panic!("the given root was taken for another one: {other}"),
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the error at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by an error that precedes the acquisition"
+    );
+}
+
 pub(super) fn malformed_recorded_locator_refused_before_any_lock() {
     for (tag, locator) in [
         ("no-runs", format!("/tmp/upstroke-pr7e-root/{RUN_ID}")),
@@ -296,6 +326,47 @@ pub(super) fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_e
             );
         }
         other => panic!("the private half was taken for a missing one: {other}"),
+    }
+}
+
+/// A link whose target is away stands above the private half, and then in place of its owner record.
+/// Either is there again once the target is back, so neither is a missing one.
+#[cfg(unix)]
+pub(super) fn a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks() {
+    for (at_the_record, damage) in [
+        (
+            false,
+            Damage {
+                no_private_half: true,
+                ..Damage::default()
+            },
+        ),
+        (
+            true,
+            Damage {
+                no_owner_record: true,
+                ..Damage::default()
+            },
+        ),
+    ] {
+        let fixture = Fixture::build(&format!("private-away-{at_the_record}"), damage);
+        let link = if at_the_record {
+            fixture.private().join(crate::rundir::OWNER_RECORD)
+        } else {
+            fixture.private_root.join("runs")
+        };
+        crate::workspace_manager::fixture::link_directory(&fixture.root.join("away"), &link);
+        let harness = harness();
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(&fixture, &runtime, &certifies);
+
+        let (outcome, _) = resume(&fixture, &harness, &given);
+
+        match outcome.expect_err("what a link that leads nowhere hides is not missing") {
+            UpstrokeError::Io { path, .. } => assert_eq!(path, link, "the error names the link"),
+            other => panic!("{} was taken for a missing one: {other}", link.display()),
+        }
     }
 }
 
