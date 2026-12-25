@@ -239,6 +239,7 @@ pub(super) fn run_harness_inner_with_id(
         interaction_mode: mode.to_string(),
         chains: chain_summaries(&analysis),
         effort_policy: Some(effort_policy),
+        // The opening record goes into the log, and the run keeps this plan for its reviews.
         reviews: Some(review_plan.clone()),
         gate_cmds: Some(gates),
     };

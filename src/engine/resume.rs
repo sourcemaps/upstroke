@@ -52,6 +52,7 @@ pub fn resume_harness(
     if let Some(root) = super::topology::entry::route_resume(opts)? {
         let _contained = contain_write_command(&mut NoHooks)?;
         refuse_links_on_the_way(&opts.repo_root, Some(root.run_id()))?;
+        // `prepare_resume` uses `root` up, and this folder is looked at only after that.
         let private_dir = root.private_dir().to_path_buf();
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;

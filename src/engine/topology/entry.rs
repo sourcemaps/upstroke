@@ -361,10 +361,7 @@ impl FreshLeased {
         let base_sha = workspace.head_sha_full()?;
 
         let normalized_plan = normalized_plan_bytes(&analysis.plan, &opts.plan_path)?;
-        let inputs = FrozenInputs {
-            plan: analysis.plan.clone(),
-            normalized_plan_digest: events::normalized_plan_digest(&normalized_plan),
-        };
+        let normalized_plan_digest = events::normalized_plan_digest(&normalized_plan);
         let record = fresh_record(&FreshRecord {
             opts,
             analysis: &analysis,
@@ -375,8 +372,12 @@ impl FreshLeased {
             review_plan: &review_plan,
             mode,
             base_sha,
-            normalized_plan_digest: &inputs.normalized_plan_digest,
+            normalized_plan_digest: &normalized_plan_digest,
         })?;
+        let inputs = FrozenInputs {
+            plan: analysis.plan,
+            normalized_plan_digest,
+        };
 
         let probes = RunnerProbes::new(
             analysis.config.shell,
@@ -390,6 +391,7 @@ impl FreshLeased {
             repo_root: &opts.repo_root,
             repo_key,
             normalized_plan: &normalized_plan,
+            // `create_run` takes its own, and the run below keeps these for as long as it lasts.
             inputs: inputs.clone(),
             record,
             root: &manager,
@@ -403,6 +405,7 @@ impl FreshLeased {
         let started = create_run(checked, request, &mut hooks, &mut warnings)
             .map_err(super::create::Refused::into_error)?;
 
+        // `into_handle` uses `started` up, and the driver needs both folders after that.
         let paths = started.paths().clone();
         let handle = started.into_handle(locked.into_lock());
         let driving = Driving {
