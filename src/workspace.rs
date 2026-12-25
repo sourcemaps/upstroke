@@ -785,14 +785,12 @@ impl Workspace {
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
         {
-            let tab = entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .ok_or_else(|| UpstrokeError::Git {
+            let mut at_tab = entry.splitn(2, |byte| *byte == b'\t');
+            let (Some(metadata), Some(path)) = (at_tab.next(), at_tab.next()) else {
+                return Err(UpstrokeError::Git {
                     message: "git ls-tree returned a malformed tree entry".to_owned(),
-                })?;
-            let metadata = &entry[..tab];
-            let path = &entry[tab + 1..];
+                });
+            };
             let mode = metadata
                 .split(|byte| *byte == b' ')
                 .next()
