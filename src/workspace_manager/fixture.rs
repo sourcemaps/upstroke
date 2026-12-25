@@ -964,6 +964,73 @@ pub(crate) fn link_directory(target: &Path, link: &Path) {
     );
 }
 
+/// Make a folder at `link` and turn it into a junction that stores `target` as
+/// it is; `mklink` puts `\??\` in front of every target. It needs no privilege.
+///
+/// # Errors
+///
+/// What the system answers when it does not make the folder or the junction.
+#[cfg(windows)]
+pub(crate) fn junction_storing(target: &str, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // Declared here because the manifest enables neither `windows-sys` feature
+    // that exports them.
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    fs::create_dir(link)?;
+    let folder = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)?;
+
+    // `REPARSE_DATA_BUFFER` for a mount point, by hand and in native byte
+    // order: the tag; the length of all that follows the first eight bytes; two
+    // reserved bytes; offset and length of the stored name, then of the shown
+    // one, which is empty; both names, each with a NUL after it.
+    let name: Vec<u8> = target.encode_utf16().flat_map(u16::to_ne_bytes).collect();
+    let length = u16::try_from(name.len()).expect("a short target");
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_ne_bytes());
+    for field in [length + 12, 0, 0, length, length + 2, 0] {
+        buffer.extend_from_slice(&field.to_ne_bytes());
+    }
+    buffer.extend_from_slice(&name);
+    buffer.extend_from_slice(&[0; 4]);
+    let size = u32::try_from(buffer.len()).expect("a small buffer");
+    let mut returned: u32 = 0;
+
+    // SAFETY: `folder` is open for the whole call, so its handle is valid.
+    // `buffer` is initialised and `size` is its whole length, which is all the
+    // call reads. The output buffer is null with a length of zero, which this
+    // control code allows because it returns no data. `returned` is a live `u32`
+    // the call may write to. The `OVERLAPPED` pointer is null, which is right
+    // because the handle was not opened with `FILE_FLAG_OVERLAPPED`.
+    let set = unsafe {
+        DeviceIoControl(
+            folder.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            size,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if set == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Remove the directory link at `link`, of the kind [`link_directory`] makes,
 /// and nothing it names: a junction is removed as a directory, a symbolic link
 /// as a file.

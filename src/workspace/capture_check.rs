@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::Workspace;
 use crate::error::UpstrokeError;
@@ -321,8 +321,9 @@ impl Workspace {
     ///
     /// One limit on Windows: a symbolic link to a folder, which Git does not go
     /// through, can be asked about without need. Where the index records a link
-    /// (mode 120000), one with a relative target is taken for that link; a
-    /// junction's target is always absolute.
+    /// (mode 120000), one is taken for that link if its target starts with a
+    /// name, `.` or `..`. Every other target is looked behind, however it is
+    /// spelled.
     fn repository_in_a_recorded_place<'a>(
         &self,
         recorded: &[Recorded<'a>],
@@ -384,12 +385,13 @@ impl Workspace {
         Ok(Walked::There(there))
     }
 
-    /// Whether the link at `path` names its target by a relative path. A
-    /// junction never does. A link that cannot be read counts as a junction.
+    /// Whether the link at `path` leads on from the folder it stands in. A link
+    /// that cannot be read does not. Neither does a junction: Windows follows
+    /// the path it stores from the top of the system's namespace.
     fn leads_by_a_relative_path(&self, path: &[u8]) -> bool {
         self.on_disk(path)
             .and_then(std::fs::read_link)
-            .is_ok_and(|target| target.is_relative())
+            .is_ok_and(|target| starts_from_its_folder(&target))
     }
 
     /// `path`, a path Git listed, under the worktree's root: from its bytes on
@@ -524,6 +526,18 @@ fn recorded_entries(listing: &[u8]) -> Result<Vec<Recorded<'_>>, UpstrokeError> 
         entries.push(Recorded { mode, path });
     }
     Ok(entries)
+}
+
+/// Whether a link with this target leads on from the folder it stands in: the
+/// target starts with a name, `.` or `..`. `Path::is_relative` is not enough on
+/// Windows. It also says yes to a path with a root and no drive (`\folder`,
+/// `\Device\...`), which a junction can store, and to one with a drive and no
+/// root (`C:folder`).
+pub(super) fn starts_from_its_folder(target: &Path) -> bool {
+    matches!(
+        target.components().next(),
+        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
+    )
 }
 
 /// What stands at `path` itself, a link read as a link (`symlink_metadata`).

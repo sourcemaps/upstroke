@@ -1353,6 +1353,126 @@ fn a_capture_finds_a_repository_behind_a_junction() {
     );
 }
 
+/// `Path::is_relative` calls more targets relative than lead on from a link's
+/// own folder: everywhere the empty one, on Windows also one with a root and no
+/// drive and one with a drive and no root.
+#[test]
+fn a_link_leads_on_from_its_folder_only_by_a_name_or_a_dot() {
+    use crate::workspace::capture_check::starts_from_its_folder;
+
+    for (target, leads_on) in [
+        ("folder", true),
+        ("folder/deeper", true),
+        (".", true),
+        ("./folder", true),
+        ("..", true),
+        ("../folder", true),
+        ("", false),
+        ("/folder", false),
+    ] {
+        assert_eq!(
+            starts_from_its_folder(Path::new(target)),
+            leads_on,
+            "{target:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        for target in [
+            r"\folder",
+            "C:folder",
+            r"C:\folder",
+            r"\\server\share\folder",
+            r"\\?\C:\folder",
+            r"\\?\UNC\server\share\folder",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\folder",
+            r"\??\C:\folder",
+            r"\GLOBAL??\C:\folder",
+            r"\Device\HarddiskVolume1\folder",
+        ] {
+            assert!(!starts_from_its_folder(Path::new(target)), "{target}");
+        }
+    }
+}
+
+/// `\GLOBAL??\C:\x` leads where `C:\x` does. A junction can store it, and the
+/// standard library reads it back as it stands, with a root and no drive. Git
+/// goes by the kind of link and not by its target, as the plain repository
+/// here shows, so the capture looks behind this junction too. Through one that
+/// stores a bare name Git reaches nothing, which is why such a target can be
+/// taken for a symbolic link's.
+#[cfg(windows)]
+#[test]
+fn a_capture_looks_behind_a_junction_whatever_path_it_stores() {
+    let (tree, repo) = temp_repo("capture-junction-stored-path");
+    let plain = tree.path().join("plain");
+    let vendor = tree.path().join("vendor");
+    let bare_name = tree.path().join("bare-name");
+    let nested = bare_name.join("nested");
+    for folder in [&plain, &vendor, &bare_name, &nested] {
+        test_fixture::create_dir(folder).expect("a folder for a repository");
+        run_git(folder, &["init", "-q"]);
+    }
+    for holder in [&vendor, &nested] {
+        run_git(holder, &["config", "user.email", "test@upstroke.local"]);
+        run_git(holder, &["config", "user.name", "upstroke tests"]);
+        test_fixture::write_file(holder.join("inner.txt"), "inner\n").expect("the inner file");
+        commit_all(holder, "the commit a staging would record");
+    }
+    test_fixture::write_file(bare_name.join(".gitignore"), "nested/\n").expect("the ignore rule");
+    for checkout in [&repo, &plain, &bare_name] {
+        test_fixture::write_file(checkout.join("target"), "vendor").expect("a link's text");
+        let object = String::from_utf8(run_git(checkout, &["hash-object", "-w", "target"]))
+            .expect("an object id is ASCII");
+        let entry = format!("120000,{},link", object.trim());
+        run_git(checkout, &["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    let real = fs::canonicalize(&vendor).expect("the folder's real path");
+    let real = real.to_str().expect("a scratch path is UTF-8");
+    let from_the_drive = real
+        .strip_prefix(r"\\?\")
+        .expect("Windows gives a real path with this prefix");
+    let stored = format!(r"\GLOBAL??\{from_the_drive}");
+    for checkout in [&repo, &plain] {
+        let link = checkout.join("link");
+        wm_fixture::junction_storing(&stored, &link).expect("a junction that stores this path");
+        let target = fs::read_link(&link).expect("the junction's target");
+        assert_eq!(target, Path::new(&stored), "read back as it stands");
+        assert!(
+            target.is_relative(),
+            "the condition before the repair, `is_relative` alone, takes this junction for the \
+             recorded link"
+        );
+    }
+    run_git(&plain, &["add", "-A"]);
+    let staged = run_git(&plain, &["ls-files", "--stage", "link"]);
+    assert!(
+        staged.starts_with(b"160000 "),
+        "Git records the repository behind the junction: {}",
+        String::from_utf8_lossy(&staged)
+    );
+    let ws = Workspace::open(&repo).expect("open");
+    assert_eq!(
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the capture's question"),
+        Some(a_repository_in_a_recorded_place("link")),
+        "the capture looks behind the junction"
+    );
+
+    // Windows may also refuse to store a bare name.
+    if wm_fixture::junction_storing("nested", &bare_name.join("link")).is_ok() {
+        let added = wm_fixture::git_out(&bare_name, &["add", "-A"]);
+        let staged = run_git(&bare_name, &["ls-files", "--stage", "link"]);
+        assert!(
+            !staged.starts_with(b"160000 "),
+            "Git reaches no repository through a junction that stores a bare name: {}{}",
+            String::from_utf8_lossy(&staged),
+            String::from_utf8_lossy(&added.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
     let (tree, repo) = temp_repo("capture-filter");

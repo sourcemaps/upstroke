@@ -419,9 +419,9 @@ that displaces a directory. Either can uncover any of these, so after each of th
 asks again, and on a hit it stages nothing more. Between two declared resolutions it asks again only
 about repositories and paths it cannot look at, and only before it stages a folder that stands at a
 path declared resolved, because no other resolution makes Git walk a folder.
-On Windows the question about a repository goes
-through a junction or a link to a folder, because Git goes through a junction; only a link with a
-relative target, where the index records a link, is taken as it stands. In a tracked file's place,
+On Windows the question about a repository goes through a junction or a link to a folder, because
+Git goes through a junction; only a link whose target starts with a name, `.` or `..`, where the
+index records a link, is taken as it stands. In a tracked file's place,
 any entry named `.git` counts as a repository. It also refuses a
 worktree in which it cannot look at a path the index records, because a folder is closed to it, the
 absolute path is too long for the system, or the look fails in another way. On Linux and macOS a
