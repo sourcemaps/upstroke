@@ -35,10 +35,10 @@ pub(super) fn refuse_links_on_the_way(
                 message: format!(
                     "`{}` is a link. upstroke keeps a run's files in the checkout and never writes \
                      or removes them through a link, because a repository can commit one. For a \
-                     new run, remove the link, and commit that change if Git tracks it. This \
-                     version doesn't resume a run through this link, nor one whose run folder \
-                     isn't where it was when the run started. This command started no worker and \
-                     wrote nothing through it.",
+                     new run, move the link out of the checkout, and commit that change if Git \
+                     tracks it. This version doesn't resume a run through this link, nor one whose \
+                     run folder isn't where it was when the run started. This command started no \
+                     worker and wrote nothing through it.",
                     folder.display()
                 ),
             });
@@ -77,10 +77,11 @@ pub(super) fn refuse_links_on_the_way(
                 message: format!(
                     "`{}` is a link among upstroke's run folders. upstroke never makes one there, \
                      and a repository can commit one. A run and a resume clear away what stopped \
-                     starts left in these folders, and never go through a link for that. Put the \
-                     real folder back, or move the link out of the checkout, and commit that \
-                     change if Git tracks it. This command started no worker and wrote nothing \
-                     through it.",
+                     starts left in these folders, and never go through a link for that. Move the \
+                     link out of the checkout. Where it stands in for a real file or folder, put \
+                     the real one in its place. For a new run, commit that change if Git tracks \
+                     it. Then run the command again. This command started no worker and wrote \
+                     nothing through it.",
                     entry.display()
                 ),
             });
@@ -94,9 +95,11 @@ pub(super) fn refuse_links_on_the_way(
                     message: format!(
                         "`{}` is a link in a run's folder, and upstroke never makes one there. \
                          upstroke opens files in these folders, its lock files among them, and a \
-                         repository can commit a link to a file it must not open. Delete the \
-                         link, commit that change if Git tracks it, then run the command again. \
-                         This command started no worker and wrote nothing through it.",
+                         repository can commit a link to a file it must not open. Move the link \
+                         out of the checkout. Where it stands in for a real file or folder, put \
+                         the real one in its place. For a new run, commit that change if Git \
+                         tracks it. Then run the command again. This command started no worker and \
+                         wrote nothing through it.",
                         inside.display()
                     ),
                 });
