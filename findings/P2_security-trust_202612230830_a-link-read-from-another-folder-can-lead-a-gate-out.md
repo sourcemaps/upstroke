@@ -34,14 +34,25 @@ Python 3:
 On Windows Python's `realpath` goes the second way too when the system cannot open the end of `x/A`.
 A link in the checkout that leads that way, such as `s` to `x/A`, counts there, whoever made it. A
 path `x/A` that a gate writes itself is not looked at. Python 3.12.3's own functions ran on Linux,
-with stand-ins for opening a path and reading a link. Nothing was tried on Windows.
+with stand-ins for opening a path and reading a link. None of these programs was tried on Windows.
 
 **Through a program that does it alone.** Perl's `File::Find` with `follow` or `follow_fast` joins a
-link's target by its text to the path on which it met the link. Add a third link, `s` to `x/A`. For
-the system all three stay inside, and the check at `2c6e2adb2b87d148f0660ca1e937a51b0545cfb5` passes
-them. A script that gives `File::Find` only the checkout's folder then goes through `s` to the
-folder `outside` beside the checkout, and reads the files there. Tried on Linux with Perl 5.38.2 and
-`File::Find` 1.43. Without `follow`, or without `s`, it stays inside. `File::Find` hands what it
+link's target by its text to the path on which it met the link. In each tree below every link stays
+inside for the system, and the check passes it on Linux, with the code of the commit right before
+the one that added this table. A script gave `File::Find` only the checkout's folder, with
+`follow => 1, follow_skip => 2`:
+
+| Links | Where it goes |
+|---|---|
+| `x` to `a/b`, `a/b/A` to `../../outside`, `s` to `x/A` | through `s`, beside the checkout |
+| the same without `s` | inside |
+| `x` to `a/b`, `y` to the plain folder `x/sub`, and in it `L` to `../../../outside` | through `y` and `L`, beside the checkout |
+| `docs/current` and `docs/versions/v2/img` as below, and `logo` to `docs/current/img` | through `logo`, a correct link, beside the checkout |
+| the same without `logo` | inside |
+
+Tried on Linux with Perl 5.38.2 and `File::Find` 1.43. Without `follow_skip => 2` it ended with an
+error in all five trees, because it met a link or a folder a second time. Whether it has been
+outside by then depends on the order in which a folder lists its names. `File::Find` hands what it
 finds to the script, so a script that changes or deletes it would do that beside the checkout too.
 Only reading was tried.
 
@@ -63,20 +74,34 @@ follows it reads or changes files beside the checkout.
 
 ## Why it stays
 
-Take `docs/current`, a link to `versions/v2`, and a new link `docs/versions/v2/img` to
-`../../../assets/img`. The new link is correct. But it has three `..`, and `docs/current` has two
-names, so it leads out when it is read as `docs/current/img`. No rule that was looked at closes the
-gap and leaves such changes alone:
+Take `docs/current`, a link to `versions/v2`, `docs/versions/v2/img`, one to `../../../assets/img`,
+and `logo`, one to `docs/current/img`. All three are correct. But `img` has three `..`, and
+`docs/current` has two names, so it leads out when it is read as `docs/current/img`. To
+`File::Find`, `logo` and the `s` above are the same case. No rule that was looked at closes the gap
+and leaves correct links alone:
 
 | Rule | What it does here | What it misses |
 |---|---|---|
-| Count a link whose target has more `..` than the shortest path to its folder has names | refuses the change, and the link has no other correct spelling | copied links; it covers chains of links, later changes and older links, and letter case needs one more lookup |
+| Count a link whose target has more `..` than the shortest path to its folder has names | refuses a change that adds `img`, and that link has no other correct spelling | copied links; it covers chains of links, later changes and older links, and letter case needs one more lookup |
 | The same, but only when the change adds the link that makes the path shorter | passes it, but refuses a release that adds `v3` and moves `docs/current` to it | two changes, one after the other |
 | The same, but only when something is at the place outside | passes it | the answer depends on the machine, is wrong for containers, and an earlier gate can make the place |
+| Read each link as `File::Find` does, and count it only when the change altered it or a name on that way | passes `docs/current` and `img`; refuses a change that adds `logo`, or moves `docs/current` while `logo` is there | links in a folder that is reached so, as `L` above |
+| The same, and go on into every folder that is reached | the same, and refuses correct links to such a folder | copies, and paths that a gate writes itself |
 
-On Windows a link such as `s` counts, whoever made it. The same rule on every system would refuse
-every change in a repository that holds a correct link such as `logo` to `docs/current/img`. Copies,
-and paths that a gate writes itself, would stay open all the same.
+So two reasons speak for leaving it. Each rule that was looked at refuses correct links, or its
+answer depends on the machine. And of those that pass `docs/current` with `img`, only the last one,
+a full walk, closes both cases of `File::Find` above every time: a link that leads to a link, and
+one that leads to a folder with a link in it. That walk is a change of its own.
+
+How often this occurs was counted over a list of 50,775 links on one Linux machine, made on 24
+December 2026; 26,579 of them lie in a checkout. 3,531 are read elsewhere when their targets are
+joined as `File::Find` does it, as with `s`, and 168 lead to a folder that holds such a link, as `y`
+does. All of these stand in trees that tests of links had made; no other link in the list has either
+shape. For links such as `y`, only folders in the link's own checkout were looked at. The count says
+nothing about other projects.
+
+On Windows a link such as `s` or `logo` counts, whoever made it; one such as `y` does not. Copies,
+and paths that a gate writes itself, stay open under each of these rules.
 
 Only a check that refuses every `..` would cover the copies, and with them it would refuse ordinary
 links such as `packages/app/LICENSE` to `../../LICENSE`. A change that means harm has easier ways:
@@ -86,5 +111,7 @@ Item 1 of `design/11_design_verification_ladder.md` states the limit.
 
 ## What the change that takes this up should do
 
-Cover the copies too, and not only the way through a second link. Keep the test
-`a_link_is_read_from_the_folder_it_stands_in` green: it holds the example with `docs/current`.
+Cover the copies too, and not only the way through a second link. A third walk has to keep the path
+on which a link was met, go on into every folder it reaches, and be compared with the real
+`File::Find` on generated trees. Keep the test `a_link_is_read_from_the_folder_it_stands_in` green:
+it holds the example with `docs/current`.

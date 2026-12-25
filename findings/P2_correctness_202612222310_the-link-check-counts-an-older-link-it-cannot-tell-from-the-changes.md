@@ -26,11 +26,11 @@ fails.
    Every link that leads out counts, and so does every one whose target has a `..` after a name: a
    link the change made counts for that wherever it leads, and the check cannot tell whether the
    change made it.
-2. **The change brought everything there is in a folder on the link's way,** and the link goes into
-   that folder and out of it again, as in `folder/../../outside`. A file the change only edited was
-   there before, and so was its folder. One new file is enough where the folder holds nothing else.
-   The check does not look at what the folder held before, so a change that replaced or removed
-   every file of it counts like one that made it.
+2. **The change brought everything there is in a folder on the link's way,** and the link leads out
+   past it, as in `folder/../../outside`, or a target on its way as the system goes has a `..` after
+   a name. A file the change only edited was there before, and so was its folder. One new file is
+   enough where the folder holds nothing else. The check does not look at what the folder held
+   before, so a change that replaced or removed every file of it counts like one that made it.
 3. **A name is spelled in another way than the file system lists it.**
    - The change names an entry by a name the file system finds but does not list. Every link that
      leads out counts, and every one whose target has a `..` after a name. A rename that changes
@@ -106,25 +106,27 @@ it. A folder or a file under another spelling is no reason. On a volume that sto
 form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled
 right.
 
-The same holds on Windows for a link whose way has a name that the programs of Cygwin and MSYS can
-take for another: one with `"`, `*`, `:`, `<`, `>`, `?`, `|`, a control character or a character
-from U+F000 to U+F0FF, one that starts with a space, one that ends in a dot or a space, and one
-where nothing is but a link stands under the same name with `.exe` or `.lnk`. A changed name of the
-first kinds that the checkout does not list makes every link count that leads out, also when the
-change only removed it. An older link to an absolute target is not meant: it does not count while no
-change alters it or a name on its way. What those programs do with such names was not tried. With
-`core.protectNTFS` off, Git for Windows also writes names such as `aux`; that is not covered. A link
-whose target names a device, such as `nul`, can stop the run there.
+The same holds on Windows for a link when a target on its way has a name that the programs of Cygwin
+and MSYS can take for another: one with `"`, `*`, `:`, `<`, `>`, `?`, `|`, a control character or a
+character from U+F000 to U+F0FF, one that starts with a space, one that ends in a dot or a space,
+and one where nothing is but a link stands under the same name with `.exe` or `.lnk`. A changed name
+of the first kinds that the checkout does not list makes every link count that leads out, also when
+the change only removed it. An older link to an absolute target is not meant: it does not count
+while no change alters it or a name on its way. What those programs do with such names was not
+tried. The names in the checkout's list are looked up as they are written, also one such as `foo.`
+or `aux`, which Git for Windows writes only with `core.protectNTFS` off. Two links in one folder
+whose names differ only in case are not told apart where Windows ignores case; it lets no program
+make such a pair unless an administrator has allowed it (from memory).
 
-On Windows a name where nothing is counts as altered. So an older link that leads out past such a
-name makes every change with gates fail, until it is corrected. No system opens such a link. A
-correct link also counts there, in every change, when its way goes through a link to a folder and
-then comes to another link with a `..`. `logo` to `docs/current/img` is one, where `img` is a link
-to `../../../assets/img`. Point it straight at its end. A way through a linked folder with no such
-link behind it is no reason. The links of a macOS framework are of that kind. A file that only
-programs of Cygwin and MSYS take for a link stops the run: use Git for Windows. Python 3.12.3's own
-functions ran on Linux, with stand-ins for opening a path and reading a link. Nothing was tried on
-Windows.
+On Windows a name where nothing is counts as altered where the way leads out, but by itself not for
+the rule about a `..` on the way. So an older link that leads out past such a name makes every
+change with gates fail, until it is corrected. A correct link also counts there, in every change,
+when its way goes through a link to a folder and then comes to another link with a `..`. `logo` to
+`docs/current/img` is one, where `img` is a link to `../../../assets/img`. Point it straight at its
+end. A way through a linked folder with no such link behind it is no reason. The links of a macOS
+framework are of that kind. A file that only programs of Cygwin and MSYS take for a link stops the
+run: use Git for Windows. Python 3.12.3's own functions ran on Linux, with stand-ins for opening a
+path and reading a link. None of these programs was tried on Windows.
 
 ## A path that is too long to look at
 

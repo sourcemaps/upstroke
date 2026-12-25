@@ -56,22 +56,28 @@
   ways: as the system follows it, and as Node's `realpathSync` does, which drops a name and the `..`
   after it from a target without looking at what the name is. A link the change made also fails when
   its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
-  A program that applies a target to another folder than the link's own is not covered, nor is one
-  that mixes the two ways on an older link. On Windows a name where nothing is counts as altered. An
-  absolute target always counts as outside, the null device too. A link that takes more than 64
-  links to come to its end always counts, whoever made it, and so does one that goes round in a
-  loop, and one whose way meets a link under another spelling than the checkout has, meets the same
-  link twice in the same text, has more than 4,095 bytes of targets on it (1,023 on macOS), or on
-  Windows has a name that Cygwin's programs read as another, or goes through a linked folder to a
-  link with a `..`: programs go wrong there. While such a link is in the repository, every change
-  with gates fails. The failure names it, and you have to correct it or take it out. A folder or a
-  link in that checkout whose path is too long for the system to look at fails the change too,
-  whoever made it. Any other link you committed yourself does not count while no change alters it or
-  a name on its way. Where that cannot be told, it does: when the change holds a file name with a
-  backslash or without UTF-8, brought everything there is in a folder the link goes into and out of
-  again (a file it only edited was there before), or spells a name in another way than the file
-  system lists it. A run that an older version started (schema 1 to 3) and this one resumes is not
-  checked (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
+  So does any link when the change altered a name on its way as the system goes, and a target on
+  that way has such a `..`. That can fail a harmless change, or two harmless ones once they meet in
+  the merged result, but only where a link with such a `..` was there before. A program that applies
+  a target to another folder than the link's own is not covered, nor is one that mixes the two ways
+  so that it meets an altered name only off the way as the system goes; none is known. On Windows a
+  name where nothing is counts as altered when the way leads out, but by itself not for the rule
+  about a `..` on the way. An absolute target always counts as outside, the null device too. A link
+  that takes more than 64 links to come to its end always counts, whoever made it, and so does one
+  that goes round in a loop, and one whose way meets a link under another spelling than the checkout
+  has, meets the same link twice in the same text, has more than 4,095 bytes of targets on it (1,023
+  on macOS), or on Windows has a name in a target that Cygwin's programs read as another, or goes
+  through a linked folder to a link with a `..`: programs go wrong there. While such a link is in
+  the repository, every change with gates fails. The failure names it, and you have to correct it or
+  take it out. A folder or a link in that checkout whose path is too long for the system to look at
+  fails the change too, whoever made it. On Windows a file that only Cygwin's programs take for a
+  link stops the run. Any other link you committed yourself does not count while no change alters it
+  or a name on its way. What cannot be told counts as altered: when the change holds a file name
+  with a backslash or without UTF-8, or brought everything there is in a folder on the link's way (a
+  file it only edited was there before), when the change or the link spells a name in another way
+  than the file system lists it, and when nothing is under a name on the way and the change took one
+  away in the same folder that can have been the same. A run that an older version started (schema 1
+  to 3) and this one resumes is not checked (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself
