@@ -60,13 +60,13 @@ pub(crate) fn configured_hook_switches(
 pub(crate) fn configuration_names_filter(
     directory: &Path,
     checkout: Option<&Path>,
-    name: &str,
+    name: &[u8],
 ) -> Result<bool, UpstrokeError> {
     let at = checkout.map_or(ReadAt::Base, |checkout| ReadAt::WorkTree { checkout });
     let names = configured_names(at, directory)?;
     Ok(names.split(|byte| *byte == 0).any(|key| {
         key.strip_prefix(b"filter.")
-            .and_then(|rest| rest.strip_prefix(name.as_bytes()))
+            .and_then(|rest| rest.strip_prefix(name))
             .and_then(|rest| rest.strip_prefix(b"."))
             .is_some_and(|variable| !variable.contains(&b'.'))
     }))

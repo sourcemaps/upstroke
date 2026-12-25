@@ -354,13 +354,14 @@ fn relative_common_dir_topology_helper() {
 //
 // A capture refuses, before its Git stages anything, a worktree whose index
 // records a repository, one that holds a repository Git does not ignore, and
-// one with a path it would stage under a clean or smudge filter
-// (`Workspace::capture_problem`). The runs below go through the public entry
-// point with the topology stub, whose worker is a shell script run in its
-// worktree. Where a worker leaves a filter, the filter's clean command is the
-// planted program, which appends a line to a marker outside the worktree.
-// Every worker ends by checking that the marker does not stand yet, so a line
-// in it can only come from something the run started after the worker ended.
+// one with a path it would stage under a clean or smudge filter the
+// configuration names (`Workspace::capture_problem`). The runs below go
+// through the public entry point with the topology stub, whose worker is a
+// shell script run in its worktree. Where a worker leaves a filter, the
+// filter's clean command is the planted program, which appends a line to a
+// marker outside the worktree. Every worker ends by checking that the marker
+// does not stand yet, so a line in it can only come from something the run
+// started after the worker ended.
 
 /// `text` as one POSIX shell word: in single quotes, with each single quote
 /// in it written as `'\''`.
@@ -399,7 +400,7 @@ fn the_planted_filter_in(dir: &str) -> String {
 /// resumes sessions and answers a session id from every `parse`, so that a
 /// retry after one of its attempts could keep that attempt's worktree.
 #[cfg(unix)]
-struct SessionKeepingStub(std::sync::Arc<TopologyStub>);
+struct SessionKeepingStub(TopologyStub);
 
 #[cfg(unix)]
 impl AgentAdapter for SessionKeepingStub {
@@ -519,7 +520,7 @@ fn run_one_task(
         shell_word(&text(&outside)),
         shell_word(&planted),
     );
-    let stub = std::sync::Arc::new(TopologyStub::new(&script, 0));
+    let stub = TopologyStub::new(&script, 0);
     let opts = topology_options(&repo);
     let report = if keeps_sessions {
         run_with(
@@ -527,7 +528,7 @@ fn run_one_task(
             &SessionKeepingStubs(std::sync::Arc::new(SessionKeepingStub(stub))),
         )
     } else {
-        run_with(&opts, &SharedTopologyStubs(stub))
+        run_with(&opts, &SharedTopologyStubs(std::sync::Arc::new(stub)))
     };
     let events = match rundir::run_dir_names(&repo).as_slice() {
         [run_id] => {
@@ -767,6 +768,35 @@ fn a_schema_4_run_parks_a_task_whose_file_a_filter_newly_covers() {
         context.contains("working-tree path `docs/a` uses clean/smudge filter `tidy`; refusing")
             && context.contains("can execute configured filter code"),
         "the question names the path and the filter: {context}"
+    );
+}
+
+/// A worker that deletes the rule that would put its new file under a filter
+/// nobody configured finishes its task: Git has no program for that filter, and
+/// the captured tree no longer names it.
+#[cfg(unix)]
+#[test]
+fn a_schema_4_run_merges_a_new_file_whose_unconfigured_rule_it_deletes() {
+    let run = run_one_task(
+        "capture-deleted-rule",
+        1,
+        |repo| {
+            fs_write(repo.join(".gitattributes"), "new.asset filter=retired\n")
+                .expect("the attributes file");
+        },
+        "rm .gitattributes\nprintf 'new\\n' > new.asset\n",
+        0,
+        false,
+    );
+    assert!(run.gated, "the gate ran and wrote its marker");
+    let report = run.report.as_ref().expect("the run ended Ok");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    let branch = format!("refs/heads/{}", report.branch);
+    let merged = git_in(&run.repo, &["ls-tree", "-r", "--name-only", &branch]);
+    assert!(
+        merged.lines().any(|path| path == "new.asset")
+            && !merged.lines().any(|path| path == ".gitattributes"),
+        "{merged}"
     );
 }
 

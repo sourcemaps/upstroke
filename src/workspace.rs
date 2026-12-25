@@ -6,7 +6,7 @@
 mod capture_check;
 mod kept_index;
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -183,6 +183,16 @@ fn hookless_args(
     ];
     args.extend(configured_hook_switches(directory, checkout)?);
     Ok(args)
+}
+
+/// Which filters [`Workspace::filter_problem_for_paths`] refuses a path for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FiltersRefused {
+    /// Every filter an attribute names.
+    Named,
+    /// Only one the configuration names too, by any key. Git has no program
+    /// for any other and stages the file as it stands.
+    Configured,
 }
 
 impl Workspace {
@@ -714,7 +724,7 @@ impl Workspace {
             "--exclude-standard",
             "-z",
         ])?;
-        self.filter_problem_for_paths(paths, None, operation)
+        self.filter_problem_for_paths(paths, None, operation, FiltersRefused::Named)
     }
 
     fn refuse_worktree_filters_before(&self, operation: &str) -> Result<(), UpstrokeError> {
@@ -797,7 +807,7 @@ impl Workspace {
             paths.push(0);
         }
 
-        self.filter_problem_for_paths(paths, Some(tree_oid), "")
+        self.filter_problem_for_paths(paths, Some(tree_oid), "", FiltersRefused::Named)
     }
 
     /// The first of `paths` that is under a filter, as a sentence, asked of the
@@ -808,12 +818,14 @@ impl Workspace {
     /// for a filter of that name. So where the configuration names such a
     /// filter, a path with that answer is refused too. The names are read where
     /// the question is asked, so a filter that only another worktree's
-    /// configuration names is not seen.
+    /// configuration names is not seen. With [`FiltersRefused::Configured`] a
+    /// filter the configuration does not name is passed over.
     fn filter_problem_for_paths(
         &self,
         paths: Vec<u8>,
         tree_oid: Option<&str>,
         operation: &str,
+        refused: FiltersRefused,
     ) -> Result<Option<String>, UpstrokeError> {
         let answered = if paths.is_empty() {
             Ok(Vec::new())
@@ -846,7 +858,7 @@ impl Workspace {
                 message: "git check-attr returned malformed NUL-delimited output".to_owned(),
             });
         }
-        let mut names_a_filter = [("unspecified", None), ("unset", None)];
+        let mut configured: BTreeMap<&[u8], bool> = BTreeMap::new();
         for record in fields.chunks_exact(3) {
             let [path, attribute, value] = *record else {
                 return Err(UpstrokeError::Git {
@@ -858,38 +870,37 @@ impl Workspace {
                     message: "git check-attr returned an unexpected attribute".to_owned(),
                 });
             }
-            if let Some((name, known)) = names_a_filter
-                .iter_mut()
-                .find(|(name, _)| name.as_bytes() == value)
-            {
-                let named = match *known {
-                    Some(named) => named,
-                    None => *known.insert(configuration_names_filter(
+            let says_none = value == b"unspecified" || value == b"unset";
+            if says_none || refused == FiltersRefused::Configured {
+                let named = match configured.entry(value) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(unknown) => *unknown.insert(configuration_names_filter(
                         &self.root,
                         self.checkout.as_deref(),
-                        name,
+                        value,
                     )?),
                 };
-                if named {
-                    return Ok(Some(format!(
-                        "the Git configuration names a clean/smudge filter `{name}`, and Git \
-                         prints that word for a path without a filter too, so Upstroke cannot \
-                         tell which paths the filter covers; rename the filter"
-                    )));
+                if !named {
+                    continue;
                 }
-            } else {
-                let path = String::from_utf8_lossy(path);
-                let value = String::from_utf8_lossy(value);
-                return Ok(Some(if tree_oid.is_some() {
-                    format!(
-                        "candidate-tree path `{path}` uses clean/smudge filter `{value}`; the captured diff and gate worktree can contain different bytes"
-                    )
-                } else {
-                    format!(
-                        "working-tree path `{path}` uses clean/smudge filter `{value}`; refusing before {operation} can execute configured filter code"
-                    )
-                }));
             }
+            let path = String::from_utf8_lossy(path);
+            let value = String::from_utf8_lossy(value);
+            return Ok(Some(if says_none {
+                format!(
+                    "the Git configuration names a clean/smudge filter `{value}`, and Git \
+                     prints that word for a path without a filter too, so Upstroke cannot \
+                     tell which paths the filter covers; rename the filter"
+                )
+            } else if tree_oid.is_some() {
+                format!(
+                    "candidate-tree path `{path}` uses clean/smudge filter `{value}`; the captured diff and gate worktree can contain different bytes"
+                )
+            } else {
+                format!(
+                    "working-tree path `{path}` uses clean/smudge filter `{value}`; refusing before {operation} can execute configured filter code"
+                )
+            }));
         }
         Ok(None)
     }

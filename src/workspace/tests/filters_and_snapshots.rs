@@ -1519,6 +1519,61 @@ fn a_capture_names_a_path_under_a_filter_and_runs_no_filter() {
     let _ = marker;
 }
 
+/// Until the staging has taken it out, a deleted attributes file still answers
+/// from the index. The capture refuses a new file under such a rule only while
+/// the configuration names the filter, by any key and in Git's own spelling.
+/// The question of a schema 1 to 3 run and those about a staged tree refuse
+/// every name.
+#[test]
+fn a_deleted_rule_refuses_a_new_file_only_while_its_filter_is_configured() {
+    let (_tree, repo) = temp_repo("capture-deleted-rule");
+    let attributes = repo.join(".gitattributes");
+    test_fixture::write_file(&attributes, "new.asset filter=retired\n").expect("the rule");
+    commit_all(&repo, "a rule for a file that is not there");
+    test_fixture::write_file(repo.join("new.asset"), "new\n").expect("the new file");
+    let ws = Workspace::open(&repo).expect("open");
+    let capture = |what: &str| {
+        ws.capture_problem(&ManifestName::Absent)
+            .unwrap_or_else(|error| panic!("{what}: {error}"))
+    };
+    let staged_is_refused = || {
+        run_git(&repo, &["add", "-A"]);
+        let staged = ws.staged_tree_oid().expect("the staged tree");
+        let answers = [
+            ws.review_input_problem_for_tree(&staged),
+            ws.tree_input_problem(&staged),
+        ]
+        .map(|answer| answer.expect("an answer").is_some());
+        run_git(&repo, &["reset", "-q"]);
+        answers
+    };
+
+    assert_eq!(capture("the rule stays, no such filter"), None);
+    assert_eq!(staged_is_refused(), [true, true], "the tree names it");
+
+    test_fixture::remove_file(&attributes).expect("the rule goes");
+    assert_eq!(capture("the rule is deleted, no such filter"), None);
+    assert_eq!(staged_is_refused(), [false, false], "the tree names none");
+    assert!(
+        ws.worktree_filter_problem("git add")
+            .expect("the question of a schema 1 to 3 run")
+            .is_some(),
+        "a schema 1 to 3 run asks as before"
+    );
+
+    run_git(&repo, &["config", "filter.Retired.clean", "cat"]);
+    assert_eq!(capture("a filter in another case"), None);
+    run_git(&repo, &["config", "filter.retired.required", "true"]);
+    assert_eq!(
+        capture("a filter with a key and no program"),
+        Some(
+            "working-tree path `new.asset` uses clean/smudge filter `retired`; refusing before \
+             git add can execute configured filter code"
+                .to_owned()
+        )
+    );
+}
+
 /// The capture's answer for `path` under the filter `upstroke-capture`, as
 /// `filter_problem_for_paths` writes it.
 fn under_the_capture_filter(path: &str) -> String {

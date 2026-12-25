@@ -11,7 +11,7 @@ use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use super::Workspace;
+use super::{FiltersRefused, Workspace};
 use crate::error::UpstrokeError;
 use crate::workspace_manager::ManifestName;
 
@@ -202,9 +202,9 @@ impl Workspace {
     }
 
     /// The fourth of [`Self::capture_problem`]'s questions: whether a path the
-    /// staging would read is under a filter, asked of
-    /// `filter_problem_for_paths` with no tree, whose text is the answer. It
-    /// is asked about every path of `held` except the two the staging runs no
+    /// staging would read is under a filter the configuration names, asked of
+    /// `filter_problem_for_paths` with no tree, whose text is the answer. It is
+    /// asked about every path of `held` except the two the staging runs no
     /// filter for:
     ///
     /// - a recorded path among `deleted`, the paths the worker declared
@@ -219,6 +219,10 @@ impl Workspace {
     ///   tracked file of the name.
     ///
     /// Nothing asked runs a filter.
+    ///
+    /// A deleted attributes file still answers from the index, as it can for
+    /// the staging itself. A name nobody configured is left to the review-input
+    /// read, which refuses it if the staged tree still has it.
     pub(crate) fn filter_problem(
         &self,
         held: &HeldPaths,
@@ -247,7 +251,7 @@ impl Workspace {
             paths.extend_from_slice(path);
             paths.push(0);
         }
-        self.filter_problem_for_paths(paths, None, "git add")
+        self.filter_problem_for_paths(paths, None, "git add", FiltersRefused::Configured)
     }
 
     /// The first of [`Self::capture_problem`]'s questions alone: whether the

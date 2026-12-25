@@ -181,16 +181,17 @@
   `\u{..}` escape; each was printed as it was, so a task's title, an acceptance criterion or an
   agent's words could move the cursor or clear the screen. What is recorded is unchanged.
 - A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
-  left where Git does not ignore it), a file to stage under a clean or smudge filter, or a file you
-  track that Upstroke cannot look at. The task parks with a question and the worker's cost is
-  counted. Without this, Git can look inside such a repository under that repository's own
-  configuration, outside the worker's container, and one without a commit ends the run. The capture
-  asks before it stages anything, and again after a repair's declared resolutions. A `.git` in a
-  directory with files you track is no such repository. If the worker left a folder that Upstroke
-  may not open or change, the run still stops when it removes that worktree: restore the folder's
-  permissions and resume. A conflict resolved by deletion never removes a file through a link. A
-  path declared resolved behind a link goes back to the worker, and on Windows so does one declared
-  deleted.
+  left where Git does not ignore it), a file to stage under a clean or smudge filter that your Git
+  configuration names, also by a rule the task has just deleted, or a file you track that Upstroke
+  cannot look at. A completed worker's task parks with a question, and its cost is counted. To drop
+  such a rule, let the task empty the attributes file instead of deleting it. Without this, Git can
+  look inside such a repository under that repository's own configuration, outside the worker's
+  container, and one without a commit ends the run. The capture asks before it stages anything, and
+  again after a repair's declared resolutions. A `.git` in a directory with files you track is no
+  such repository. If the worker left a folder that Upstroke may not open or change, the run still
+  stops when it removes that worktree: restore the folder's permissions and resume. A conflict
+  resolved by deletion never removes a file through a link. A path declared resolved behind a link
+  goes back to the worker, and on Windows so does one declared deleted.
 - In a task's or an integration's worktree, Upstroke's own Git runs no filter, no merge driver and
   no diff program of yours, because each can run a script a task has changed. Where your driver
   would resolve a file, a lock file for instance, the change gets Git's three-way merge: it

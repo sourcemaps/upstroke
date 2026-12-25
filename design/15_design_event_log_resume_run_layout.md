@@ -420,15 +420,19 @@ user configured, and that program can be a script a task has changed.
 So a schema 4 capture never lets Git enter a repository. Before any Git runs there, it checks from
 files alone that the worktree's `.git` file, read byte for byte as Git reads it, still names this
 run's registration, because Git obeys the configuration of whatever repository that file names.
-Before it stages anything it asks, with commands that start Git in no repository and run no
-filter, whether the slot's index records a repository (a submodule), whether one stands in the
-worktree where Git does not ignore it, in a tracked file's place included, and whether a clean or
-smudge filter covers a path whose content it would stage. If so, it stages nothing. A path a repair
-declares deleted is not such a path, because the engine only removes it, and neither is the worker's
-manifest. The engine removes a declared deletion's file only when every folder on its way is a real
-one, never through a link. A repair's declared resolutions change the index, and so does a manifest
-that displaces a directory. Either can uncover any of these, so after each of the two the capture
-asks again, and on a hit it stages nothing more. Between two declared resolutions it asks again only
+Before it stages anything it asks, with commands that start Git in no repository and run no filter,
+whether the slot's index records a repository (a submodule), whether one stands in the worktree
+where Git does not ignore it, in a tracked file's place included, and whether a clean or smudge
+filter that the configuration names covers a path whose content it would stage. If so, it stages
+nothing. A path a repair declares deleted is not such a path, because the engine only removes it,
+and neither is the worker's manifest. Nor is a path whose filter the configuration does not name:
+Git has no program for it and stages the file as it stands, and the review-input read refuses the
+tree if it still names the filter. A deleted attributes file answers from the index until the
+staging has taken it out, so a deleted rule whose filter is configured still parks the task. The
+engine removes a declared deletion's file only when every folder on its way is a real one, never
+through a link. A repair's declared resolutions change the index, and so does a manifest that
+displaces a directory. Either can uncover any of these, so after each of the two the capture asks
+again, and on a hit it stages nothing more. Between two declared resolutions it asks again only
 about repositories and paths it cannot look at, and only before it stages a folder that stands at a
 path declared resolved, because no other resolution makes Git walk a folder.
 On Windows the question about a repository goes through a junction or a link to a folder, because
