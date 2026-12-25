@@ -753,3 +753,83 @@ fn a_schema_4_question_takes_a_typed_reply_only_as_it_was_shown() {
         interaction::interpret(&asked.question, "1")
     );
 }
+
+/// A run of schema 3 records a question before it writes the question's file. One that stopped in
+/// between is named, and a prefix beside it refused, until a resume has written the file.
+#[test]
+fn a_question_whose_file_was_never_written_keeps_a_prefix_from_answering() {
+    let (_tree, repo) = temp_engine_repo("answer-no-file");
+    seed(
+        &repo,
+        "## Generate the large fixture\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some(
+            "[interaction]\nmode = \"never\"\n\n\
+             [routing]\nimplement = { chain = [\"small\"], attempts_per = 3 }\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    run_with(&opts, &fake(Effect::LargeEditQuestionWriteFailure))
+        .expect_err("the question's file cannot be written");
+    let stopped = rundir::latest_run(&repo).expect("the stopped run");
+    let questions = rundir::public_dir(&repo, &stopped).join("questions");
+    fs_remove_file(&questions).expect("what stood in the folder's place");
+    fs_create_dir(&questions).expect("the folder as the run made it");
+    legacy_question_run(&repo, "00LEGACY", "q-LEGACY-ONLY");
+    for refused in answer_and_show(&repo, "q-LEGACY") {
+        let message = refused
+            .expect_err("a question without its file")
+            .to_string();
+        assert!(
+            message.contains("matches one question (q-LEGACY-ONLY)"),
+            "{message}"
+        );
+        assert!(message.contains(&stopped), "{message}");
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+    crate::answer::show(&repo, "q-LEGACY-ONLY").expect("by its full id");
+
+    let resume = || resume_with(&resume_options(&repo, &stopped), &fake(Effect::EditFile));
+    let parked = resume().expect("the resume writes the file");
+    crate::answer::show(&repo, "q-LEGACY").expect("every open question has its file");
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    submit_answer(&repo, &id, crate::answer::Reply::Decline).expect("an answer");
+    resume().expect("the resume takes the answer");
+    fs_remove_file(questions.join(format!("{id}.json"))).expect("an answered question's file");
+    crate::answer::show(&repo, "q-LEGACY").expect("an answered question needs no file");
+}
+
+/// A schema-4 run keeps its questions only in its log. Without it, the folder still shows that the
+/// run had started, so it is named. A folder with the marker is one still being made.
+#[test]
+fn a_schema_4_run_without_its_log_keeps_a_prefix_from_answering() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-lost-log");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    legacy_question_run(&repo, "00LEGACY", "q-LEGACY-ONLY");
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    fs_remove_file(public.join("events.jsonl")).expect("the log is gone");
+    for refused in answer_and_show(&repo, "q-LEGACY") {
+        let message = refused
+            .expect_err("a started run without its log")
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "the log of run `{}` could not be read",
+                parked.run_id
+            )),
+            "{message}"
+        );
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+    crate::answer::show(&repo, "q-LEGACY-ONLY").expect("by its full id");
+    fs_write(public.join(rundir::MARKER), "").expect("a marker");
+    crate::answer::show(&repo, "q-LEGACY").expect("beside a run that is still being made");
+}

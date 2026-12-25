@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::engine::topology::observe::{self, FoundOpen};
 use crate::error::UpstrokeError;
+use crate::events::{self, Event, RunState};
 use crate::interaction::{self, QuestionRecord};
 use crate::ir::{Answer, Question, QuestionId};
 use crate::rundir::{self, FoundQuestion, RunDirClass};
@@ -155,7 +156,7 @@ enum Located {
 struct Census {
     committed: Vec<String>,
     unclassified: Vec<String>,
-    /// The runs whose log is there, or may be, and shows no start of a run.
+    /// The runs whose log shows no start of a run, and which may have asked something all the same.
     unread: Vec<String>,
 }
 
@@ -177,24 +178,32 @@ fn census(repo_root: &Path) -> Census {
     census
 }
 
-/// Whether a run that never started can be passed over: it has no log, or a plain file that reads to
-/// its end without one whole line, as a run that stopped while it was being made leaves for good.
-/// Anything else in the log's place may hold a question.
+/// Whether this folder looks like that of a run that stopped while it was being made: its log is not
+/// there, or is a plain file that reads to its end without one whole line, and nothing else shows
+/// that a run had started or asked. Anything else may hold a question.
 fn has_asked_nothing(public: &Path) -> bool {
     let log = public.join(rundir::EVENT_LOG);
-    match std::fs::symlink_metadata(&log) {
+    let unwritten = match std::fs::symlink_metadata(&log) {
         Ok(entry) => {
             entry.is_file()
                 && crate::util::read_file_bounded(&log).is_ok_and(|bytes| !bytes.contains(&b'\n'))
         }
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    }
+    };
+    let there = |name: &str| std::fs::symlink_metadata(public.join(name)).is_ok();
+    // The log was read first: a run that starts in between writes its first line before any question.
+    // A folder gets its plan before its log, and before the plan a marker (schema 4) or `questions`
+    // (schemas 1 to 3). A plan with neither is left by a schema-4 run that had started.
+    unwritten
+        && (there(rundir::QUESTIONS_DIR) || there(rundir::MARKER) || !there(rundir::PLAN))
+        && question_files(&public.join("questions"))
+            .is_ok_and(|names| !names.iter().any(|name| name.ends_with(".json")))
 }
 
 struct LegacyCandidates {
     exact: Vec<FoundQuestion>,
     prefixed: Vec<FoundQuestion>,
-    /// The runs whose question files could not be listed.
+    /// The runs whose question files could not be listed, or lack one that the log names.
     unlisted: Vec<String>,
 }
 
@@ -215,6 +224,23 @@ fn question_files(questions: &Path) -> std::io::Result<Vec<String>> {
     }
 }
 
+/// Whether the log of a run of schema 1 to 3 holds an open question that has no file. The run writes
+/// the log first, so one that was killed or met a full disk in between leaves such a question until
+/// it is resumed. A log that does not read to its end is not compared.
+fn lacks_a_question_file(public: &Path) -> bool {
+    events::read_all(&public.join(rundir::EVENT_LOG), &mut Vec::new()).is_ok_and(|events| {
+        let tasks = events.iter().filter_map(Event::task).map(str::to_owned);
+        let mut state = RunState::new(tasks.collect());
+        for event in &events {
+            state.apply(event);
+        }
+        state.open_questions().iter().any(|asked| {
+            let file = interaction::answer_path(&public.join("questions"), &asked.question.id);
+            std::fs::symlink_metadata(file).is_err()
+        })
+    })
+}
+
 fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyCandidates {
     let wanted_upper = wanted.to_ascii_uppercase();
     let mut candidates = LegacyCandidates {
@@ -228,6 +254,9 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
             candidates.unlisted.push(run_id.clone());
             continue;
         };
+        if lacks_a_question_file(&public) {
+            candidates.unlisted.push(run_id.clone());
+        }
         for name in names {
             let Some(question_id) = name.strip_suffix(".json") else {
                 continue;
@@ -411,8 +440,8 @@ fn unread_note(unclassified: &[String], unobserved: &[String], unlisted: &[Strin
         String::new()
     } else {
         format!(
-            "; and the question files of run {} could not be listed, so whether that id is among \
-             them is unknown",
+            "; and the question files of run {} could not be listed, or one its log names is \
+             missing, so whether that id is among them is unknown",
             unlisted.join(" and run ")
         )
     };
@@ -1102,6 +1131,7 @@ mod tests {
                     let log = run.join(rundir::EVENT_LOG);
                     std::fs::remove_file(&log).expect("the log");
                     std::fs::create_dir(&log).expect("no file any more");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
                 },
                 "the log of run `01RUN` could not be read",
             ),
@@ -1110,6 +1140,7 @@ mod tests {
                 |run| {
                     std::fs::write(run.join(rundir::EVENT_LOG), "no start of a run\n")
                         .expect("the log");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
                 },
                 "the log of run `01RUN` could not be read",
             ),
@@ -1121,6 +1152,32 @@ mod tests {
                     std::fs::remove_file(&log).expect("the log");
                     std::fs::write(&away, "").expect("an empty file");
                     std::os::unix::fs::symlink(&away, &log).expect("a link to it");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "lost",
+                |run| {
+                    std::fs::remove_file(run.join(rundir::EVENT_LOG)).expect("the log");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "cut",
+                |run| {
+                    std::fs::write(run.join(rundir::EVENT_LOG), "{\"ts\":").expect("the log");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            #[cfg(unix)]
+            (
+                "both",
+                |run| {
+                    std::fs::remove_file(run.join(rundir::EVENT_LOG)).expect("the log");
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::fs::write(&questions, "").expect("no folder any more");
                 },
                 "the log of run `01RUN` could not be read",
             ),
@@ -1163,20 +1220,31 @@ mod tests {
         }
     }
 
-    /// A run that stopped while it was being made leaves a log without one whole line, for good. It
-    /// has asked nothing, so a prefix still finds the one question there is.
+    /// A run that stopped while it was being made leaves no log, or one without a whole line, and no
+    /// question file, for good. It has asked nothing, so a prefix still finds the one question there
+    /// is.
     #[test]
     fn a_prefix_answers_beside_a_run_that_never_wrote_a_whole_line() {
-        for (case, log) in [
-            ("empty", ""),
-            ("torn", "{\"ts\":\"2026-08-20T00:00:00Z\",\"ev"),
+        for (case, log, folder) in [
+            ("bare", None, false),
+            ("none", None, true),
+            ("empty", Some(""), true),
+            ("torn", Some("{\"ts\":\"2026-08-20T00:00:00Z\",\"ev"), false),
         ] {
             let tree = scratch(case);
             let repo = tree.path().join("repo");
             seed(&repo, "02RUN", "q-01XYZ");
             let husk = rundir::public_dir(&repo, "01RUN");
             std::fs::create_dir_all(&husk).expect("a run being made");
-            std::fs::write(husk.join(rundir::EVENT_LOG), log).expect("its log");
+            if folder {
+                let questions = husk.join("questions");
+                std::fs::create_dir(&questions).expect("its questions");
+                std::fs::write(questions.join(".DS_Store"), "").expect("no question file");
+                std::fs::write(husk.join(rundir::PLAN), "{}").expect("its plan");
+            }
+            if let Some(log) = log {
+                std::fs::write(husk.join(rundir::EVENT_LOG), log).expect("its log");
+            }
             show(&repo, "q-01").expect(case);
             let recorded = answer(&repo, "q-01", Reply::Option(1)).expect(case);
             assert_eq!(recorded.run_id, "02RUN", "{case}");
