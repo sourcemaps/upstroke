@@ -1,7 +1,7 @@
 ---
 id: PR804-LINK-READ-FROM-ANOTHER-FOLDER
-severity: P3
-disposition: accepted-risk
+severity: P2
+disposition: deferred
 category: security-trust
 pr: 804
 reviewed_sha: b736fae4adf4644562842069462ed1a3a2152c41
@@ -36,6 +36,18 @@ A link in the checkout that leads that way, such as `s` to `x/A`, counts there, 
 path `x/A` that a gate writes itself is not looked at. Python 3.12.3's own functions ran on Linux,
 with stand-ins for opening a path and reading a link. Nothing was tried on Windows.
 
+**Through a program that does it alone.** Perl's `File::Find` with `follow` or `follow_fast` joins a
+link's target by its text to the path on which it met the link. Add a third link, `s` to `x/A`. For
+the system all three stay inside, and the check at `2c6e2adb2b87d148f0660ca1e937a51b0545cfb5` passes
+them. A script that gives `File::Find` only the checkout's folder then goes through `s` to the
+folder `outside` beside the checkout, and reads the files there. Tried on Linux with Perl 5.38.2 and
+`File::Find` 1.43. Without `follow`, or without `s`, it stays inside. `File::Find` hands what it
+finds to the script, so a script that changes or deletes it would do that beside the checkout too.
+Only reading was tried.
+
+That a standard library does this alone is why the finding is a P2. Before this check there was
+none, so any link of a change could lead a gate out. The check narrows that and does not close it.
+
 **Through a copy.** One link is enough. With `a/b/A` as above, `cp -r a/b dist` writes `dist/A` with
 the same target, and from there it leads beside the checkout, for the system too.
 
@@ -61,6 +73,10 @@ gap and leaves such changes alone:
 | Count a link whose target has more `..` than the shortest path to its folder has names | refuses the change, and the link has no other correct spelling | copied links; it covers chains of links, later changes and older links, and letter case needs one more lookup |
 | The same, but only when the change adds the link that makes the path shorter | passes it, but refuses a release that adds `v3` and moves `docs/current` to it | two changes, one after the other |
 | The same, but only when something is at the place outside | passes it | the answer depends on the machine, is wrong for containers, and an earlier gate can make the place |
+
+On Windows a link such as `s` counts, whoever made it. The same rule on every system would refuse
+every change in a repository that holds a correct link such as `logo` to `docs/current/img`. Copies,
+and paths that a gate writes itself, would stay open all the same.
 
 Only a check that refuses every `..` would cover the copies, and with them it would refuse ordinary
 links such as `packages/app/LICENSE` to `../../LICENSE`. A change that means harm has easier ways:
