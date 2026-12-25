@@ -51,7 +51,7 @@
 //! finds none, or go up where it sees a name. A link counts too when its way has such a name.
 //!
 //! What they found under a name where nothing is now cannot be told either, because the change can
-//! have taken it away. So such a name counts as altered there.
+//! have taken it away. So where a way leads out, such a name counts as altered there.
 //!
 //! Python's `realpath` on Windows reads a link from the folder a path names, when the system does
 //! not give it the end. Behind a link to a folder that is another folder than the link's own, and
@@ -308,9 +308,41 @@ enum LookedAt {
     NoSuchName,
 }
 
+/// `path` in the form in which the system takes each name as it is written. In a plain path Windows
+/// drops a dot or a space at the end of a name, and can take a name such as `aux` for a device. A
+/// folder can hold such names all the same, and a plain path then finds another entry or none.
+#[cfg(windows)]
+fn as_written(path: &Path) -> PathBuf {
+    use std::path::Prefix;
+
+    let mut parts = path.components();
+    let mut written = match parts.next() {
+        Some(Component::Prefix(prefix)) if path.is_absolute() => match prefix.kind() {
+            Prefix::Disk(letter) => PathBuf::from(format!(r"\\?\{}:\", char::from(letter))),
+            Prefix::UNC(server, share) => {
+                let mut start = OsString::from(r"\\?\UNC\");
+                start.push(server);
+                start.push(r"\");
+                start.push(share);
+                PathBuf::from(start)
+            }
+            _ => return path.to_path_buf(),
+        },
+        _ => return path.to_path_buf(),
+    };
+    written.extend(parts.filter(|part| !matches!(part, Component::RootDir)));
+    written
+}
+
+/// See the Windows half: there is nothing to do anywhere else.
+#[cfg(not(windows))]
+fn as_written(path: &Path) -> &Path {
+    path
+}
+
 /// What kind of entry is at `path`. A link there is not followed.
 fn kind_at(path: &Path) -> io::Result<fs::FileType> {
-    fs::symlink_metadata(path).map(|entry| entry.file_type())
+    fs::symlink_metadata(as_written(path)).map(|entry| entry.file_type())
 }
 
 /// The error numbers by which a system says that it takes no such name: one that is too long, one
@@ -379,7 +411,7 @@ fn look_at(
 
 /// The target of the link at `path`, as it is written there.
 fn target_of(path: &Path) -> Result<PathBuf, UpstrokeError> {
-    fs::read_link(path).map_err(|source| UpstrokeError::Io {
+    fs::read_link(as_written(path)).map_err(|source| UpstrokeError::Io {
         path: path.to_path_buf(),
         source,
     })
@@ -481,7 +513,7 @@ fn entries_in(checkout: &Path) -> Result<Entries, UpstrokeError> {
             source,
         };
         let mut empty = true;
-        for entry in fs::read_dir(&listed).map_err(refused)? {
+        for entry in fs::read_dir(as_written(&listed)).map_err(refused)? {
             let entry = entry.map_err(refused)?;
             empty = false;
             let path = folder.join(entry.file_name());
@@ -866,7 +898,8 @@ fn end_of_step(text: &[u8], from: usize) -> usize {
 /// the link's own where none counts. When the walk as the system goes stays inside, a name on it
 /// counts and a target on it has a `..` after a name, that name too. Nothing when it stays inside
 /// otherwise, and nothing when it leaves with none of those names counting. On Windows the first
-/// name on the way where nothing is counts when it leaves and no other name does.
+/// name on the way where nothing is counts when it leaves and no other name does. It is an error
+/// when a listed entry is found as a link and is listed as none, or the other way round.
 ///
 /// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
 /// a link, past a missing name and past a name the system refuses, as some programs do. The name of
@@ -942,11 +975,21 @@ fn way_out(
             continue;
         }
         let name = slashed(&at);
-        let listed = names.entries.contains_key(&name);
+        let listed_kind = names.entries.get(&name).copied();
+        let listed = listed_kind.is_some();
         if counted.is_none() && names.counts(&name)? {
             counted = Some(name);
         }
-        match look_at(checkout, &at, listed, kind_at)? {
+        let found = look_at(checkout, &at, listed, kind_at)?;
+        // The list and the lookup have to mean the same entry.
+        let is_link = matches!(found, LookedAt::Entry(kind) if kind.is_symlink());
+        if listed_kind.is_some_and(|kind| (kind == Kind::Link) != is_link) {
+            return Err(UpstrokeError::Io {
+                path: checkout.join(&at),
+                source: io::Error::other("the folder lists another kind of entry under this name"),
+            });
+        }
+        match found {
             LookedAt::Entry(kind) if kind.is_symlink() => {
                 // Only a link puts steps ahead, so here is soon enough to drop those that are done.
                 within.retain(|(_, steps)| ahead.len() >= *steps);
@@ -3355,6 +3398,106 @@ mod tests {
             &link,
             "a file with the system attribute",
         );
+    }
+
+    // The names are looked up as they are written. Should another entry be found all the same, the
+    // run stops.
+    #[test]
+    fn an_entry_of_another_kind_than_listed_is_an_error() {
+        let (_tree, checkout, outside) = checkout_beside_a_folder("links-other-kind");
+        create_dir(&checkout.join("folder"));
+        link_directory(&outside, &checkout.join("link"));
+        for (name, listed, agrees) in [
+            ("link", Kind::Link, true),
+            ("link", Kind::File, false),
+            ("link", Kind::Folder, false),
+            ("file.txt", Kind::File, true),
+            ("file.txt", Kind::Link, false),
+            ("folder", Kind::Submodule, true),
+            ("folder", Kind::Link, false),
+        ] {
+            let names = Names::new(&paths(&[]), &[], entries(&[(name, listed)]), |_: &OsStr| {
+                Ok(false)
+            })
+            .expect("no lookup fails");
+            for way in [Way::System, Way::Text] {
+                let row = format!("{name}, listed as {listed:?}, {way:?}");
+                let answer = way_out(&checkout, Path::new(name), &names, way, cfg!(windows));
+                if agrees {
+                    assert!(matches!(answer, Ok(None)), "{row}");
+                } else {
+                    assert_refused_at(answer, &checkout.join(name), &row);
+                }
+            }
+        }
+    }
+
+    // A plain path makes and finds `foo` for `foo.`, so each name is made by a rename to the path as
+    // it is written.
+    #[cfg(windows)]
+    #[test]
+    fn a_listed_name_is_looked_up_as_it_is_written() {
+        use crate::workspace_manager::fixture::rename;
+
+        for (plain, written) in [
+            (r"C:\a\foo.", r"\\?\C:\a\foo."),
+            (r"\\server\share\a\nul", r"\\?\UNC\server\share\a\nul"),
+            (r"\\?\C:\a\foo.", r"\\?\C:\a\foo."),
+        ] {
+            assert_eq!(
+                as_written(Path::new(plain)).as_os_str(),
+                OsStr::new(written)
+            );
+        }
+
+        // A link, a folder with a link in it, and whether a plain path finds `foo` and `bar` there.
+        for (link, folder, shadowed) in [
+            ("foo.", "bar.", true),
+            ("foo ", "bar.", true),
+            ("aux", "nul", false),
+        ] {
+            for beside in [true, false] {
+                let row = format!("{link:?}, {folder:?}, neighbours: {beside}");
+                let (_tree, checkout, outside) = checkout_beside_a_folder("links-as-written");
+                for device in ["aux", "nul"] {
+                    let found = look_at(&checkout, Path::new(device), false, kind_at);
+                    assert_eq!(found.expect(device), LookedAt::Nothing, "{device}");
+                }
+                create_dir(&checkout.join("made"));
+                link_directory(&outside, &checkout.join("made").join("inner"));
+                link_directory(&outside, &checkout.join("made-link"));
+                if beside {
+                    write_file(&checkout.join("foo"), b"a neighbour\n");
+                    write_file(&checkout.join("bar").join("inner"), b"a neighbour\n");
+                }
+                rename(&checkout.join("made"), &as_written(&checkout.join(folder)));
+                rename(
+                    &checkout.join("made-link"),
+                    &as_written(&checkout.join(link)),
+                );
+                if beside && shadowed {
+                    for name in [checkout.join(link), checkout.join(folder).join("inner")] {
+                        let plain = fs::symlink_metadata(&name).expect("a neighbour");
+                        assert!(plain.is_file(), "{row}: a plain path finds the neighbour");
+                    }
+                }
+
+                let older = found_edited(&checkout, &paths(&["file.txt"]), &["file.txt"]);
+                assert!(older.is_none(), "{row}: {older:?}");
+                for changed in [link.to_owned(), format!("{folder}/inner")] {
+                    let failed = found(&checkout, &paths(&[&changed]))
+                        .unwrap_or_else(|| panic!("{row}: {changed:?} leads out"));
+                    assert_eq!(
+                        failed.summary,
+                        format!(
+                            "not run, because with this change a link leads out of its checkout: {}",
+                            shown(OsStr::new(&changed))
+                        ),
+                        "{row}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
