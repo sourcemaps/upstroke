@@ -185,8 +185,8 @@ fn beside_the_refusal(
     let log = rundir::public_dir(&opts.repo_root, &opts.run_id).join(rundir::EVENT_LOG);
     let refusal = format!(
         "`{}` isn't the log of a schema 4 run. It is from an older build (event schema 1 to 3), and \
-         this version doesn't resume such a run. Start a new run. If you started this one yourself, \
-         the build that wrote it can finish it. This command started no worker and wrote nothing.",
+         this version doesn't resume such a run. Start a new run. This command started no worker \
+         and wrote nothing.",
         log.display()
     );
     let before = private_snapshot(top);

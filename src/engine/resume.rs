@@ -70,8 +70,7 @@ pub fn resume_harness(
         return Err(UpstrokeError::Refused {
             message: format!(
                 "`{}` isn't the log of a schema 4 run. It is from an older build (event schema 1 \
-                 to 3), and this version doesn't resume such a run. Start a new run. If you \
-                 started this one yourself, the build that wrote it can finish it. This command \
+                 to 3), and this version doesn't resume such a run. Start a new run. This command \
                  started no worker and wrote nothing.",
                 log.display()
             ),

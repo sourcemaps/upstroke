@@ -196,16 +196,18 @@
   they can't read. They also refuse a link at `.upstroke`, at `.upstroke/runs` or among the run
   folders there or directly in one of them, and a resume refuses one in the run's own folder:
   through it upstroke could write or remove files elsewhere, or lose its lock on the checkout, so
-  that a second `run` there was not refused. If you keep one of these folders elsewhere through a
-  link, put the real folder in its place. Both also stop at a run folder they can't list, a finished
-  run's included; before, such a folder could be passed over. Give yourself access to it, or move it
-  out of the checkout. A resume also refuses a run whose private folder lies in the checkout. `run`
-  also refuses a plan, settings file or project manifest that leads to that lock's file.
+  that a second `run` there was not refused. A run that was started through a link at `.upstroke` or
+  `.upstroke/runs` can no longer be resumed in that checkout by this version, also when a real
+  folder takes the link's place. Both also stop at a run folder they can't list, a finished run's
+  included; before, such a folder could be passed over. A resume also refuses a run whose private
+  folder lies in the checkout; `run` doesn't look for that, so a run can start there that can't be
+  resumed. `run` also refuses a plan, settings file or project manifest that leads to that lock's
+  file.
 - `upstroke resume` now refuses a run of event schema 1 to 3 before it takes a lock or writes a
   file. A repository can commit such a run, and its resume wrote and deleted files where the run's
-  log and links led. Start a new run, or finish one of your own with the build that wrote it.
-  `status`, `answer` and `export-decisions` still work on such a run. Other entries of this section
-  that speak of resuming such a run are about builds before this change.
+  log and links led. Start a new run. `status` and `export-decisions` still read such a run; the
+  `resume` that `status` may name for it is refused. Other entries of this section that speak of
+  resuming such a run are about builds before this change.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer

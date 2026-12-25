@@ -209,9 +209,9 @@ remain their downgrade barrier. Older binaries must reject schema 4 before foldi
 topology events; this is not an additive field smuggled into an earlier schema.
 Existing schema-1, schema-2, and schema-3 runs are refused fail-closed on
 `upstroke resume` before locks or writes — there is no sequential execution path
-and no `3 -> 4` transition; finish them with a pre-v0.2 build that supports their
-schema. `TaskCommitted` remains the sequential event and is not overloaded with
-two meanings. Starting a new run is how an operator adopts the v0.2 topology.
+and no `3 -> 4` transition. `TaskCommitted` remains the sequential event and is
+not overloaded with two meanings. Starting a new run is how an operator adopts
+the v0.2 topology.
 
 Only the coordinator owns `EventLog` and Git ref mutation. Tokio workers return
 typed results over channels. This preserves the current invariant that live

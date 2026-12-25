@@ -13,13 +13,10 @@ use crate::rundir;
 use crate::workspace::Workspace;
 
 /// What a refused `upstroke run` tells the user to do. Only a clean checkout starts a run.
-pub(super) const BEFORE_A_RUN: &str = "\
-    Remove it, or add a line `*` if the file is yours, and commit that change if Git tracks the \
-    file.";
+pub(super) const BEFORE_A_RUN: &str = "Remove it, and commit that change if Git tracks it.";
 
 /// What a refused resume tells the user to do.
-pub(super) const BEFORE_A_RESUME: &str = "\
-    Move it out of the checkout, or add a line `*` if the file is yours, then resume again.";
+pub(super) const BEFORE_A_RESUME: &str = "Move it out of the checkout, then resume again.";
 
 /// Refuses a link at `.upstroke` or `.upstroke/runs` in `checkout`, one among the run folders there
 /// or directly in one of them and, for a resume of `run`, one at that run's folder or anywhere in it.
@@ -37,8 +34,10 @@ pub(super) fn refuse_links_on_the_way(
                 message: format!(
                     "`{}` is a link. upstroke keeps a run's files in the checkout and never \
                      writes or removes them through a link, because a repository can commit one. \
-                     Put a real folder there, or remove the link, and commit that change if Git \
-                     tracks it. This command started no worker and wrote nothing through it.",
+                     For a new run, remove the link, and commit that change if Git tracks it. A \
+                     run that was started through the link can't be resumed here by this version, \
+                     with or without the link. This command started no worker and wrote nothing \
+                     through it.",
                     folder.display()
                 ),
             });
@@ -119,9 +118,9 @@ pub(super) fn refuse_a_private_folder_in_the_checkout(
         return Err(UpstrokeError::Refused {
             message: format!(
                 "this run's log names `{}` as its private folder, and that lies in the checkout. \
-                 upstroke keeps a run's private folder outside it, because a repository can commit \
-                 such a folder together with the log. Start a new run. This command started no \
-                 worker and wrote nothing there.",
+                 A resume goes on only with a private folder outside the checkout, because a \
+                 repository can commit such a folder together with the log. This command started \
+                 no worker and wrote nothing there.",
                 private_dir.display()
             ),
         });
@@ -189,9 +188,9 @@ pub(super) fn make_missing_run_exclusion(
     };
     Err(UpstrokeError::Refused {
         message: format!(
-            "`{}` can't serve as upstroke's ignore file: {why}. upstroke keeps a run's files out \
-             of Git with a plain file there that holds `*`, and never replaces what it finds. \
-             {way_out} This command started no worker and left that file as it was.",
+            "`{}` can't serve as upstroke's ignore file: {why}. upstroke writes that file only \
+             where it is missing or empty. {way_out} This command started no worker and left that \
+             file as it was.",
             path.display()
         ),
     })

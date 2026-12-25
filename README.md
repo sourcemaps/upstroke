@@ -27,7 +27,7 @@ It is for work you have already designed and written down as a plan. You come ba
   resumes the run after a crash, a question or a budget stop.
 
 ## How it works
-Each task in the plan ([Plans](#plans)) runs in its own git worktree; schema 1–3 runs from older binaries are refused on `upstroke resume` (start a new run with upstroke v0.2 or finish the run with a pre-v0.2 build that supports its schema). Gates are your `[[gates]]`
+Each task in the plan ([Plans](#plans)) runs in its own git worktree; schema 1–3 runs from older binaries are refused on `upstroke resume` (start a new run). Gates are your `[[gates]]`
 commands or, with none configured, ones derived from `Cargo.toml`, `go.mod` or a `package.json`
 test script; any other repository has no gates until you add them. A change verified against an
 older head is checked again on the combined tree before it lands.

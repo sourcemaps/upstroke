@@ -201,7 +201,11 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
         );
 
         assert!(
-            refused.contains("Remove it, or add a line `*` if the file is yours, and commit that change if Git tracks the file."),
+            refused.contains(
+                "ignore file: it is a link. upstroke writes that file only where it is missing or \
+                 empty. Remove it, and commit that change if Git tracks it. This command started no \
+                 worker and left that file as it was."
+            ),
             "{shape}: {refused}"
         );
         fs_remove_file(&exclusion).expect("the link, removed as the refusal says");
@@ -270,7 +274,11 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
             .to_string();
         assert!(refused.contains("it is a link"), "{refused}");
         assert!(
-            refused.contains("Move it out of the checkout, or add a line `*` if the file is yours, then resume again."),
+            refused.contains(
+                "ignore file: it is a link. upstroke writes that file only where it is missing or \
+                 empty. Move it out of the checkout, then resume again. This command started no \
+                 worker and left that file as it was."
+            ),
             "{refused}"
         );
         assert_eq!(
@@ -335,9 +343,10 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         assert!(
             refused.contains(&format!(
                 "{at}` is a link. upstroke keeps a run's files in the checkout and never writes \
-                 or removes them through a link, because a repository can commit one. Put a real \
-                 folder there, or remove the link, and commit that change if Git tracks it. This \
-                 command started no worker and wrote nothing through it."
+                 or removes them through a link, because a repository can commit one. For a new \
+                 run, remove the link, and commit that change if Git tracks it. A run that was \
+                 started through the link can't be resumed here by this version, with or without \
+                 the link. This command started no worker and wrote nothing through it."
             )),
             "{at}: {refused}"
         );
@@ -349,6 +358,13 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
             run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
         assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
         until_released(&opts.repo_root, &report.run_id);
+        // The ignore file stands at the root and hides only the run folders beside it.
+        let listed = status_of(&repo);
+        assert_eq!(
+            listed.contains("below/.upstroke/"),
+            below.is_some(),
+            "{at}: {listed}"
+        );
     }
 }
 
@@ -600,10 +616,9 @@ pub(super) fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
         );
         assert!(
             refused.contains(
-                "/.git/upstroke-worktree.lock`, the lock file of this checkout. Reading it would \
-                 let go of the lock this command holds, and a repository can commit such a link. \
-                 Put a file of its own there, or remove the link, and commit that change if Git \
-                 tracks it. This command started no worker and made no run folder."
+                "/.git/upstroke-worktree.lock`, the lock file of this checkout. Reading it can let \
+                 go of the lock this command holds, and a repository can commit such a link. This \
+                 command started no worker and made no run folder."
             ),
             "{shape}: {refused}"
         );
@@ -613,7 +628,7 @@ pub(super) fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
             "{shape}: no run folder"
         );
 
-        fs_remove_file(&settings).expect("it is removed, as the refusal says");
+        fs_remove_file(&settings).expect("the name, removed");
         commit_all(&repo);
         let report =
             run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
@@ -653,10 +668,10 @@ pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_wri
     assert!(refused.contains("this run's log names `"), "{refused}");
     assert!(
         refused.contains(&format!(
-            "{run_id}` as its private folder, and that lies in the checkout. upstroke keeps a \
-             run's private folder outside it, because a repository can commit such a folder \
-             together with the log. Start a new run. This command started no worker and wrote \
-             nothing there."
+            "{run_id}` as its private folder, and that lies in the checkout. A resume goes on \
+             only with a private folder outside the checkout, because a repository can commit such \
+             a folder together with the log. This command started no worker and wrote nothing \
+             there."
         )),
         "{refused}"
     );
@@ -701,7 +716,7 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
     assert_eq!(look("no file"), Ok(true));
     fs_write(&exclusion, "").expect("an empty file");
     assert_eq!(look("an empty file"), Ok(true));
-    for usable in ["*\n", "# mine\ntarget/\n*\n"] {
+    for usable in ["*\n", "# mine\ntarget/\n*\n", "*.tmp\n"] {
         fs_write(&exclusion, usable).expect("a usable file");
         assert_eq!(look(usable), Ok(false));
     }
@@ -715,9 +730,9 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
     assert_eq!(
         look("no star"),
         Err(format!(
-            "`{}` can't serve as upstroke's ignore file: it holds no `*`. upstroke keeps a run's \
-             files out of Git with a plain file there that holds `*`, and never replaces what it \
-             finds. Do this. This command started no worker and left that file as it was.",
+            "`{}` can't serve as upstroke's ignore file: it holds no `*`. upstroke writes that \
+             file only where it is missing or empty. Do this. This command started no worker and \
+             left that file as it was.",
             path.display()
         ))
     );

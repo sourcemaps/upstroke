@@ -99,10 +99,9 @@ pub(super) fn confirm_unchanged(
         if found_by_opening(&path).is_ok_and(|found| found == held) {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "`{}` leads to `{}`, the lock file of this checkout. Reading it would let go \
-                     of the lock this command holds, and a repository can commit such a link. Put \
-                     a file of its own there, or remove the link, and commit that change if Git \
-                     tracks it. This command started no worker and made no run folder.",
+                    "`{}` leads to `{}`, the lock file of this checkout. Reading it can let go of \
+                     the lock this command holds, and a repository can commit such a link. This \
+                     command started no worker and made no run folder.",
                     path.display(),
                     lease.display()
                 ),
