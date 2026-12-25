@@ -33,12 +33,12 @@ pub(super) fn refuse_links_on_the_way(
         if standing_at(&folder)?.is_some_and(|kind| kind.is_symlink()) {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "`{}` is a link. upstroke keeps a run's files in the checkout and never writes \
-                     or removes them through a link, because a repository can commit one. For a \
-                     new run, move the link out of the checkout, and commit that change if Git \
-                     tracks it. This version doesn't resume a run through this link, nor one whose \
-                     run folder isn't where it was when the run started. This command started no \
-                     worker and wrote nothing through it.",
+                    "`{}` is a link. A run and a resume write and remove files there, and a \
+                     repository can commit a link, so they stop at one. For a new run, move the \
+                     link out of the checkout, and commit that change if Git tracks it. This \
+                     version doesn't resume a run through this link, nor one whose run folder \
+                     isn't where it was when the run started. This command started no worker and \
+                     wrote nothing through it.",
                     folder.display()
                 ),
             });
@@ -121,10 +121,10 @@ pub(super) fn refuse_a_private_folder_in_the_checkout(
     if resolved(private_dir)?.starts_with(resolved(workspace.root())?) {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "this run's log names `{}` as its private folder, and that lies in the checkout. \
-                 A resume goes on only with a private folder outside the checkout, because a \
+                "this run's log names `{}` as its private folder, and that lies in the checkout. A \
+                 resume goes on only with a private folder outside the checkout, because a \
                  repository can commit such a folder together with the log. This command started \
-                 no worker and wrote nothing there.",
+                 no worker.",
                 private_dir.display()
             ),
         });
@@ -154,9 +154,8 @@ fn entries_of(folder: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
 fn not_looked_at(path: &Path, error: &std::io::Error) -> UpstrokeError {
     UpstrokeError::Refused {
         message: format!(
-            "`{}` can't be looked at: {error}. A run's files go there, and upstroke first makes \
-             sure that no link stands on the way. This command started no worker and wrote \
-             nothing there.",
+            "`{}` can't be looked at: {error}. A run's files go there, and a link could stand on \
+             the way. This command started no worker.",
             path.display()
         ),
     }

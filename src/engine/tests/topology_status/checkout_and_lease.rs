@@ -343,12 +343,12 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         let refused = answered.expect_err("the link is refused").to_string();
         assert!(
             refused.contains(&format!(
-                "{at}` is a link. upstroke keeps a run's files in the checkout and never writes or \
-                 removes them through a link, because a repository can commit one. For a new run, \
-                 move the link out of the checkout, and commit that change if Git tracks it. This \
-                 version doesn't resume a run through this link, nor one whose run folder isn't \
-                 where it was when the run started. This command started no worker and wrote \
-                 nothing through it."
+                "{at}` is a link. A run and a resume write and remove files there, and a \
+                 repository can commit a link, so they stop at one. For a new run, move the link \
+                 out of the checkout, and commit that change if Git tracks it. This version \
+                 doesn't resume a run through this link, nor one whose run folder isn't where it \
+                 was when the run started. This command started no worker and wrote nothing \
+                 through it."
             )),
             "{at}: {refused}"
         );
@@ -688,10 +688,9 @@ pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_wri
     assert!(refused.contains("this run's log names `"), "{refused}");
     assert!(
         refused.contains(&format!(
-            "{run_id}` as its private folder, and that lies in the checkout. A resume goes on \
-             only with a private folder outside the checkout, because a repository can commit such \
-             a folder together with the log. This command started no worker and wrote nothing \
-             there."
+            "{run_id}` as its private folder, and that lies in the checkout. A resume goes on only \
+             with a private folder outside the checkout, because a repository can commit such a \
+             folder together with the log. This command started no worker."
         )),
         "{refused}"
     );
@@ -791,6 +790,10 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         fs_remove_dir(&namespace).expect("the namespace, removed");
         fs_write(&namespace, "a file\n").expect("a file as the namespace");
         refused("a file as the namespace", "runs` can't be looked at: ");
+        refused(
+            "a file as the namespace",
+            " and a link could stand on the way. This command started no worker.",
+        );
         fs_remove_file(&namespace).expect("the file, removed");
         let runs = rundir::runs_root(&repo);
         fs_create_dir_all(runs.join("closed")).expect("a run's folder");
