@@ -262,6 +262,43 @@ pub(super) fn resume_refuses_missing_private_half() {
     );
 }
 
+/// The folder above the private half is here a link to itself, so nobody can say whether the
+/// private half is there.
+#[cfg(unix)]
+pub(super) fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error() {
+    let fixture = Fixture::build(
+        "looped-private-half",
+        Damage {
+            no_private_half: true,
+            ..Damage::default()
+        },
+    );
+    let runs = fixture.private_root.join("runs");
+    crate::workspace_manager::fixture::link_directory(&runs, &runs);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let given = Given::healthy(&fixture, &runtime, &certifies);
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a private half that cannot be looked at is not a missing one") {
+        UpstrokeError::Io { path, source } => {
+            assert_eq!(
+                path,
+                fixture.private(),
+                "the error names the private folder"
+            );
+            assert_ne!(
+                source.kind(),
+                std::io::ErrorKind::NotFound,
+                "the error is the one the file system gave: {source}"
+            );
+        }
+        other => panic!("the private half was taken for a missing one: {other}"),
+    }
+}
+
 pub(super) fn resume_refuses_missing_or_disagreeing_owner_record() {
     let cases: Vec<(&str, Damage, &str)> = vec![
         (

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::config::RunnerSelection;
 use crate::engine::options::ResumeOptions;
 use crate::error::UpstrokeError;
-use crate::events;
+use crate::events::{self, RunStarted};
 use crate::rundir;
 use crate::runner::container::resolve::{MountContext, resolve_container};
 use crate::runner::container::runtime::ContainerRuntime;
@@ -202,9 +202,10 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
 /// one today's home gives. This function only reads.
 ///
 /// `None` in the second place means a run of the sequential engine, whose log
-/// was read the older way. The caller goes on from what is answered here and
-/// does not route the log again: it lies in the checkout and can have changed
-/// since.
+/// was read the older way. Its opening record is in the options, and the resume
+/// compares that record under its locks. The caller goes on from what is
+/// answered here and does not route the log again: it lies in the checkout and
+/// can have changed since.
 ///
 /// # Errors
 ///
@@ -225,19 +226,33 @@ fn under_home_root(
     opts: &ResumeOptions,
     home_root: impl FnOnce() -> Result<PathBuf, UpstrokeError>,
 ) -> Result<(ResumeOptions, Option<RootDerived>), UpstrokeError> {
-    let (run_id, private_dir, routed) = recorded_private_half(opts)?;
+    let (run_id, private_dir, opening, routed) = match route_resume(opts)? {
+        Some(root) => (
+            root.run_id().to_owned(),
+            root.private_dir().to_path_buf(),
+            None,
+            Some(root),
+        ),
+        None => {
+            let (run_id, opening) = older_opening_record(opts)?;
+            let private_dir = PathBuf::from(&opening.private_dir);
+            (run_id, private_dir, Some(opening), None)
+        }
+    };
     let root = recorded_root_in_home(&run_id, &private_dir, &home_root()?)?;
     let mut accepted = opts.clone();
+    accepted.accepted_opening = opening;
     accepted.run_id = run_id;
     accepted.private_root = Some(root);
     Ok((accepted, routed))
 }
 
 /// The options of a resume of a run of the sequential engine that was given the
-/// private root `given`: with the full id of the run, and with the root its log
-/// recorded, in the recorded spelling, as the private root. Every other option
-/// stays as it was. That root is answered only when it is `given`, as that is
-/// spelled or with its links resolved. This function only reads.
+/// private root `given`: with the full id of the run, with the root its log
+/// recorded, in the recorded spelling, as the private root, and with the opening
+/// record that was read, which the resume compares under its locks. Every other
+/// option stays as it was. That root is answered only when it is `given`, as
+/// that is spelled or with its links resolved. This function only reads.
 ///
 /// # Errors
 ///
@@ -249,33 +264,23 @@ pub fn older_run_under_given_root(
     opts: &ResumeOptions,
     given: &Path,
 ) -> Result<ResumeOptions, UpstrokeError> {
-    let (run_id, private_dir) = older_private_half(opts)?;
-    let root = accepted_root(&run_id, &private_dir, given, |recorded| {
-        RootDerived::refuse_another_root(&run_id, recorded, given)
-    })?;
+    let (run_id, opening) = older_opening_record(opts)?;
+    let root = accepted_root(
+        &run_id,
+        Path::new(&opening.private_dir),
+        given,
+        |recorded| RootDerived::refuse_another_root(&run_id, recorded, given),
+    )?;
     let mut accepted = opts.clone();
+    accepted.accepted_opening = Some(opening);
     accepted.run_id = run_id;
     accepted.private_root = Some(root);
     Ok(accepted)
 }
 
-/// The full id of the run to resume, the private half its log records, and what
-/// [`route_resume`] answered: `None` for a run of the sequential engine.
-fn recorded_private_half(
-    opts: &ResumeOptions,
-) -> Result<(String, PathBuf, Option<RootDerived>), UpstrokeError> {
-    if let Some(root) = route_resume(opts)? {
-        let run_id = root.run_id().to_owned();
-        let private_dir = root.private_dir().to_path_buf();
-        return Ok((run_id, private_dir, Some(root)));
-    }
-    let (run_id, private_dir) = older_private_half(opts)?;
-    Ok((run_id, private_dir, None))
-}
-
-/// The full id of a run of the sequential engine, and the private half its log
-/// records.
-fn older_private_half(opts: &ResumeOptions) -> Result<(String, PathBuf), UpstrokeError> {
+/// The full id of a run of the sequential engine, and the opening record of its
+/// log, which has to name that run.
+fn older_opening_record(opts: &ResumeOptions) -> Result<(String, RunStarted), UpstrokeError> {
     let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
     let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
     // The resume reads this log again under its locks and gives the warnings then.
@@ -283,7 +288,17 @@ fn older_private_half(opts: &ResumeOptions) -> Result<(String, PathBuf), Upstrok
     let recorded = events::read_all(&log, &mut warnings)?;
     let started = events::started_of(&recorded, &log)?;
     events::ensure_supported_schema(started, &recorded, &log)?;
-    Ok((run_id, PathBuf::from(&started.private_dir)))
+    if started.run_id != run_id {
+        return Err(UpstrokeError::EventLog {
+            path: log,
+            message: format!(
+                "run_started id `{}` does not match directory `{run_id}`",
+                started.run_id
+            ),
+        });
+    }
+    // The rest of the log is dropped here, and the resume compares this record under its locks.
+    Ok((run_id, started.clone()))
 }
 
 /// The root of the private half a run recorded, when it is the one today's home

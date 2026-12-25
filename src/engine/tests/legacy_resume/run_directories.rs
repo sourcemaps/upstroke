@@ -279,6 +279,132 @@ pub(super) fn run_a_wrong_private_root_given_for_an_older_run_leaves_nothing_beh
     );
 }
 
+/// `log` with another text in the field `field` of its opening record.
+fn with_opening_field(log: &str, field: &str, text: &str) -> String {
+    let (first, rest) = log.split_once('\n').expect("a committed first line");
+    let mut opening: serde_json::Value =
+        serde_json::from_str(first).expect("the first line is an event");
+    let value = opening["data"]
+        .get_mut(field)
+        .unwrap_or_else(|| panic!("the opening record has no `{field}`"));
+    assert_ne!(value.as_str(), Some(text), "the premise: `{field}` changes");
+    *value = serde_json::Value::from(text);
+    format!("{opening}\n{rest}")
+}
+
+/// The log lies in the checkout, so its opening record can change after the reading that accepted
+/// the run's folder, and an older log has no digest that would tell.
+pub(super) fn run_an_older_run_whose_opening_record_changed_after_it_was_accepted_is_refused() {
+    let (_tree, repo) = temp_engine_repo("openingmoved");
+    // The run's commit holds a second plan with the same text and a second config with another
+    // budget. A resume that went on with either of them would find nothing else to refuse.
+    fs_write(
+        repo.join("other-plan.md"),
+        "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+    )
+    .expect("a second plan");
+    fs_write(
+        repo.join("other.toml"),
+        "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\n\
+         [budgets]\nrun_usd = 1.5\n",
+    )
+    .expect("a second config");
+    let own = private_root_for(&repo);
+    let (run_id, recorded) = unfinished_older_run(&repo, &own);
+    let accepted = crate::engine::topology::prelock::older_run_under_given_root(
+        &resume_options(&repo, &run_id),
+        &own,
+    )
+    .expect("the run recorded this root");
+    let first_log = fs::read_to_string(recorded.events()).expect("the log that was accepted");
+    let private_before = private_snapshot(&recorded.private);
+    let source = fake(Effect::EditFile);
+
+    for (field, text) in [
+        ("plan_path", "other-plan.md"),
+        ("config_path", "other.toml"),
+        ("run_id", "01KZTPR7B00000000000000002"),
+        ("base_sha", "0000000000000000000000000000000000000000"),
+    ] {
+        let moved_log = with_opening_field(&first_log, field, text);
+        fs_write(recorded.events(), &moved_log).expect("the log with another opening record");
+        match resume_harness_inner(&accepted, &Harness::new(&source)) {
+            Err(error) => assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot resume run `{run_id}`: this run's opening record changed after this \
+                     resume first read it. No agent was started and no event was written. \
+                     Preserve this log for recovery and start a new run rather than continuing \
+                     against a record that moved."
+                ),
+                "`{field}`: the refusal says that the record changed"
+            ),
+            Ok((report, _)) => panic!("`{field}`: the resume went on: {report:?}"),
+        }
+        assert!(
+            fs::read_to_string(recorded.events()).expect("the log after the resume") == moved_log,
+            "`{field}`: the refused resume wrote in the log"
+        );
+        assert_eq!(
+            (source.adapter.runs().len(), source.adapter.reviews_run()),
+            (0, 0),
+            "`{field}`: the refused resume asked an adapter to build a command"
+        );
+    }
+    let moved = moved_entries(&private_before, &private_snapshot(&recorded.private));
+    assert!(
+        moved.is_empty(),
+        "a refused resume wrote in the run's private folder: {moved:?}"
+    );
+
+    fs_write(recorded.events(), &first_log).expect("the log that was accepted is back");
+    let (resumed, _) = resume_harness_inner(&accepted, &Harness::new(&source))
+        .expect("the resume with the record it accepted");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert_eq!(
+        source.adapter.runs().len(),
+        1,
+        "the control asked the adapter for the one attempt that was left"
+    );
+}
+
+/// The folder keeps the run's id, and the opening record in it names another run.
+pub(super) fn run_an_older_run_whose_record_names_another_run_is_refused_and_changes_nothing() {
+    let (tree, repo) = temp_engine_repo("otherrecord");
+    let (run_id, recorded) = unfinished_older_run(&repo, &private_root_for(&repo));
+    let other = "01KZTPR7B00000000000000002";
+    let log = fs::read_to_string(recorded.events()).expect("the log of the run");
+    fs_write(recorded.events(), with_opening_field(&log, "run_id", other))
+        .expect("the log with another run's id");
+    let source = fake(Effect::EditFile);
+    let before = private_snapshot(tree.path());
+
+    let answer = resume_with(&resume_options(&repo, &run_id), &source);
+
+    let moved = moved_entries(&before, &private_snapshot(tree.path()));
+    match answer {
+        Err(UpstrokeError::EventLog { path, message }) => {
+            assert_eq!(path, recorded.events(), "the error names the log");
+            assert_eq!(
+                message,
+                format!("run_started id `{other}` does not match directory `{run_id}`"),
+                "the error names both ids"
+            );
+        }
+        Err(error) => panic!("failed for another reason: {error}"),
+        Ok(report) => panic!("went on with another run's record: {report:?}"),
+    }
+    assert!(
+        moved.is_empty(),
+        "the refused resume wrote in the scratch tree: {moved:?}"
+    );
+    assert_eq!(
+        (source.adapter.runs().len(), source.adapter.reviews_run()),
+        (0, 0),
+        "the refused resume asked an adapter to build a command"
+    );
+}
+
 #[cfg(unix)]
 pub(super) fn run_an_older_run_goes_on_under_a_private_root_that_is_a_link_to_its_own() {
     let (tree, repo) = temp_engine_repo("linkgiven");

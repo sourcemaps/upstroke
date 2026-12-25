@@ -218,6 +218,12 @@ fn resume_refuses_missing_private_half() {
     records_and_barrier::resume_refuses_missing_private_half();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error() {
+    records_and_barrier::a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error();
+}
+
 #[test]
 fn resume_refuses_missing_or_disagreeing_owner_record() {
     records_and_barrier::resume_refuses_missing_or_disagreeing_owner_record();

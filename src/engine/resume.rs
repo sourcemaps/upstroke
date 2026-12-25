@@ -250,11 +250,14 @@ pub(super) fn resume_harness_inner_on(
     let events = events::read_all(&events_path, &mut warnings)?;
     let started = events::started_of(&events, &events_path)?;
     let effective_schema = events::ensure_supported_schema(started, &events, &events_path)?;
-    if started.plan_path != header.plan_path || started.config_path != header.config_path {
+    // The folder was accepted by a reading before `header`, and `header` chose the inputs above.
+    // All three have to hold the same opening record, because an older log has no digest to ask.
+    let accepted = opts.accepted_opening.as_ref().unwrap_or(header);
+    if started != header || started != accepted {
         return Err(refuse(
-            "this run's opening record changed while the resume was waiting for the worktree \
-             lease: it now names a different plan or config. Preserve this log for recovery and \
-             start a new run rather than continuing against a record that moved."
+            "this run's opening record changed after this resume first read it. No agent was \
+             started and no event was written. Preserve this log for recovery and start a new run \
+             rather than continuing against a record that moved."
                 .to_owned(),
         ));
     }

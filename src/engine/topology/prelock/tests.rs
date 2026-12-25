@@ -1593,6 +1593,14 @@ fn older_run_log(private_dir: &Path) -> String {
     format!("{started}\n")
 }
 
+/// The opening record that `log` holds now.
+fn opening_record_of(log: &Path) -> RunStarted {
+    let recorded = events::read_all(log, &mut Vec::new()).expect("the log is readable");
+    events::started_of(&recorded, log)
+        .expect("the log has an opening record")
+        .clone()
+}
+
 #[test]
 fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one() {
     use crate::workspace_manager::fixture;
@@ -1602,10 +1610,8 @@ fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one
     let checkout = tree.join("checkout");
     let home_root = tree.join("home").join(".upstroke");
     let private_dir = home_root.join("runs").join(RECORDED_RUN);
-    fixture::write_file(
-        &rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG),
-        older_run_log(&private_dir).as_bytes(),
-    );
+    let log = rundir::public_dir(&checkout, RECORDED_RUN).join(rundir::EVENT_LOG);
+    fixture::write_file(&log, older_run_log(&private_dir).as_bytes());
 
     let mut opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout);
     opts.config_path = Some(tree.join("other.toml"));
@@ -1623,10 +1629,12 @@ fn the_options_of_an_older_run_come_back_with_the_recorded_root_as_the_given_one
     );
     let mut expected = opts.clone();
     expected.private_root = Some(home_root.clone());
+    expected.accepted_opening = Some(opening_record_of(&log));
     assert_eq!(
         format!("{accepted:?}"),
         format!("{expected:?}"),
-        "the recorded root is the given one, and every other option is as it was"
+        "the recorded root is the given one, the opening record is the one in the log, and \
+         every other option is as it was"
     );
 
     let other_home = tree.join("other").join(".upstroke");
@@ -1665,6 +1673,7 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
     let first_log = older_run_log(&home_root.join("runs").join(RECORDED_RUN));
     let other_log = older_run_log(&other_half);
     fixture::write_file(&log, first_log.as_bytes());
+    let first_opening = opening_record_of(&log);
 
     let typed = RECORDED_RUN
         .get(..10)
@@ -1690,6 +1699,11 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
         accepted.private_root.as_deref(),
         Some(home_root.as_path()),
         "the resume goes on in the folder that was compared"
+    );
+    assert_eq!(
+        accepted.accepted_opening.as_ref(),
+        Some(&first_opening),
+        "the resume compares the opening record of the first reading"
     );
     assert_eq!(
         accepted.run_id, RECORDED_RUN,
@@ -1767,11 +1781,12 @@ fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
         let mut expected = opts.clone();
         expected.run_id = RECORDED_RUN.to_owned();
         expected.private_root = Some(recorded.clone());
+        expected.accepted_opening = Some(opening_record_of(&log));
         assert_eq!(
             format!("{accepted:?}"),
             format!("{expected:?}"),
-            "{what}: the full id and the recorded root are in place, and every other option is \
-             as it was"
+            "{what}: the full id, the recorded root and the opening record are in place, and \
+             every other option is as it was"
         );
     }
 

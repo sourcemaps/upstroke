@@ -241,6 +241,20 @@ fn a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind() {
 }
 
 // Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[test]
+fn an_older_run_whose_opening_record_changed_after_it_was_accepted_is_refused() {
+    run_directories::run_an_older_run_whose_opening_record_changed_after_it_was_accepted_is_refused(
+    );
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
+#[test]
+fn an_older_run_whose_record_names_another_run_is_refused_and_changes_nothing() {
+    run_directories::run_an_older_run_whose_record_names_another_run_is_refused_and_changes_nothing(
+    );
+}
+
+// Delete this test when no log of schema 1 to 3 can be resumed any more.
 #[cfg(unix)]
 #[test]
 fn an_older_run_goes_on_under_a_private_root_that_is_a_link_to_its_own() {
