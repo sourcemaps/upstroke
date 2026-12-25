@@ -37,8 +37,7 @@ pub(super) fn refuse_links_on_the_way(
                      repository can commit a link, so they stop at one. For a new run, move the \
                      link out of the checkout, and commit that change if Git tracks it. This \
                      version doesn't resume a run through this link, nor one whose run folder \
-                     isn't where it was when the run started. This command started no worker and \
-                     wrote nothing through it.",
+                     isn't where it was when the run started. This command started no worker.",
                     folder.display()
                 ),
             });
@@ -77,11 +76,10 @@ pub(super) fn refuse_links_on_the_way(
                 message: format!(
                     "`{}` is a link among upstroke's run folders. upstroke never makes one there, \
                      and a repository can commit one. A run and a resume clear away what stopped \
-                     starts left in these folders, and never go through a link for that. Move the \
+                     starts left in these folders, so they refuse a link they find there. Move the \
                      link out of the checkout. Where it stands in for a real file or folder, put \
                      the real one in its place. For a new run, commit that change if Git tracks \
-                     it. Then run the command again. This command started no worker and wrote \
-                     nothing through it.",
+                     it. Then run the command again. This command started no worker.",
                     entry.display()
                 ),
             });
@@ -98,8 +96,7 @@ pub(super) fn refuse_links_on_the_way(
                          repository can commit a link to a file it must not open. Move the link \
                          out of the checkout. Where it stands in for a real file or folder, put \
                          the real one in its place. For a new run, commit that change if Git \
-                         tracks it. Then run the command again. This command started no worker and \
-                         wrote nothing through it.",
+                         tracks it. Then run the command again. This command started no worker.",
                         inside.display()
                     ),
                 });

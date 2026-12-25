@@ -347,8 +347,7 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
                  repository can commit a link, so they stop at one. For a new run, move the link \
                  out of the checkout, and commit that change if Git tracks it. This version \
                  doesn't resume a run through this link, nor one whose run folder isn't where it \
-                 was when the run started. This command started no worker and wrote nothing \
-                 through it."
+                 was when the run started. This command started no worker."
             )),
             "{at}: {refused}"
         );
@@ -369,6 +368,47 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
             "{at}: {listed}"
         );
     }
+}
+
+/// PR819-RESUME-WRITES-THROUGH-ROOT-LINK-BEFORE-REFUSAL: a resume started below the root looks at the
+/// root's folders only once it holds its locks. Its lock files can then stand where a link at the root
+/// leads, so the refusal doesn't say that nothing was written.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_root() {
+    let (_tree, repo) = temp_engine_repo("topology-resume-root-link");
+    let mut opts = topology_options(&repo);
+    opts.repo_root = repo.join("real").join("sub");
+    opts.plan_path = opts.repo_root.join("plan.md");
+    fs_create_dir_all(&opts.repo_root).expect("a folder below the root");
+    fs_rename(repo.join("plan.md"), &opts.plan_path).expect("the plan, moved there");
+    commit_all(&repo);
+    let stub = TopologyStub::new(TOPOLOGY_STUB_EDIT, 1);
+    let source = SharedTopologyStubs(std::sync::Arc::new(stub));
+    let run_id = parked_and_answered(&opts, &source);
+    let public = rundir::public_dir(&opts.repo_root, &run_id);
+    let locks = ["cleanup.lock", "run.lock"].map(|name| public.join(name));
+    for lock in &locks {
+        fs_remove_file(lock).expect("a lock file of the parked run");
+    }
+    fs_rename(repo.join(".upstroke"), repo.join("moved")).expect("the root's own folder");
+    fs_symlink("real", repo.join(".upstroke")).expect("the link");
+
+    let before = private_snapshot(&repo);
+    let mut resume = resume_options(&opts.repo_root, &run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source)
+        .expect_err("the link is refused")
+        .to_string();
+    assert!(refused.contains("/.upstroke` is a link. "), "{refused}");
+    assert!(
+        refused.ends_with(" This command started no worker."),
+        "{refused}"
+    );
+    let made = locks.map(|lock| {
+        let place = lock.strip_prefix(&repo).expect("in the checkout");
+        format!("created {}", place.display())
+    });
+    assert_eq!(moved_entries(&before, &private_snapshot(&repo)), made);
 }
 
 /// PR819-RUN-LOCK-SYMLINK-CREATE and PR819-SCHEMA4-LINK-REFUSAL-CITES-RUN-BRANCH, the resume of a
@@ -514,10 +554,10 @@ pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes
 #[cfg(unix)]
 const AMONG_THE_RUN_FOLDERS: &str = "/.upstroke/runs/x` is a link among upstroke's run folders. \
     upstroke never makes one there, and a repository can commit one. A run and a resume clear away \
-    what stopped starts left in these folders, and never go through a link for that. Move the link \
-    out of the checkout. Where it stands in for a real file or folder, put the real one in its \
-    place. For a new run, commit that change if Git tracks it. Then run the command again. This \
-    command started no worker and wrote nothing through it.";
+    what stopped starts left in these folders, so they refuse a link they find there. Move the \
+    link out of the checkout. Where it stands in for a real file or folder, put the real one in \
+    its place. For a new run, commit that change if Git tracks it. Then run the command again. \
+    This command started no worker.";
 
 /// Puts a link `x` among the run folders of `repo`, and gives back that link and the folder it leads
 /// to. The folder holds a file of the user's and the marker of a start of `x` that stopped early.
@@ -544,8 +584,9 @@ fn link_among_the_run_folders(tree: &Path, repo: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// PR819-LINK-IN-A-RUN-FOLDER-DROPS-THE-LEASE: a process that opens and closes the file of its own
-/// lock loses the lock, and `run` and `resume` open files in every run folder while they hold the
-/// checkout's. So the look comes before that lock is taken.
+/// lock loses the lock, and `run` and `resume` open files in every run folder below the folder they
+/// were started in while they hold the checkout's. So the look at those comes before that lock is
+/// taken.
 #[cfg(unix)]
 pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased() {
     let refusal = |name: &str| {
@@ -555,7 +596,7 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
              repository can commit a link to a file it must not open. Move the link out of the \
              checkout. Where it stands in for a real file or folder, put the real one in its \
              place. For a new run, commit that change if Git tracks it. Then run the command \
-             again. This command started no worker and wrote nothing through it."
+             again. This command started no worker."
         )
     };
     let put = |repo: &Path, name: &str| {

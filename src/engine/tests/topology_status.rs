@@ -349,6 +349,12 @@ fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes_nothing_th
 
 #[cfg(unix)]
 #[test]
+fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_root() {
+    checkout_and_lease::a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_root();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased() {
     checkout_and_lease::a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased();
 }

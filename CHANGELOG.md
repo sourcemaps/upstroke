@@ -194,10 +194,11 @@
   except an empty file. A repository could commit a link there, or at `.upstroke`, and have a file
   of yours replaced by a single `*`. Both now refuse a link there, and a file without `*` or one
   they can't read. They also refuse a link at `.upstroke`, at `.upstroke/runs` or among the run
-  folders there or directly in one of them, and a resume refuses one in the run's own folder:
-  through it upstroke could write or remove files elsewhere, or lose its lock on the checkout, so
-  that a second `run` there was not refused. This version doesn't resume a run through such a
-  link, nor one whose run folder isn't where it was when the run started. Both also stop at a run
+  folders there or directly in one of them, in the folder they were started in and at the
+  checkout's root, and a resume refuses one in the run's own folder: through it upstroke could
+  write or remove files elsewhere, or lose its lock on the checkout, so that a second `run` there
+  was not refused. This version doesn't resume a run through such a link, nor one whose run
+  folder isn't where it was when the run started. Both also stop at a run
   folder they can't list, a finished run's included; before, such a folder could be passed over. A
   resume also refuses a run whose private folder lies in the checkout; `run` doesn't look for that,
   so a run can start there that can't be resumed. `run` also refuses a plan, settings file or
