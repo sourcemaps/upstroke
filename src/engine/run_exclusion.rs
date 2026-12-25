@@ -12,12 +12,13 @@ use crate::error::UpstrokeError;
 use crate::rundir;
 use crate::workspace::Workspace;
 
-/// What a refused `upstroke run` tells the user to do. Only a clean checkout starts a run.
-pub(super) const BEFORE_A_RUN: &str =
-    "Move it out of the checkout, and commit that change if Git tracks it.";
+/// What has to hold before `upstroke run` goes on past the ignore file.
+pub(super) const BEFORE_A_RUN: &str = "A run starts only when nothing stands there, or an empty \
+     file, or a plain UTF-8 file with a `*` in it.";
 
-/// What a refused resume tells the user to do.
-pub(super) const BEFORE_A_RESUME: &str = "Move it out of the checkout, then resume again.";
+/// What has to hold before a resume goes on past it.
+pub(super) const BEFORE_A_RESUME: &str = "A resume goes on only when nothing stands there, or an \
+     empty file, or a plain UTF-8 file with a `*` in it.";
 
 /// Refuses a link at `.upstroke` or `.upstroke/runs` in `checkout`, one among the run folders there
 /// or directly in one of them and, for a resume of `run`, one at that run's folder or anywhere in it.
@@ -34,10 +35,9 @@ pub(super) fn refuse_links_on_the_way(
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a link. A run and a resume write and remove files there, and a \
-                     repository can commit a link, so they stop at one. For a new run, move the \
-                     link out of the checkout, and commit that change if Git tracks it. This \
-                     version doesn't resume a run through this link, nor one whose run folder \
-                     isn't where it was when the run started. This command started no worker.",
+                     repository can commit a link, so they stop at one. A run can be resumed only \
+                     with its folder where it was when the run started. This command started no \
+                     worker.",
                     folder.display()
                 ),
             });
@@ -55,10 +55,10 @@ pub(super) fn refuse_links_on_the_way(
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a link at or inside the run's own folder, and upstroke never makes \
-                     one there. Move it, and any other link anywhere in that folder, out of the \
-                     checkout. Where a link stands in for a real file or folder, put the real \
-                     one in its place. Then resume again. This command started no worker and \
-                     wrote nothing through it.",
+                     one there. A resume opens and writes files in that folder, and a repository \
+                     can commit a link, so it stops at one. A run can be resumed only with its \
+                     folder where it was when the run started, its log and plan in it, and no \
+                     link. This command started no worker and wrote nothing through it.",
                     path.display()
                 ),
             });
@@ -76,10 +76,9 @@ pub(super) fn refuse_links_on_the_way(
                 message: format!(
                     "`{}` is a link among upstroke's run folders. upstroke never makes one there, \
                      and a repository can commit one. A run and a resume clear away what stopped \
-                     starts left in these folders, so they refuse a link they find there. Move the \
-                     link out of the checkout. Where it stands in for a real file or folder, put \
-                     the real one in its place. For a new run, commit that change if Git tracks \
-                     it. Then run the command again. This command started no worker.",
+                     starts left in these folders, so they refuse a link they find there. A run \
+                     can be resumed only with its folder where it was when the run started. This \
+                     command started no worker.",
                     entry.display()
                 ),
             });
@@ -93,10 +92,9 @@ pub(super) fn refuse_links_on_the_way(
                     message: format!(
                         "`{}` is a link in a run's folder, and upstroke never makes one there. \
                          upstroke opens files in these folders, its lock files among them, and a \
-                         repository can commit a link to a file it must not open. Move the link \
-                         out of the checkout. Where it stands in for a real file or folder, put \
-                         the real one in its place. For a new run, commit that change if Git \
-                         tracks it. Then run the command again. This command started no worker.",
+                         repository can commit a link to a file it must not open. A run can be \
+                         resumed only with its folder where it was when the run started, its log \
+                         and plan in it, and no link. This command started no worker.",
                         inside.display()
                     ),
                 });

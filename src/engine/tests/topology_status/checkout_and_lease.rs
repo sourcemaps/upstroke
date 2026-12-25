@@ -159,8 +159,8 @@ fn commit_all(repo: &Path) {
 }
 
 /// RUN-EXCLUSION-WRITES-THROUGH-A-COMMITTED-LINK, the fresh run: a repository that commits a link
-/// at `.upstroke/.gitignore` gets no byte written where the link leads. Repaired as the refusal says,
-/// the repository runs.
+/// at `.upstroke/.gitignore` gets no byte written where the link leads. With the link gone, the
+/// repository runs.
 #[cfg(unix)]
 pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_it_leads_to() {
     for shape in ["relative", "absolute", "leading nowhere"] {
@@ -203,13 +203,13 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
         assert!(
             refused.contains(
                 "ignore file: it is a link. upstroke writes that file only where it is missing or \
-                 empty. Move it out of the checkout, and commit that change if Git tracks it. This \
-                 command started no worker and left that file as it was."
+                 empty. A run starts only when nothing stands there, or an empty file, or a plain \
+                 UTF-8 file with a `*` in it. This command started no worker and left that file as \
+                 it was."
             ),
             "{shape}: {refused}"
         );
-        fs_rename(&exclusion, tree.path().join("moved"))
-            .expect("the link, moved out as the refusal says");
+        fs_rename(&exclusion, tree.path().join("moved")).expect("the link, moved out");
         commit_all(&repo);
         let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
             .expect("the repaired repository runs");
@@ -252,8 +252,8 @@ fn answered_schema_4_run(tag: &str) -> (ScratchTree, PathBuf, SharedTopologyStub
 }
 
 /// The same defect through a schema-4 resume, with the link put there while the run was parked, and
-/// perhaps committed. Once the link is moved out, as the refusal says, the same resume completes
-/// the run, also when nobody commits that.
+/// perhaps committed. Once the link is gone, the same resume completes the run, also when nobody
+/// commits that.
 #[cfg(unix)]
 pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked() {
     for tracked in [false, true] {
@@ -277,8 +277,9 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
         assert!(
             refused.contains(
                 "ignore file: it is a link. upstroke writes that file only where it is missing or \
-                 empty. Move it out of the checkout, then resume again. This command started no \
-                 worker and left that file as it was."
+                 empty. A resume goes on only when nothing stands there, or an empty file, or a \
+                 plain UTF-8 file with a `*` in it. This command started no worker and left that \
+                 file as it was."
             ),
             "{refused}"
         );
@@ -344,17 +345,14 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         assert!(
             refused.contains(&format!(
                 "{at}` is a link. A run and a resume write and remove files there, and a \
-                 repository can commit a link, so they stop at one. For a new run, move the link \
-                 out of the checkout, and commit that change if Git tracks it. This version \
-                 doesn't resume a run through this link, nor one whose run folder isn't where it \
-                 was when the run started. This command started no worker."
+                 repository can commit a link, so they stop at one. A run can be resumed only with \
+                 its folder where it was when the run started. This command started no worker."
             )),
             "{at}: {refused}"
         );
         assert!(stub.built().is_empty(), "{at}: no worker was built");
 
-        fs_rename(&link, tree.path().join("moved"))
-            .expect("the link, moved out as the refusal says");
+        fs_rename(&link, tree.path().join("moved")).expect("the link, moved out");
         commit_all(&repo);
         let report =
             run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
@@ -413,10 +411,20 @@ pub(super) fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_roo
 
 /// PR819-RUN-LOCK-SYMLINK-CREATE and PR819-SCHEMA4-LINK-REFUSAL-CITES-RUN-BRANCH, the resume of a
 /// schema-4 run: files in its folder, two links at once, and the folder itself, as links. Each
-/// refusal names one link. Once all are moved out, and the real folder is back, as the refusal
-/// says, the same resume completes the run.
+/// refusal names one link. Once all are gone, and the real folder is back, the same resume completes
+/// the run. A link elsewhere that leads to the run's folder stops only a resume started there.
 #[cfg(unix)]
 pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it() {
+    let says = |link: &Path| {
+        format!(
+            "`{}` is a link at or inside the run's own folder, and upstroke never makes one there. \
+             A resume opens and writes files in that folder, and a repository can commit a link, \
+             so it stops at one. A run can be resumed only with its folder where it was when the \
+             run started, its log and plan in it, and no link. This command started no worker and \
+             wrote nothing through it.",
+            link.display()
+        )
+    };
     let cases: [&[&str]; 5] = [
         &["run.lock"],
         &["cleanup.lock"],
@@ -455,16 +463,7 @@ pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_not
             let refused = answered.expect_err("a link is refused").to_string();
             let named = left
                 .iter()
-                .position(|link| {
-                    refused.contains(&format!(
-                        "`{}` is a link at or inside the run's own folder, and upstroke never makes \
-                         one there. Move it, and any other link anywhere in that folder, out of the \
-                         checkout. Where a link stands in for a real file or folder, put the real \
-                         one in its place. Then resume again. This command started no worker and \
-                         wrote nothing through it.",
-                        link.display()
-                    ))
-                })
+                .position(|link| refused.contains(&says(link)))
                 .unwrap_or_else(|| panic!("{at:?}: {refused}"));
             fs_remove_file(left.remove(named)).expect("the link, moved out");
         }
@@ -475,6 +474,23 @@ pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_not
         assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
         until_released(&repo, &run_id);
     }
+
+    let (_tree, repo, source, run_id) = answered_schema_4_run("topology-lock-link");
+    let below = repo.join("below");
+    let link = rundir::public_dir(&below, &run_id);
+    fs_create_dir_all(rundir::runs_root(&below)).expect("run folders below the root");
+    fs_symlink(rundir::public_dir(&repo, &run_id), &link).expect("the link");
+    let mut resume = resume_options(&below, &run_id);
+    resume.private_root = None;
+    let refused = resume_with(&resume, &source)
+        .expect_err("the link is refused")
+        .to_string();
+    assert!(refused.contains(&says(&link)), "{refused}");
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let report = resume_with(&resume, &source).expect("the run goes on where it was made");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    until_released(&repo, &run_id);
 }
 
 /// PR819-LINK-AMONG-RUN-FOLDERS-CENSUS-DELETION: a link among the run folders, and a marker where it
@@ -507,8 +523,7 @@ pub(super) fn a_run_refuses_a_committed_link_among_the_run_folders_and_removes_n
         );
         assert!(stub.built().is_empty(), "no worker was built");
 
-        fs_rename(&link, tree.path().join("the link"))
-            .expect("the link, moved out as the refusal says");
+        fs_rename(&link, tree.path().join("the link")).expect("the link, moved out");
         commit_all(&repo);
         let report =
             run_with(&opts, &BorrowedObserved(&stub)).expect("the repaired repository runs");
@@ -538,8 +553,7 @@ pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes
         let refused = answered.expect_err("the link is refused").to_string();
         assert!(refused.contains(AMONG_THE_RUN_FOLDERS), "{refused}");
 
-        fs_rename(&link, tree.path().join("moved"))
-            .expect("the link, moved out as the refusal says");
+        fs_rename(&link, tree.path().join("moved")).expect("the link, moved out");
         assert_eq!(
             status_of(&repo).is_empty(),
             !tracked,
@@ -554,10 +568,9 @@ pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes
 #[cfg(unix)]
 const AMONG_THE_RUN_FOLDERS: &str = "/.upstroke/runs/x` is a link among upstroke's run folders. \
     upstroke never makes one there, and a repository can commit one. A run and a resume clear away \
-    what stopped starts left in these folders, so they refuse a link they find there. Move the \
-    link out of the checkout. Where it stands in for a real file or folder, put the real one in \
-    its place. For a new run, commit that change if Git tracks it. Then run the command again. \
-    This command started no worker.";
+    what stopped starts left in these folders, so they refuse a link they find there. A run can be \
+    resumed only with its folder where it was when the run started. This command started no \
+    worker.";
 
 /// Puts a link `x` among the run folders of `repo`, and gives back that link and the folder it leads
 /// to. The folder holds a file of the user's and the marker of a start of `x` that stopped early.
@@ -593,10 +606,9 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
         format!(
             "/.upstroke/runs/x/{name}` is a link in a run's folder, and upstroke never makes one \
              there. upstroke opens files in these folders, its lock files among them, and a \
-             repository can commit a link to a file it must not open. Move the link out of the \
-             checkout. Where it stands in for a real file or folder, put the real one in its \
-             place. For a new run, commit that change if Git tracks it. Then run the command \
-             again. This command started no worker."
+             repository can commit a link to a file it must not open. A run can be resumed only \
+             with its folder where it was when the run started, its log and plan in it, and no \
+             link. This command started no worker."
         )
     };
     let put = |repo: &Path, name: &str| {
@@ -623,8 +635,7 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
             "{name}: the refusal comes before the lock on the checkout"
         );
 
-        fs_rename(&link, tree.path().join("moved"))
-            .expect("the link, moved out as the refusal says");
+        fs_rename(&link, tree.path().join("moved")).expect("the link, moved out");
         fs_write(rundir::runs_root(&repo).join(".DS_Store"), "").expect("a stray file");
         commit_all(&repo);
         let report =
@@ -644,7 +655,7 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
         .to_string();
     assert!(refused.contains(&refusal("cleanup.lock")), "{refused}");
     assert_eq!(fs::read(&log).expect("the run's log"), before, "no worker");
-    fs_rename(&link, tree.path().join("moved")).expect("the link, moved out as the refusal says");
+    fs_rename(&link, tree.path().join("moved")).expect("the link, moved out");
     let report = resume_with(&resume, &source).expect("the resume completes the run");
     assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
     until_released(&repo, &run_id);
@@ -700,6 +711,24 @@ pub(super) fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
         );
         until_released(&repo, &report.run_id);
     }
+
+    // A loop, a way through a file and a name that is too long: nobody can open these manifests, and
+    // they stop no run.
+    let (_tree, repo) = temp_engine_repo("topology-lease-unopened");
+    let too_long = "x".repeat(300);
+    for (name, target) in [
+        ("Cargo.toml", "Cargo.toml"),
+        ("go.mod", "README.md/x"),
+        ("package.json", too_long.as_str()),
+    ] {
+        fs_symlink(target, repo.join(name)).expect("the link");
+    }
+    commit_all(&repo);
+    let stub = ObservedStub::new(0);
+    let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
+        .expect("these manifests stop no run");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    until_released(&repo, &report.run_id);
 }
 
 /// PR819-RESUME-PRIVATE-FOLDER-IN-THE-CHECKOUT: a repository can commit a run together with the

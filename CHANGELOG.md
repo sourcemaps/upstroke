@@ -202,7 +202,9 @@
   folder they can't list, a finished run's included; before, such a folder could be passed over. A
   resume also refuses a run whose private folder lies in the checkout; `run` doesn't look for that,
   so a run can start there that can't be resumed. `run` also refuses a plan, settings file or
-  project manifest that leads to that lock's file.
+  project manifest that leads to that lock's file. On Linux and macOS it also refuses one if an
+  error, such as a failed disk read, leaves open whether reading it would open that file. A manifest
+  that isn't there stops nothing, as before.
 - `upstroke resume` now refuses a run of event schema 1 to 3 before it takes a lock or writes a
   file. A repository can commit such a run, and its resume wrote and deleted files where the run's
   log and links led. Start a new run. `status` and `export-decisions` still read such a run; the
