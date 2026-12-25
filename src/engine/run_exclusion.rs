@@ -13,7 +13,8 @@ use crate::rundir;
 use crate::workspace::Workspace;
 
 /// What a refused `upstroke run` tells the user to do. Only a clean checkout starts a run.
-pub(super) const BEFORE_A_RUN: &str = "Remove it, and commit that change if Git tracks it.";
+pub(super) const BEFORE_A_RUN: &str =
+    "Move it out of the checkout, and commit that change if Git tracks it.";
 
 /// What a refused resume tells the user to do.
 pub(super) const BEFORE_A_RESUME: &str = "Move it out of the checkout, then resume again.";
@@ -32,12 +33,12 @@ pub(super) fn refuse_links_on_the_way(
         if standing_at(&folder)?.is_some_and(|kind| kind.is_symlink()) {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "`{}` is a link. upstroke keeps a run's files in the checkout and never \
-                     writes or removes them through a link, because a repository can commit one. \
-                     For a new run, remove the link, and commit that change if Git tracks it. A \
-                     run that was started through the link can't be resumed here by this version, \
-                     with or without the link. This command started no worker and wrote nothing \
-                     through it.",
+                    "`{}` is a link. upstroke keeps a run's files in the checkout and never writes \
+                     or removes them through a link, because a repository can commit one. For a \
+                     new run, remove the link, and commit that change if Git tracks it. This \
+                     version doesn't resume a run through this link, nor one whose run folder \
+                     isn't where it was when the run started. This command started no worker and \
+                     wrote nothing through it.",
                     folder.display()
                 ),
             });

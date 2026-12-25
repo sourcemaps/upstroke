@@ -203,12 +203,13 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
         assert!(
             refused.contains(
                 "ignore file: it is a link. upstroke writes that file only where it is missing or \
-                 empty. Remove it, and commit that change if Git tracks it. This command started no \
-                 worker and left that file as it was."
+                 empty. Move it out of the checkout, and commit that change if Git tracks it. This \
+                 command started no worker and left that file as it was."
             ),
             "{shape}: {refused}"
         );
-        fs_remove_file(&exclusion).expect("the link, removed as the refusal says");
+        fs_rename(&exclusion, tree.path().join("moved"))
+            .expect("the link, moved out as the refusal says");
         commit_all(&repo);
         let report = run_with(&topology_options(&repo), &BorrowedObserved(&stub))
             .expect("the repaired repository runs");
@@ -342,11 +343,11 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         let refused = answered.expect_err("the link is refused").to_string();
         assert!(
             refused.contains(&format!(
-                "{at}` is a link. upstroke keeps a run's files in the checkout and never writes \
-                 or removes them through a link, because a repository can commit one. For a new \
-                 run, remove the link, and commit that change if Git tracks it. A run that was \
-                 started through the link can't be resumed here by this version, with or without \
-                 the link. This command started no worker and wrote nothing through it."
+                "{at}` is a link. upstroke keeps a run's files in the checkout and never writes or \
+                 removes them through a link, because a repository can commit one. For a new run, \
+                 remove the link, and commit that change if Git tracks it. This version doesn't \
+                 resume a run through this link, nor one whose run folder isn't where it was when \
+                 the run started. This command started no worker and wrote nothing through it."
             )),
             "{at}: {refused}"
         );
