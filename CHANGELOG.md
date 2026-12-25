@@ -186,6 +186,11 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- `upstroke resume` now refuses a run of event schema 1 to 3 before it takes a lock or writes a
+  file. A repository can commit such a run, and its resume wrote and deleted files where the run's
+  log and links led. Start a new run. `status` and `export-decisions` still read such a run; the
+  `resume` that `status` may name for it is refused. Other entries of this section that speak of
+  resuming such a run are about builds before this change.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
