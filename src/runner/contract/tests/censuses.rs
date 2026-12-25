@@ -1274,14 +1274,17 @@ fn every_production_command_spec_payload_is_classified() {
         (
             "src/workspace.rs",
             1,
-            8,
+            9,
             0,
             "authoritative Git, which DESIGN.md:612 keeps off the boundary \
              entirely: `std::process::Command` methods on git invocations, \
-             not a CommandSpec. Of the eight `.env(`, four are the fixed \
-             author and committer identity on `commit-tree`, two are on \
+             not a CommandSpec. Of the nine `.env(`, four are the fixed \
+             author and committer identity on `commit-tree`, three are on \
              `git_command`, the builder every Git child of this module \
-             comes from: `NO_REPLACEMENT_OBJECTS` on every child, and, on \
+             comes from: `NO_REPLACEMENT_OBJECTS` on every child, an empty \
+             `GIT_ALLOW_PROTOCOL` on every child, so that a fetch for an \
+             object a partial clone lacks starts no transport and no program \
+             of the user's, and, on \
              a child in a work tree the engine made, the absolute path an \
              inherited `GIT_COMMON_DIR` that is not absolute names at the \
              started checkout; and two are `GIT_INDEX_FILE` on the two \

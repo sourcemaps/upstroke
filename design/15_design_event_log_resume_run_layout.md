@@ -394,15 +394,21 @@ starts a program, and a user's list can name that one. So every Git command of t
 path's too, sets that list to Git for Windows' own default. No Git command of the engine is given
 `GIT_ASK_YESNO` or `GIT_STRACE_COMMANDS`, by which Git for Windows starts a program that the
 environment names. Where Git would ask whether to try a deletion or a rename again, it takes "no",
-and the command fails. Which Git runs (`PATH`, `GIT_EXEC_PATH`) stays the operator's choice. How Git
-syncs (`core.fsyncMethod`) stays the user's setting (§19). The commands that can reach a hook run
-without any. `core.hooksPath` points at an empty directory, which keeps out the hooks of a hooks
-directory. Git 2.54 and later also take hooks from the configuration, so the engine reads their
-names right before each such command, at the managed base too, and switches each one off
-(`hook.<name>.enabled=false`), and with them the five events its commands can reach
-(`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names count: a
-hook that is configured between the read and the command, or that only the configuration of a
-worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
+and the command fails. Which Git runs (`PATH`, `GIT_EXEC_PATH`) stays the operator's choice. Every
+Git command of the engine has `fetch.bundleURI` empty, because a Git that does not know
+`GIT_NO_LAZY_FETCH` would read a user's address there. The commands of `src/workspace.rs`, the
+capture's among them, have `GIT_ALLOW_PROTOCOL` empty too, but `GIT_NO_LAZY_FETCH` is taken from
+them: with it, Git 2.54 and 2.55 report no filter when the content of an attributes file is missing.
+Without it Git fails and names the object. A filter question Git cannot answer is a refusal, and in
+a capture it parks the task. These commands start neither the program of `core.alternateRefsCommand`
+nor one for signatures. How Git syncs (`core.fsyncMethod`) stays the user's setting (§19). The
+commands that can reach a hook run without any. `core.hooksPath` points at an empty directory, which
+keeps out the hooks of a hooks directory. Git 2.54 and later also take hooks from the configuration,
+so the engine reads their names right before each such command, at the managed base too, and
+switches each one off (`hook.<name>.enabled=false`), and with them the five events its commands can
+reach (`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names
+count: a hook that is configured between the read and the command, or that only the configuration of
+a worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
 switched off by name, and the command fails before Git runs, on every version of Git.
 
 **Repositories and configured programs in a slot.** The engine's own Git runs on the host under

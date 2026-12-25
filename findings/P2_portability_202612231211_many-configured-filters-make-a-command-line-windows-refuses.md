@@ -27,7 +27,9 @@ Found by the frontier review pass on #801 at `949e45ea`, by reading the code.
 ## Note
 
 The length is calculated from the settings' text. It was not run on Windows. `CHANGELOG.md`
-names the limit.
+names the limit. Just below that limit Git starts, but a Git that it starts itself could miss the
+last switches, because each takes one character more in the variable that carries them (read, not
+run). `core.hooksPath` and the five hook events come first.
 
 ## Why it is accepted
 

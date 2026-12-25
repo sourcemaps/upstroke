@@ -2133,6 +2133,208 @@ fn every_git_command_goes_without_the_variables_that_name_a_program() {
     }
 }
 
+/// A capture fetches no object that a partial clone lacks, so no program the
+/// remote names and no hook runs for a fetch. The clone here was filled without
+/// Git: its one file was written by hand and `git reset` matched the index to
+/// it, so the file's content is not in the store. The capture's diff of a
+/// change to that file needs it, fails, and names it. Plain Git, asked for the
+/// same content, starts the remote's program.
+///
+/// The program shows the fetch on every version of Git. The hook could run
+/// only with one that takes hooks from the configuration (2.54 and later).
+#[cfg(unix)]
+#[test]
+fn a_capture_fetches_no_object_a_partial_clone_lacks() {
+    let (tree, origin) = temp_repo("no-fetch-origin");
+    run_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    run_git(
+        tree.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            "partial",
+        ],
+    );
+    let partial = tree.path().join("partial");
+    test_fixture::write_file(partial.join("README.md"), "seed\n").expect("the file, by hand");
+    run_git(&partial, &["reset", "-q"]);
+    let lacking = String::from_utf8(run_git(&partial, &["rev-parse", "HEAD:README.md"]))
+        .expect("an object id is ASCII");
+    let marker = tree.path().join("program-ran");
+    let program = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    for (key, value) in [
+        ("remote.origin.uploadpack", program.as_str()),
+        ("hook.late.event", "reference-transaction"),
+        ("hook.late.command", program.as_str()),
+    ] {
+        run_git(&partial, &["config", key, value]);
+    }
+
+    let ws = Workspace::open(&partial).expect("open");
+    test_fixture::write_file(partial.join("README.md"), "changed\n").expect("a change");
+    let refused = ws
+        .capture_diff()
+        .expect_err("the old content is not there")
+        .to_string();
+    assert!(refused.contains(lacking.trim()), "{refused}");
+    assert!(!marker.exists(), "a program ran for the engine's Git");
+
+    let plain = wm_fixture::git_out(&partial, &["cat-file", "blob", lacking.trim()]);
+    assert!(
+        !plain.status.success() && marker.exists(),
+        "plain Git starts the remote's program: {plain:?}"
+    );
+}
+
+/// Every Git command of this module, in each of its three scopes, may start no
+/// transport, goes without the variable that hides a missing object, and has
+/// the user's program for alternate references and address for bundles off.
+#[test]
+fn every_git_command_is_kept_from_a_transport_and_told_of_a_missing_object() {
+    let (_tree, repo) = temp_repo("no-transport");
+    for scope in [
+        GitScope::Checkout,
+        GitScope::Registry,
+        GitScope::WorkTree { checkout: &repo },
+    ] {
+        let command = git_command(&repo, scope);
+        let envs: Vec<_> = command.get_envs().collect();
+        for wanted in [
+            (OsStr::new("GIT_ALLOW_PROTOCOL"), Some(OsStr::new(""))),
+            (OsStr::new("GIT_NO_LAZY_FETCH"), None),
+        ] {
+            assert!(
+                envs.contains(&wanted),
+                "{scope:?} lacks {wanted:?}: {envs:?}"
+            );
+        }
+        for switch in ["core.alternateRefsCommand=true", "fetch.bundleURI="] {
+            assert!(
+                command.get_args().any(|arg| arg == switch),
+                "{scope:?} lacks {switch}"
+            );
+        }
+    }
+}
+
+/// Where Git cannot read an attributes file, because a partial clone lacks its
+/// content, the check refuses and names the object. It neither fetches nor
+/// takes the file for one without a filter. A file that stands in the worktree
+/// is read first, so nothing is missing then.
+#[cfg(unix)]
+#[test]
+fn an_attributes_file_that_cannot_be_read_is_refused() {
+    let (tree, origin) = temp_repo("lacking-attributes");
+    let attributes = origin.join(".gitattributes");
+    test_fixture::write_file(&attributes, "*.txt filter=evil\n").expect("a filter");
+    test_fixture::write_file(origin.join("a.txt"), "a\n").expect("a file under it");
+    commit_all(&origin, "a filter");
+    test_fixture::write_file(&attributes, "*.md -text\n").expect("no filter");
+    commit_all(&origin, "no filter");
+    for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+        run_git(&origin, &["config", key, "true"]);
+    }
+    let url = format!("file://{}", origin.display());
+    run_git(
+        tree.path(),
+        &["clone", "-q", "--filter=blob:none", &url, "partial"],
+    );
+    let partial = tree.path().join("partial");
+    let lacking = object_of(&partial, "HEAD~1:.gitattributes");
+    let earlier = object_of(&partial, "HEAD~1^{tree}");
+    let marker = tree.path().join("program-ran");
+    let program = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    run_git(&partial, &["config", "remote.origin.uploadpack", &program]);
+    run_git(&partial, &["read-tree", "HEAD~1"]);
+
+    let ws = Workspace::open(&partial).expect("open");
+    assert_eq!(
+        ws.capture_problem(&ManifestName::Absent)
+            .expect("the worktree's file answers"),
+        None
+    );
+    test_fixture::remove_file(partial.join(".gitattributes")).expect("the file goes");
+    for answer in [
+        ws.capture_problem(&ManifestName::Absent),
+        ws.tree_input_problem(&earlier),
+    ] {
+        let problem = answer.expect("no error").expect("a refusal");
+        assert!(problem.contains(&lacking), "{problem}");
+    }
+    assert!(!marker.exists(), "a program ran for the engine's Git");
+
+    let plain = wm_fixture::git_out(&partial, &["check-attr", "filter", "--", "a.txt"]);
+    assert!(
+        !plain.status.success() && marker.exists(),
+        "plain Git starts the remote's program: {plain:?}"
+    );
+}
+
+/// Neither reading a commit's subject nor making a commit starts the program
+/// the configuration names for signatures. Plain Git starts it.
+#[cfg(unix)]
+#[test]
+fn no_signature_program_starts_for_a_commit_read_or_made_here() {
+    let (tree, repo) = temp_repo("signature-program");
+    let marker = tree.path().join("program-ran");
+    let program = tree.path().join("signer");
+    let script = format!(
+        "#!/bin/sh\nprintf 'ran\\n' >> '{}'\nexit 1\n",
+        marker.display()
+    );
+    test_fixture::write_file(&program, script).expect("the program");
+    make_executable(&program);
+    let raw = tree.path().join("signed-commit");
+    let person = "t <t@t.invalid> 1 +0000";
+    let tree_oid = object_of(&repo, "HEAD^{tree}");
+    let commit = [
+        format!("tree {tree_oid}"),
+        format!("author {person}"),
+        format!("committer {person}"),
+        "gpgsig -----BEGIN PGP SIGNATURE-----".to_owned(),
+        " ".to_owned(),
+        " c2lnbmVk".to_owned(),
+        " -----END PGP SIGNATURE-----".to_owned(),
+        String::new(),
+        "a signed commit\n".to_owned(),
+    ]
+    .join("\n");
+    test_fixture::write_file(&raw, commit).expect("a signed commit, by hand");
+    let raw = raw.to_str().expect("a UTF-8 path");
+    let signed = String::from_utf8(run_git(&repo, &["hash-object", "-t", "commit", "-w", raw]))
+        .expect("an object id is ASCII");
+    let signed = signed.trim();
+    let program = program.to_str().expect("a UTF-8 path");
+    for (key, value) in [
+        ("gpg.program", program),
+        ("log.showSignature", "true"),
+        ("commit.gpgSign", "true"),
+    ] {
+        run_git(&repo, &["config", key, value]);
+    }
+
+    let ws = Workspace::open(&repo).expect("open");
+    assert_eq!(
+        ws.commit_subject(signed).expect("its subject"),
+        "a signed commit"
+    );
+    test_fixture::write_file(repo.join("README.md"), "changed\n").expect("a change");
+    ws.capture_diff().expect("staged");
+    ws.commit("made here")
+        .expect("a commit without a signature");
+    assert!(
+        !marker.exists(),
+        "the signature program ran for the engine's Git"
+    );
+
+    wm_fixture::git_out(&repo, &["log", "-1", "--format=%s", signed]);
+    assert!(marker.exists(), "plain Git starts the signature program");
+}
+
 /// The two commands that make a gate worktree and look at it switch the
 /// configured hooks off, on every version of Git: a program Git starts
 /// inherits what `-c` set, so the filter over the repository's `README.md`

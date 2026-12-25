@@ -83,6 +83,25 @@ const REPLACE_REFS_REFUSED: [&str; 2] = ["-c", "core.useReplaceRefs=false"];
 /// which carries a command's `-c` switches to the Git it starts.
 const CHILD_SWITCHES_KEPT: [&str; 2] = ["-c", "core.unsetEnvVars=PERL5LIB"];
 
+/// Two programs or addresses of the user's that a command here never needs.
+/// Git asks the first for the references of each alternate object store, and
+/// `true` prints none. An empty `fetch.bundleURI` is off; a `git fetch` reads
+/// it before it asks whether a transport is allowed.
+const PROGRAMS_UNASKED: [&str; 4] = [
+    "-c",
+    "core.alternateRefsCommand=true",
+    "-c",
+    "fetch.bundleURI=",
+];
+
+/// Empty: Git refuses every transport before it starts one. A command that
+/// needs an object a partial clone lacks then fails and names it.
+const NO_TRANSPORT: (&str, &str) = ("GIT_ALLOW_PROTOCOL", "");
+
+/// Taken from every child. With it, Git 2.54 and 2.55 call a filter unspecified
+/// when the content of the attributes file is missing, and exit 0.
+const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
+
 const AUTO_MAINTENANCE_REFUSED: [&str; 8] = [
     "-c",
     "maintenance.auto=false",
@@ -122,13 +141,16 @@ fn git_command(directory: &Path, scope: GitScope<'_>) -> Command {
     for name in PROGRAM_VARIABLES {
         command.env_remove(name);
     }
+    command.env_remove(NO_LAZY_FETCH);
     command
         .arg("-C")
         .arg(directory)
         .args(REPLACE_REFS_REFUSED)
         .args(AUTO_MAINTENANCE_REFUSED)
         .args(CHILD_SWITCHES_KEPT)
-        .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1);
+        .args(PROGRAMS_UNASKED)
+        .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1)
+        .env(NO_TRANSPORT.0, NO_TRANSPORT.1);
     command
 }
 
@@ -580,7 +602,7 @@ impl Workspace {
 
     pub fn commit_subject(&self, sha: &str) -> Result<String, UpstrokeError> {
         Ok(self
-            .git(&["log", "-1", "--format=%s", sha, "--"])?
+            .git(&["log", "-1", "--no-show-signature", "--format=%s", sha, "--"])?
             .trim()
             .to_owned())
     }
@@ -793,13 +815,27 @@ impl Workspace {
         tree_oid: Option<&str>,
         operation: &str,
     ) -> Result<Option<String>, UpstrokeError> {
-        let attrs = if paths.is_empty() {
-            Vec::new()
+        let answered = if paths.is_empty() {
+            Ok(Vec::new())
         } else if let Some(tree_oid) = tree_oid {
             let source = format!("--source={tree_oid}");
-            self.git_output_with_input(&["check-attr", &source, "--stdin", "-z", "filter"], paths)?
+            self.git_output_with_input(&["check-attr", &source, "--stdin", "-z", "filter"], paths)
         } else {
-            self.git_output_with_input(&["check-attr", "--stdin", "-z", "filter"], paths)?
+            self.git_output_with_input(&["check-attr", "--stdin", "-z", "filter"], paths)
+        };
+        // No answer is a refusal, never "no filter".
+        let attrs = match answered {
+            Ok(attrs) => attrs,
+            Err(UpstrokeError::Git { message }) => {
+                return Ok(Some(format!(
+                    "Git cannot tell which files are under a clean or smudge filter ({}), so \
+                     Upstroke stages and judges nothing here. In a partial clone the content of \
+                     an attributes file can be missing: let Git fetch it (`git cat-file blob \
+                     <id>`), or have the next attempt leave Git's index alone.",
+                    message.lines().last().unwrap_or_default().trim()
+                )));
+            }
+            Err(error) => return Err(error),
         };
         let mut fields: Vec<&[u8]> = attrs.split(|byte| *byte == 0).collect();
         if fields.last().is_some_and(|field| field.is_empty()) {
@@ -1221,7 +1257,7 @@ impl Workspace {
 
     pub fn commit(&self, message: &str) -> Result<String, UpstrokeError> {
         self.refuse_worktree_filters_before("git commit")?;
-        self.git_with_private_hooks(&["commit", "-q", "-m", message])?;
+        self.git_with_private_hooks(&["commit", "-q", "--no-gpg-sign", "-m", message])?;
         self.head_sha()
     }
 

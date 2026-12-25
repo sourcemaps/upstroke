@@ -491,10 +491,13 @@ pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 ///   here, or a variable of [`ENGINE_GIT_ENVIRONMENT`]. The last value read
 ///   replaces the list, and `PERL5LIB` is Git for Windows' own default. An
 ///   empty value would take nothing out. Git on other systems ignores the key.
+/// - `fetch.bundleURI=` (empty, which is off): a Git that does not know
+///   `GIT_NO_LAZY_FETCH` still starts a `git fetch` for a missing object, and
+///   that reads a user's value before it asks for a transport.
 ///
 /// Command scope outranks every configuration file, and Git hands each value
 /// to every Git child through `GIT_CONFIG_PARAMETERS`.
-pub(super) const ENGINE_GIT_SWITCHES: [&str; 16] = [
+pub(super) const ENGINE_GIT_SWITCHES: [&str; 18] = [
     "-c",
     "maintenance.auto=false",
     "-c",
@@ -511,6 +514,8 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 16] = [
     "core.fsync=committed,reference",
     "-c",
     "core.unsetEnvVars=PERL5LIB",
+    "-c",
+    "fetch.bundleURI=",
 ];
 
 /// The `-c` switches that keep the hooks Git's configuration names from

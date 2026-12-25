@@ -213,6 +213,13 @@
   `=` stops the run with a message, whatever your version of Git; rename it. On Git 2.54 a hook that
   only a conditional include for new worktrees names can still run when Upstroke makes a worktree;
   from Git 2.55 on none does.
+- No Git command of Upstroke contacts a remote. In a partial clone, one that needs an object your
+  repository does not hold fails and names it. If Git cannot read an attributes file for that
+  reason, Upstroke refuses the worktree and parks the task instead of guessing. Let Git fetch the
+  object (`git cat-file blob <id>`), then answer. Until now such a fetch could start a program your
+  Git configuration names, and with `GIT_NO_LAZY_FETCH` set, Git 2.54 and later could hide a filter.
+  Upstroke's Git also no longer starts the programs of `core.alternateRefsCommand` and of commit
+  signatures.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool
