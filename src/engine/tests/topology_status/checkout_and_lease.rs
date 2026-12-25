@@ -352,26 +352,36 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
     }
 }
 
-/// PR819-RUN-LOCK-SYMLINK-CREATE, the resume of a schema-4 run: its lock files, and the run's folder
-/// itself, as links. Moved out, as the refusal says, the same resume completes the run.
+/// PR819-RUN-LOCK-SYMLINK-CREATE and PR819-SCHEMA4-LINK-REFUSAL-CITES-RUN-BRANCH, the resume of a
+/// schema-4 run: files in its folder, two links at once, and the folder itself, as links. Each
+/// refusal names one link. Once all are moved out, and the real folder is back, as the refusal
+/// says, the same resume completes the run.
 #[cfg(unix)]
 pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it() {
-    for at in ["run.lock", "cleanup.lock", "answers/planted.json", ""] {
+    let cases: [&[&str]; 5] = [
+        &["run.lock"],
+        &["cleanup.lock"],
+        &["answers/planted.json"],
+        &["run.lock", "answers/planted.json"],
+        &[""],
+    ];
+    for at in cases {
         let (tree, repo, source, run_id) = answered_schema_4_run("topology-lock-link");
         let public = rundir::public_dir(&repo, &run_id);
         let outside = tree.path().join("outside");
-        let folder = at.is_empty();
-        let link = if folder {
-            public.clone()
-        } else {
-            public.join(at)
-        };
-        if folder {
+        let folder = at.contains(&"");
+        let mut left: Vec<PathBuf> = if folder {
             fs_rename(&public, &outside).expect("the run's folder, moved");
-        } else if link.exists() {
-            fs_remove_file(&link).expect("the run's lock file");
+            vec![public.clone()]
+        } else {
+            at.iter().map(|name| public.join(name)).collect()
+        };
+        for link in &left {
+            if link.exists() {
+                fs_remove_file(link).expect("the run's lock file");
+            }
+            fs_symlink(&outside, link).expect("the link");
         }
-        fs_symlink(&outside, &link).expect("the link");
         let behind = || match fs::symlink_metadata(&outside) {
             Ok(found) if found.is_dir() => (true, private_snapshot(&outside)),
             found => (found.is_ok(), std::collections::BTreeMap::new()),
@@ -380,24 +390,25 @@ pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_not
         let before = behind();
         let mut resume = resume_options(&repo, &run_id);
         resume.private_root = None;
-        let answered = resume_with(&resume, &source);
-        assert_eq!(
-            behind(),
-            before,
-            "`{at}`: the resume wrote through the link"
-        );
-        let refused = answered.expect_err("the link is refused").to_string();
-        assert!(
-            refused.contains(
-                "` is a link at or inside the run's own folder, and upstroke never makes one \
-                 there. Move it out and resume again. If this message comes back, the run's branch \
-                 holds the link and this run can't go on: start a new run. This command started no \
-                 worker and wrote nothing through it."
-            ),
-            "`{at}`: {refused}"
-        );
-
-        fs_remove_file(&link).expect("the link, moved out");
+        while !left.is_empty() {
+            let answered = resume_with(&resume, &source);
+            assert_eq!(behind(), before, "{at:?}: the resume wrote through a link");
+            let refused = answered.expect_err("a link is refused").to_string();
+            let named = left
+                .iter()
+                .position(|link| {
+                    refused.contains(&format!(
+                        "`{}` is a link at or inside the run's own folder, and upstroke never makes \
+                         one there. Move it, and any other link anywhere in that folder, out of the \
+                         checkout. Where a link stands in for a real file or folder, put the real \
+                         one in its place. Then resume again. This command started no worker and \
+                         wrote nothing through it.",
+                        link.display()
+                    ))
+                })
+                .unwrap_or_else(|| panic!("{at:?}: {refused}"));
+            fs_remove_file(left.remove(named)).expect("the link, moved out");
+        }
         if folder {
             fs_rename(&outside, &public).expect("the run's folder, back");
         }

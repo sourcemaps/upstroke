@@ -56,9 +56,10 @@ pub(super) fn refuse_links_on_the_way(
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a link at or inside the run's own folder, and upstroke never makes \
-                     one there. Move it out and resume again. If this message comes back, the \
-                     run's branch holds the link and this run can't go on: start a new run. This \
-                     command started no worker and wrote nothing through it.",
+                     one there. Move it, and any other link anywhere in that folder, out of the \
+                     checkout. Where a link stands in for a real file or folder, put the real \
+                     one in its place. Then resume again. This command started no worker and \
+                     wrote nothing through it.",
                     path.display()
                 ),
             });
