@@ -467,18 +467,15 @@ pub(super) fn run_linked_registry_topology_helper() {
     );
 }
 
-/// How many names `e` the link `d` of the two changes goes down, and how many folders the operator's
-/// link goes up after it: more than any scratch checkout lies below the root. When each `e` is a
-/// link, they are fewer links than Linux follows, `d` and the operator's link included.
+/// How many folders the operator's link goes up: more than any scratch checkout lies below the root.
 #[cfg(unix)]
-const FOLDERS_DOWN: usize = 32;
+const FOLDERS_UP: usize = 32;
 
-/// Slot `k0`'s worker makes `d`, a link that goes [`FOLDERS_DOWN`] folders `e` down, and slot
-/// `k1`'s makes `e`, a link to the folder it is in. The operator's `packages` goes to `d`, as many
-/// folders up, and on along a path from the root. With `d` alone that ends inside the checkout, and
-/// with `e` alone there is no `d`. With both, `d` is the top, and `packages` leads out. Each worker
-/// waits until the other has started, so both begin at one base. Any later worker repairs: it
-/// removes `e`.
+/// Slot `k0`'s worker makes `d`, a link to `e`, and slot `k1`'s makes `e`, a link to the folder it
+/// is in. The operator's `packages` goes to `away` under `d`, and their `away` to a folder beside the
+/// checkout. With `d` alone there is no `e`, and with `e` alone there is no `d`. With both, `d` is
+/// the top, and `packages` leads out. Each worker waits until the other has started, so both begin
+/// at one base. Any later worker repairs: it removes `e`.
 #[cfg(unix)]
 fn together_leading_out(markers: &Path) -> String {
     format!(
@@ -486,12 +483,11 @@ fn together_leading_out(markers: &Path) -> String {
          both() {{ : > \"$m/$1\"; i=0; while [ ! -e \"$m/$2\" ] && [ \"$i\" -lt 1000 ]; do \
          sleep 0.05; i=$((i+1)); done; [ -e \"$m/$2\" ]; }}; \
          case \"$(basename \"$PWD\")\" in \
-         k0-g0*) both one two && ln -s {down} d && f=widget ;; \
+         k0-g0*) both one two && ln -s e d && f=widget ;; \
          k1-g0*) both two one && ln -s . e && f=gadget ;; \
          *) rm -f e && f=repaired ;; \
          esac && mkdir -p \"$f\" && echo edited by the topology stub>> \"$f/out.txt\"",
-        markers = shell_word(&markers.display().to_string()),
-        down = ["e"; FOLDERS_DOWN].join("/")
+        markers = shell_word(&markers.display().to_string())
     )
 }
 
@@ -508,7 +504,7 @@ pub(super) fn run_a_new_folder_that_leads_older_links_out_fails_the_attempt_befo
     fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
     let outside = fs::canonicalize(&outside).expect("the folder's own path");
     // The first step up leaves `made`, and the others go from the top of a checkout to the root.
-    let target = Path::new("made").join("../".repeat(FOLDERS_DOWN + 1)).join(
+    let target = Path::new("made").join("../".repeat(FOLDERS_UP + 1)).join(
         outside
             .strip_prefix("/")
             .expect("a canonical path starts at the root"),
@@ -579,12 +575,8 @@ pub(super) fn run_two_changes_that_together_lead_a_link_out_are_not_merged_and_n
     let theirs = outside.join("theirs.txt");
     fs_write(&theirs, "not in any change\n").expect("the file beside the checkout");
     let outside = fs::canonicalize(&outside).expect("the folder's own path");
-    let target = Path::new("d").join("../".repeat(FOLDERS_DOWN)).join(
-        outside
-            .strip_prefix("/")
-            .expect("a canonical path starts at the root"),
-    );
-    fs_symlink(target, repo.join("packages")).expect("the operator's link through `d`");
+    fs_symlink(&outside, repo.join("away")).expect("the operator's link out of the checkout");
+    fs_symlink("d/away", repo.join("packages")).expect("the operator's link through `d`");
     assert!(
         !repo.join("packages").exists(),
         "the premise: `packages` leads nowhere while there is no `d`"

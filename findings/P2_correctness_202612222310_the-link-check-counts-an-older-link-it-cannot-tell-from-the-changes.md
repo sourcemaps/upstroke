@@ -40,8 +40,8 @@ fails.
      form, or as a short name of Windows. That link counts.
    - Nothing is under a name on the way, and the change took something away in the same folder. The
      link counts when the two names differ only in the case of ASCII letters, or when one of them
-     has a character beyond ASCII, a `~` or a `:`, or ends in a dot or a space. Only this one can
-     happen on every system.
+     has a character beyond ASCII, a control character, a `~` or a `:`, or ends in a dot or a space.
+     Only this one can happen on every system.
 
 Case 3 was found by reading, and unit tests pin it with a made-up file system. No run on Windows or
 macOS has shown it.
@@ -54,6 +54,22 @@ from every target first, as Node's `realpathSync` does. A target such as `d/../.
 way. A change that adds or alters such a link fails, also in a repository where no gate runs a
 program that reads a target like that. This is meant: the check cannot know what a gate runs. The
 worker is told so, and gets out of it with a target that has no `..` after a name.
+
+An older link also counts, wherever it leads, when a target on its way has a `..` after a name and
+the change altered a name on that way as the system goes. Take `older`, a link to `h/../../outside`,
+with nothing under `h`: Node finds nothing. When a change adds `h` as a link to `c/d`, the system
+ends inside the checkout, and Node's `require` loads a file from the folder beside it (tried with
+Node 22). The check does not work out which program mixes its readings, so such a link counts also
+where both readings stay inside. The worker puts back what it altered, or writes the target without
+that `..`.
+
+So two harmless cases are refused, both only in a repository that already has a link with a `..`
+after a name in its target. In the first, `logo` is a link to `assets/../img/logo.png` and nothing
+is under `img`: a change that adds `img/logo.png` fails, although both readings end at that file. In
+the second, `s` is a link to `d/x` and `lib/x` a link to `q/../r`: one change adds `d` as a link to
+`e`, another one `e` as a link to `lib`. Each passes alone, and their merged result is refused,
+although both readings end at `lib/r`. None of the 270 links in four usual layouts has such a target
+(pnpm, npm workspaces, a virtual environment, a macOS framework).
 
 ## A link that takes more than 64 links to come to its end
 
@@ -76,13 +92,13 @@ those that lead back to themselves.
 
 The same holds for a link whose way meets one link twice in the same text, which is one target with
 what was still to come after it. `realpath -m` of GNU coreutils 8.32 takes that for a loop, keeps
-the link as a plain name and reads the next targets from the wrong folder. It takes a text with one
-name in it twice, as in `k/k/N`, or a real loop. The check does not work out where that program
-ends. The same holds when the targets on a link's way have more than 4,095 bytes in all, 1,023 on
-macOS. That program keeps the text it still has to read in a buffer as long as a path of the system.
-When a text does not fit, it loses what was still to come, and can take a link for one of a loop
-after that. The check adds up whole targets, so it also counts a link whose texts would each have
-fit.
+the link as a plain name and reads the next targets from the wrong folder. The text is compared as
+it is written, so `k/k/N` and `k/k/./N` are two. It takes a text with one name in it twice, as in
+`k/k/N`, or a real loop. The check does not work out where that program ends. The same holds when
+the targets on a link's way have more than 4,095 bytes in all, 1,023 on macOS. That program keeps
+the text it still has to read in a buffer as long as a path of the system. When a text does not fit,
+it loses what was still to come, and can take a link for one of a loop after that. The check adds up
+whole targets, so it also counts a link whose texts would each have fit.
 
 The same holds for a link whose way meets another link under a spelling the checkout does not list:
 another case, another Unicode form, a short name of Windows. Spell the target as the checkout lists
@@ -97,7 +113,8 @@ where nothing is but a link stands under the same name with `.exe` or `.lnk`. A 
 first kinds that the checkout does not list makes every link count that leads out, also when the
 change only removed it. An older link to an absolute target is not meant: it does not count while no
 change alters it or a name on its way. What those programs do with such names was not tried. With
-`core.protectNTFS` off, Git for Windows also writes names such as `aux`; that is not covered.
+`core.protectNTFS` off, Git for Windows also writes names such as `aux`; that is not covered. A link
+whose target names a device, such as `nul`, can stop the run there.
 
 On Windows a name where nothing is counts as altered. So an older link that leads out past such a
 name makes every change with gates fail, until it is corrected. No system opens such a link. A

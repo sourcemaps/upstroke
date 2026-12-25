@@ -129,22 +129,23 @@ cmd = "cargo test"
 - **No gate starts on a change that leads a link out of its checkout.** Once, before the first gate,
   upstroke follows every link there, once as the system does and once as Node's `realpathSync` does,
   which drops a name and the `..` after it from a target without looking at what the name is. When
-  the change added or altered a link that leads out either way, or altered a name on that way, it
-  fails instead: `npm ci` through a link to your `node_modules` would empty that folder. This also
-  covers two changes that lead a link out only together. A link the change made also fails when its
-  target has a `..` after a name, as in `a/../b`, because programs read that in different ways. Each
-  link is read from the folder it stands in: a program that copies it elsewhere, or joins its target
-  to a path that goes through another link, can still be led out, and so can one that mixes the two
-  ways on an older link with a `..` after a name. On Windows a name where nothing is counts as
-  altered. A link that a gate's own script makes is not looked at. A link that takes more than 64
-  links to come to its end always counts, whoever made it, and so does one that goes round in a
-  loop, and one whose way meets a link under another spelling than the checkout has, meets the same
-  link twice in the same text, has more than 4,095 bytes of targets on it (1,023 on macOS), or on
-  Windows has a name that Cygwin's programs read as another, or goes through a linked folder to a
-  link with a `..`: programs go wrong there. While such a link is in the repository, every change
-  with gates fails. The failure names it, and you have to correct it or take it out. Any other link
-  you committed yourself does not count while no change alters it or a name on its way; when that
-  cannot be told, it does.
+  the change added or altered a link that leads out either way (for example a committed virtual
+  environment whose `python3` leads to `/usr/bin/python3`), or altered a name on that way, it fails
+  instead: `npm ci` through a link to your `node_modules` would empty that folder. This also covers
+  two changes that lead a link out only together. A link the change made also fails when its target
+  has a `..` after a name, as in `a/../b`, because programs read that in different ways. Each link
+  is read from the folder it stands in: a program that copies it elsewhere, or joins its target to a
+  path that goes through another link, can still be led out, and so can one that mixes the two ways
+  on an older link with a `..` after a name. On Windows a name where nothing is counts as altered. A
+  link that a gate's own script makes is not looked at. A link that takes more than 64 links to come
+  to its end always counts, whoever made it, and so does one that goes round in a loop, and one
+  whose way meets a link under another spelling than the checkout has, meets the same link twice in
+  the same text, has more than 4,095 bytes of targets on it (1,023 on macOS), or on Windows has a
+  name that Cygwin's programs read as another, or goes through a linked folder to a link with a
+  `..`: programs go wrong there. While such a link is in the repository, every change with gates
+  fails. The failure names it, and you have to correct it or take it out. Any other link you
+  committed yourself does not count while no change alters it or a name on its way; when that cannot
+  be told, it does.
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
