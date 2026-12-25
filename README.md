@@ -133,7 +133,7 @@ cmd = "cargo test"
   checkout as untrusted, offers the model no skills and no Codex plugins, your own included, and
   turns off Codex's web tool, its image generation, its goals, its memories and the apps connected
   to your ChatGPT account. An MCP server in your own Codex configuration still applies; one that a
-  plugin brings does not. Your own Codex command rules do not apply, because Codex would run a
+  plugin brings does not. Your own Codex command rules do not apply, because Codex could run a
   command they allow outside the sandbox. A command they forbid can therefore run, inside the
   sandbox. A rule that must hold belongs in the administrator's rules, `/etc/codex/rules` on Linux.
   On the host runner a Codex worker can write to the checkout and, unless your own Codex
@@ -147,9 +147,9 @@ cmd = "cargo test"
   [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
   Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
   included. Put what your workers need in your own Codex configuration: it still applies to
-  everything the attempt does not set and, where no administrator lists the allowed profiles, to the
-  details of the sandbox. No worker gets a skip-all-permissions flag; the design's one exception is
-  Codex under the container runner, where the container is the boundary
+  everything the attempt does not set, the details of the sandbox included, unless an
+  administrator's configuration decides otherwise. No worker gets a skip-all-permissions flag; the
+  design's one exception is Codex under the container runner, where the container is the boundary
   ([design/20](design/20_design_safety_and_permissions.md)).
 - **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
   A task that ran on the reviewer's own underlying model — matched by canonical model identity

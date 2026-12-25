@@ -24,7 +24,7 @@ guard: the change that keeps a Codex attempt's commands out of the user's Codex 
 4. From there it can reach the change, the reviewer's reply, or an MCP server the user configured.
 
 A `[permissions]` profile with which the user denies such reads does not help by itself, because the
-command line names another one. An administrator's `requirements.toml` that denies them does.
+command line names another one. An administrator's `requirements.toml` can deny them.
 
 ## Measured
 
