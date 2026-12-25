@@ -1183,6 +1183,8 @@ fn a_way_the_check_cannot_follow_to_its_end_stops_the_run() {
             let world = mount_world(&format!("mount-no-end-windows-{goes_back}"));
             let root = canonical_spelling(&world.root);
             let withheld = canonical_spelling(&world.private).join(crate::config::MACHINE_SETTINGS);
+            // The refusal spells the withheld path as it was given, here with the prefix `\\?\`.
+            let given = world.private.join(crate::config::MACHINE_SETTINGS);
             let way = root.join("way");
             fs::create_dir_all(way.join("end")).expect("a folder outside every withheld path");
             failures.extend(not_accepted(case, &world.context(), &way));
@@ -1202,7 +1204,7 @@ fn a_way_the_check_cannot_follow_to_its_end_stops_the_run() {
                          through `..`, which this check does not follow on Windows; give the link \
                          a full path. It lies on the way to `{}`, {SETTINGS}. ",
                         withheld.display(),
-                        withheld.display()
+                        given.display()
                     ),
                     "So whether a mount reaches that path cannot be decided",
                 ));
