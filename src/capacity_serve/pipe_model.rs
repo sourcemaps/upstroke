@@ -255,22 +255,51 @@ impl SidString {
     }
 }
 
-/// The descriptor for each pipe instance: `sid` owns it, and its protected
-/// access list grants generic all access to `sid` and to no one else.
+/// The policy of the integrity label that both descriptors below hold: no write
+/// up, no read up and no execute up. Each of the three keeps rights away from a
+/// program that runs below the label's level: `NW` those that count as writing,
+/// `NR` those that count as reading, and `NX` those that count as executing.
+///
+/// No execute up is among them because the rights it covers are enough to open
+/// the pipe, and each such open takes one of the pipe's instances. For a file
+/// object `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE` count as executing too, so
+/// `NR` alone does not keep them away.
+///
+/// An open that asks for no right at all is covered by none of the three, and
+/// what Windows does with one is not tested here.
+const OWN_LABEL_POLICY: &str = "NWNRNX";
+
+/// The descriptor for each pipe instance: `sid` owns it, its protected access
+/// list grants generic all access to `sid` and to no one else, and its
+/// integrity label is medium with no write up, no read up and no execute up.
 ///
 /// The owner is explicit because an elevated administrator's token would
 /// otherwise make the Administrators group the owner.
+///
+/// The label holds off only programs that run below medium integrity.
 pub fn owner_only_pipe_sddl(sid: &SidString) -> String {
-    format!("O:{sid}D:P(A;;GA;;;{sid})", sid = sid.as_str())
+    format!(
+        "O:{sid}D:P(A;;GA;;;{sid})S:(ML;;{OWN_LABEL_POLICY};;;ME)",
+        sid = sid.as_str()
+    )
 }
 
-/// The descriptor for the serve directory: `sid` owns it, and its protected
-/// access list grants full file access to `sid` alone, inherited by every file
-/// and directory created inside it.
+/// The descriptor for the serve directory: `sid` owns it, its protected access
+/// list grants full file access to `sid` alone, and its integrity label is
+/// medium with no write up, no read up and no execute up. Every file and
+/// directory created inside it inherits the access list's entry and the label.
 ///
 /// The owner is explicit for the reason [`owner_only_pipe_sddl`] gives.
+///
+/// The directory has a label of its own because a new directory otherwise takes
+/// the label its parent passes on, and the protected flag of the access list
+/// does not stop that. The label holds off only programs that run below medium
+/// integrity.
 pub fn owner_only_dir_sddl(sid: &SidString) -> String {
-    format!("O:{sid}D:P(A;OICI;FA;;;{sid})", sid = sid.as_str())
+    format!(
+        "O:{sid}D:P(A;OICI;FA;;;{sid})S:(ML;OICI;{OWN_LABEL_POLICY};;;ME)",
+        sid = sid.as_str()
+    )
 }
 
 /// The binary form of `S-1-5-18`, Local System: revision 1, one sub-authority,
@@ -290,6 +319,13 @@ pub const BUILTIN_ADMINISTRATORS_SID: [u8; 16] =
 /// that this crate does not turn on, as that of [`FILE_PERSISTENT_ACLS`] is.
 pub const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 
+/// The bit of an integrity label's mask that says no write up: the label keeps a
+/// program that runs below its level from writing to the object.
+///
+/// It is written out here because the `windows-sys` constant is in a feature
+/// that this crate does not turn on, as that of [`MEDIUM_INTEGRITY_RID`] is.
+const LABEL_NO_WRITE_UP: u32 = 0x1;
+
 /// The kind of one entry of an access list, or of one integrity label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AceKind {
@@ -298,7 +334,11 @@ pub enum AceKind {
     /// A plain access-denied entry.
     Deny,
     /// A mandatory integrity label.
-    Label,
+    Label {
+        /// The bits of the label's mask, as Windows wrote them: 0x1 is no write
+        /// up, 0x2 is no read up and 0x4 is no execute up.
+        policy: u32,
+    },
     /// Every other entry type: object, callback, audit, alarm, and any type
     /// this model does not know.
     Other,
@@ -328,19 +368,20 @@ pub struct SecurityView {
     /// The access list's entries, in order.
     pub aces: Vec<AceView>,
     /// The object's integrity labels, in order; empty when it has none, which
-    /// Windows treats as medium.
+    /// Windows treats as medium with no write up.
     pub labels: Vec<AceView>,
 }
 
 /// Accepts a pipe's descriptor only when `user` owns it, its protected access
 /// list holds at least one entry, every one of them an allow entry for `user`,
-/// and no integrity label puts it below medium.
+/// and every integrity label it has is at medium or above and says no write up.
 ///
-/// A pipe with no label is accepted, because Windows treats it as medium. A
-/// label whose level cannot be read is refused. The level alone is judged and
-/// not the label's policy bits, because a program below medium cannot give an
-/// object a label at medium or above; and a label that is only for inheriting
-/// is judged like any other, which can only refuse more.
+/// A pipe with no label is accepted, because Windows treats it as medium with no
+/// write up. A label whose level cannot be read is refused. So is a label
+/// without no write up, because without that bit the label itself does not keep
+/// a program of a lower level from writing. The other bits of the policy change
+/// no verdict; and a label that is only for inheriting is judged like any other,
+/// which can only refuse more.
 ///
 /// A refusal is one short reason in plain words and holds no identifier.
 pub fn verify_pipe_security(view: &SecurityView, user: &[u8]) -> Result<(), String> {
@@ -362,7 +403,7 @@ pub fn verify_pipe_security(view: &SecurityView, user: &[u8]) -> Result<(), Stri
         AceKind::Allow if ace.sid == user => Ok(()),
         AceKind::Allow => refuse("the pipe admits someone other than its owner"),
         AceKind::Deny => refuse("the pipe's access list holds a deny entry"),
-        AceKind::Label | AceKind::Other => {
+        AceKind::Label { .. } | AceKind::Other => {
             refuse("the pipe's access list holds an entry that is neither allow nor deny")
         }
     })?;
@@ -372,17 +413,25 @@ pub fn verify_pipe_security(view: &SecurityView, user: &[u8]) -> Result<(), Stri
 /// Accepts a directory's descriptor only when `user` owns it, or
 /// `elevated_owner` does when that is given, it has an access list whose every
 /// allow entry names `user`, [`LOCAL_SYSTEM_SID`] or
-/// [`BUILTIN_ADMINISTRATORS_SID`], and no integrity label puts it below medium.
+/// [`BUILTIN_ADMINISTRATORS_SID`], and every integrity label it has is at medium
+/// or above and says no write up.
 ///
 /// A deny entry is tolerated, because it only takes access away. Any other
 /// entry type is refused, because this check cannot tell what it grants. An
 /// empty list is accepted: it grants nothing.
 ///
 /// A directory with no integrity label is accepted, because Windows treats it
-/// as medium. A label whose level cannot be read is refused. The level alone is
-/// judged and not the label's policy bits, because a program below medium
-/// cannot give an object a label at medium or above; and a label that is only
-/// for inheriting is judged like any other, which can only refuse more.
+/// as medium with no write up. A label whose level cannot be read is refused. So
+/// is a label without no write up, because without that bit the label itself
+/// does not keep a program of a lower level from writing. The other bits of the
+/// policy change no verdict; and a label that is only for inheriting is judged
+/// like any other, which can only refuse more.
+///
+/// Nothing more is required of a label. A directory that was there already is
+/// accepted without a label, with one that lacks no read up or no execute up,
+/// and with one that the files made inside do not inherit. A program of the same
+/// user below medium integrity can then read what is in it, as Windows allows
+/// for the user's other files.
 ///
 /// A refusal is one short reason in plain words and holds no identifier.
 pub fn verify_dir_security(
@@ -412,7 +461,7 @@ pub fn verify_dir_security(
         AceKind::Allow => refuse(
             "the directory admits someone other than the user, the system and the administrators",
         ),
-        AceKind::Label | AceKind::Other => {
+        AceKind::Label { .. } | AceKind::Other => {
             refuse("the directory's access list holds an entry whose grant cannot be judged")
         }
     })?;
@@ -420,8 +469,14 @@ pub fn verify_dir_security(
 }
 
 /// Accepts the integrity labels of `object`, "the pipe" or "the directory",
-/// only when each of them is at medium or above. An object with no label is
-/// accepted.
+/// only when each of them is at medium or above and says no write up. An object
+/// with no label is accepted.
+///
+/// The labels are judged in their order, and the first one refused gives the
+/// reason. A label is refused when its level cannot be read, then when the level
+/// is below medium, and then when its policy lacks [`LABEL_NO_WRITE_UP`]:
+/// without that bit the label itself does not keep a program of a lower level
+/// from writing. The other bits of the policy change no verdict.
 ///
 /// A label's level is read only from an entry of the kind [`AceKind::Label`]
 /// whose identifier is `S-1-16-` and one sub-authority: revision 1, one
@@ -431,9 +486,13 @@ fn verify_integrity_labels(labels: &[AceView], object: &str) -> Result<(), Strin
     labels
         .iter()
         .try_for_each(|label| match (label.kind, label.sid.as_slice()) {
-            (AceKind::Label, &[1, 1, 0, 0, 0, 0, 0, 16, b0, b1, b2, b3]) => {
+            (AceKind::Label { policy }, &[1, 1, 0, 0, 0, 0, 0, 16, b0, b1, b2, b3]) => {
                 if u32::from_le_bytes([b0, b1, b2, b3]) < MEDIUM_INTEGRITY_RID {
                     refuse(&format!("{object}'s integrity label is below medium"))
+                } else if policy & LABEL_NO_WRITE_UP == 0 {
+                    refuse(&format!(
+                        "{object}'s integrity label does not keep programs below it from writing"
+                    ))
                 } else {
                     Ok(())
                 }
@@ -1257,11 +1316,11 @@ mod tests {
         let sid = SidString::parse("S-1-5-21-1-2-3-1001").expect("a canonical SID");
         assert_eq!(
             owner_only_pipe_sddl(&sid),
-            "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;S-1-5-21-1-2-3-1001)"
+            "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NWNRNX;;;ME)"
         );
         assert_eq!(
             owner_only_dir_sddl(&sid),
-            "O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)"
+            "O:S-1-5-21-1-2-3-1001D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)S:(ML;OICI;NWNRNX;;;ME)"
         );
     }
 
@@ -1311,9 +1370,9 @@ mod tests {
         }
     }
 
-    fn label(sid: &[u8]) -> AceView {
+    fn label(sid: &[u8], policy: u32) -> AceView {
         AceView {
-            kind: AceKind::Label,
+            kind: AceKind::Label { policy },
             sid: sid.to_vec(),
         }
     }
@@ -1399,7 +1458,7 @@ mod tests {
             ),
             (
                 SecurityView {
-                    aces: vec![allow(&user), label(&integrity_sid(0x2000))],
+                    aces: vec![allow(&user), label(&integrity_sid(0x2000), 0x1)],
                     ..trusted.clone()
                 },
                 "the pipe's access list holds an entry that is neither allow nor deny",
@@ -1497,7 +1556,7 @@ mod tests {
                 "the directory's access list holds an entry whose grant cannot be judged",
             ),
             (
-                owned(vec![allow(&user), label(&integrity_sid(0x2000))]),
+                owned(vec![allow(&user), label(&integrity_sid(0x2000), 0x1)]),
                 "the directory's access list holds an entry whose grant cannot be judged",
             ),
             (foreign_owner, "the directory is owned by someone else"),
@@ -1524,14 +1583,17 @@ mod tests {
         Accepted,
         BelowMedium,
         CannotBeJudged,
+        AdmitsWriting,
     }
 
     /// Lists of integrity labels: what each one is, its entries, and how the
-    /// checks of a pipe and of a directory judge it.
+    /// checks of a pipe and of a directory judge it. Where the policy of a label
+    /// is not named, it is 0x1, no write up alone.
     fn label_lists() -> Vec<(&'static str, Vec<AceView>, LabelVerdict)> {
-        use LabelVerdict::{Accepted, BelowMedium, CannotBeJudged};
+        use LabelVerdict::{Accepted, AdmitsWriting, BelowMedium, CannotBeJudged};
 
-        let at = |level| label(&integrity_sid(level));
+        let with = |level, policy| label(&integrity_sid(level), policy);
+        let at = |level| with(level, 0x1);
         let medium = integrity_sid(0x2000);
         let other_with_medium = AceView {
             kind: AceKind::Other,
@@ -1553,35 +1615,72 @@ mod tests {
             ),
             (
                 "another authority",
-                vec![label(&sid(5, &[0x2000]))],
+                vec![label(&sid(5, &[0x2000]), 0x1)],
                 CannotBeJudged,
             ),
             (
                 "no sub-authority",
-                vec![label(&sid(16, &[]))],
+                vec![label(&sid(16, &[]), 0x1)],
                 CannotBeJudged,
             ),
             (
                 "two sub-authorities",
-                vec![label(&sid(16, &[0x2000, 0]))],
+                vec![label(&sid(16, &[0x2000, 0]), 0x1)],
                 CannotBeJudged,
             ),
             (
                 "an identifier cut to 11 bytes",
-                vec![label(&[1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0])],
+                vec![label(&[1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0], 0x1)],
                 CannotBeJudged,
             ),
             (
                 "revision 2",
-                vec![label(&[2, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0])],
+                vec![label(&[2, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0], 0x1)],
                 CannotBeJudged,
             ),
-            ("an empty identifier", vec![label(&[])], CannotBeJudged),
+            ("an empty identifier", vec![label(&[], 0x1)], CannotBeJudged),
             ("an allow entry", vec![allow(&medium)], CannotBeJudged),
             (
                 "an entry of another kind",
                 vec![other_with_medium],
                 CannotBeJudged,
+            ),
+            ("medium with 0x0", vec![with(0x2000, 0x0)], AdmitsWriting),
+            ("medium with 0x2", vec![with(0x2000, 0x2)], AdmitsWriting),
+            ("medium with 0x4", vec![with(0x2000, 0x4)], AdmitsWriting),
+            ("medium with 0x6", vec![with(0x2000, 0x6)], AdmitsWriting),
+            (
+                "medium with 0xFFFF_FFFE",
+                vec![with(0x2000, 0xFFFF_FFFE)],
+                AdmitsWriting,
+            ),
+            ("high with 0x0", vec![with(0x3000, 0x0)], AdmitsWriting),
+            ("high with 0x6", vec![with(0x3000, 0x6)], AdmitsWriting),
+            ("medium with 0x3", vec![with(0x2000, 0x3)], Accepted),
+            ("medium with 0x5", vec![with(0x2000, 0x5)], Accepted),
+            ("medium with 0x7", vec![with(0x2000, 0x7)], Accepted),
+            ("high with 0x7", vec![with(0x3000, 0x7)], Accepted),
+            (
+                "medium with 0x7 and then medium with 0x0",
+                vec![with(0x2000, 0x7), with(0x2000, 0x0)],
+                AdmitsWriting,
+            ),
+            (
+                "medium with 0x0 and then medium with 0x7",
+                vec![with(0x2000, 0x0), with(0x2000, 0x7)],
+                AdmitsWriting,
+            ),
+            ("low with 0x0", vec![with(0x1000, 0x0)], BelowMedium),
+            ("low with 0x7", vec![with(0x1000, 0x7)], BelowMedium),
+            (
+                "two sub-authorities with 0x0",
+                vec![label(&sid(16, &[0x2000, 0]), 0x0)],
+                CannotBeJudged,
+            ),
+            (
+                "medium with 0x0 and then low with 0x1",
+                vec![with(0x2000, 0x0), with(0x1000, 0x1)],
+                AdmitsWriting,
             ),
         ]
     }
@@ -1607,6 +1706,9 @@ mod tests {
                 LabelVerdict::CannotBeJudged => {
                     refusal("the pipe's integrity label cannot be judged")
                 }
+                LabelVerdict::AdmitsWriting => refusal(
+                    "the pipe's integrity label does not keep programs below it from writing",
+                ),
             };
             assert_eq!(
                 verify_pipe_security(&view, &user),
@@ -1639,6 +1741,9 @@ mod tests {
                 LabelVerdict::CannotBeJudged => {
                     refusal("the directory's integrity label cannot be judged")
                 }
+                LabelVerdict::AdmitsWriting => refusal(
+                    "the directory's integrity label does not keep programs below it from writing",
+                ),
             };
             assert_eq!(
                 verify_dir_security(&view, &user, None),

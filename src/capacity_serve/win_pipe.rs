@@ -835,8 +835,13 @@ impl OwnerOnly {
 }
 
 /// The kind and the identifier of the access-list entry at `ace`: an entry that
-/// allows or denies, an integrity label, or any other, whose identifier is not
-/// read.
+/// allows or denies, an integrity label with its policy, or any other, whose
+/// identifier is not read.
+///
+/// The policy is the mask of the label, read from the field `Mask` of
+/// `SYSTEM_MANDATORY_LABEL_ACE` only after the size of the entry has been
+/// checked, with a read that needs no alignment. Nothing is read from the mask
+/// of an entry that allows or denies.
 ///
 /// # Safety
 ///
@@ -848,13 +853,25 @@ unsafe fn ace_view(ace: *const c_void) -> Result<AceView, PipeError> {
     // SAFETY: the caller vouches that `ace` points to an entry, which begins
     // with its header; the read copies it and needs no alignment.
     let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
+    let size = usize::from(header.AceSize);
     let (kind, sid_start) = match header.AceType {
         ACCESS_ALLOWED_ACE_TYPE => (AceKind::Allow, offset_of!(ACCESS_ALLOWED_ACE, SidStart)),
         ACCESS_DENIED_ACE_TYPE => (AceKind::Deny, offset_of!(ACCESS_DENIED_ACE, SidStart)),
-        SYSTEM_MANDATORY_LABEL_ACE_TYPE => (
-            AceKind::Label,
-            offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart),
-        ),
+        SYSTEM_MANDATORY_LABEL_ACE_TYPE => {
+            // The mask ends where the identifier starts.
+            let sid_start = offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+            if size < sid_start {
+                return Err(os_error("GetAce", ERROR_INVALID_ACL));
+            }
+            let mask = ace.wrapping_byte_add(offset_of!(SYSTEM_MANDATORY_LABEL_ACE, Mask));
+            // SAFETY: the entry is a label of at least `sid_start` bytes, which
+            // is checked just above, so its field `Mask`, a `u32` that ends
+            // there, is inside it, and the caller vouches that the entry is
+            // readable while the call runs; the read copies the field and needs
+            // no alignment.
+            let policy = unsafe { mask.cast::<u32>().read_unaligned() };
+            (AceKind::Label { policy }, sid_start)
+        }
         _ => {
             return Ok(AceView {
                 kind: AceKind::Other,
@@ -862,7 +879,6 @@ unsafe fn ace_view(ace: *const c_void) -> Result<AceView, PipeError> {
             });
         }
     };
-    let size = usize::from(header.AceSize);
     // The revision, the sub-authority count and the identifier authority,
     // which every identifier has before its sub-authorities.
     let fixed = offset_of!(SID, SubAuthority);
@@ -1191,19 +1207,20 @@ fn create_directory(path: &WidePath, descriptor: &OwnerOnly) -> Result<(), PipeE
 /// `std::fs::create_dir_all` and ordinary inherited rights. Then the volume of
 /// the folder that will hold the directory is asked, through
 /// [`make_where_acls_persist`], whether it keeps access lists. Where it does,
-/// the directory is made with a descriptor that names `user` as its owner and
-/// whose protected access list admits `user` alone. Where it does not, or where
+/// the directory is made with a descriptor that names `user` as its owner, whose
+/// protected access list admits `user` alone and whose integrity label is medium
+/// with no write up, no read up and no execute up. Where it does not, or where
 /// it cannot be asked, the directory is not made, and the ancestors made on the
 /// way are left behind.
 ///
-/// That the directory has that access list from the moment it exists needs the
-/// folder to stay in its place between the question and the creation, and
-/// nothing proves that it did: the folder is asked through a handle, the
-/// directory is made by its path, and nothing compares the two folders. If
-/// another folder has taken the place, the directory is made in that one. On a
-/// volume that keeps access lists it has the descriptor and is accepted like
-/// any other. On a volume without access lists it has none, and the checks that
-/// follow refuse it, but it stays behind.
+/// That the directory has that access list and that label from the moment it
+/// exists needs the folder to stay in its place between the question and the
+/// creation, and nothing proves that it did: the folder is asked through a
+/// handle, the directory is made by its path, and nothing compares the two
+/// folders. If another folder has taken the place, the directory is made in that
+/// one. On a volume that keeps access lists it has the descriptor and is
+/// accepted like any other. On a volume without access lists it has none, and
+/// the checks that follow refuse it, but it stays behind.
 ///
 /// A path without a parent is the root of a volume, and no folder can hold it.
 /// Nothing is asked or made for it: the open that follows decides.
@@ -1404,15 +1421,23 @@ impl ServeDir {
 /// the directory is asked whether it keeps access lists, and where it keeps none
 /// the directory is not made and the call is refused, which can leave some of
 /// those ancestors behind. Where it does, the directory itself is created, owned
-/// by the current user and with a protected access list that admits the user
-/// alone. That it has this list from the moment it exists needs the folder to
-/// stay in its place between the question and the creation, and nothing proves
-/// that it did. If another folder has taken the place, the directory is made in
-/// that one. On a volume that keeps access lists it has this list and is
-/// accepted like any other. On a volume without access lists it is refused by
-/// the checks below, but it stays behind. Whatever is already at the path is
-/// left as it is, its access list too. A path that is the root of a volume has
-/// no folder above it, so nothing is asked or made for it.
+/// by the current user, with a protected access list that admits the user alone
+/// and with an integrity label of its own: medium, with no write up, no read up
+/// and no execute up. That it has this list and this label from the moment it
+/// exists needs the folder to stay in its place between the question and the
+/// creation, and nothing proves that it did. If another folder has taken the
+/// place, the directory is made in that one. On a volume that keeps access lists
+/// it has this list and this label and is accepted like any other. On a volume
+/// without access lists it is refused by the checks below, but it stays behind.
+/// Whatever is already at the path is left as it is, its access list too. A path
+/// that is the root of a volume has no folder above it, so nothing is asked or
+/// made for it.
+///
+/// A directory that was there already keeps the label it has, or none. The
+/// checks below accept it without a label, with one that lacks no read up or no
+/// execute up, and with one that the files made inside do not inherit. A program
+/// of the same user below medium integrity can then read what is in it, as
+/// Windows allows for the user's other files.
 ///
 /// Windows is given the path without the separators at its end, unless the path
 /// is a root: behind the name of a link, a separator can make Windows open what
@@ -1423,15 +1448,23 @@ impl ServeDir {
 /// must be a directory and not a reparse point, the current user must own it
 /// (or, from an elevated token, the token's default owner), its access list
 /// must admit only the user, the system and the administrators, and its
-/// integrity label, when it has one, must be at medium or above. A directory
-/// that was there already is trusted no more than one made here. The pipe is
-/// named from the final path Windows gives for the same handle, which stays
-/// open as long as the value lives.
+/// integrity label, when it has one, must be at medium or above and must keep
+/// programs below it from writing. A directory that was there already is trusted
+/// no more than one made here. The pipe is named from the final path Windows
+/// gives for the same handle, which stays open as long as the value lives.
 ///
 /// So the checks prove that what was opened is a directory, that it is the
 /// user's and that it admits no one but those named here. Nothing proves that
 /// its parent is the folder whose volume was asked: the directory that was
 /// opened and checked is the one that is trusted, wherever it stands.
+///
+/// The checks judge the directory itself and none of its ancestors. So the
+/// caller has to choose a path on which every folder stays in its place and
+/// none, not only the last parent, can be written to by a program below medium
+/// integrity. Otherwise such a program can make the directory first, or put a
+/// link in the place of a folder further up and so change where the path leads.
+/// And a folder that was missing is made with the label its own parent passes
+/// on.
 ///
 /// # Errors
 ///
@@ -1450,6 +1483,12 @@ impl ServeDir {
 /// not make: without `make_missing` the directory or any folder above it, and
 /// with `make_missing` a drive that is not there; or the error a Win32 call, or
 /// the creation of an ancestor, failed with.
+///
+/// A process below medium integrity cannot make the directory, because Windows
+/// lets a process give a label only up to its own level. With `make_missing` the
+/// call then ends in [`PipeError::AccessDenied`] or in the error the Win32 call
+/// failed with, and the ancestors that were missing may be left behind, as in
+/// the other cases above.
 ///
 /// The pipe takes its name from the path with the drive letter. So a directory
 /// on a volume for which Windows has no drive letter can end in the error of
@@ -1986,7 +2025,8 @@ fn open_pipe(endpoint: &PipeEndpoint, deadline: &Deadline) -> Result<OwnedHandle
 
 /// Refuses what `handle` opened unless it is a pipe that `user` owns, whose
 /// protected access list admits `user` alone and whose integrity label, when it
-/// has one, is at medium or above, all read through that handle.
+/// has one, is at medium or above and keeps programs below it from writing, all
+/// read through that handle.
 ///
 /// A refusal is [`PipeError::PeerAuthFailed`] with the reason.
 #[cfg(windows)]
@@ -2025,9 +2065,10 @@ fn check_pipe(handle: &OwnedHandle, user: &CurrentUser) -> Result<(), PipeError>
 /// owner and the access list read through it must be the user's alone: the
 /// user owns it and its protected access list holds only entries that allow
 /// the user. The integrity label read with them, when the pipe has one, must be
-/// at medium or above. That holds off only a program of the same user that runs
-/// below medium integrity: the user of an elevated server has programs at
-/// medium, and they can pass for the server. A refusal closes the handle.
+/// at medium or above and must keep programs below it from writing. That holds
+/// off only a program of the same user that runs below medium integrity: the
+/// user of an elevated server has programs at medium, and they can pass for the
+/// server. A refusal closes the handle.
 ///
 /// # Errors
 ///
@@ -2178,16 +2219,25 @@ pub struct PipeListener {
 /// Listens on the pipe `endpoint` names, and returns the listener once the
 /// pipe's first instance exists.
 ///
-/// The instance is owned by the current user and has a protected access list
-/// that admits the user alone, from the moment it exists. The pipe's name
+/// The instance is owned by the current user, has a protected access list that
+/// admits the user alone and has an integrity label, medium with no write up, no
+/// read up and no execute up, all from the moment it exists. The pipe's name
 /// exists from here until the listener is dropped. `stop` ends a wait in
 /// [`PipeListener::accept`].
+///
+/// A program of the same user below medium integrity can make a pipe of this
+/// name before the server does. The call then ends as it does for any name that
+/// is taken, and a client refuses that pipe for its label.
 ///
 /// # Errors
 ///
 /// [`PipeError::Unsupported`] off Windows. On Windows,
 /// [`PipeError::AccessDenied`] when the name is taken, by another server or by
 /// a squatter, or the error a Win32 call failed with.
+///
+/// A process below medium integrity cannot make the pipe, because Windows lets a
+/// process give a label only up to its own level. The call then ends in
+/// [`PipeError::AccessDenied`] or in the error the Win32 call failed with.
 pub fn listen(endpoint: &PipeEndpoint, stop: &StopSignal) -> Result<PipeListener, PipeError> {
     #[cfg(windows)]
     {
@@ -2360,7 +2410,7 @@ mod tests {
         // The label of low integrity, `S-1-16-4096`.
         let low = || {
             vec![AceView {
-                kind: AceKind::Label,
+                kind: AceKind::Label { policy: 0x1 },
                 sid: vec![1, 1, 0, 0, 0, 0, 0, 16, 0, 0x10, 0, 0],
             }]
         };
@@ -3157,13 +3207,43 @@ mod tests {
         );
     }
 
-    /// The owner, the access list and the integrity labels of the directory at
-    /// `path`, read through a handle of its own.
+    /// The binary form of `S-1-16-4096`, low integrity, which `LW` names.
+    #[cfg(windows)]
+    const LOW_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
+
+    /// The binary form of `S-1-16-8192`, medium integrity, which `ME` names.
+    #[cfg(windows)]
+    const MEDIUM_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
+
+    /// The integrity label of the level `level_sid` with the bits `policy` in
+    /// its mask.
+    #[cfg(windows)]
+    fn integrity_label(level_sid: &[u8], policy: u32) -> AceView {
+        AceView {
+            kind: AceKind::Label { policy },
+            sid: level_sid.to_vec(),
+        }
+    }
+
+    /// `sddl`, the text of a descriptor, without the integrity label at its end,
+    /// so that an entry of the access list or another label can be put behind
+    /// it. The test fails when the text has no label to take off.
+    #[cfg(windows)]
+    #[track_caller]
+    fn without_label(sddl: &str) -> &str {
+        let (rest, _label) = sddl
+            .split_once("S:(ML;")
+            .expect("the text has an integrity label to take off");
+        rest
+    }
+
+    /// The owner, the access list and the integrity labels of the directory or
+    /// the file at `path`, read through a handle of its own.
     #[cfg(windows)]
     fn security_of(path: &Path) -> SecurityView {
         let wide = WidePath::checked(path).expect("the path is absolute and holds no NUL");
-        let directory = open_directory(&wide).expect("the directory is opened");
-        read_security(&directory, SE_FILE_OBJECT).expect("its security is read")
+        let opened = open_directory(&wide).expect("the directory or the file is opened");
+        read_security(&opened, SE_FILE_OBJECT).expect("its security is read")
     }
 
     /// Makes the directory at `path` with the descriptor that `sddl` describes.
@@ -3207,6 +3287,25 @@ mod tests {
             }],
             "its access list has one entry, which allows the user"
         );
+        let own_label = vec![integrity_label(&MEDIUM_INTEGRITY_SID, 0x7)];
+        assert_eq!(
+            view.labels, own_label,
+            "it has one label: medium, with no write up, no read up and no execute up"
+        );
+
+        // Of what is made inside, the label alone is judged: the owner and the
+        // protected flag of the access list depend on who runs the test.
+        let inner_dir = dir.join("inner");
+        std::fs::create_dir(&inner_dir).expect("a directory is made inside");
+        let inner_file = dir.join("file");
+        std::fs::write(&inner_file, b"inside").expect("a file is made inside");
+        for (what, inner) in [("directory", &inner_dir), ("file", &inner_file)] {
+            assert_eq!(
+                security_of(inner).labels,
+                own_label,
+                "a {what} made inside inherits that one label"
+            );
+        }
 
         let reopened =
             open_serve_dir(&dir, false).expect("the directory opens without make_missing");
@@ -3225,6 +3324,70 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_new_directory_has_its_own_label_and_not_its_parents() {
+        let tree =
+            crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-parent-label")
+                .expect("a scratch tree is acquired");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        let own_text = pipe_model::owner_only_dir_sddl(&sid);
+        let owner_only = without_label(&own_text);
+
+        // The name of each parent, the text of its label, which its children
+        // inherit, and that label as a child has it. The second text is the
+        // first one and asks for the mark of automatic inheritance too.
+        let parents = [
+            (
+                "medium",
+                "S:(ML;OICI;NR;;;ME)",
+                integrity_label(&MEDIUM_INTEGRITY_SID, 0x2),
+            ),
+            (
+                "medium-auto",
+                "S:AI(ML;OICI;NR;;;ME)",
+                integrity_label(&MEDIUM_INTEGRITY_SID, 0x2),
+            ),
+            (
+                "low",
+                "S:(ML;OICI;NW;;;LW)",
+                integrity_label(&LOW_INTEGRITY_SID, 0x1),
+            ),
+        ];
+        for (name, label_text, parents_label) in parents {
+            let parent = tree.path().join(name);
+            make_directory_with(&parent, &format!("{owner_only}{label_text}"));
+
+            let plain = parent.join("plain");
+            let made = std::fs::create_dir(&plain);
+            assert!(
+                made.is_ok(),
+                "the standard library makes a directory in a parent whose text asks for \
+                 {label_text}: {made:?}"
+            );
+            assert_eq!(
+                security_of(&plain).labels,
+                vec![parents_label],
+                "a parent whose text asks for {label_text} passes exactly that label on"
+            );
+
+            let serve = parent.join("serve");
+            let opened = open_serve_dir(&serve, true);
+            assert!(
+                opened.is_ok(),
+                "a serve directory made in a parent whose text asks for {label_text} is \
+                 accepted: {opened:?}"
+            );
+            assert_eq!(
+                security_of(&serve).labels,
+                vec![integrity_label(&MEDIUM_INTEGRITY_SID, 0x7)],
+                "a serve directory made in a parent whose text asks for {label_text} has its own \
+                 label alone"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_directory_open_to_others_is_refused_and_left_alone() {
         // The binary form of `S-1-1-0`, Everyone, which `WD` names.
         const EVERYONE_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
@@ -3236,7 +3399,10 @@ mod tests {
         let sid = sid_text(&user).expect("the user's identifier has text");
         make_directory_with(
             &dir,
-            &format!("{}(A;OICI;FR;;;WD)", pipe_model::owner_only_dir_sddl(&sid)),
+            &format!(
+                "{}(A;OICI;FR;;;WD)",
+                without_label(&pipe_model::owner_only_dir_sddl(&sid))
+            ),
         );
 
         let expected = vec![
@@ -3280,7 +3446,10 @@ mod tests {
         let sid = sid_text(&user).expect("the user's identifier has text");
         make_directory_with(
             &dir,
-            &format!("{}S:(ML;;NW;;;LW)", pipe_model::owner_only_dir_sddl(&sid)),
+            &format!(
+                "{}S:(ML;;NW;;;LW)",
+                without_label(&pipe_model::owner_only_dir_sddl(&sid))
+            ),
         );
 
         for make_missing in [true, false] {
@@ -3294,6 +3463,39 @@ mod tests {
                 ),
                 "a directory of low integrity is refused for its label, with make_missing \
                  {make_missing}: {refusal:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_whose_label_lets_programs_below_it_write_is_refused() {
+        const REASON: &str =
+            "the directory's integrity label does not keep programs below it from writing";
+
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "serve-dir-no-nw")
+            .expect("a scratch tree is acquired");
+        let dir = tree.path().join("serve");
+        let user = current_user().expect("the current user is read");
+        let sid = sid_text(&user).expect("the user's identifier has text");
+        make_directory_with(
+            &dir,
+            &format!(
+                "{}S:(ML;;NR;;;ME)",
+                without_label(&pipe_model::owner_only_dir_sddl(&sid))
+            ),
+        );
+
+        for make_missing in [true, false] {
+            let refusal = open_serve_dir(&dir, make_missing)
+                .expect_err("a directory whose label lacks no write up is refused");
+            assert!(
+                matches!(
+                    &refusal,
+                    PipeError::Insecure { reason } if reason == REASON
+                ),
+                "a directory of medium integrity without no write up is refused for its label, \
+                 with make_missing {make_missing}: {refusal:?}"
             );
         }
     }
@@ -3794,16 +3996,22 @@ mod tests {
         }
     }
 
-    /// Four descriptors that a pipe the user must not trust may have, each with
+    /// Five descriptors that a pipe the user must not trust may have, each with
     /// a name that says what is wrong with it and names a directory: the
     /// owner-only text with one more entry, which lets everyone read; the
     /// owner-only text without its protected flag `P`; the owner with no access
-    /// list at all, which admits everyone to everything; and the owner-only
-    /// text with the integrity label of low, as a pipe has when it was made by
-    /// a program of the same user that runs at low integrity.
+    /// list at all, which admits everyone to everything; the owner-only text
+    /// with the integrity label of low, as a pipe has when it was made by a
+    /// program of the same user that runs at low integrity; and the owner-only
+    /// text with a label of medium that has no read up alone, so that the label
+    /// does not keep programs below it from writing.
+    ///
+    /// The owner-only text is here that of the pipe without its label, so none
+    /// of the five holds the pipe's own label.
     #[cfg(windows)]
-    fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 4] {
-        let owner_only = owner_only_pipe_sddl(sid);
+    fn untrusted_pipe_descriptors(sid: &SidString) -> [(&'static str, String); 5] {
+        let own_text = owner_only_pipe_sddl(sid);
+        let owner_only = without_label(&own_text);
         let unprotected = owner_only.replacen("D:P(", "D:(", 1);
         assert_ne!(
             unprotected, owner_only,
@@ -3817,6 +4025,10 @@ mod tests {
                 format!("O:{}D:NO_ACCESS_CONTROL", sid.as_str()),
             ),
             ("low-integrity", format!("{owner_only}S:(ML;;NW;;;LW)")),
+            (
+                "medium-without-no-write-up",
+                format!("{owner_only}S:(ML;;NR;;;ME)"),
+            ),
         ]
     }
 
@@ -3865,6 +4077,11 @@ mod tests {
         assert_eq!(entry.kind, AceKind::Allow, "the entry allows");
         assert_eq!(entry.sid, user.sid, "the entry names the user");
         assert_eq!(
+            view.labels,
+            vec![integrity_label(&MEDIUM_INTEGRITY_SID, 0x7)],
+            "the pipe has one label: medium, with no write up, no read up and no execute up"
+        );
+        assert_eq!(
             verify_pipe_security(&view, &user.sid),
             Ok(()),
             "the verdict accepts the pipe the listener serves"
@@ -3874,29 +4091,44 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_pipe_is_judged_by_its_integrity_label() {
-        // The binary forms of `S-1-16-4096` and `S-1-16-8192`, low and medium
-        // integrity, which `LW` and `ME` name.
-        const LOW_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x10, 0, 0];
-        const MEDIUM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0, 0];
-
         let tree =
             crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "pipe-integrity-label")
                 .expect("a scratch tree is acquired");
         let user = current_user().expect("the current user is read");
         let sid = sid_text(&user).expect("the user's identifier has text");
 
+        let own_text = owner_only_pipe_sddl(&sid);
+        let owner_only = without_label(&own_text);
+
+        // The name of each case's serve directory, the text of the pipe's
+        // label, that label as it is read back, and the verdict on the pipe.
         let judged = [
             (
-                "LW",
-                LOW_SID,
+                "low",
+                "S:(ML;;NW;;;LW)",
+                integrity_label(&LOW_INTEGRITY_SID, 0x1),
                 Err("the pipe's integrity label is below medium".to_owned()),
             ),
-            ("ME", MEDIUM_SID, Ok(())),
+            (
+                "medium",
+                "S:(ML;;NW;;;ME)",
+                integrity_label(&MEDIUM_INTEGRITY_SID, 0x1),
+                Ok(()),
+            ),
+            (
+                "medium-without-no-write-up",
+                "S:(ML;;NR;;;ME)",
+                integrity_label(&MEDIUM_INTEGRITY_SID, 0x2),
+                Err(
+                    "the pipe's integrity label does not keep programs below it from writing"
+                        .to_owned(),
+                ),
+            ),
         ];
-        for (level, level_sid, verdict) in judged {
-            let served = open_serve_dir(&tree.path().join(level), true)
+        for (name, label_text, label, verdict) in judged {
+            let served = open_serve_dir(&tree.path().join(name), true)
                 .expect("the directory is created and opened");
-            let sddl = format!("{}S:(ML;;NW;;;{level})", owner_only_pipe_sddl(&sid));
+            let sddl = format!("{owner_only}{label_text}");
             let _server = create_instance(&served.endpoint().to_wide_nul(), &sddl, true)
                 .expect("the pipe's first instance is created");
             let client = open_pipe(served.endpoint(), &Deadline::from_now(TEST_DEADLINE))
@@ -3905,16 +4137,13 @@ mod tests {
                 .expect("the pipe's security is read through the client end");
             assert_eq!(
                 view.labels,
-                vec![AceView {
-                    kind: AceKind::Label,
-                    sid: level_sid.to_vec(),
-                }],
-                "the pipe made with the label {level} has that one label"
+                vec![label],
+                "the pipe made with the label {label_text} has that one label"
             );
             assert_eq!(
                 verify_pipe_security(&view, &user.sid),
                 verdict,
-                "the verdict on the pipe made with the label {level}"
+                "the verdict on the pipe made with the label {label_text}"
             );
         }
     }
