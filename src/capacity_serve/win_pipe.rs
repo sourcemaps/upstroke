@@ -3306,7 +3306,9 @@ mod tests {
         let dir = tree.path().join("serve");
         let served = open_serve_dir(&dir, true).expect("the directory is created and opened");
 
-        // Every ASCII letter in upper case; NTFS compares names without case.
+        // Every ASCII letter in upper case. NTFS compares names without case, but a
+        // folder can be set to compare them with case, and then this path need not
+        // name the directory.
         let upper: Vec<u16> = dir
             .as_os_str()
             .encode_wide()
@@ -3335,20 +3337,31 @@ mod tests {
             .collect();
         let slashed = PathBuf::from(OsString::from_wide(&slashed));
 
-        for spelling in [
-            upper,
-            ending_in(r"\"),
-            ending_in("/"),
-            ending_in(r"\\"),
-            slashed,
-        ] {
-            let opened = open_serve_dir(&spelling, false).expect("another spelling opens it");
+        let names_the_same_pipe = |spelling: &Path| {
+            let opened = open_serve_dir(spelling, false).expect("another spelling opens it");
             assert_eq!(
                 opened.endpoint(),
                 served.endpoint(),
                 "{} names the same pipe",
                 spelling.display()
             );
+        };
+        for spelling in [ending_in(r"\"), ending_in("/"), ending_in(r"\\"), slashed] {
+            names_the_same_pipe(&spelling);
+        }
+        // Whether the upper-case path names anything is asked of the file system,
+        // and not of the call under test.
+        match std::fs::metadata(&upper) {
+            Ok(_) => names_the_same_pipe(&upper),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let answer = open_serve_dir(&upper, false);
+                assert!(
+                    matches!(answer, Err(PipeError::NotFound)),
+                    "{} names nothing and is not found: {answer:?}",
+                    upper.display()
+                );
+            }
+            Err(error) => panic!("{} cannot be looked up: {error}", upper.display()),
         }
 
         let other = open_serve_dir(&tree.path().join("other"), true)
