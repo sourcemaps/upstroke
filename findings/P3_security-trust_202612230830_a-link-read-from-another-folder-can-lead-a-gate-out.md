@@ -31,6 +31,11 @@ Python 3:
 | Node's `fs.promises.cp('x/', 'dist', { recursive: true })`, and `cpSync` with a `filter` | it writes a link `dist/A` that leads beside the checkout |
 | Node's `cpSync` without a `filter` | inside |
 
+On Windows Python's `realpath` goes the second way too when the system cannot open the end of `x/A`.
+A link in the checkout that leads that way, such as `s` to `x/A`, counts there, whoever made it. A
+path `x/A` that a gate writes itself is not looked at. Python 3.12.3's own functions ran on Linux,
+with stand-ins for opening a path and reading a link. Nothing was tried on Windows.
+
 **Through a copy.** One link is enough. With `a/b/A` as above, `cp -r a/b dist` writes `dist/A` with
 the same target, and from there it leads beside the checkout, for the system too.
 

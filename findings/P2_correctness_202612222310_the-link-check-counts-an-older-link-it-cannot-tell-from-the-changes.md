@@ -93,11 +93,21 @@ right.
 The same holds on Windows for a link whose way has a name that the programs of Cygwin and MSYS can
 take for another: one with `"`, `*`, `:`, `<`, `>`, `?`, `|`, a control character or a character
 from U+F000 to U+F0FF, one that starts with a space, one that ends in a dot or a space, and one
-where nothing is but a link stands under the same name with `.exe`. A changed name of the first
-kinds that the checkout does not list makes every link count that leads out, also when the change
-only removed it. An older link to an absolute target is not meant: it does not count while no change
-alters it or a name on its way. What those programs do with such names was not tried. With
+where nothing is but a link stands under the same name with `.exe` or `.lnk`. A changed name of the
+first kinds that the checkout does not list makes every link count that leads out, also when the
+change only removed it. An older link to an absolute target is not meant: it does not count while no
+change alters it or a name on its way. What those programs do with such names was not tried. With
 `core.protectNTFS` off, Git for Windows also writes names such as `aux`; that is not covered.
+
+On Windows a name where nothing is counts as altered. So an older link that leads out past such a
+name makes every change with gates fail, until it is corrected. No system opens such a link. A
+correct link also counts there, in every change, when its way goes through a link to a folder and
+then comes to another link with a `..`. `logo` to `docs/current/img` is one, where `img` is a link
+to `../../../assets/img`. Point it straight at its end. A way through a linked folder with no such
+link behind it is no reason. The links of a macOS framework are of that kind. A file that only
+programs of Cygwin and MSYS take for a link stops the run: use Git for Windows. Python 3.12.3's own
+functions ran on Linux, with stand-ins for opening a path and reading a link. Nothing was tried on
+Windows.
 
 ## A path that is too long to look at
 

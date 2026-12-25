@@ -134,12 +134,14 @@ cmd = "cargo test"
   covers two changes that lead a link out only together. A link the change made also fails when its
   target has a `..` after a name, as in `a/../b`, because programs read that in different ways. Each
   link is read from the folder it stands in: a program that copies it elsewhere, or joins its target
-  to a path that goes through another link, can still be led out. A link that a gate's own script
-  makes is not looked at. A link that takes more than 64 links to come to its end always counts,
-  whoever made it, and so does one that goes round in a loop, and one whose way meets a link under
-  another spelling than the checkout has, meets the same link twice in the same text, has more than
-  4,095 bytes of targets on it (1,023 on macOS), or on Windows has a name that Cygwin's programs
-  read as another: programs go wrong there. While such a link is in the repository, every change
+  to a path that goes through another link, can still be led out, and so can one that mixes the two
+  ways on an older link with a `..` after a name. On Windows a name where nothing is counts as
+  altered. A link that a gate's own script makes is not looked at. A link that takes more than 64
+  links to come to its end always counts, whoever made it, and so does one that goes round in a
+  loop, and one whose way meets a link under another spelling than the checkout has, meets the same
+  link twice in the same text, has more than 4,095 bytes of targets on it (1,023 on macOS), or on
+  Windows has a name that Cygwin's programs read as another, or goes through a linked folder to a
+  link with a `..`: programs go wrong there. While such a link is in the repository, every change
   with gates fails. The failure names it, and you have to correct it or take it out. Any other link
   you committed yourself does not count while no change alters it or a name on its way; when that
   cannot be told, it does.
