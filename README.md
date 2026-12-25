@@ -143,7 +143,8 @@ cmd = "cargo test"
   denies. What an administrator sets for Codex can override this, the limits on writing and reading
   included; [design/20](design/20_design_safety_and_permissions.md) has the details. In an untrusted
   checkout on the host runner Codex leaves out the settings, hooks and command rules of the
-  repository's `.codex/` folder and does not give the model the repository's `AGENTS.md`;
+  repository's `.codex/` folder and
+  does not give the model the repository's `AGENTS.md`;
   [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
   Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
   included. Put what your workers need in your own Codex configuration: it still applies to
