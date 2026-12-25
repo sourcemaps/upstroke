@@ -2079,6 +2079,38 @@ fn every_command_that_runs_without_hooks_switches_the_configured_ones_off() {
     }
 }
 
+/// Every Git command of this module sets Git for Windows' own list of variables
+/// to take away, in each of its three scopes, so that a list in the
+/// configuration cannot take the `-c` switches from a Git it starts. The value
+/// wins over the repository's, which wins over the user's and the system's. Git
+/// on other systems only stores the setting, so the answer is asked for on each.
+#[test]
+fn every_git_command_sets_its_own_list_of_variables_to_take_away() {
+    let (_tree, repo) = temp_repo("unset-env-vars");
+    let ws = Workspace::open(&repo).expect("open");
+    run_git(
+        &repo,
+        &["config", "core.unsetEnvVars", "GIT_CONFIG_PARAMETERS"],
+    );
+    let answer = ws
+        .git(&["config", "--get", "core.unsetEnvVars"])
+        .expect("git config runs");
+    assert_eq!(answer.trim(), "PERL5LIB");
+    for scope in [
+        GitScope::Checkout,
+        GitScope::Registry,
+        GitScope::WorkTree { checkout: &repo },
+    ] {
+        let command = git_command(&repo, scope);
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.unsetEnvVars=PERL5LIB"]),
+            "{scope:?}: {args:?}"
+        );
+    }
+}
+
 /// The two commands that make a gate worktree and look at it switch the
 /// configured hooks off, on every version of Git: a program Git starts
 /// inherits what `-c` set, so the filter over the repository's `README.md`

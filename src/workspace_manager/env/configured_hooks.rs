@@ -28,10 +28,12 @@ use crate::workspace_manager::{ReadAt, configured_names, configured_program_swit
 /// command alone, because the configuration can change between two.
 ///
 /// From Git 2.55 on, no configured hook runs for a command with these
-/// switches. On 2.54 only the names count, so two kinds of hook still run
-/// there: one the configuration gains between the read and the command, and
-/// one that only the configuration of a worktree names while `git worktree
-/// add` is making that worktree, through a conditional include for instance.
+/// switches, nor for a Git it starts: every builder of the engine also sets
+/// `core.unsetEnvVars`, so that Git for Windows hands them on. On 2.54 only
+/// the names count, so two kinds of hook still run there: one the
+/// configuration gains between the read and the command, and one that only
+/// the configuration of a worktree names while `git worktree add` is making
+/// that worktree, through a conditional include for instance.
 ///
 /// # Errors
 ///

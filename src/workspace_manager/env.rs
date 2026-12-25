@@ -485,10 +485,16 @@ pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 ///   an engine command writes before it returns, and so before any event the
 ///   engine appends after it. Git's own default syncs neither a ref nor,
 ///   outside Windows, a loose object (`ENGINE-GIT-WRITES-NOT-DURABLE`).
+/// - `core.unsetEnvVars=PERL5LIB`: Git for Windows takes the variables this
+///   setting lists out of its environment before it starts its first program.
+///   A user's list can name `GIT_CONFIG_PARAMETERS`, which carries every switch
+///   here, or a variable of [`ENGINE_GIT_ENVIRONMENT`]. The last value read
+///   replaces the list, and `PERL5LIB` is Git for Windows' own default. An
+///   empty value would take nothing out. Git on other systems ignores the key.
 ///
 /// Command scope outranks every configuration file, and Git hands each value
 /// to every Git child through `GIT_CONFIG_PARAMETERS`.
-pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
+pub(super) const ENGINE_GIT_SWITCHES: [&str; 16] = [
     "-c",
     "maintenance.auto=false",
     "-c",
@@ -503,6 +509,8 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
     "worktree.useRelativePaths=false",
     "-c",
     "core.fsync=committed,reference",
+    "-c",
+    "core.unsetEnvVars=PERL5LIB",
 ];
 
 /// The `-c` switches that keep the hooks Git's configuration names from

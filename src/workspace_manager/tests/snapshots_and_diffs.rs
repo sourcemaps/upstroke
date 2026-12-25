@@ -2500,6 +2500,63 @@ fn a_hook_only_the_new_worktree_names_runs_in_no_add_from_git_2_55_on() {
     );
 }
 
+/// No hook of the user's runs in the Git that `git worktree add` starts, also
+/// when `core.unsetEnvVars` names `GIT_CONFIG_PARAMETERS`. Git for Windows then
+/// takes that variable, and every `-c` switch with it, out of its environment
+/// before it starts `git reset --hard` in the new worktree. The setting stands
+/// in the repository's configuration, which outranks the user's. A hook file
+/// for post-index-change leaves a file beside itself.
+///
+/// The engine's add leaves none. The control is the same command without its one
+/// switch: there the hook runs. With the setting gone as well it does not, so it
+/// is the setting that lets it run.
+#[cfg(windows)]
+#[test]
+fn a_users_list_of_unset_variables_takes_no_switch_from_an_engine_add() {
+    let fixture = Fixture::created("unset-env-vars");
+    let manager = &fixture.manager;
+    let base = manager.base();
+    let hooks = manager.common_git_dir().join("hooks");
+    let ran = hooks.join("post-index-change.ran");
+    write_file(
+        &hooks.join("post-index-change"),
+        b"#!/bin/sh\necho ran >> \"$0.ran\"\n",
+    );
+    git(
+        base,
+        &["config", "core.unsetEnvVars", "GIT_CONFIG_PARAMETERS"],
+    );
+
+    fixture.add_task(&mut NoHooks, "alpha", 1);
+    assert!(!ran.exists(), "the hook ran for the engine's add");
+
+    let add_without_the_switch = |beside: &str| {
+        let own = ["worktree", "add", "--detach", beside].map(OsString::from);
+        let command = manager
+            .prepared(base, &own)
+            .expect("no name here stops a command");
+        let mut args: Vec<&str> = command
+            .get_args()
+            .map(|arg| arg.to_str().expect("a UTF-8 argument"))
+            .collect();
+        let at = args
+            .windows(2)
+            .position(|pair| pair == ["-c", "core.unsetEnvVars=PERL5LIB"])
+            .expect("the engine's command carries the switch");
+        args.drain(at..at + 2);
+        git(base, &args);
+    };
+    add_without_the_switch("../beside-1");
+    assert!(
+        ran.exists(),
+        "without the switch the setting takes the engine's `-c` switches away"
+    );
+    super::fixture::remove_file(&ran);
+    git(base, &["config", "--unset", "core.unsetEnvVars"]);
+    add_without_the_switch("../beside-2");
+    assert!(!ran.exists(), "without the setting the hook is off");
+}
+
 /// One input [`a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver`]
 /// picks: a file, and its bytes at the base, on our side and on theirs.
 #[cfg(unix)]

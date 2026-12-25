@@ -380,24 +380,27 @@ or resume reclaims what it then finds.
 **Engine Git children.** Every Git child the workspace manager starts runs with automatic
 maintenance off and attached (`maintenance.auto=false`, `gc.auto=0`, `gc.autoDetach=false`,
 `maintenance.autoDetach=false`), with rerere off (`rerere.enabled=false`), with
-`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, and with
-`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty, `GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`.
-So an engine command never starts maintenance that could prune a registration from a detached
-process; an engine cherry-pick neither applies a resolution recorded at some other time nor records
-one, and rerere state is no longer an input to it; an engine add never changes the repository's
-format; and a command that needs an object a partial clone lacks fails, naming it, until the
-operator fetches it. Git is told to sync the objects and refs an engine command writes before it
-returns, and so before any event the engine appends after it; on Git for Windows, a user's
-`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
-syncs (`core.fsyncMethod`) stays the user's setting (§19). The commands that can reach a hook run
-without any. `core.hooksPath` points at an empty directory, which keeps out the hooks of a hooks
-directory. Git 2.54 and later also take hooks from the configuration, so the engine reads their
-names right before each such command, at the managed base too, and switches each one off
-(`hook.<name>.enabled=false`), and with them the five events its commands can reach
-(`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names count: a
-hook that is configured between the read and the command, or that only the configuration of a
-worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
-switched off by name, and the command fails before Git runs, on every version of Git.
+`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, with
+`core.unsetEnvVars=PERL5LIB`, and with `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty,
+`GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`. So an engine command never starts maintenance that
+could prune a registration from a detached process; an engine cherry-pick neither applies a
+resolution recorded at some other time nor records one, and rerere state is no longer an input to
+it; an engine add never changes the repository's format; and a command that needs an object a
+partial clone lacks fails, naming it, until the operator fetches it. Git is told to sync the objects
+and refs an engine command writes before it returns, and so before any event the engine appends
+after it. Git hands these settings to the Git commands it starts itself in `GIT_CONFIG_PARAMETERS`.
+Git for Windows takes the variables that `core.unsetEnvVars` lists out of its environment before it
+starts a program, and a user's list can name that one. So every Git command of the engine, the v0.1
+path's too, sets that list to Git for Windows' own default. How Git syncs (`core.fsyncMethod`) stays
+the user's setting (§19). The commands that can reach a hook run without any. `core.hooksPath`
+points at an empty directory, which keeps out the hooks of a hooks directory. Git 2.54 and later
+also take hooks from the configuration, so the engine reads their names right before each such
+command, at the managed base too, and switches each one off (`hook.<name>.enabled=false`), and with
+them the five events its commands can reach (`hook.<event>.enabled=false`), which Git obeys from
+2.55 on. On Git 2.54 only the names count: a hook that is configured between the read and the
+command, or that only the configuration of a worktree names while the engine is adding it, still
+runs. A hook whose name holds `=` cannot be switched off by name, and the command fails before Git
+runs, on every version of Git.
 
 **Repositories and configured programs in a slot.** The engine's own Git runs on the host under
 either runner, over the files a role left behind and over merged candidates. A repository among

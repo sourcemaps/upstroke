@@ -78,6 +78,11 @@ const PRIVATE_INDEX_CONTROLS: [&str; 4] = [
 
 const REPLACE_REFS_REFUSED: [&str; 2] = ["-c", "core.useReplaceRefs=false"];
 
+/// Git for Windows' own list of variables to take out of its environment
+/// before it starts a program. A user's list can name `GIT_CONFIG_PARAMETERS`,
+/// which carries a command's `-c` switches to the Git it starts.
+const CHILD_SWITCHES_KEPT: [&str; 2] = ["-c", "core.unsetEnvVars=PERL5LIB"];
+
 const AUTO_MAINTENANCE_REFUSED: [&str; 8] = [
     "-c",
     "maintenance.auto=false",
@@ -119,6 +124,7 @@ fn git_command(directory: &Path, scope: GitScope<'_>) -> Command {
         .arg(directory)
         .args(REPLACE_REFS_REFUSED)
         .args(AUTO_MAINTENANCE_REFUSED)
+        .args(CHILD_SWITCHES_KEPT)
         .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1);
     command
 }

@@ -870,7 +870,7 @@ fn the_final_sweeps_removal_waits_through_the_hooks_it_is_handed() {
 }
 
 /// The switch set (§2.2, §5.2, §5.3), pinned in both builders: every Git
-/// child the manager starts carries the seven command-scope switches and the
+/// child the manager starts carries the eight command-scope switches and the
 /// four bindings, with the replacement pair, before its own arguments.
 #[test]
 fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
@@ -883,6 +883,7 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
         "rerere.enabled=false",
         "worktree.useRelativePaths=false",
         "core.fsync=committed,reference",
+        "core.unsetEnvVars=PERL5LIB",
     ] {
         assert!(
             ENGINE_GIT_SWITCHES
