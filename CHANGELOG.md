@@ -207,10 +207,12 @@
   new in Git 2.54). Hooks from a hooks directory were already off, with one exception that is closed
   now: if your `core.unsetEnvVars` names `GIT_CONFIG_PARAMETERS`, Git for Windows kept Upstroke's
   settings from the Git commands it starts itself, and a hook of yours could run while Upstroke made
-  a worktree. For its own Git commands Upstroke now sets that list to Git for Windows' default. Your
-  own Git commands are unchanged. A hook whose name contains `=` stops the run with a message,
-  whatever your version of Git; rename it. On Git 2.54 a hook that only a conditional include for
-  new worktrees names can still run when Upstroke makes a worktree; from Git 2.55 on none does.
+  a worktree. For its own Git commands Upstroke now sets that list to Git for Windows' default. Nor
+  do they pass on `GIT_ASK_YESNO` or `GIT_STRACE_COMMANDS`, by which Git for Windows starts a
+  program your environment names. Your own Git commands are unchanged. A hook whose name contains
+  `=` stops the run with a message, whatever your version of Git; rename it. On Git 2.54 a hook that
+  only a conditional include for new worktrees names can still run when Upstroke makes a worktree;
+  from Git 2.55 on none does.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool

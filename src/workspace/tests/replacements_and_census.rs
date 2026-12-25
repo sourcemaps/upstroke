@@ -575,14 +575,17 @@ fn assert_git_census(kept_index: &str, capture_check: &str) {
     );
     assert_eq!(
         builder.matches("env_remove(").count(),
-        2,
-        "`git_command` removes the work tree's names and nothing else: {builder}"
+        3,
+        "`git_command` removes the work tree's names and the two that name a program, and \
+         nothing else: {builder}"
     );
     assert!(
         builder.contains("command.env_remove(INDEX_SELECTOR);")
-            && builder.contains("fornameinWORK_TREE_SELECTORS{command.env_remove(name);}"),
-        "the two removals are the index selector, for a `git worktree` command, and each of \
-         the four work-tree selectors, for a child in a work tree the engine made: {builder}"
+            && builder.contains("fornameinWORK_TREE_SELECTORS{command.env_remove(name);}")
+            && builder.contains("fornameinPROGRAM_VARIABLES{command.env_remove(name);}"),
+        "the three removals are the index selector, for a `git worktree` command, each of the \
+         four work-tree selectors, for a child in a work tree the engine made, and each of the \
+         two program variables, for every child: {builder}"
     );
     assert_eq!(
         WORK_TREE_SELECTORS.as_slice(),
@@ -595,10 +598,12 @@ fn assert_git_census(kept_index: &str, capture_check: &str) {
         "the census blanks string literals, so the names removed are read here"
     );
     assert_eq!(INDEX_SELECTOR, "GIT_INDEX_FILE");
+    assert_eq!(PROGRAM_VARIABLES, ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"]);
     assert!(
         WORK_TREE_SELECTORS
             .iter()
             .chain([&INDEX_SELECTOR, &COMMON_DIR])
+            .chain(&PROGRAM_VARIABLES)
             .all(|name| *name != NO_REPLACEMENT_OBJECTS.0),
         "a name `git_command` removes or replaces must never be the replacement variable"
     );

@@ -540,6 +540,16 @@ pub(super) const HOOK_EVENTS_SWITCHED_OFF: [&str; 10] = [
     "hook.post-commit.enabled=false",
 ];
 
+/// The variables by which Git for Windows starts a program that the
+/// environment names: `GIT_ASK_YESNO`, which it asks when it cannot delete or
+/// rename a file, and `GIT_STRACE_COMMANDS`, which puts `strace.exe` around
+/// every program it starts. The first can be a script a task has changed. No
+/// Git child of the engine is given them. Where Git would ask, it then takes
+/// "no", because the engine gives it no terminal, and the command fails as it
+/// does for anybody who never set the variable. Git on other systems reads
+/// neither.
+pub(crate) const PROGRAM_VARIABLES: [&str; 2] = ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"];
+
 /// The environment bindings every Git child the manager starts is given, in
 /// both builders, after [`NO_REPLACEMENT_OBJECTS`] (the follow-up C record,
 /// §2.2):

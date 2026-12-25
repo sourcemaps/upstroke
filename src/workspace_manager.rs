@@ -79,7 +79,7 @@ mod env;
 )]
 pub(crate) use self::env::{ALTERNATE_OBJECT_DIRECTORIES, REPOSITORY_WIDE_PATHS};
 pub(crate) use self::env::{
-    COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, configuration_names_filter,
+    COMMON_DIR, INDEX_SELECTOR, PROGRAM_VARIABLES, WORK_TREE_SELECTORS, configuration_names_filter,
     configured_hook_switches, keeps_common_dir, refuse_relative_repository_wide_names,
 };
 pub use self::env::{ComposedCommonDir, NO_REPLACEMENT_OBJECTS, RUN_REF_ROOT};
@@ -903,6 +903,9 @@ impl WorkspaceManager {
         } else {
             in_work_tree(&mut command, &self.base);
         }
+        for name in PROGRAM_VARIABLES {
+            command.env_remove(name);
+        }
         command
             .arg("-C")
             .arg(cwd)
@@ -925,10 +928,11 @@ impl WorkspaceManager {
     /// started with, read from the builder itself: the builder's own setting
     /// where it makes one, and otherwise the value this process holds, which
     /// the child inherits, since the builder clears nothing and never removes
-    /// [`COMMON_DIR`]. In a work tree the manager made it removes only
-    /// [`WORK_TREE_SELECTORS`], and sets [`COMMON_DIR`] only to give a
-    /// relative inherited value as the absolute path it names at the managed
-    /// base ([`in_work_tree`]); at the base it removes only
+    /// [`COMMON_DIR`]. It removes [`PROGRAM_VARIABLES`], which name no
+    /// directory, from every command. Beside those, in a work tree the manager
+    /// made it removes only [`WORK_TREE_SELECTORS`], and sets [`COMMON_DIR`]
+    /// only to give a relative inherited value as the absolute path it names at
+    /// the managed base ([`in_work_tree`]); at the base it removes only
     /// [`INDEX_SELECTOR`], for a `git worktree` command. A change to what the
     /// builder sets is therefore a change to what this reports. Closure 1's
     /// check reads it as the context of the manager's guarded reads and
@@ -1279,6 +1283,9 @@ fn read_only_command(at: ReadAt<'_>, cwd: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     if let ReadAt::WorkTree { checkout } = at {
         in_work_tree(&mut command, checkout);
+    }
+    for name in PROGRAM_VARIABLES {
+        command.env_remove(name);
     }
     command
         .arg("-C")

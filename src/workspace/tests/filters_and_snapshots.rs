@@ -2111,6 +2111,28 @@ fn every_git_command_sets_its_own_list_of_variables_to_take_away() {
     }
 }
 
+/// Every Git command of this module goes without the variables by which Git for
+/// Windows starts a program the environment names, in each of its three scopes.
+#[test]
+fn every_git_command_goes_without_the_variables_that_name_a_program() {
+    let (_tree, repo) = temp_repo("program-variables");
+    for scope in [
+        GitScope::Checkout,
+        GitScope::Registry,
+        GitScope::WorkTree { checkout: &repo },
+    ] {
+        let command = git_command(&repo, scope);
+        for name in ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{scope:?} keeps {name}"
+            );
+        }
+    }
+}
+
 /// The two commands that make a gate worktree and look at it switch the
 /// configured hooks off, on every version of Git: a program Git starts
 /// inherits what `-c` set, so the filter over the repository's `README.md`

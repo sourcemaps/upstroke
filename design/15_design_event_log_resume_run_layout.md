@@ -391,16 +391,19 @@ and refs an engine command writes before it returns, and so before any event the
 after it. Git hands these settings to the Git commands it starts itself in `GIT_CONFIG_PARAMETERS`.
 Git for Windows takes the variables that `core.unsetEnvVars` lists out of its environment before it
 starts a program, and a user's list can name that one. So every Git command of the engine, the v0.1
-path's too, sets that list to Git for Windows' own default. How Git syncs (`core.fsyncMethod`) stays
-the user's setting (§19). The commands that can reach a hook run without any. `core.hooksPath`
-points at an empty directory, which keeps out the hooks of a hooks directory. Git 2.54 and later
-also take hooks from the configuration, so the engine reads their names right before each such
-command, at the managed base too, and switches each one off (`hook.<name>.enabled=false`), and with
-them the five events its commands can reach (`hook.<event>.enabled=false`), which Git obeys from
-2.55 on. On Git 2.54 only the names count: a hook that is configured between the read and the
-command, or that only the configuration of a worktree names while the engine is adding it, still
-runs. A hook whose name holds `=` cannot be switched off by name, and the command fails before Git
-runs, on every version of Git.
+path's too, sets that list to Git for Windows' own default. No Git command of the engine is given
+`GIT_ASK_YESNO` or `GIT_STRACE_COMMANDS`, by which Git for Windows starts a program that the
+environment names. Where Git would ask whether to try a deletion or a rename again, it takes "no",
+and the command fails. Which Git runs (`PATH`, `GIT_EXEC_PATH`) stays the operator's choice. How Git
+syncs (`core.fsyncMethod`) stays the user's setting (§19). The commands that can reach a hook run
+without any. `core.hooksPath` points at an empty directory, which keeps out the hooks of a hooks
+directory. Git 2.54 and later also take hooks from the configuration, so the engine reads their
+names right before each such command, at the managed base too, and switches each one off
+(`hook.<name>.enabled=false`), and with them the five events its commands can reach
+(`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names count: a
+hook that is configured between the read and the command, or that only the configuration of a
+worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
+switched off by name, and the command fails before Git runs, on every version of Git.
 
 **Repositories and configured programs in a slot.** The engine's own Git runs on the host under
 either runner, over the files a role left behind and over merged candidates. A repository among

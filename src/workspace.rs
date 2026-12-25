@@ -19,9 +19,9 @@ use crate::error::UpstrokeError;
 use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
 use crate::workspace_manager::{
-    Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, RegistryHold, WORK_TREE_SELECTORS,
-    configuration_names_filter, configured_hook_switches, keeps_common_dir, strip_verbatim,
-    tolerant_registry_access,
+    Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, PROGRAM_VARIABLES, RegistryHold,
+    WORK_TREE_SELECTORS, configuration_names_filter, configured_hook_switches, keeps_common_dir,
+    strip_verbatim, tolerant_registry_access,
 };
 
 pub struct Workspace {
@@ -118,6 +118,9 @@ fn git_command(directory: &Path, scope: GitScope<'_>) -> Command {
                 command.env(COMMON_DIR, checkout.join(value));
             }
         }
+    }
+    for name in PROGRAM_VARIABLES {
+        command.env_remove(name);
     }
     command
         .arg("-C")
