@@ -3039,8 +3039,6 @@ not_an_effect = [
     "Win32::Security::ACL_SIZE_INFORMATION",
     "Win32::Security::AclSizeInformation",
     "Win32::Security::Authorization::ConvertSidToStringSidW",
-    "Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW",
-    "Win32::Security::Authorization::GetSecurityInfo",
     "Win32::Security::Authorization::SDDL_REVISION_1",
     "Win32::Security::Authorization::SE_FILE_OBJECT",
     "Win32::Security::Authorization::SE_KERNEL_OBJECT",
@@ -3093,11 +3091,6 @@ not_an_effect = [
     "Win32::Storage::FileSystem::FILE_WRITE_DATA",
     "Win32::Storage::FileSystem::FileDispositionInfoEx",
     "Win32::Storage::FileSystem::FileIdInfo",
-    "Win32::Storage::FileSystem::GetFileInformationByHandle",
-    "Win32::Storage::FileSystem::GetFileType",
-    "Win32::Storage::FileSystem::GetFinalPathNameByHandleW",
-    "Win32::Storage::FileSystem::GetShortPathNameW",
-    "Win32::Storage::FileSystem::GetVolumeInformationByHandleW",
     "Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK",
     "Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY",
     "Win32::Storage::FileSystem::OPEN_EXISTING",
@@ -3244,6 +3237,16 @@ files = ["src/agent/proc.rs", "src/util.rs"]
 why_not_denied = "It gives back a handle, and both files in its row have the lint allowance, so a denial would stop neither."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "An account lookup is documented, since one of its errors says that an identifier in the text could not be found in such a lookup, and that another process answers the lookup is possible, and its one caller, `OwnerOnly::from_sddl`, makes a security descriptor from a text, which from the transport has the current user as its only account, by the full number of its identifier, while tests add other identifiers, and its module has the lint allowance, so a denial would add nothing to the file list."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Security::Authorization::GetSecurityInfo"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "It is documented that the object it is asked about can be remote, such as a file, a printer or a service of another computer, and its one caller, `read_security`, asks for the owner, the access list and the integrity label of a directory or a pipe, through a handle that its module opened, and that module has the lint allowance, so a denial would add nothing to the file list."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::Security::GetTokenInformation"
 files = ["src/capacity_serve/win_pipe.rs"]
 why_not_denied = "Its one caller, `TokenInformation::read`, asks only for the user, the elevation and the default owner of a token, none of which opens anything, and its module has the lint allowance, so a denial would add nothing to the file list."
@@ -3263,9 +3266,34 @@ files = ["src/util.rs"]
 why_not_denied = "Its one caller, `windows_fsync_dir`, syncs a directory it opened itself, in a module that has the lint allowance."
 
 [[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetFileInformationByHandle"
+files = ["src/capacity_serve/win_pipe.rs", "src/runner/container/resolve.rs"]
+why_not_denied = "That a server answers this query is possible, since Microsoft's page on it says that the answer can depend on the type of server connected to but names no query to that server, and its two callers, `check_plain_directory` in `capacity_serve::win_pipe` and `source_identity` in `runner::container::resolve`, ask for the attributes of the serve directory and of a mount source, each through a handle that its module opened, and the second module forbids `clippy::disallowed_methods` outside tests, so a denial would take that fence down, while the first has the lint allowance."
+
+[[windows_sys.undenied_effect]]
 path = "Win32::Storage::FileSystem::GetFileInformationByHandleEx"
 files = ["src/rundir/scratch_tree.rs", "src/runner/container/resolve.rs"]
 why_not_denied = "Its two callers, `windows_directory_id` in `rundir::scratch_tree` and `source_identity` in `runner::container::resolve`, ask for the file identity alone, and the second module forbids `clippy::disallowed_methods` outside tests, so a denial would take that fence down, while the first has the lint allowance."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetFileType"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "Whether a server answers this query is not known, since Microsoft's page on it lists it as working over SMB but says nothing of a query to the server, so it counts as an effect, and its one caller, `check_pipe`, asks whether what its module opened under a pipe's name is a pipe, and that module has the lint allowance, so a denial would add nothing to the file list."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetFinalPathNameByHandleW"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "It is documented that for a file opened over SMB it queries the normalized name of each part of the path, and its one caller, `final_path`, asks for the path of the serve directory, from which the pipe gets its name, in a module that has the lint allowance, so a denial would add nothing to the file list."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetShortPathNameW"
+files = ["src/workspace_manager/tests/discovery_and_substitution.rs"]
+why_not_denied = "A query of the parent directory of a part of the path is documented, and that a server answers that query is possible, for a path on one, and its one caller, `short_spelling`, is a helper of one test, which gives it the folders of its fixture to spell by their short names, and its file has no lint allowance and forbids `clippy::disallowed_methods` itself, so a denial would take that fence down."
+
+[[windows_sys.undenied_effect]]
+path = "Win32::Storage::FileSystem::GetVolumeInformationByHandleW"
+files = ["src/capacity_serve/win_pipe.rs"]
+why_not_denied = "That a server answers this query is possible, since Microsoft's page on it lists it as working over SMB but names no query to the server, and its one caller, `volume_flags`, asks for the flags of the volume that is to hold a new serve directory, in a module that has the lint allowance, so a denial would add nothing to the file list."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::Storage::FileSystem::ReadFile"
