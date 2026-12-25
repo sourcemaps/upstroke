@@ -8594,6 +8594,7 @@ fn older_resume_child() {
     }
     let resumed = if case == OLDER_RESUME_ROOT_GIVEN {
         opts.private_root = Some(root.join("given"));
+        opts.legacy_resume = true;
         crate::engine::resume_with(&opts, &NoAdapters)
     } else {
         // The function the command line calls.

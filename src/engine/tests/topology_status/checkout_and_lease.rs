@@ -492,3 +492,97 @@ pub(super) fn default_root_lease_child() {
         b"*\n"
     );
 }
+
+#[cfg(unix)]
+const ENGINE_RESUME_REPO: &str = "UPSTROKE_ENGINE_RESUME_REPO";
+#[cfg(unix)]
+const ENGINE_RESUME_RUN: &str = "UPSTROKE_ENGINE_RESUME_RUN";
+#[cfg(unix)]
+const ENGINE_RESUME_SAYS: &str = "UPSTROKE_ENGINE_RESUME_SAYS";
+
+/// Asks `engine::resume`, which the command line calls, to go on with the run in a child whose home
+/// folder is `home`, and expects a refusal that holds `says`.
+#[cfg(unix)]
+fn engine_resume_is_refused(home: &Path, repo: &Path, run_id: &str, says: &str) {
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        "engine::tests::topology_status::engine_resume_child",
+        &[
+            ("HOME", home.as_os_str()),
+            ("USERPROFILE", home.as_os_str()),
+            (ENGINE_RESUME_REPO, repo.as_os_str()),
+            (ENGINE_RESUME_RUN, std::ffi::OsStr::new(run_id)),
+            (ENGINE_RESUME_SAYS, std::ffi::OsStr::new(says)),
+        ],
+        Duration::from_secs(300),
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "the resume refused with `{says}`: {ended}"
+    );
+}
+
+/// Holds the worktree's lease meanwhile: a resume that gets past every look stops there, before it
+/// starts one of the real agents that `engine::resume` uses.
+#[cfg(unix)]
+pub(super) fn engine_resume_child() {
+    let (Some(repo), Ok(run_id), Ok(says)) = (
+        std::env::var_os(ENGINE_RESUME_REPO).map(PathBuf::from),
+        std::env::var(ENGINE_RESUME_RUN),
+        std::env::var(ENGINE_RESUME_SAYS),
+    ) else {
+        return;
+    };
+    let mut opts = resume_options(&repo, &run_id);
+    opts.private_root = None;
+    opts.legacy_resume = false;
+    let lease = WorktreeLock::acquire(&repo).expect("the test's lease");
+    let answered = resume(&opts);
+    drop(lease);
+    let refused = answered.expect_err("the resume is refused").to_string();
+    assert!(refused.contains(&says), "{refused}");
+}
+
+/// A home folder in the scratch tree, and the private folder of Upstroke in it.
+#[cfg(unix)]
+fn a_home_folder(tree: &ScratchTree, name: &str) -> (PathBuf, PathBuf) {
+    let home = tree.path().join(name);
+    let private = home.join(".upstroke");
+    for folder in [&home, &private] {
+        fs_create_dir(folder).expect("a folder of the scratch tree");
+    }
+    (home, private)
+}
+
+/// A run of schemas 1 to 3 whose log records the very folder that today's home gives is refused all
+/// the same, because a repository can commit such a log for a home it can guess.
+#[cfg(unix)]
+pub(super) fn engine_resume_refuses_an_older_run_recorded_under_todays_home_and_changes_nothing() {
+    let (tree, repo) = temp_engine_repo("topology-home-older-run");
+    seed(
+        &repo,
+        "## Doomed\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some(PARKED_RUN_CONFIG),
+    );
+    let (home, private) = a_home_folder(&tree, "today");
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.private_root = Some(private.clone());
+    let parked = run_with(&opts, &fake(Effect::NoEdit)).expect("the older run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    assert_eq!(
+        private_dir_of(&repo, &parked.run_id),
+        private.join("runs").join(&parked.run_id),
+        "the premise: the log records the folder that this home gives"
+    );
+
+    let before = private_snapshot(tree.path());
+    engine_resume_is_refused(
+        &home,
+        &repo,
+        &parked.run_id,
+        "isn't the log of a schema 4 run",
+    );
+    let moved = moved_entries(&before, &private_snapshot(tree.path()));
+    assert!(moved.is_empty(), "the refused resume wrote: {moved:?}");
+}

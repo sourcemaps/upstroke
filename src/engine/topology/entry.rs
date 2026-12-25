@@ -855,6 +855,7 @@ pub(crate) mod initial_log_read_fault {
         log: PathBuf,
         hits: usize,
         fails: bool,
+        change: Option<Box<dyn FnOnce()>>,
     }
 
     thread_local! {
@@ -866,21 +867,28 @@ pub(crate) mod initial_log_read_fault {
 
     /// Every reading of `log` on this thread fails, and is counted.
     pub(crate) fn arm(log: &Path) -> Armed {
-        watch(log, true)
+        watch(log, true, None)
     }
 
     /// Every reading of `log` on this thread is counted and goes through. Only
     /// a Unix test asks for this.
     #[cfg(unix)]
     pub(crate) fn arm_to_count(log: &Path) -> Armed {
-        watch(log, false)
+        watch(log, false, None)
     }
 
-    fn watch(log: &Path, fails: bool) -> Armed {
+    /// `change` runs right before the first reading of `log` on this thread, when the id of its run
+    /// was looked up already. A test changes the checkout with it.
+    pub(crate) fn arm_to_change(log: &Path, change: impl FnOnce() + 'static) -> Armed {
+        watch(log, false, Some(Box::new(change)))
+    }
+
+    fn watch(log: &Path, fails: bool, change: Option<Box<dyn FnOnce()>>) -> Armed {
         let watched = Watched {
             log: log.to_path_buf(),
             hits: 0,
             fails,
+            change,
         };
         ARMED.with(|armed| *armed.borrow_mut() = Some(watched));
         Armed(())
@@ -902,6 +910,9 @@ pub(crate) mod initial_log_read_fault {
         ARMED.with(|armed| match armed.borrow_mut().as_mut() {
             Some(watched) if watched.log == log => {
                 watched.hits += 1;
+                if let Some(change) = watched.change.take() {
+                    change();
+                }
                 if !watched.fails {
                     return Ok(());
                 }

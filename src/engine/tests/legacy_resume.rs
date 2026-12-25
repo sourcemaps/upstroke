@@ -234,6 +234,22 @@ fn a_resume_whose_accepted_id_now_leads_to_another_run_is_refused() {
     run_directories::run_a_resume_whose_accepted_id_now_leads_to_another_run_is_refused();
 }
 
+#[test]
+fn a_short_id_of_an_older_run_is_looked_up_once_and_the_refusal_names_that_run() {
+    run_directories::run_a_short_id_of_an_older_run_is_looked_up_once_and_the_refusal_names_that_run();
+}
+
+#[test]
+fn the_refusal_of_an_older_run_names_the_log_that_was_read() {
+    run_directories::run_the_refusal_of_an_older_run_names_the_log_that_was_read();
+}
+
+#[test]
+fn a_log_whose_first_line_cannot_be_read_any_more_is_not_called_an_older_run() {
+    run_directories::run_a_log_whose_first_line_cannot_be_read_any_more_is_not_called_an_older_run(
+    );
+}
+
 // Delete this test when no log of schema 1 to 3 can be resumed any more.
 #[test]
 fn a_wrong_private_root_given_for_an_older_run_leaves_nothing_behind() {

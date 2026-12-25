@@ -67,6 +67,12 @@ pub fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
+    // The typed id is looked up once, here. The beginning of an id can lead to another run when the
+    // checkout changes between two lookups, and a refusal would then speak of that run.
+    // The caller's options stay as they are: this resume uses a copy that holds the full id.
+    let mut looked_up = opts.clone();
+    looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    let opts = &looked_up;
     let Some(given) = &opts.private_root else {
         let (opts, root) = super::topology::prelock::under_todays_home(opts)?;
         return resume_from(&opts, harness, root);
@@ -99,6 +105,18 @@ fn resume_from(
         workspace.ensure_run_exclusions()?;
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
+    }
+    if !opts.resumes_a_legacy_run() {
+        // Not looked up again: `opts` names the run whose log was read.
+        let log = rundir::public_dir(&opts.repo_root, &opts.run_id).join(rundir::EVENT_LOG);
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "`{}` isn't the log of a schema 4 run. It is from an older build (event schema 1 \
+                 to 3), and this version doesn't resume such a run. Start a new run. This command \
+                 started no worker and wrote nothing.",
+                log.display()
+            ),
+        });
     }
     let home_root;
     let private_root: &Path = match &opts.private_root {
@@ -162,6 +180,16 @@ pub(super) fn resume_harness_where_recorded(
     }
     let root = super::topology::entry::route_resume(opts)?;
     resume_from(opts, harness, root)
+}
+
+/// [`resume_from`] after the log of an older run was read, for a test in which the folder of that
+/// run is gone by then.
+#[cfg(test)]
+pub(super) fn resume_from_an_older_log(
+    opts: &ResumeOptions,
+    harness: &Harness<'_>,
+) -> Result<RunReport, UpstrokeError> {
+    resume_from(opts, harness, None)
 }
 
 pub(super) fn resume_harness_inner_on(

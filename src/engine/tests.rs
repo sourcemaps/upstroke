@@ -1264,6 +1264,7 @@ fn resume_options(repo: &Path, run_id: &str) -> ResumeOptions {
     opts.defer_backoff = Duration::ZERO;
     opts.wait_on_block = Some(Duration::ZERO);
     opts.private_root = Some(private_root_for(repo));
+    opts.legacy_resume = true;
     opts
 }
 

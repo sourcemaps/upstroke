@@ -198,6 +198,86 @@ pub(super) fn run_a_resume_whose_accepted_id_now_leads_to_another_run_is_refused
     );
 }
 
+/// What the refusal of an older run says of the log it names.
+fn is_called_an_older_run(log: &Path) -> String {
+    format!(
+        "`{}` isn't the log of a schema 4 run. It is from an older build",
+        log.display()
+    )
+}
+
+/// A second run whose id begins alike stands in the checkout by the time the first one's log is
+/// read, as a switch to another branch can bring it.
+pub(super) fn run_a_short_id_of_an_older_run_is_looked_up_once_and_the_refusal_names_that_run() {
+    let (_tree, repo) = temp_engine_repo("onelookup");
+    let (run_id, recorded) = unfinished_older_run(&repo, &private_root_for(&repo));
+    let log = recorded.events();
+    let typed = run_id.get(..10).expect("a run id is longer than that");
+    let second = rundir::public_dir(&repo, &format!("{typed}{}", "0".repeat(16)));
+    let first_log = fs::read(&log).expect("the log of the first run");
+    let arriving = second.clone();
+    let _change =
+        crate::engine::topology::entry::initial_log_read_fault::arm_to_change(&log, move || {
+            fs_create_dir(&arriving).expect("the second run's folder");
+            fs_write(arriving.join(rundir::EVENT_LOG), first_log).expect("the second run's log");
+        });
+    let mut opts = resume_options(&repo, typed);
+    opts.legacy_resume = false;
+
+    let refused = public_resume_with(&opts, &fake(Effect::EditFile))
+        .expect_err("an older run is refused")
+        .to_string();
+    assert!(
+        second.is_dir() && rundir::resolve_run_id(&repo, typed).is_err(),
+        "the premise: the short id names two runs now"
+    );
+    assert!(refused.contains(&is_called_an_older_run(&log)), "{refused}");
+}
+
+/// The folder of the run is gone since its log was read, and its id is the beginning of another
+/// run's.
+pub(super) fn run_the_refusal_of_an_older_run_names_the_log_that_was_read() {
+    let (_tree, repo) = temp_engine_repo("readlog");
+    let (other, recorded) = unfinished_older_run(&repo, &private_root_for(&repo));
+    let read = other.get(..other.len() - 1).expect("a run id is ASCII");
+    let mut opts = resume_options(&repo, read);
+    opts.legacy_resume = false;
+
+    let refused = super::super::super::resume::resume_from_an_older_log(
+        &opts,
+        &Harness::new(&fake(Effect::EditFile)),
+    )
+    .expect_err("an older run is refused")
+    .to_string();
+    let log = rundir::public_dir(&repo, read).join(rundir::EVENT_LOG);
+    assert!(
+        refused.contains(&is_called_an_older_run(&log)),
+        "the log of `{read}` was read, not {}: {refused}",
+        recorded.events().display()
+    );
+}
+
+pub(super) fn run_a_log_whose_first_line_cannot_be_read_any_more_is_not_called_an_older_run() {
+    let (_tree, repo) = temp_engine_repo("firstline");
+    let (run_id, recorded) = unfinished_older_run(&repo, &private_root_for(&repo));
+    let log = recorded.events();
+    let changed = log.clone();
+    let _change =
+        crate::engine::topology::entry::initial_log_read_fault::arm_to_change(&log, move || {
+            fs_write(&changed, "no event\n").expect("the changed log")
+        });
+    let mut opts = resume_options(&repo, &run_id);
+    opts.legacy_resume = false;
+
+    let refused = public_resume_with(&opts, &fake(Effect::EditFile))
+        .expect_err("a log without an opening record is refused")
+        .to_string();
+    assert!(
+        refused.contains(&format!("`{run_id}`")) && !refused.contains("older build"),
+        "{refused}"
+    );
+}
+
 /// A run of the sequential engine that started under `private_root` and stopped before its first
 /// attempt was settled: its full id and its two folders.
 fn unfinished_older_run(repo: &Path, private_root: &Path) -> (String, RunPaths) {

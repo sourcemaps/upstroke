@@ -328,6 +328,19 @@ fn default_root_lease_child() {
     checkout_and_lease::default_root_lease_child();
 }
 
+#[cfg(unix)]
+#[test]
+fn engine_resume_refuses_an_older_run_recorded_under_todays_home_and_changes_nothing() {
+    checkout_and_lease::engine_resume_refuses_an_older_run_recorded_under_todays_home_and_changes_nothing();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn engine_resume_child() {
+    checkout_and_lease::engine_resume_child();
+}
+
 #[test]
 fn a_schema_4_resume_whose_router_cannot_read_its_log_refuses_before_publishing_anything() {
     unread_log_resume::a_schema_4_resume_whose_router_cannot_read_its_log_refuses_before_publishing_anything();
