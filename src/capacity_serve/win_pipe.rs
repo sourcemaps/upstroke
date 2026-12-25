@@ -3306,9 +3306,13 @@ mod tests {
         let dir = tree.path().join("serve");
         let served = open_serve_dir(&dir, true).expect("the directory is created and opened");
 
-        // Every ASCII letter in upper case. NTFS compares names without case, but a
-        // folder can be set to compare them with case, and then this path need not
-        // name the directory.
+        // Two spellings with other case: `upper` has every ASCII letter of the path
+        // in upper case, and `upper_last` those of the last name alone. NTFS
+        // compares names without case, but a folder can be set to compare them with
+        // case. Where only a folder further up does, `upper` need not name the
+        // directory, and `upper_last` still does. Where the folder of the directory
+        // itself does, neither names it.
+        let upper_last = tree.path().join("SERVE");
         let upper: Vec<u16> = dir
             .as_os_str()
             .encode_wide()
@@ -3349,19 +3353,21 @@ mod tests {
         for spelling in [ending_in(r"\"), ending_in("/"), ending_in(r"\\"), slashed] {
             names_the_same_pipe(&spelling);
         }
-        // Whether the upper-case path names anything is asked of the file system,
-        // and not of the call under test.
-        match std::fs::metadata(&upper) {
-            Ok(_) => names_the_same_pipe(&upper),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let answer = open_serve_dir(&upper, false);
-                assert!(
-                    matches!(answer, Err(PipeError::NotFound)),
-                    "{} names nothing and is not found: {answer:?}",
-                    upper.display()
-                );
+        // Whether a spelling with other case names anything is asked of the file
+        // system, for each of the two, and not of the call under test.
+        for spelling in [upper, upper_last] {
+            match std::fs::metadata(&spelling) {
+                Ok(_) => names_the_same_pipe(&spelling),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let answer = open_serve_dir(&spelling, false);
+                    assert!(
+                        matches!(answer, Err(PipeError::NotFound)),
+                        "{} names nothing and is not found: {answer:?}",
+                        spelling.display()
+                    );
+                }
+                Err(error) => panic!("{} cannot be looked up: {error}", spelling.display()),
             }
-            Err(error) => panic!("{} cannot be looked up: {error}", upper.display()),
         }
 
         let other = open_serve_dir(&tree.path().join("other"), true)
