@@ -60,8 +60,8 @@ the change altered a name on that way as the system goes. Take `older`, a link t
 with nothing under `h`: Node finds nothing. When a change adds `h` as a link to `c/d`, the system
 ends inside the checkout, and Node's `require` loads a file from the folder beside it (tried with
 Node 22). The check does not work out which program mixes its readings, so such a link counts also
-where both readings stay inside. The worker puts back what it altered, or writes the target without
-that `..`.
+where both readings stay inside. The worker puts back what it altered. Where the task needs that,
+only the operator can help, by writing the target without that `..`.
 
 So two harmless cases are refused, both only in a repository that already has a link with a `..`
 after a name in its target. In the first, `logo` is a link to `assets/../img/logo.png` and nothing
@@ -77,8 +77,8 @@ A walk ends after 64 links, the link itself included, and the link counts then. 
 the operator committed it and no change altered it, because the check does not know where it leads.
 No system follows as many, so only a program that follows links itself can use such a link. This is
 meant: a few links that each go through the next one twice take more steps than there is time for.
-In a repository that holds such a link, every change fails until the link is taken out or made to
-take fewer.
+In a repository that holds such a link, every change with gates fails until the link is taken out or
+made to take fewer.
 
 The same holds for a link that goes round in a loop, also for one that leads to itself. Programs
 leave a loop at different links, and Python's `realpath` takes what comes after a double slash there
@@ -120,24 +120,33 @@ make such a pair unless an administrator has allowed it (from memory).
 
 On Windows a name where nothing is counts as altered where the way leads out, but by itself not for
 the rule about a `..` on the way. So an older link that leads out past such a name makes every
-change with gates fail, until it is corrected. A correct link also counts there, in every change,
-when its way goes through a link to a folder and then comes to another link with a `..`. `logo` to
-`docs/current/img` is one, where `img` is a link to `../../../assets/img`. Point it straight at its
-end. A way through a linked folder with no such link behind it is no reason. The links of a macOS
-framework are of that kind. A file that only programs of Cygwin and MSYS take for a link stops the
-run: use Git for Windows. Python 3.12.3's own functions ran on Linux, with stand-ins for opening a
-path and reading a link. None of these programs was tried on Windows.
+change with gates fail, until it is corrected. A correct link also counts there, in every change
+with gates, when its way goes past a link with more of the way after it and then comes to another
+link with a `..`. `logo` to `docs/current/img` is one, where `img` is a link to
+`../../../assets/img`. Point it straight at its end. A way through a linked folder with no such link
+behind it is no reason. The links of a macOS framework are of that kind. Where the first link leads
+is not asked, so a way past a link to a file counts too. With `base.txt` a file, `d/t` a link to
+`../base.txt` and `d/alias` one to `t`, a link `preview` to `d/alias/notes` makes every change with
+gates fail, though it has no end and no target leads out. The worker cannot cure that. The operator
+corrects `preview` or takes it out. A file that only programs of Cygwin and MSYS take for a link
+stops the run: use Git for Windows. Python 3.12.3's own functions ran on Linux, with stand-ins for
+opening a path and reading a link. None of these programs was tried on Windows.
 
 ## A path that is too long to look at
 
-Git writes a checkout from inside it, so a path there can be longer than the system takes with the
-checkout's own folder in front. On Linux these are paths of about 3,960 to 4,095 bytes, where that
-folder's name has 135. The check cannot look at a folder or a link with such a path, so every change
-that has gates fails while one is there, whoever made the path. A plain file does no harm as long as
-its folder can be listed and no link leads to it. A change that removes such a path passes when the
-folders it was in go with it. When one of them stays, the check looks for the next name in it, and
-fails the change if that is still too long. The worker is told to shorten a path of its own. The
-operator has to shorten one that was there before.
+This is about Linux and macOS. Git writes a checkout from inside it, so a path there can be longer
+than the system takes with the checkout's own folder in front. On Linux these are paths of about
+3,960 to 4,095 bytes, where that folder's name has 135. The check cannot look at a folder or a link
+with such a path, so every change that has gates fails while one is there, whoever made the path. A
+plain file does no harm as long as its folder can be listed and no link leads to it. A change that
+removes such a path passes when the folders it was in go with it. When one of them stays, the check
+looks for the next name in it, and fails the change if that is still too long. The worker is told to
+shorten a path of its own. The operator has to shorten one that was there before.
+
+On Windows the check asks for each path with `\\?\` in front. In that form a path can be far longer
+than any that Git for Windows writes (read in the source of 2.50.1, not tried), so no checkout is
+known in which one is too long. Should Windows refuse a path for its length all the same, the run
+stops, as for any other error of a lookup.
 
 ## How a run gets out of it
 
