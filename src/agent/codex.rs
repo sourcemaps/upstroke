@@ -317,12 +317,12 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
     }
 }
 
-/// What Codex can offer a model and no attempt gets. On by default, and reaching outside the
-/// sandbox: its web tool, its image generation, which writes into the user's Codex folder, the apps
-/// connected to the user's `ChatGPT` account, and plugins, which can bring an MCP server of their
-/// own. On by default too: its goals. Codex takes up a goal the model set when the session is
-/// resumed. Off until a user turns them on: its memories, notes from the user's own sessions. The
-/// MCP servers in the user's own Codex configuration stay.
+/// What every attempt turns off, unless an administrator's configuration turns it back on. Reaching
+/// outside the sandbox: Codex's web tool, its image generation, which writes into the user's Codex
+/// folder, its apps, and its plugins, which can bring an MCP server of their own. Its goals: Codex
+/// can take up a goal the model set when the session is resumed. Its memories: notes from the
+/// user's own sessions. The list leaves alone the MCP servers in the user's own Codex
+/// configuration.
 ///
 /// `connectors` and `memory_tool` are older names of `apps` and `memories`. Codex applies the names
 /// in alphabetical order, so a user's older name would win. `imagegenext`, the older name of
@@ -365,17 +365,17 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push(untrusted_checkout(&run.workspace)?);
     args.push("-c".to_owned());
     args.push(r#"approval_policy="never""#.to_owned());
-    // Where an administrator does not allow `never`, Codex takes an allowed policy, and a command
-    // can then ask to leave the sandbox. `user` sends that question to a person, and `codex exec`
-    // refuses it. Codex's automatic reviewer is a model that could say yes.
+    // Where an administrator does not allow `never`, a command may be able to ask to leave the
+    // sandbox. Unless a hook or an administrator's automatic reviewer answers first, `user` sends
+    // the question to a person; `codex exec` has none and refuses. That reviewer could agree.
     args.push("-c".to_owned());
     args.push(r#"approvals_reviewer="user""#.to_owned());
-    // Codex runs a command that a user's own rule allows outside the sandbox named above. This
+    // When a user's rule allows a command, Codex can run it outside the sandbox named above. This
     // leaves out all of the user's rules, those that forbid a command included.
     args.push("--ignore-rules".to_owned());
     // Where an administrator lists the allowed permission profiles, Codex does not count
     // `--sandbox` as a choice and can take a wider profile. This names the sandbox's own profile
-    // too. Without such a list `--sandbox` decides, and the user's sandbox settings apply.
+    // too. The user's `[sandbox_workspace_write]` settings apply only without such a list.
     args.push("-c".to_owned());
     args.push(
         match run.profile.permissions {

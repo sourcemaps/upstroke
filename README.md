@@ -130,25 +130,28 @@ cmd = "cargo test"
   ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
   commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
-  checkout as untrusted, offers the model no skills and no Codex plugins, your own included, and
-  turns off Codex's web tool, its image generation, its goals, its memories and the apps connected
-  to your ChatGPT account. An MCP server in your own Codex configuration still applies; one that a
-  plugin brings does not. Your own Codex command rules do not apply, because Codex could run a
-  command they allow outside the sandbox. A command they forbid can therefore run, inside the
-  sandbox. A rule that must hold belongs in the administrator's rules, `/etc/codex/rules` on Linux.
-  On the host runner a Codex worker can write to the checkout and, unless your own Codex
-  configuration shuts them out, to `/tmp` and the folder `TMPDIR` names, and to any folder that
-  configuration adds. On the host runner a command of a worker or a reviewer can read any file you
-  can, your Codex folder with its sign-in file included, whatever a `[permissions]` profile of yours
-  denies. What an administrator sets for Codex can override this, the limits on writing and reading
-  included; [design/20](design/20_design_safety_and_permissions.md) has the details. In an untrusted
-  checkout on the host runner Codex leaves out the settings, hooks and command rules of the
-  repository's `.codex/` folder and
+  checkout as untrusted, lists no skills for the model, and turns off Codex's web tool, its image
+  generation, its goals, its memories, its apps, and its plugins (your own plugins included). An
+  administrator's configuration can override each of these. An MCP server in your own Codex
+  configuration can still apply; one that a plugin brings is off with the plugin. Your own Codex
+  command rules do not apply, because Codex could run a command they allow outside the sandbox. A
+  command they forbid can therefore run, inside the sandbox. A rule that must hold belongs in the
+  administrator's rules, `/etc/codex/rules` on Linux. Codex workers are refused on Windows. On the
+  host runner a Codex worker can by default write to the checkout and, unless your own Codex
+  configuration shuts them out, to `/tmp` and the folder `TMPDIR` names. It can also write to a
+  folder that configuration adds under `[sandbox_workspace_write]`. On the host runner a command of
+  a worker or a reviewer can read any file you can, your Codex folder with its sign-in file included
+  (measured on Linux outside WSL, not the computer's own `/dev`, processes outside the sandbox or
+  Codex's own socket folder), whatever a `[permissions]` profile of yours denies. What an
+  administrator sets for Codex can override this, the limits on writing and reading included;
+  [design/20](design/20_design_safety_and_permissions.md) has the details. In an untrusted checkout
+  on the host runner Codex leaves out the settings, hooks and command rules of the repository's
+  `.codex/` folder and
   does not give the model the repository's `AGENTS.md`;
   [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
   Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
   included. Put what your workers need in your own Codex configuration: it still applies to
-  everything the attempt does not set, the details of the sandbox included, unless an
+  what the attempt does not set or leave out, the details of the sandbox included, unless an
   administrator's configuration decides otherwise. No worker gets a skip-all-permissions flag; the
   design's one exception is Codex under the container runner, where the container is the boundary
   ([design/20](design/20_design_safety_and_permissions.md)).

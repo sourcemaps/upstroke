@@ -15,10 +15,14 @@ guard: the change that keeps a Codex attempt's commands out of the user's Codex 
 
 ## Failure sequence
 
-1. A user runs upstroke with Codex as the worker or the reviewer. Their Codex folder holds the
-   sign-in file, saved sessions, the history and, if they turned them on, Codex's notes.
+1. A user runs upstroke with Codex as the worker or the reviewer. Their Codex folder can hold
+   the sign-in file, saved sessions, the history and, with memories on, Codex's notes.
 2. upstroke names Codex's sandbox and its permission profile. That limits what a command writes. On
-   the host runner it lets every command read the whole disk, in a read-only attempt too.
+   the host runner it lets a command read every file the user can, in a read-only attempt too,
+   unless an administrator's configuration denies the read. Measured on Linux outside WSL, the
+   sandbox hides three things: the computer's own `/dev` behind a small one, the processes
+   outside the sandbox in `/proc`, and Codex's own socket folder. The rest of `/` stayed in place,
+   and a file outside the checkout was read.
 3. Text in the repository, or in the change under review, asks the model to print one of those
    files. The command runs without a question, and its output goes to the model.
 4. From there it can reach the change, the reviewer's reply, or an MCP server the user configured.
@@ -31,6 +35,9 @@ command line names another one. An administrator's `requirements.toml` can deny 
 Linux, codex-cli 0.177.1, 2026-12-23, with a stand-in for the model service: a worker and a
 reviewer, new and resumed. A command printed the notes, the history, a saved session and the
 sign-in file. A new worker's command printed `config.toml` too.
+
+The three things hidden: Linux outside WSL, 2026-12-25, `codex sandbox` alone, read-only and
+workspace-write.
 
 Not measured: macOS, Windows, other Codex versions.
 
@@ -50,4 +57,5 @@ to stay readable: Codex's own installer puts Codex there, and the sandbox starts
 itself. With the whole folder denied, every command fails and the attempt still ends with exit code
 0. Leave the profile out where an administrator selects a profile or lists the allowed ones. Show it
 on what a command can read, not only on the argument list. Say what still can be read: every other
-file of the user, and the folder on macOS and Windows.
+file the user can read, apart from what the sandbox hides or an administrator's configuration
+denies, and what holds on macOS and Windows, where nothing was measured.

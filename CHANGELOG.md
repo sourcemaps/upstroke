@@ -236,23 +236,28 @@
   the pool's `profile` or the agent's sign-in.
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing.
-- A Codex attempt, a reviewer's included, no longer gets Codex's built-in web tool, its image
-  generation, its goals, the apps connected to your ChatGPT account or any Codex plugin, your own
-  included, whatever your own Codex configuration says. An MCP server in that configuration still
-  applies; one that a plugin brings does not. Codex's memories are off in an attempt too, if you had
-  turned them on. Put what workers need in the plan. Your own Codex command rules (`rules/*.rules`)
-  no longer apply to an attempt either: Codex could run a command they allowed outside the sandbox,
-  in a review too. The rules that forbid a command are left out with them, so such a command can
-  run, inside the sandbox. Where an administrator's `requirements.toml` lists the allowed permission
-  profiles with `:read-only` and `:workspace` among them and no other setting of theirs decides
-  otherwise, a Codex reviewer's commands can no longer write, and a Codex worker runs under
-  `:workspace` even if you or the administrator made a wider profile the default. Where an
-  administrator's settings let a command ask to leave the sandbox, Codex's automatic reviewer can no
-  longer say yes, even if you turned it on, unless the administrator sets that reviewer. A
-  permission-request hook still can. What an administrator sets for Codex can override this. On the
-  host runner a command in an attempt can still read any file you can, your Codex folder included;
-  an administrator can deny it. Measured on Linux with codex-cli 0.177.1 and nowhere else, the apps,
-  the plugins and image generation with a stand-in for the account.
+- Unless an administrator's configuration turns one back on, a Codex attempt, a reviewer's included,
+  no longer gets Codex's built-in web tool, its image generation, its goals, its apps or its
+  plugins, your own included, whatever your own Codex configuration says. An MCP server in your own
+  Codex configuration can still apply; one that a plugin brings is off with the plugin. Codex's
+  memories are off in an attempt too, if you had turned them on. Put what workers need in the plan.
+  Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt either: Codex could
+  run a command they allowed outside the sandbox, in a review too. The rules that forbid a command
+  are left out with them, so such a command can run, inside the sandbox. Where an administrator's
+  `requirements.toml` lists the allowed permission profiles with `:read-only` and `:workspace` among
+  them and no other setting of theirs decides otherwise, a Codex reviewer's commands can no longer
+  write, and a Codex worker runs under `:workspace` even if you or the administrator made a wider
+  profile the default. Where an administrator's settings let a command ask to leave the sandbox,
+  Codex's automatic reviewer can no longer say yes, even if you turned it on, unless the
+  administrator sets or requires that reviewer. A permission-request hook still can. What an
+  administrator sets for Codex can override this. On the host runner a command in an attempt can
+  still read any file you can, your Codex folder included (measured on Linux outside WSL, not the
+  computer's own `/dev`, processes outside the sandbox or Codex's own socket folder); an
+  administrator can deny the read. Measured on Linux with codex-cli 0.177.1 and nowhere else,
+  offline, with a stand-in for the model service, the ChatGPT account and the automatic reviewer;
+  what the sandbox hides with `codex sandbox` alone;
+  [design/20](design/20_design_safety_and_permissions.md) names what was read in Codex's source or
+  not measured.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
