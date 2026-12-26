@@ -57,8 +57,8 @@
 //! not give it the end. Behind a link to a folder that is another folder than the link's own, and
 //! where a `..` leads from there is not walked. It does so with the last link of a path, and with
 //! one before it when it is given its own answer again. So a link counts there, whoever made it,
-//! when its way goes past a link with more of the way after it and then comes to another one with a
-//! `..`.
+//! when its way goes past a link with more of the way after it and later comes to a link whose
+//! target, as the walk reads it, has a `..`.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -234,8 +234,8 @@ fn links_out(
     let one_counts_for = |reason: Reason| out.iter().any(|(_, way_out)| way_out.reason == reason);
     let by_limit = if one_counts_for(Reason::TooManyLinks) {
         format!(
-            " A link also counts when it takes more than {LINKS_FOLLOWED} links to come to its \
-             end, itself included: no system follows as many, but some programs do."
+            " A link also counts when it takes more than {LINKS_FOLLOWED} links, itself included: \
+             no system follows as many, but some programs do."
         )
     } else {
         String::new()
@@ -247,19 +247,15 @@ fn links_out(
         ""
     };
     let by_misread = if one_counts_for(Reason::Misread) {
-        format!(
-            " A link also counts, whoever made it, when its way meets a link under a spelling the \
-             checkout lacks, meets the same link twice in the same text, has more than \
-             {TARGET_BYTES} bytes of targets on it, or on Windows has a name that Cygwin's \
-             programs read as another or a link with a `..` behind a link: some programs can go \
-             wrong there."
-        )
+        " A link also counts, whoever made it, when some programs can go wrong on its way: at a \
+         link under a spelling the checkout lacks, at one met twice, at long targets, or on \
+         Windows at a name Cygwin reads as another or a `..` behind a link."
     } else {
-        String::new()
+        ""
     };
     let by_step_up = if one_counts_for(Reason::UpAfterAName) {
-        " A link also counts, wherever it leads, when this change made it or altered its way and \
-         a target there has a `..` after a name: programs differ on that."
+        " A link also counts, wherever it leads, when this change made or altered it or its way \
+         and a target there has a `..` after a name: programs differ on that."
     } else {
         ""
     };
@@ -277,19 +273,34 @@ fn links_out(
             shown(name)
         ),
     };
+    let (summary, opening) = if out
+        .iter()
+        .all(|(_, way_out)| way_out.reason == Reason::Leaves)
+    {
+        (
+            "a link leads out of its checkout",
+            "lead out of the checkout",
+        )
+    } else {
+        (
+            "a link is not sure to stay in its checkout",
+            "are not sure to stay in the checkout",
+        )
+    };
     Ok(Some(GateFailure {
         gate: gate.to_owned(),
         summary: format!(
-            "not run, because with this change a link leads out of its checkout: {}{more}",
+            "not run, because with this change {summary}: {}{more}",
             shown(first)
         ),
         log_tail: format!(
-            "With this change these links lead out of the checkout:\n{}\nNo gate was run: a gate \
-             that follows such a link reads or changes files outside the change. Remove each link \
-             this change made, or point it straight at a path inside the checkout, with no `..` \
-             after a name. Leave a link that was there before as it is, and put back what the \
-             change altered on its way.{by_text}{by_limit}{by_loop}{by_misread}{by_step_up}\
-             {untold} If none of this helps, or the task forbids it, only the operator can help.",
+            "With this change these links {opening}:\n{}\nNo gate was run: a gate that follows \
+             such a link can read or change files outside the change. Point each link this change \
+             added or altered straight at a path inside the checkout, with no `..` after a name; \
+             or undo it: remove one it added, and give one it altered its old target back. Leave \
+             every other link as it is, and put back what the change altered on its way.\
+             {by_text}{by_limit}{by_loop}{by_misread}{by_step_up}{untold} If none of this helps, \
+             or the task forbids it, only the operator can help.",
             lines.join("\n")
         ),
     }))
@@ -614,27 +625,23 @@ impl<F: Fn(&OsStr) -> Result<bool, UpstrokeError>> Names<F> {
             .filter(|path| !only_edited.contains(path))
             .map(OsStr::to_owned)
             .collect();
-        let folders: BTreeSet<OsString> = changed
-            .iter()
-            .flat_map(|path| with_its_folders(path).skip(1))
-            .map(OsStr::to_owned)
-            .collect();
+        let mut folders = BTreeSet::new();
+        for path in &changed {
+            add_until_known(&mut folders, with_its_folders(path).skip(1));
+        }
         let mut left_alone = BTreeSet::new();
         for (name, kind) in &entries {
             if *kind == Kind::Folder || changed.contains(name) || folders.contains(name) {
                 continue;
             }
-            for part in with_its_folders(name) {
-                // The folders a name is in went in with it.
-                if !left_alone.insert(part.to_owned()) {
-                    break;
-                }
-            }
+            add_until_known(&mut left_alone, with_its_folders(name));
         }
         // In order and each once, because many paths can be in one folder that is gone.
         let gone: BTreeSet<&OsStr> = changed
             .iter()
-            .filter_map(|path| first_unlisted(path, &entries))
+            .chain(&folders)
+            .map(OsString::as_os_str)
+            .filter(|name| gone_from_its_folder(name, &entries))
             .collect();
         let mut taken_away: BTreeMap<Vec<u8>, TakenAway> = BTreeMap::new();
         let mut untold = list.is_none().then_some(Untold::NoList);
@@ -713,18 +720,24 @@ fn with_its_folders(name: &OsStr) -> impl Iterator<Item = &OsStr> {
         .filter(|part| !part.is_empty())
 }
 
-/// The first part of `path`, from the top, that is none of `entries`. Nothing when a link or a
-/// file comes before it: what the file system finds below that is not what the path names.
-fn first_unlisted<'p>(path: &'p OsStr, entries: &Entries) -> Option<&'p OsStr> {
-    let mut parts: Vec<&OsStr> = with_its_folders(path).collect();
-    while let Some(part) = parts.pop() {
-        match entries.get(part) {
-            None => return Some(part),
-            Some(Kind::Folder | Kind::Submodule) => {}
-            Some(Kind::File | Kind::Link) => return None,
+/// Adds `parts`, a name and the folders it is in, the innermost first. It stops at the first one
+/// that is there already, because the folders that one is in went in with it.
+fn add_until_known<'p>(known: &mut BTreeSet<OsString>, parts: impl Iterator<Item = &'p OsStr>) {
+    for part in parts {
+        if known.contains(part) {
+            return;
         }
+        known.insert(part.to_owned());
     }
-    None
+}
+
+/// Whether `name` is no listed entry, and the folder it was in still is one. What the file system
+/// finds below a link or a file is not what the path names.
+fn gone_from_its_folder(name: &OsStr, entries: &Entries) -> bool {
+    !entries.contains_key(name)
+        && with_its_folders(name).nth(1).is_none_or(|folder| {
+            matches!(entries.get(folder), Some(Kind::Folder | Kind::Submodule))
+        })
 }
 
 /// The bytes of `name` before its last slash, none at the top, and those after it.
@@ -775,15 +788,16 @@ enum Way {
 /// name and goes on with what comes after it. So a link that goes round in a loop counts too,
 /// whoever made it and wherever it leads.
 ///
-/// A link whose way meets the same link twice in the same text counts too, whoever made it and
-/// wherever it leads, also on a way that has an end. So does one whose way meets a link under a
-/// name that is not listed, and one whose way has targets of more than [`TARGET_BYTES`] bytes in
-/// all.
+/// A link that meets the same link twice in the same text on the way as the system goes counts too,
+/// whoever made it and wherever it leads, also where that way has an end. So does one whose way
+/// meets a link under a name that is not listed, and one whose way has targets of more than
+/// [`TARGET_BYTES`] bytes in all.
 ///
 /// On Windows a link counts too, whoever made it and wherever it leads, when its way has a name
 /// that programs of Cygwin and MSYS can take for another, or comes to a name where nothing is but a
 /// link stands under the same name with `.exe` or `.lnk`. So does one whose way goes past a link
-/// with more of the way after it and then comes to another link with a `..` in its target.
+/// with more of the way after it and later comes to a link whose target, as the walk reads it, has
+/// a `..`.
 ///
 /// A link the change added or altered counts when its own target has a `..` after a name, wherever
 /// it leads. Programs read that in more ways than the two that are walked, and the change can write
@@ -794,6 +808,8 @@ enum Way {
 /// has no such `..` itself can go through one of them, so it is walked in both ways too. When a
 /// name on the way as the system goes counts, a `..` after a name in any target on that way is
 /// enough, wherever the way leads.
+///
+/// None of this is asked after the way has left the checkout.
 struct WayOut {
     /// The first name on the way that counts. On Windows, when there is none and the way leaves the
     /// checkout, the first one where nothing is. When there is none and the way does not leave the
@@ -816,8 +832,8 @@ enum Reason {
     /// Programs can go wrong on the way: the walk met a link under a name that is not listed, or
     /// one twice in the same text, or the targets on it have more than [`TARGET_BYTES`] bytes in
     /// all. Or, on Windows, it came to a name that programs of Cygwin and MSYS can take for
-    /// another, or went past a link with more of the way after it and then came to another link
-    /// with a `..`.
+    /// another, or went past a link with more of the way after it and later came to a link whose
+    /// target, as the walk reads it, has a `..`.
     Misread,
     /// The change added or altered the link, and its own target has a `..` after a name. Or a name
     /// on the way as the system goes counts, and a target on that way has one.
@@ -896,14 +912,14 @@ fn end_of_step(text: &[u8], from: usize) -> usize {
 /// the first name it passed until then that counts, the link's own included. When it would follow
 /// more than [`LINKS_FOLLOWED`] links, comes to a loop, meets a link under a name that is not
 /// listed or twice in the same text, comes on Windows to a name that programs of Cygwin and MSYS
-/// can take for another, goes there past a link with more of the way after it and then comes to
-/// another link with a `..`, or has followed targets of more than [`TARGET_BYTES`] bytes in all,
-/// that name too, or the link's own where none counts. When the walk as the system goes stays
-/// inside, a name on it counts and a target on it has a `..` after a name, that name too. Nothing
-/// when it stays inside otherwise, and nothing when it leaves with none of those names counting. On
-/// Windows the first name on the way where nothing is counts when it leaves and no other name does.
-/// It is an error when a listed entry is found as a link and is listed as none, or the other way
-/// round.
+/// can take for another, goes there past a link with more of the way after it and later comes to a
+/// link whose target, as the walk reads it, has a `..`, or has followed targets of more than
+/// [`TARGET_BYTES`] bytes in all, that name too, or the link's own where none counts. When the walk
+/// as the system goes stays inside, a name on it counts and a target on it has a `..` after a name,
+/// that name too. Nothing when it stays inside otherwise, and nothing when it leaves with none of
+/// those names counting. On Windows the first name on the way where nothing is counts when it
+/// leaves and no other name does. It is an error when a listed entry is found as a link and is
+/// listed as none, or the other way round.
 ///
 /// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
 /// a link, past a missing name and past a name the system refuses, as some programs do. The name of
@@ -1078,7 +1094,7 @@ fn slashed(path: &Path) -> OsString {
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use crate::ladder::FailureKind;
     use crate::rundir::scratch_tree::ScratchTree;
@@ -1091,14 +1107,14 @@ mod tests {
 
     /// What the worker reads when a link counts for a `..` after a name in a target.
     #[cfg(unix)]
-    const BY_STEP_UP: &str = "A link also counts, wherever it leads, when this change made it or \
-                              altered its way and a target there has a `..` after a name: programs \
-                              differ on that.";
+    const BY_STEP_UP: &str = "A link also counts, wherever it leads, when this change made or \
+                              altered it or its way and a target there has a `..` after a name: \
+                              programs differ on that.";
 
     /// What the worker reads when a link takes too many links to come to its end.
     #[cfg(unix)]
-    const BY_LIMIT: &str = "A link also counts when it takes more than 64 links to come to its \
-                            end, itself included: no system follows as many, but some programs do.";
+    const BY_LIMIT: &str = "A link also counts when it takes more than 64 links, itself included: \
+                            no system follows as many, but some programs do.";
 
     /// What the worker reads when a link counts for a loop.
     #[cfg(unix)]
@@ -1107,15 +1123,18 @@ mod tests {
 
     /// What the worker reads when a link counts because programs can go wrong on its way.
     #[cfg(unix)]
-    fn by_misread() -> String {
-        format!(
-            "A link also counts, whoever made it, when its way meets a link under a spelling the \
-             checkout lacks, meets the same link twice in the same text, has more than \
-             {TARGET_BYTES} bytes of targets on it, or on Windows has a name that Cygwin's \
-             programs read as another or a link with a `..` behind a link: some programs can go \
-             wrong there."
-        )
-    }
+    const BY_MISREAD: &str = "A link also counts, whoever made it, when some programs can go wrong \
+                              on its way: at a link under a spelling the checkout lacks, at one \
+                              met twice, at long targets, or on Windows at a name Cygwin reads as \
+                              another or a `..` behind a link.";
+
+    /// What the worker reads behind the list, whatever the links count for.
+    const TO_DO: &str = "No gate was run: a gate that follows such a link can read or change files \
+                         outside the change. Point each link this change added or altered straight \
+                         at a path inside the checkout, with no `..` after a name; or undo it: \
+                         remove one it added, and give one it altered its old target back. Leave \
+                         every other link as it is, and put back what the change altered on its \
+                         way.";
 
     /// What the worker reads last, whatever the links count for.
     const BY_OPERATOR: &str = "If none of this helps, or the task forbids it, only the operator \
@@ -1258,11 +1277,8 @@ mod tests {
         assert_eq!(
             failed.log_tail,
             format!(
-                "With this change these links lead out of the checkout:\n{}\n{}\nNo gate was run: \
-                 a gate that follows such a link reads or changes files outside the change. Remove \
-                 each link this change made, or point it straight at a path inside the checkout, \
-                 with no `..` after a name. Leave a link that was there before as it is, and put \
-                 back what the change altered on its way. {BY_OPERATOR}",
+                "With this change these links lead out of the checkout:\n{}\n{}\n{TO_DO} \
+                 {BY_OPERATOR}",
                 line_of(&checkout, "deep/inner"),
                 line_of(&checkout, "packages")
             )
@@ -1429,16 +1445,13 @@ mod tests {
         let failed = found(&checkout, &PathSet::RepoWide).expect("the older link counts");
         assert_eq!(
             failed.log_tail,
-            "With this change these links lead out of the checkout:\n\
-             \"earlier\" -> \"../outside\"\n\
-             No gate was run: a gate that follows such a link reads or changes files outside the \
-             change. Remove each link this change made, or point it straight at a path inside the \
-             checkout, with no `..` after a name. Leave a link that was there before as it is, and \
-             put back what the change altered on its way. The change holds a file whose name has a \
-             backslash in it or is not UTF-8, so which links it altered cannot be told, and each \
-             of them counts as altered. Give that file another name, or put it back if it was \
-             there before. If none of this helps, or the task forbids it, only the operator can \
-             help."
+            format!(
+                "With this change these links lead out of the checkout:\n\"earlier\" -> \
+                 \"../outside\"\n{TO_DO} The change holds a file whose name has a backslash in it \
+                 or is not UTF-8, so which links it altered cannot be told, and each of them \
+                 counts as altered. Give that file another name, or put it back if it was there \
+                 before. {BY_OPERATOR}"
+            )
         );
     }
 
@@ -1519,6 +1532,46 @@ mod tests {
                 failed.is_none(),
                 "{changed}, edited: {edited:?}: {failed:?}"
             );
+        }
+    }
+
+    // The operator's `current` led to `v1`. A retry can keep the tree that failed, so the text has
+    // to name a way out of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_the_change_pointed_elsewhere_can_be_put_right() {
+        use crate::workspace_manager::fixture::unlink_directory;
+
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-pointed-elsewhere");
+        make_each(
+            &checkout,
+            &[
+                ("assets/logo.txt", None),
+                ("v1/a.txt", None),
+                ("v2/a.txt", None),
+                ("current", Some("assets/../v1")),
+            ],
+        );
+        let failed =
+            found_edited(&checkout, &paths(&["current"]), &["current"]).expect("the link counts");
+        assert_eq!(
+            failed.summary,
+            "not run, because with this change a link is not sure to stay in its checkout: \
+             \"current\""
+        );
+        assert_eq!(
+            failed.log_tail,
+            format!(
+                "With this change these links are not sure to stay in the checkout:\n\"current\" \
+                 -> \"assets/../v1\"\n{TO_DO} {BY_STEP_UP} {BY_OPERATOR}"
+            )
+        );
+        // Its old target back, and then straight at another folder.
+        for (target, changed) in [("v1", &[][..]), ("v2", &["current"])] {
+            unlink_directory(&checkout.join("current"));
+            link_directory(Path::new(target), &checkout.join("current"));
+            let failed = found_edited(&checkout, &paths(changed), changed);
+            assert!(failed.is_none(), "{target}: {failed:?}");
         }
     }
 
@@ -1679,7 +1732,7 @@ mod tests {
 
         let too_long = "n".repeat(300);
         // The links of `rows` are there together, and for no other row.
-        let check = |rows: &[Row], counts: bool, sentence: Option<&str>| {
+        let check = |rows: &[Row], summary: Option<&str>, sentence: Option<&str>| {
             for &(link, target, _) in rows {
                 let target = target.replace('@', &too_long);
                 link_directory(Path::new(&target), &checkout.join(link));
@@ -1690,9 +1743,9 @@ mod tests {
                 let row = format!("{link} -> {target}, changed: {changed}");
                 assert_eq!(
                     failed.as_ref().map(|failed| failed.summary.as_str()),
-                    counts
-                        .then(|| format!(
-                            "not run, because with this change a link leads out of its checkout: \
+                    summary
+                        .map(|summary| format!(
+                            "not run, because with this change a link {summary} its checkout: \
                              \"{link}\""
                         ))
                         .as_deref(),
@@ -1712,14 +1765,18 @@ mod tests {
                 unlink_directory(&checkout.join(link));
             }
         };
-        for (rows, counts, sentence) in [
-            (&inside[..], false, None),
-            (&read_differently[..], true, Some(BY_STEP_UP)),
-            (&out[..], true, None),
-            (&out_by_text[..], true, Some(BY_TEXT)),
+        for (rows, summary, sentence) in [
+            (&inside[..], None, None),
+            (
+                &read_differently[..],
+                Some("is not sure to stay in"),
+                Some(BY_STEP_UP),
+            ),
+            (&out[..], Some("leads out of"), None),
+            (&out_by_text[..], Some("leads out of"), Some(BY_TEXT)),
         ] {
             for row in rows {
-                check(std::slice::from_ref(row), counts, sentence);
+                check(std::slice::from_ref(row), summary, sentence);
             }
         }
     }
@@ -2101,7 +2158,6 @@ mod tests {
             r#""s" -> "k/k/N" (the change altered "k/M", on its way)"#,
             r#""t" -> "k/k/N/further" (the change altered "k/M", on its way)"#,
         ];
-        let sentence = by_misread();
         for ((tree, folder, links), cases) in [
             (
                 with_an_end,
@@ -2127,11 +2183,11 @@ mod tests {
                 assert!(
                     failed
                         .log_tail
-                        .ends_with(&format!(" on its way. {sentence} {BY_OPERATOR}")),
+                        .ends_with(&format!(" on its way. {BY_MISREAD} {BY_OPERATOR}")),
                     "{row}: {failed:?}"
                 );
                 assert_eq!(
-                    failed.log_tail.matches(&sentence).count(),
+                    failed.log_tail.matches(BY_MISREAD).count(),
                     1,
                     "{row}: {failed:?}"
                 );
@@ -2274,7 +2330,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_met_under_two_spellings_counts() {
-        let sentence = by_misread();
         for (first, second) in [("k", "K"), ("\u{e9}", "e\u{301}")] {
             let (_tree, checkout, _outside) = checkout_beside_a_folder("links-two-spellings");
             create_dir(&checkout.join(format!("{first}/d/e/{first}")));
@@ -2313,11 +2368,11 @@ mod tests {
             assert!(
                 failed
                     .log_tail
-                    .ends_with(&format!(" on its way. {sentence} {BY_OPERATOR}")),
+                    .ends_with(&format!(" on its way. {BY_MISREAD} {BY_OPERATOR}")),
                 "{row}: {failed:?}"
             );
             assert_eq!(
-                failed.log_tail.matches(&sentence).count(),
+                failed.log_tail.matches(BY_MISREAD).count(),
                 1,
                 "{row}: {failed:?}"
             );
@@ -2340,7 +2395,6 @@ mod tests {
         ] {
             link_directory(Path::new(&target), &checkout.join(link));
         }
-        let sentence = by_misread();
         for (changed, edited) in [("s", &[][..]), ("file.txt", &["file.txt"])] {
             let failed = found_edited(&checkout, &paths(&[changed]), edited)
                 .unwrap_or_else(|| panic!("{changed}: two links count"));
@@ -2352,11 +2406,11 @@ mod tests {
             assert!(
                 failed
                     .log_tail
-                    .ends_with(&format!(" on its way. {sentence} {BY_OPERATOR}")),
+                    .ends_with(&format!(" on its way. {BY_MISREAD} {BY_OPERATOR}")),
                 "{changed}: {failed:?}"
             );
             assert_eq!(
-                failed.log_tail.matches(&sentence).count(),
+                failed.log_tail.matches(BY_MISREAD).count(),
                 1,
                 "{changed}: {failed:?}"
             );
@@ -2529,6 +2583,21 @@ mod tests {
             );
             assert!(failed.log_tail.ends_with(&sentence), "{failed:?}");
         }
+    }
+
+    // Only the first of these names brings the 40 folders; each other one meets the innermost.
+    #[test]
+    fn the_folders_of_many_names_are_taken_once() {
+        let deep = vec!["d"; 40].join("/");
+        let taken = Cell::new(0);
+        let mut folders = BTreeSet::new();
+        for number in 0..500 {
+            let name = OsString::from(format!("{deep}/{number}.txt"));
+            let parts = with_its_folders(&name).skip(1);
+            add_until_known(&mut folders, parts.inspect(|_| taken.set(taken.get() + 1)));
+        }
+        assert_eq!(folders.len(), 40);
+        assert_eq!(taken.get(), 40 + 499);
     }
 
     #[test]
@@ -3138,7 +3207,6 @@ mod tests {
                 None,
             ),
         ];
-        let sentence = by_misread();
         for (number, (before, added, counts)) in (1..).zip(rows) {
             let (_tree, checkout, outside) = checkout_beside_a_folder("links-read-as-another");
             for &(entry, target) in before.iter().chain([&added]) {
@@ -3179,11 +3247,11 @@ mod tests {
                     assert!(
                         failed
                             .log_tail
-                            .ends_with(&format!(" on its way. {sentence} {BY_OPERATOR}")),
+                            .ends_with(&format!(" on its way. {BY_MISREAD} {BY_OPERATOR}")),
                         "{row}: {failed:?}"
                     );
                     assert_eq!(
-                        failed.log_tail.matches(&sentence).count(),
+                        failed.log_tail.matches(BY_MISREAD).count(),
                         1,
                         "{row}: {failed:?}"
                     );
@@ -3198,7 +3266,6 @@ mod tests {
     #[test]
     fn a_missing_name_counts_on_windows() {
         let untold = r#" (whether the change altered "tool", on its way, cannot be told)"#;
-        let sentence = by_misread();
         // The changed path, whether a file is written there, and what was only edited.
         for (changed, written, edited) in [
             ("tool.exe", false, &[][..]),
@@ -3243,7 +3310,7 @@ mod tests {
                     ["older", "to-far"].map(|link| format!("{}{untold}", line_of(&checkout, link))),
                     "{row}"
                 );
-                assert!(!failed.log_tail.contains(&sentence), "{row}: {failed:?}");
+                assert!(!failed.log_tail.contains(BY_MISREAD), "{row}: {failed:?}");
             }
         }
     }
@@ -3293,7 +3360,6 @@ mod tests {
         let by_a = r#" (the change altered "a/b/A", on its way)"#;
         let by_outside =
             r#" (the change added "outside", on its way, or replaced or removed everything in it)"#;
-        let sentence = by_misread();
         for (tree, entries, links, cases) in [
             (
                 "first tree",
@@ -3357,11 +3423,11 @@ mod tests {
                     assert!(
                         failed
                             .log_tail
-                            .ends_with(&format!(" on its way. {sentence} {BY_OPERATOR}")),
+                            .ends_with(&format!(" on its way. {BY_MISREAD} {BY_OPERATOR}")),
                         "{row}: {failed:?}"
                     );
                     assert_eq!(
-                        failed.log_tail.matches(&sentence).count(),
+                        failed.log_tail.matches(BY_MISREAD).count(),
                         1,
                         "{row}: {failed:?}"
                     );
@@ -3397,6 +3463,65 @@ mod tests {
                 &[]
             };
             assert_eq!(listed, expected, "{row}: {failed:?}");
+        }
+    }
+
+    // The system comes to `c/z` only by `direct`. By its text `start` comes to it too, and there
+    // `m/..` has fallen away.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_up_that_falls_away_by_the_text_does_not_count_on_windows() {
+        for (z, counting) in [
+            ("m/../n", &["direct"][..]),
+            ("../c/n", &["direct", "start"]),
+        ] {
+            let (_tree, checkout, _outside) = checkout_beside_a_folder("links-shortened-step-up");
+            make_each(
+                &checkout,
+                &[
+                    ("c/m/keep.txt", None),
+                    ("c/n", None),
+                    ("q/b/z", None),
+                    ("q/r/keep.txt", None),
+                    ("a", Some("q/r")),
+                    ("b", Some("c")),
+                    ("c/z", Some(z)),
+                    ("direct", Some("b/z")),
+                    ("start", Some("a/../b/z")),
+                ],
+            );
+            for on_windows in [true, false] {
+                let row = format!("{z}, switch on: {on_windows}");
+                let failed =
+                    found_with_switch(&checkout, "file.txt", &["file.txt"], on_windows, &row);
+                let listed = failed.as_ref().map(list_in).unwrap_or_default();
+                let expected: Vec<String> = counting
+                    .iter()
+                    .filter(|_| on_windows)
+                    .map(|link| line_of(&checkout, link))
+                    .collect();
+                assert_eq!(listed, expected, "{row}: {failed:?}");
+            }
+        }
+    }
+
+    // Three links of the operator's. Below a file nothing is looked up.
+    #[cfg(unix)]
+    #[test]
+    fn what_comes_after_the_way_out_is_not_asked() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-after-the-way-out");
+        make_each(
+            &checkout,
+            &[
+                ("below-a-file", Some("file.txt/gone/../../../outside")),
+                ("odd", Some("../outside/bad*name")),
+                ("round", Some("../checkout/round")),
+            ],
+        );
+        for on_windows in [true, false] {
+            let row = format!("switch on: {on_windows}");
+            let failed = found_with_switch(&checkout, "file.txt", &["file.txt"], on_windows, &row);
+            assert!(failed.is_none(), "{row}: {failed:?}");
         }
     }
 
@@ -3760,9 +3885,9 @@ mod tests {
         assert_eq!(list_in(&failed), listed);
         for sentence in [
             BY_TEXT,
-            "A link also counts when it takes more than 64 links to come to its end, ",
+            BY_LIMIT,
             BY_LOOP,
-            &by_misread(),
+            BY_MISREAD,
             BY_STEP_UP,
             "The change holds a file whose name has a backslash in it or is not UTF-8, ",
         ] {
@@ -3834,8 +3959,7 @@ mod tests {
             .expect("fifteen links count");
         assert_eq!(list_in(&failed).last().copied(), Some("and 5 more"));
         let sentences = format!(
-            " on its way. {BY_TEXT} {BY_LIMIT} {BY_LOOP} {} {BY_STEP_UP} {BY_OPERATOR}",
-            by_misread()
+            " on its way. {BY_TEXT} {BY_LIMIT} {BY_LOOP} {BY_MISREAD} {BY_STEP_UP} {BY_OPERATOR}"
         );
         assert!(failed.log_tail.ends_with(&sentences), "{failed:?}");
         assert!(
