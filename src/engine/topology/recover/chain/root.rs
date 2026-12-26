@@ -41,7 +41,8 @@ impl RootDerived {
         explicit_private_root: Option<&Path>,
         ceiling: u32,
     ) -> Result<Self, UpstrokeError> {
-        let run_id = rundir::resolve_run_id(repo_root, wanted_run_id)?;
+        // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+        let run_id = wanted_run_id.to_owned();
         let public_dir = rundir::public_dir(repo_root, &run_id);
         let log = public_dir.join(rundir::EVENT_LOG);
         let bytes = crate::util::read_file_bounded(&log).map_err(|source| UpstrokeError::Io {
@@ -87,8 +88,10 @@ impl RootDerived {
             });
         };
 
-        let private_dir = PathBuf::from(&started.private_dir);
-        let private_root = authorized_root(&private_dir, &run_id)?;
+        // Built from the checked parts, not taken as it is written: with an ending such as `/` or
+        // `/.` a look at the folder would follow a link that stands in its place.
+        let private_root = authorized_root(Path::new(&started.private_dir), &run_id)?;
+        let private_dir = private_root.join("runs").join(&run_id);
 
         if let Some(given) = explicit_private_root {
             // The recorded root is compared by its components and never resolved. The log lies in

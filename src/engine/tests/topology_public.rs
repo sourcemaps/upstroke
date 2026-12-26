@@ -248,6 +248,12 @@ fn a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error() {
     resume_refusals_and_proofs::run_a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_private_half_is_refused_however_the_recorded_path_ends() {
+    resume_refusals_and_proofs::run_a_link_in_place_of_the_private_half_is_refused_however_the_recorded_path_ends();
+}
+
 #[test]
 fn a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings() {
     resume_refusals_and_proofs::run_a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings();

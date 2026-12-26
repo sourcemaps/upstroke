@@ -197,7 +197,7 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
 }
 
 /// The options of a resume that was given no private root, with the root its
-/// run recorded as the one given and the full id of that run, and with them
+/// run recorded as the one given (`opts` holds its full id), and with them
 /// what [`route_resume`] answered. That root is answered only when it is the
 /// one today's home gives. This function only reads.
 ///
@@ -210,7 +210,8 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
 /// # Errors
 ///
 /// First what [`route_resume`] refuses, or what the log of an older run is
-/// refused for, then what [`home_private_root`] refuses. After those,
+/// refused for, then what [`home_private_root`] refuses. An older run is
+/// refused in words of its own there. After those,
 /// [`UpstrokeError::Refused`] when the run recorded another folder than today's
 /// home gives, and [`UpstrokeError::Io`] when the links of today's folder cannot
 /// be resolved for another reason than that it does not exist.
@@ -239,7 +240,21 @@ fn under_home_root(
             (run_id, private_dir, Some(opening), None)
         }
     };
-    let root = recorded_root_in_home(&run_id, &private_dir, &home_root()?)?;
+    let home_root = match home_root() {
+        Ok(root) => root,
+        // Setting it would only lead to the next refusal: no older run is resumed.
+        Err(UpstrokeError::Refused { .. }) if opening.is_some() => {
+            return Err(UpstrokeError::Refused {
+                message: "this run is from an older build (event schema 1 to 3), and this version \
+                          doesn't resume such a run. Start a new run. That needs HOME (on Windows \
+                          USERPROFILE) set to your home folder, and it holds no absolute path now. \
+                          Nothing was locked or created."
+                    .to_owned(),
+            });
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let root = recorded_root_in_home(&run_id, &private_dir, &home_root)?;
     let mut accepted = opts.clone();
     accepted.accepted_opening = opening;
     accepted.run_id = run_id;
@@ -248,7 +263,7 @@ fn under_home_root(
 }
 
 /// The options of a resume of a run of the sequential engine that was given the
-/// private root `given`: with the full id of the run, with the root its log
+/// private root `given` (`opts` holds its full id): with the root its log
 /// recorded, in the recorded spelling, as the private root, and with the opening
 /// record that was read, which the resume compares under its locks. Every other
 /// option stays as it was. That root is answered only when it is `given`, as
@@ -281,7 +296,8 @@ pub fn older_run_under_given_root(
 /// The full id of a run of the sequential engine, and the opening record of its
 /// log, which has to name that run.
 fn older_opening_record(opts: &ResumeOptions) -> Result<(String, RunStarted), UpstrokeError> {
-    let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+    let run_id = opts.run_id.clone();
     let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
     // The resume reads this log again under its locks and gives the warnings then.
     let mut warnings = Vec::new();
@@ -334,8 +350,8 @@ fn recorded_root_in_home(
 
 /// The root of the private half a run recorded, in the recorded spelling, when
 /// it is `other`: as that is spelled, or with its links resolved. Paths are
-/// compared by their components. An `other` that does not exist is compared as
-/// it is spelled.
+/// compared by their components. An `other` that does not exist is also compared
+/// with the links above it resolved.
 ///
 /// `private_dir` is only compared and never followed, so the file system is not
 /// asked about it. The log lies in the checkout, where others can have chosen
@@ -387,44 +403,50 @@ fn root_before_the_run<'a>(run_id: &str, private_dir: &'a Path) -> Option<&'a Pa
 /// prefix, and a run of the sequential engine without it. Elsewhere the two are
 /// the same.
 pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool, UpstrokeError> {
-    match std::fs::canonicalize(other) {
-        Ok(resolved) => {
-            Ok(resolved == recorded
-                || crate::workspace_manager::strip_verbatim(resolved) == recorded)
+    let resolved = match std::fs::canonicalize(other) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => nothing_stands_at(other)?,
+        Err(source) => {
+            return Err(UpstrokeError::Io {
+                path: other.to_path_buf(),
+                source,
+            });
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            nothing_stands_at(other)?;
-            Ok(false)
-        }
-        Err(source) => Err(UpstrokeError::Io {
-            path: other.to_path_buf(),
-            source,
-        }),
-    }
+    };
+    Ok(resolved == recorded || crate::workspace_manager::strip_verbatim(resolved) == recorded)
 }
 
-/// For a `path` that was not found: `Ok` when nothing stands there. A link that leads nowhere, at
-/// `path` or above it, answers "not found" as well, and its target may be away for the moment only.
+/// For a `path` that was not found: the path with the links above it resolved, when nothing stands
+/// there. A link that leads nowhere, at `path` or above it, answers "not found" as well, and its
+/// target may be away for the moment only.
+///
+/// An ending such as `/` or `/.` is dropped first. With it the look would follow a link at `path`,
+/// and the walk upwards would pass that link by. A path with neither a root nor a drive starts at
+/// the current folder. An empty path is answered as it is.
 ///
 /// # Errors
 ///
 /// [`UpstrokeError::Io`] with the path of such a link, or of a place that cannot be looked at.
-pub(super) fn nothing_stands_at(path: &Path) -> Result<(), UpstrokeError> {
+pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
     let failed = |at: &Path, source| UpstrokeError::Io {
         path: at.to_path_buf(),
         source,
     };
+    let start = if path.as_os_str().is_empty() { "" } else { "." };
+    let path: PathBuf = Path::new(start).join(path).components().collect();
     for place in path.ancestors() {
         match std::fs::symlink_metadata(place) {
             Ok(_) => {
-                std::fs::canonicalize(place).map_err(|source| failed(place, source))?;
-                return Ok(());
+                let standing =
+                    std::fs::canonicalize(place).map_err(|source| failed(place, source))?;
+                let missing: PathBuf = path.components().skip(place.components().count()).collect();
+                return Ok(standing.join(missing));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => return Err(failed(place, source)),
         }
     }
-    Ok(())
+    Ok(path)
 }
 
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {

@@ -273,7 +273,7 @@ pub(super) fn run_a_log_whose_first_line_cannot_be_read_any_more_is_not_called_a
         .expect_err("a log without an opening record is refused")
         .to_string();
     assert!(
-        refused.contains(&format!("`{run_id}`")) && !refused.contains("older build"),
+        refused.contains(&log.display().to_string()) && !refused.contains("older build"),
         "{refused}"
     );
 }

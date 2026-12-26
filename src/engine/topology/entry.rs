@@ -454,8 +454,9 @@ struct ResumeSettled {
 }
 
 pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, UpstrokeError> {
-    let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
-    let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
+    // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+    let run_id = opts.run_id.as_str();
+    let log = rundir::public_dir(&opts.repo_root, run_id).join(rundir::EVENT_LOG);
     let bytes = read_initial_log(&log)?;
     let Ok(header) = probe_header(&bytes) else {
         if opts.amendment.is_some() {
@@ -490,7 +491,7 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
         }
     }
 
-    RootDerived::derive(&opts.repo_root, &run_id, opts.private_root.as_deref()).map(Some)
+    RootDerived::derive(&opts.repo_root, run_id, opts.private_root.as_deref()).map(Some)
 }
 
 pub(super) fn read_initial_log(log: &Path) -> Result<Vec<u8>, UpstrokeError> {

@@ -227,6 +227,70 @@ pub(super) fn run_a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an
     }
 }
 
+/// A link stands in the place of the private half, and the folder it leads to holds the run's
+/// records, with the digest of the line as it is edited here. The resume follows the link at no
+/// spelling of that line's path.
+#[cfg(unix)]
+pub(super) fn run_a_link_in_place_of_the_private_half_is_refused_however_the_recorded_path_ends() {
+    let (tree, repo) = temp_engine_repo("topology-resume-linked-half");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let committed = fs::read(&log).expect("the parked run's log");
+
+    let private = private_dir_of(&repo, &parked.run_id);
+    let moved = tree.path().join("moved");
+    fs_rename(&private, &moved).expect("the private folder moved away");
+    crate::workspace_manager::fixture::link_directory(&moved, &private);
+    let commit_path = moved.join(rundir::COMMIT_RECORD);
+    let mut commit: serde_json::Value =
+        serde_json::from_slice(&fs::read(&commit_path).expect("committed.json"))
+            .expect("the commit record");
+    let mut resume = resume_options(&repo, &parked.run_id);
+    resume.private_root = None;
+
+    for ending in ["", "/", "//", "/.", "/./"] {
+        let spelled = PathBuf::from(format!("{}{ending}", private.display()));
+        let edited = retargeted_log(&committed, &private, &spelled);
+        fs_write(&log, &edited).expect("the edited log");
+        commit["run_started_sha256"] = serde_json::Value::from(rundir::run_started_sha256(
+            first_line_and_rest(&edited).0.as_bytes(),
+        ));
+        fs_write(
+            &commit_path,
+            serde_json::to_vec(&commit).expect("the record"),
+        )
+        .expect("the commit record of the edited line");
+        let before = private_snapshot(&moved);
+
+        let refused = match resume_with(&resume, &source) {
+            Ok(report) => panic!("ending `{ending}`: the resume went on: {report:#?}"),
+            Err(refused) => refused.to_string(),
+        };
+        assert!(
+            refused.contains(&format!(
+                "records its private half at {}, which is not a directory here",
+                private.display()
+            )),
+            "ending `{ending}`: {refused}"
+        );
+        assert!(
+            fs::read(&log).expect("the log") == edited,
+            "ending `{ending}`: the refused resume wrote the log"
+        );
+        let wrote = moved_entries(&before, &private_snapshot(&moved));
+        assert!(
+            wrote.is_empty(),
+            "ending `{ending}`: the refused resume wrote behind the link: {wrote:?}"
+        );
+    }
+}
+
 /// What [`FailingAnswers`] says whenever it is asked.
 const ANSWER_SOURCE_FAILED: &str = "the answer source of this test cannot be read";
 

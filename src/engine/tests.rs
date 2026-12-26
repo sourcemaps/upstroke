@@ -127,9 +127,12 @@ fn resume_with(
 
 /// The tests' `resume_harness`, in front of the public one of the same name. It differs only when
 /// no private root is given: it goes on in the folder the log records, whatever today's home is.
+/// Like the public one it looks the typed id up first, because `route_resume` doesn't.
 /// A test of the public function calls [`public_resume_harness`].
 fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
-    super::resume::resume_harness_where_recorded(opts, harness)
+    let mut looked_up = opts.clone();
+    looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    super::resume::resume_harness_where_recorded(&looked_up, harness)
 }
 
 /// `engine::resume_with` as a caller of the library reaches it.

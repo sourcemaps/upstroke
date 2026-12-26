@@ -236,6 +236,12 @@ fn a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_lock
     records_and_barrier::a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_private_half_is_refused_under_the_locks_however_the_recorded_path_ends() {
+    records_and_barrier::a_link_in_place_of_the_private_half_is_refused_under_the_locks_however_the_recorded_path_ends();
+}
+
 #[test]
 fn resume_refuses_missing_or_disagreeing_owner_record() {
     records_and_barrier::resume_refuses_missing_or_disagreeing_owner_record();

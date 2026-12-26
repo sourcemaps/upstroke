@@ -1675,10 +1675,7 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
     fixture::write_file(&log, first_log.as_bytes());
     let first_opening = opening_record_of(&log);
 
-    let typed = RECORDED_RUN
-        .get(..10)
-        .expect("a run id is longer than that");
-    let opts = ResumeOptions::new(typed.to_owned(), checkout);
+    let opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout);
     let (accepted, routed) = under_home_root(&opts, || {
         fixture::write_file(&log, other_log.as_bytes());
         Ok(home_root.clone())
@@ -1707,7 +1704,7 @@ fn a_log_changed_after_its_first_reading_does_not_change_the_folder_a_resume_goe
     );
     assert_eq!(
         accepted.run_id, RECORDED_RUN,
-        "the options name the run that was read by its full id"
+        "the options name the run that was read"
     );
     assert!(
         routed.is_none(),
@@ -1734,6 +1731,14 @@ fn a_private_root_behind_a_link_that_leads_nowhere_is_an_io_error_and_not_anothe
 
     let roots = [
         ("the root is the link", link.clone()),
+        (
+            "the root is the link, with `/` after it",
+            PathBuf::from(format!("{}/", link.display())),
+        ),
+        (
+            "the root is the link, with `/.` after it",
+            PathBuf::from(format!("{}/.", link.display())),
+        ),
         ("the root lies below the link", link.join(".upstroke")),
     ];
     let compare = |root: &Path| {
@@ -1765,6 +1770,106 @@ fn a_private_root_behind_a_link_that_leads_nowhere_is_an_io_error_and_not_anothe
     }
 }
 
+/// A root that does not exist cannot be resolved, but the links above it can, and a run of schema 4
+/// recorded its root with those resolved. On Windows that spelling carries the verbatim prefix too.
+#[test]
+fn a_root_that_is_missing_today_is_compared_with_the_links_above_it_resolved() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("recorded-missing");
+    let tree = fixture::canonical(scratch.path());
+    let home = tree.join("home");
+    let link = tree.join("link");
+    fixture::create_dir(&home);
+    fixture::link_directory(&home, &link);
+    let resolved = std::fs::canonicalize(&home).expect("the home folder resolves");
+    let compare = |recorded: &Path, today: &Path| {
+        recorded_root_in_home(
+            RECORDED_RUN,
+            &recorded.join(".upstroke").join("runs").join(RECORDED_RUN),
+            &today.join(".upstroke"),
+        )
+    };
+
+    for (what, recorded, today) in [
+        ("today's home is a link to the recorded one", &home, &link),
+        ("the same, recorded as it resolves", &resolved, &link),
+        ("the same folder, recorded as it resolves", &resolved, &home),
+    ] {
+        match compare(recorded, today) {
+            Ok(root) => assert_eq!(
+                root,
+                recorded.join(".upstroke"),
+                "{what}: the run goes on under the root it recorded"
+            ),
+            Err(error) => panic!("{what}: it was taken for another root: {error}"),
+        }
+    }
+    let another = compare(&tree.join("another"), &link);
+    assert!(
+        matches!(another, Err(UpstrokeError::Refused { .. })),
+        "another root that is missing too is still another one: {another:?}"
+    );
+    // A root given as a bare name starts at the current folder. An empty one doesn't.
+    let here = std::fs::canonicalize(".").expect("the current folder resolves");
+    let gone = here.join("never-made-by-any-test");
+    for (recorded, given, accepted) in [
+        (&gone, "never-made-by-any-test", true),
+        (&gone, "./never-made-by-any-test", true),
+        (&gone, "never-made-by-any-test/.", true),
+        (&gone, "another-never-made-one", false),
+        (&here, "", false),
+    ] {
+        let same = is_resolved_form_of(recorded, Path::new(given)).expect("nothing stands there");
+        assert_eq!(same, accepted, "the given root {given:?}");
+    }
+}
+
+/// The typed id is looked up once, before any of these three is called. They get the full id. Here
+/// the folder of that run is gone, and its id is the beginning of another run's.
+#[test]
+fn a_full_run_id_is_not_looked_up_again_and_never_leads_to_another_run() {
+    use crate::workspace_manager::fixture;
+
+    let scratch = Scratch::new("full-id");
+    let tree = fixture::canonical(scratch.path());
+    let checkout = tree.join("checkout");
+    let root = tree.join("home").join(".upstroke");
+    let log_of = |run_id: &str| rundir::public_dir(&checkout, run_id).join(rundir::EVENT_LOG);
+    let other_log = older_run_log(&root.join("runs").join(RECORDED_RUN));
+    fixture::write_file(&log_of(RECORDED_RUN), other_log.as_bytes());
+    let gone = RECORDED_RUN
+        .get(..RECORDED_RUN.len() - 1)
+        .expect("a run id is ASCII");
+    let opts = ResumeOptions::new(gone.to_owned(), checkout.clone());
+
+    let answers = [
+        (
+            "derive",
+            RootDerived::derive(&checkout, gone, None).map(|_| ()),
+        ),
+        ("route_resume", route_resume(&opts).map(|_| ())),
+        (
+            "older_run_under_given_root",
+            older_run_under_given_root(&opts, &root).map(|_| ()),
+        ),
+    ];
+    let elsewhere: Vec<_> = answers
+        .iter()
+        .filter(|(_, answer)| {
+            !matches!(
+                answer,
+                Err(UpstrokeError::Io { path, .. } | UpstrokeError::EventLog { path, .. })
+                    if *path == log_of(gone)
+            )
+        })
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "these don't name the missing log of `{gone}`: {elsewhere:?}"
+    );
+}
+
 // Delete this test when no log of schema 1 to 3 can be resumed any more.
 #[test]
 fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
@@ -1788,11 +1893,8 @@ fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
         "the premise: the link leads to the folder, whose own path has no link on it"
     );
     let half = |root: &Path| root.join("runs").join(RECORDED_RUN);
-    let typed = RECORDED_RUN
-        .get(..10)
-        .expect("a run id is longer than that");
     let options_given = |given: &Path| {
-        let mut opts = ResumeOptions::new(typed.to_owned(), checkout.clone());
+        let mut opts = ResumeOptions::new(RECORDED_RUN.to_owned(), checkout.clone());
         opts.max_defers = 7;
         opts.budget_usd = Some(2.5);
         opts.private_root = Some(given.to_path_buf());
@@ -1829,14 +1931,13 @@ fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
         let accepted = compare(what, &half(recorded), &opts, given)
             .unwrap_or_else(|error| panic!("{what}: refused: {error}"));
         let mut expected = opts.clone();
-        expected.run_id = RECORDED_RUN.to_owned();
         expected.private_root = Some(recorded.clone());
         expected.accepted_opening = Some(opening_record_of(&log));
         assert_eq!(
             format!("{accepted:?}"),
             format!("{expected:?}"),
-            "{what}: the full id, the recorded root and the opening record are in place, and \
-             every other option is as it was"
+            "{what}: the recorded root and the opening record are in place, and every other \
+             option is as it was"
         );
     }
 

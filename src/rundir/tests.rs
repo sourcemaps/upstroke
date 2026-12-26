@@ -8473,10 +8473,10 @@ fn a_listing_that_fails_after_it_opened_retains_the_public_directory() {
 /// The refusal of the resume of an older run without a home folder, word for
 /// word.
 #[cfg(unix)]
-const OLDER_RESUME_REFUSAL: &str = "HOME (on Windows USERPROFILE) holds no absolute path, so this \
-                                    run has no private folder for its worktrees and logs. Set it \
-                                    to your home folder and run the command again. Nothing was \
-                                    locked or created.";
+const OLDER_RESUME_REFUSAL: &str = "this run is from an older build (event schema 1 to 3), and this \
+                                    version doesn't resume such a run. Start a new run. That needs \
+                                    HOME (on Windows USERPROFILE) set to your home folder, and it \
+                                    holds no absolute path now. Nothing was locked or created.";
 
 /// The variables [`older_resume_child`] is told its scratch tree and its case
 /// by. Without both it does nothing.

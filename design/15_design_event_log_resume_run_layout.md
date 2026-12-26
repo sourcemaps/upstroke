@@ -566,8 +566,10 @@ Every transition is an event `{ts, event, task?, attempt?, rung?, profile?, data
 
 **Retired with the sequential engine (v0.2).** What this section says about a schema 1–3 run being
 executed or resumed — its snapshots, kept pins and copies, its transition to schema 3, its settlements — describes the
-builds that made those runs. This build writes no such run and refuses to resume one from its log's opening record,
-before a lock or a write; `upstroke status` still reads the log. The text stays as the record of what
+builds that made those runs. This build writes no such run and never resumes one: `upstroke resume`
+refuses it before a lock or a write. It reads the whole log first, so it can name another reason, such
+as a log that can't be read or another private folder. `upstroke status` still reads the log. The
+text stays as the record of what
 those logs mean, and goes when the reader does. What other sections say about such a resume, the
 advice in §17 to retry it included, is meant the same way.
 
