@@ -658,8 +658,6 @@ fn the_two_docker_diagnostic_tables_never_claim_one_message() {
 #[test]
 #[cfg(windows)]
 fn windows_a_view_held_delete_pending_past_the_budget_refuses_and_keeps_the_intent() {
-    use std::time::Instant;
-
     use super::super::RACING_ACCESS_ATTEMPTS;
 
     let fixture = Fixture::new("held-past-budget", RUN_A, INCARNATION_1, &shell_probe());

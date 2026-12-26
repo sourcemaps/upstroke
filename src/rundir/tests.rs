@@ -28,7 +28,9 @@ use super::classify::*;
 use super::scratch_tree::ScratchTree;
 
 use std::io::{Read, Seek, SeekFrom};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use crate::agent::proc::test_support::readiness;
 #[cfg(unix)]
