@@ -80,8 +80,9 @@ On Windows a link counts like that too when one of its ways
 9. has an odd name in a target: one with a character that Windows refuses or one from U+F000 to
    U+F0FF, or one that starts with a space or ends in a dot or a space. The programs of Cygwin and
    MSYS can take it for another, so the way by the text does not drop it either;
-10. comes to a name under which nothing is, while a link stands under the same name with `.exe` or
-    `.lnk`, where those programs look too;
+10. comes to a name under which nothing is, while a link stands under the same name with `.exe`,
+    `.lnk` or `.exe.lnk`. Cygwin and MSYS look under the first two endings, and runtimes through 3.5.x
+    look under the third; the check counts all three, including a folder link, on every Windows run;
 11. goes past a link with more of the way after it and later comes to a link whose target, as that way
     reads it, has a `..`. On the way by the text a `..` that falls away inside that target does not
     count. Behind a link to a folder Python's `realpath` can read the later one from the folder a path

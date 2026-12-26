@@ -47,8 +47,9 @@
 //! a name that is not listed.
 //!
 //! On Windows the programs of Cygwin and MSYS store some characters of a name as others, read those
-//! back, and find `tool.exe` or `tool.lnk` under `tool`. So they can find an entry where the check
-//! finds none, or go up where it sees a name. A link counts too when its way has such a name.
+//! back, and find `tool.exe` or `tool.lnk` under `tool`, up to version 3.5 `tool.exe.lnk` too. So
+//! they can find an entry where the check finds none, or go up where it sees a name. A link counts
+//! too when its way has such a name.
 //!
 //! What they found under a name where nothing is now cannot be told either, because the change can
 //! have taken it away. So where a way leads out, such a name counts as altered there.
@@ -467,14 +468,14 @@ fn has_another_name(part: &OsStr) -> bool {
         || bytes.windows(2).any(|two| matches!(two, [0xef, 0x80..=0x83]))
 }
 
-/// Whether a link stands under `name` with `.exe` or `.lnk` at its end. Those programs look there
-/// too when nothing is under a name.
+/// Whether a link stands under `name` with `.exe`, `.lnk` or `.exe.lnk` at its end. Those programs
+/// look there too when nothing is under a name, under the last one up to version 3.5.
 fn link_with_an_ending(
     checkout: &Path,
     name: &Path,
     entries: &Entries,
 ) -> Result<bool, UpstrokeError> {
-    for ending in [".exe", ".lnk"] {
+    for ending in [".exe", ".lnk", ".exe.lnk"] {
         let mut name = name.as_os_str().to_owned();
         name.push(ending);
         let name = Path::new(&name);
@@ -796,7 +797,7 @@ enum Way {
 ///
 /// On Windows a link counts too, whoever made it and wherever it leads, when its way has a name
 /// that programs of Cygwin and MSYS can take for another, or comes to a name where nothing is but a
-/// link stands under the same name with `.exe` or `.lnk`. So does one whose way goes past a link
+/// link stands under the same name with an ending they add. So does one whose way goes past a link
 /// with more of the way after it and later comes to a link whose target, as the walk reads it, has
 /// a `..`.
 ///
@@ -3144,7 +3145,7 @@ mod tests {
         /// This target stands for the absolute path of the folder outside.
         const OUTSIDE: &str = "OUTSIDE";
 
-        let rows: [Row; 12] = [
+        let rows: [Row; 13] = [
             (
                 &[("sub/older", Some("bad*link/../../outside"))],
                 ("sub/bad\u{f02a}link", Some(".")),
@@ -3190,6 +3191,11 @@ mod tests {
             (
                 &[("sub/older", Some("tool/../../outside"))],
                 ("sub/tool.lnk", Some(".")),
+                Some("sub/older"),
+            ),
+            (
+                &[("sub/older", Some("tool/../../outside"))],
+                ("sub/tool.exe.lnk", Some(".")),
                 Some("sub/older"),
             ),
             // Nothing counts in the rest: an older link to an absolute place, a plain file with

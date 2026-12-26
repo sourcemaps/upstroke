@@ -83,7 +83,7 @@ its target. The conditions stand in design 11 alone. The operator gets out of it
 | 5, a loop | Take out the links that lead back to themselves. The others in the list only lead to them |
 | 6 and 7, the same text twice, long targets | Point the link straight at its end, or take it out if it has none. Whole targets are added up, so a link counts too whose texts would each have fit |
 | 8, another spelling | Spell each target on the way as the checkout lists it. On a volume that stores names in another form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled right |
-| 9 and 10, odd names on Windows | Write the target that has the name without it. Renaming the link with `.exe` or `.lnk` is enough only where the way stays inside |
+| 9 and 10, odd names on Windows | Write the target that has the name without it. Renaming the link with `.exe`, `.lnk` or `.exe.lnk` is enough only where the way stays inside |
 | 11, a `..` behind a link on Windows | Point the link straight at its end, or take it out if it has none |
 
 A loop by the text alone can be a link that works: with `current` a link to `releases/v2` and
