@@ -19,8 +19,8 @@ A gate's command turns a name into text, and a shell cuts or splits that text. A
 name, so it can choose where the command works. A command that deletes files then deletes the
 operator's.
 
-**Through a link.** The link ends inside the checkout, and the link check passes it. A command that
-asks for one fixed name meets the odd name only this way:
+**Through a link.** The link ends inside the checkout, and the link check passes it on Linux and
+macOS. A command that asks for one fixed name meets the odd name only this way:
 
 | The change adds | The gate runs | It works on |
 |---|---|---|
@@ -41,7 +41,7 @@ happens.
 | ends in a line break | the first gate | the other two, as above | no usual link seen |
 | ends in a line break or a space | the names above | the last two gates, with a folder `x ..` | no usual link seen |
 | gives a word that leads out, once split and expanded | the first two | the Makefile, with `x;cd ..;pwd #` | no usual link seen |
-| has any space, line break, glob sign or shell sign | all three | none known of the three | links to `My Docs`, `[id]` or `R&D` |
+| has any whitespace, glob sign or shell sign | all three | none known of the three | links to `My Docs`, `[id]` or `R&D` |
 | the same, only for names the change brought in | all three, within one change | two changes: first the folder, later the link | a change that adds both `My Docs` and a link into it |
 
 No rule on links covers a command that lists folders. A change that means harm has easier ways: its

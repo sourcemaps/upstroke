@@ -92,9 +92,10 @@ On Windows a link counts like that too when one of its ways
 merged result, but only in a repository that already has a link with a `..` after a name in its
 target. The worker puts back what it altered; where the task needs that, only the operator can help,
 by writing that target anew. While the repository has a link that counts by rules 4 to 11, or by
-rule 1 or 3 for a name listed under another spelling, every change with gates fails, also where no
-program goes wrong, until the operator corrects it or takes it out. The same holds on Windows for a
-link that leaves the checkout past a name under which nothing is.
+rule 1 or 3 for a name that is listed under another spelling or, on Windows, is taken for one, every
+change with gates fails, also where no program goes wrong, until the operator corrects it or takes
+it out. The same holds on Windows for a link that leaves the checkout past a name under which
+nothing is.
 
 **Lookups.** On Linux and macOS a path that the check has to look at fails the attempt when it is too
 long for the system with the checkout's folder in front, whoever made it. That can be a folder, a

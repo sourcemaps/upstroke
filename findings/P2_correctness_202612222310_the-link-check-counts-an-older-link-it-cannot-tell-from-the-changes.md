@@ -26,26 +26,25 @@ fails.
    Every link that leads out counts, and so does every one with a `..` after a name in a target on
    its way as the system goes, its own included: the check cannot tell whether the change altered
    it.
-2. **The change brought everything there is in a folder on the link's way,** and the link leads out
-   past it, as in `folder/../../outside`, or a target on its way as the system goes has a `..` after
-   a name. A file the change only edited was there before, and so was its folder. One new file is
-   enough where the folder holds nothing else. The check does not look at what the folder held
-   before, so a change that replaced or removed everything in it counts like one that made it.
+2. **The change brought everything there is in a folder on the link's way.** That folder counts as
+   altered; rules 1 and 3 of "The link check" in design 11 say exactly when the older link counts,
+   for example when it leads out past the folder as in `folder/../../outside`.
 3. **A name is spelled in another way than the file system lists it.**
    - The change names an entry that is listed under another spelling, in a folder that is still
      there. The same links count then as in case 1. A rename that changes only the case of a name
      does this on Windows and macOS, and so does a changed name beyond ASCII on a volume that stores
      another Unicode form.
    - A target on the link's way spells a name like that: in another case, in another Unicode form,
-     or as a short name of Windows. The link then counts as in case 2, whatever the change, and
-     always when that name is a link's (rule 8).
+     or as a short name of Windows. Rules 1, 3 and 8 of "The link check" in design 11 say exactly
+     when the link then counts.
    - Nothing is under a name on the way, or the system refuses it, and the change took something
      away in the same folder. The link counts as in case 2 when the two names differ only in the
      case of ASCII letters, or when one of them has a character beyond ASCII, a control character, a
      `~` or a `:`, or ends in a dot or a space. Only this one can happen on every system.
 
-Case 3 was found by reading, and unit tests pin it with a made-up file system. No run on Windows or
-macOS has shown it.
+On Windows a name that is not listed is also taken for one with another spelling when it, or a
+folder it is in, is odd. Case 3 was found by reading, and unit tests pin it with a made-up file
+system. No run on Windows or macOS has shown it.
 
 ## A link that leaves only by the text of its target
 
