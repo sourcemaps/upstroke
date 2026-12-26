@@ -769,6 +769,7 @@ fn legacy_container_selection_refused_before_effects() {
             opts.private_root = Some(private.clone());
             opts.wait_on_block = Some(Duration::ZERO);
             opts.defer_backoff = Duration::ZERO;
+            opts.legacy_resume = true;
             opts
         };
 

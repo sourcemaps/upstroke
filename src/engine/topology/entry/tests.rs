@@ -511,6 +511,44 @@ fn the_common_directory_is_the_inherited_one_at_the_checkout_else_the_git_direct
     }
 }
 
+/// PR819-INPUT-IDENTITY-ERROR-IGNORED: an input whose lookup fails can still be the checkout's lock
+/// file, and reading that file lets go of the lock. No file fails so on demand, so the lookup is
+/// handed in. One of the six errors that mean opening fails too stops nothing, as before.
+#[cfg(unix)]
+#[test]
+fn a_run_refuses_an_input_it_cannot_tell_from_the_checkouts_lease() {
+    let lease = Path::new("/checkout/.git/upstroke-worktree.lock");
+    let inputs = [
+        PathBuf::from("/checkout/plan.md"),
+        PathBuf::from("/checkout/go.mod"),
+    ];
+    let answered = |errno: i32| {
+        super::checks::refuse_the_lease_among(&inputs, lease, |path| {
+            if path.ends_with("go.mod") {
+                Err(std::io::Error::from_raw_os_error(errno))
+            } else {
+                Ok(path.to_path_buf())
+            }
+        })
+    };
+    for errno in [libc::ENOENT, libc::EACCES, libc::EPERM, libc::EILSEQ] {
+        answered(errno).unwrap_or_else(|error| panic!("{errno} stops a run: {error}"));
+    }
+    for errno in [libc::EIO, libc::ENOMEM, libc::EINTR] {
+        let refused = answered(errno)
+            .expect_err("an input nobody could identify")
+            .to_string();
+        let says = format!(
+            "`/checkout/go.mod` can't be looked at: {}. It could lead to `{}`, the lock file of \
+             this checkout, and reading that can let go of the lock this command holds. This \
+             command started no worker and made no run folder.",
+            std::io::Error::from_raw_os_error(errno),
+            lease.display()
+        );
+        assert!(refused.contains(&says), "{errno}: {refused}");
+    }
+}
+
 /// G7-M2-REGRESSION-001-TLS-GUARD-SEND: `container_runtime::Armed` clears the seam of the
 /// thread it drops on, so it must never leave the thread that armed it. This is checked at
 /// compile time, not by a test that runs: for a `Send` type both impls below apply, the `_`

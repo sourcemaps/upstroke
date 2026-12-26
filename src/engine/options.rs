@@ -129,6 +129,8 @@ pub struct ResumeOptions {
     pub(crate) amendment: Option<crate::topology::events::PlanAmended>,
     pub(crate) composed_from: Option<crate::topology::events::RunStarted4>,
     pub(crate) composed_over: Option<Vec<crate::topology::registry::TaskEntry>>,
+    #[cfg(test)]
+    pub(crate) legacy_resume: bool,
 }
 
 impl ResumeOptions {
@@ -148,6 +150,21 @@ impl ResumeOptions {
             amendment: None,
             composed_from: None,
             composed_over: None,
+            #[cfg(test)]
+            legacy_resume: false,
+        }
+    }
+
+    /// Whether a run with a schema 1 to 3 log may go on. Only the tests of the engine that drove
+    /// those runs ask for it, and this goes with that engine.
+    pub(super) fn resumes_a_legacy_run(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.legacy_resume
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 }

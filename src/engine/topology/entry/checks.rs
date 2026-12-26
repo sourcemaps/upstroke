@@ -88,7 +88,10 @@ pub(super) fn gate_summary(gate: &ShellGate) -> GateSummary {
 pub(super) fn confirm_unchanged(
     validate_opts: &ValidateOptions,
     captured: &CapturedInputs,
+    worktree_git_dir: &Path,
 ) -> Result<(), UpstrokeError> {
+    let lease = crate::rundir::worktree_lock_file(worktree_git_dir);
+    refuse_the_lease_among(&captured.paths(), &lease, found_by_opening)?;
     if CapturedInputs::capture(validate_opts) == *captured {
         return Ok(());
     }
@@ -104,6 +107,77 @@ pub(super) fn confirm_unchanged(
                 .join(", ")
         ),
     })
+}
+
+/// Refuses an input that is the lock file `lease`, and one that `find` can't identify, unless the
+/// error shows that reading it lets go of no lock. `find` is `found_by_opening`; a test hands in one
+/// that fails.
+pub(super) fn refuse_the_lease_among<T: PartialEq>(
+    inputs: &[PathBuf],
+    lease: &Path,
+    find: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(), UpstrokeError> {
+    let held = find(lease).map_err(|source| UpstrokeError::Io {
+        path: lease.to_path_buf(),
+        source,
+    })?;
+    for input in inputs {
+        let message = match find(input) {
+            Ok(found) if found == held => format!(
+                "`{}` leads to `{}`, the lock file of this checkout. Reading it can let go of \
+                 the lock this command holds, and a repository can commit such a link. This \
+                 command started no worker and made no run folder.",
+                input.display(),
+                lease.display()
+            ),
+            Err(error) if !reading_keeps_the_lock(&error) => format!(
+                "`{}` can't be looked at: {error}. It could lead to `{}`, the lock file of this \
+                 checkout, and reading that can let go of the lock this command holds. This \
+                 command started no worker and made no run folder.",
+                input.display(),
+                lease.display()
+            ),
+            Ok(_) | Err(_) => continue,
+        };
+        return Err(UpstrokeError::Refused { message });
+    }
+    Ok(())
+}
+
+/// Whether `error`, from the lookup of an input, shows that reading that input lets go of no lock. On
+/// these errors opening the name fails too, so no file is closed: nothing is there, access is denied
+/// on the way (the lock file itself was just looked up), a file stands where a folder should, the
+/// links form a loop, or the name is too long or not valid. On any other error, such as that of a
+/// network folder that is gone, the input could still be the lock file.
+#[cfg(unix)]
+fn reading_keeps_the_lock(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    let kind = error.kind();
+    // Rust 1.85 has the last two kinds but doesn't let a program name them.
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(libc::EILSEQ)
+        || ["FilesystemLoop", "InvalidFilename"].contains(&format!("{kind:?}").as_str())
+}
+
+/// Windows ties a lock to its handle (`src/rundir/locks.rs`): closing another one lets go of nothing.
+#[cfg(not(unix))]
+fn reading_keeps_the_lock(_: &std::io::Error) -> bool {
+    true
+}
+
+/// The file that opening `path` finds. The system lets go of a lock by the file, not by its name, and
+/// `canonicalize` gives up on some chains of links that `open` still follows.
+#[cfg(unix)]
+fn found_by_opening(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).map(|found| (found.dev(), found.ino()))
+}
+
+#[cfg(not(unix))]
+fn found_by_opening(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 pub(in crate::engine::topology) fn frozen_inputs(

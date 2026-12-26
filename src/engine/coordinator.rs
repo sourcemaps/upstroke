@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::agent::proc::NoHooks;
@@ -42,6 +43,7 @@ use super::preflight::{
 use super::report::{
     ReportHeader, RunOutcome, RunReport, TaskRunStatus, build_report, last_reason,
 };
+use super::run_exclusion::{BEFORE_A_RUN, make_missing_run_exclusion, refuse_links_on_the_way};
 
 pub fn run(opts: &RunOptions) -> Result<RunReport, UpstrokeError> {
     run_with(opts, &BuiltinAdapters)
@@ -58,9 +60,10 @@ pub fn run_harness(opts: &RunOptions, harness: &Harness<'_>) -> Result<RunReport
     if opts.writes_topology() {
         let _contained = contain_write_command(&mut NoHooks)?;
         let prepared = super::topology::entry::prepare_fresh(opts, harness)?;
+        refuse_links_on_the_way(&opts.repo_root, None)?;
         let leased = prepared.lease(opts)?;
         let workspace = Workspace::open(&opts.repo_root)?;
-        refuse_dirty_tree(&workspace)?;
+        refuse_dirty_tree(&workspace, &opts.repo_root)?;
         let repository = workspace.recorded_objects_scope(Some(leased.private_root()))?;
         return leased.run(opts, harness, repository);
     }
@@ -69,8 +72,10 @@ pub fn run_harness(opts: &RunOptions, harness: &Harness<'_>) -> Result<RunReport
     run_harness_on(opts, harness, &HostRunner::for_legacy_workspace(repository))
 }
 
-fn refuse_dirty_tree(workspace: &Workspace) -> Result<(), UpstrokeError> {
-    workspace.ensure_run_exclusions()?;
+fn refuse_dirty_tree(workspace: &Workspace, repo_root: &Path) -> Result<(), UpstrokeError> {
+    make_missing_run_exclusion(workspace, repo_root, BEFORE_A_RUN, || {
+        workspace.ensure_run_exclusions()
+    })?;
     if !workspace.is_clean()? {
         return Err(UpstrokeError::Git {
             message: "working tree is not clean; commit or stash first (the engine refuses \
@@ -171,7 +176,7 @@ pub(super) fn run_harness_inner_with_id(
     } = preflight(opts, harness, runner, analysis)?;
 
     workspace.ensure_execution_prerequisites()?;
-    refuse_dirty_tree(&workspace)?;
+    refuse_dirty_tree(&workspace, &opts.repo_root)?;
     let base_sha = workspace.head_sha_full()?;
     let wait_on_block = opts.wait_on_block;
 
@@ -234,6 +239,7 @@ pub(super) fn run_harness_inner_with_id(
         interaction_mode: mode.to_string(),
         chains: chain_summaries(&analysis),
         effort_policy: Some(effort_policy),
+        // The opening record goes into the log, and the run keeps this plan for its reviews.
         reviews: Some(review_plan.clone()),
         gate_cmds: Some(gates),
     };

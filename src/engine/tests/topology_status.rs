@@ -304,6 +304,77 @@ fn a_schema_4_resume_restores_a_missing_run_exclusion() {
     checkout_and_lease::a_schema_4_resume_restores_a_missing_run_exclusion();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_it_leads_to() {
+    checkout_and_lease::a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_it_leads_to();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked() {
+    checkout_and_lease::a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_run_was_parked();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_refuses_a_committed_link_at_a_folder_of_its_files_and_changes_nothing_there() {
+    checkout_and_lease::a_run_refuses_a_committed_link_at_a_folder_of_its_files_and_changes_nothing_there();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_started_below_the_root_refuses_a_committed_link_there_and_at_the_root() {
+    checkout_and_lease::a_run_started_below_the_root_refuses_a_committed_link_there_and_at_the_root(
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it() {
+    checkout_and_lease::a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_refuses_a_committed_link_among_the_run_folders_and_removes_nothing_there() {
+    checkout_and_lease::a_run_refuses_a_committed_link_among_the_run_folders_and_removes_nothing_there();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes_nothing_there() {
+    checkout_and_lease::a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes_nothing_there();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_root() {
+    checkout_and_lease::a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_root();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased() {
+    checkout_and_lease::a_link_in_another_runs_folder_is_refused_before_the_checkout_is_leased();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
+    checkout_and_lease::a_run_refuses_settings_that_lead_to_the_checkouts_lease();
+}
+
+#[test]
+fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_writes_nothing_there() {
+    checkout_and_lease::a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_writes_nothing_there();
+}
+
+#[test]
+fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
+    checkout_and_lease::only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file();
+}
+
 #[test]
 fn a_fresh_schema_4_run_that_loses_the_worktree_lease_publishes_no_exclusion_and_no_include() {
     checkout_and_lease::a_fresh_schema_4_run_that_loses_the_worktree_lease_publishes_no_exclusion_and_no_include();
