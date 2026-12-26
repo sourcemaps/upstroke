@@ -305,8 +305,9 @@ impl Observed {
     /// over the committed log followed by the interrupted settlements its resume
     /// will append for what is in flight, so the spend nobody can know is a floor
     /// here as it will be in the log. An attempt whose `attempt_charged` is in the
-    /// log keeps the prices that charge recorded, and its total is a floor all the
-    /// same: what it spent beyond the charge is unknown.
+    /// log keeps the prices that charge recorded. They are a floor only where one
+    /// is missing, a review pass was cut off, or the task has reviews: the charge
+    /// does not say whether a review it does not hold had started.
     fn accounting(&self) -> RunReport {
         RunReport::from_topology(&self.fold, &self.accounting_events(), Vec::new())
     }

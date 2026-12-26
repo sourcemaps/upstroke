@@ -1301,6 +1301,55 @@ fn a_schema_4_report_counts_an_attempt_whose_lineage_failed_while_it_ran() {
 }
 
 #[test]
+fn a_schema_4_report_warns_of_started_work_only_when_a_wide_run_stopped_at_a_budget() {
+    use crate::engine::topology::settle::tests::{ALEPH, apply, ev, inputs, run_started};
+    use crate::topology::events::{BudgetExceeded4, Epoch, TopologyEventBody};
+    use crate::topology::fold::TopologyFold;
+
+    const WARNING: &str = "the budget stop did not cut off work already started: with \
+                           `max_parallel` above one, that work, its later review passes and \
+                           re-asks included, can take this run's total above what had been spent \
+                           at the stop, by an amount not known then";
+    let warnings = |max_parallel: u32, stop: Option<events::BudgetKind>| {
+        let mut run = run_started();
+        run.limits.max_parallel = max_parallel;
+        let mut log = vec![ev(TopologyEventBody::RunStarted {
+            data: Box::new(run),
+        })];
+        log.extend(stop.map(|budget| {
+            ev(TopologyEventBody::BudgetExceeded {
+                data: BudgetExceeded4 {
+                    epoch: Epoch(0),
+                    budget,
+                    limit_usd: 1.0,
+                    spent_usd: 1.5,
+                    key: Some(ALEPH),
+                },
+            })
+        }));
+        let mut fold = TopologyFold::new(inputs());
+        for event in &log {
+            apply(&mut fold, event);
+        }
+        RunReport::from_topology(&fold, &log, Vec::new()).warnings
+    };
+
+    for budget in [events::BudgetKind::Run, events::BudgetKind::Task] {
+        assert_eq!(warnings(2, Some(budget)), [WARNING], "{budget:?}");
+        assert!(
+            warnings(1, Some(budget)).is_empty(),
+            "one task at a time leaves no other work started: {budget:?}"
+        );
+    }
+    for max_parallel in [1, 2] {
+        assert!(
+            warnings(max_parallel, None).is_empty(),
+            "no budget stopped this run: {max_parallel}"
+        );
+    }
+}
+
+#[test]
 fn an_interrupted_attempts_record_comes_from_the_one_record_builder_and_names_nothing_it_lacks() {
     use crate::engine::topology::settle::tests::{ALEPH, binding, started};
     use crate::topology::events::{
