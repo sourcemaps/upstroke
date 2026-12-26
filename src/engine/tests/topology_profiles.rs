@@ -344,6 +344,50 @@ fn a_private_root_named_with_the_replacement_character_is_recorded_exactly() {
     private_roots::run_a_private_root_named_with_the_replacement_character_is_recorded_exactly();
 }
 
+#[test]
+fn a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
+    private_roots::run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_link() {
+    private_roots::run_a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_link();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn linked_private_folder_child() {
+    private_roots::run_linked_private_folder_child();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_callers_own_adapters_go_on_with_a_parked_run_under_todays_home() {
+    private_roots::run_a_callers_own_adapters_go_on_with_a_parked_run_under_todays_home();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn own_adapters_resume_child() {
+    private_roots::run_own_adapters_resume_child();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_with_an_empty_home_does_not_read_the_checkouts_own_settings() {
+    private_roots::run_a_schema_4_resume_with_an_empty_home_does_not_read_the_checkouts_own_settings();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn empty_home_resume_child() {
+    private_roots::run_empty_home_resume_child();
+}
+
 #[cfg(unix)]
 #[test]
 fn the_tree_snapshot_lists_by_the_platforms_own_names_and_types_and_notes_what_it_cannot_read() {
@@ -367,6 +411,11 @@ fn unspellable_default_root_child() {
 #[test]
 fn the_default_root_check_judges_the_path_the_root_will_resolve_to() {
     private_roots::run_the_default_root_check_judges_the_path_the_root_will_resolve_to();
+}
+
+#[test]
+fn an_amended_resume_never_goes_on_with_another_run() {
+    private_roots::run_an_amended_resume_never_goes_on_with_another_run();
 }
 
 #[cfg(unix)]

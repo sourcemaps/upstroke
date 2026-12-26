@@ -1,12 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::RunnerSelection;
+use crate::engine::options::ResumeOptions;
 use crate::error::UpstrokeError;
+use crate::events::{self, RunStarted};
+use crate::rundir;
 use crate::runner::container::resolve::{MountContext, resolve_container};
 use crate::runner::container::runtime::ContainerRuntime;
 use crate::runner::policy::{resolve_host, runner_policy_sha256};
 use crate::topology::events::{IncarnationId, RunnerKind, RunnerPolicy};
 
+use super::entry::route_resume;
+use super::recover::RootDerived;
 use super::seams::IdSource;
 
 pub use checked::PreLockChecked;
@@ -168,6 +173,286 @@ fn resolve_policy(
         policy,
         policy_sha256,
     })
+}
+
+/// The private root a run takes when it is given none: the `.upstroke` folder
+/// in the home folder, as [`crate::util::user_upstroke_dir`] finds it. It is
+/// refused when the variable that decides, HOME or on Windows USERPROFILE,
+/// holds no absolute path, or when neither of the two is set.
+///
+/// The temporary folder that [`crate::rundir::default_private_root`] falls back
+/// to is not used instead, because other local users can write in it and so
+/// make the run's folder first.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] when there is no home folder by that rule.
+pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
+    crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+        message: "HOME (on Windows USERPROFILE) holds no absolute path, so this run has no \
+                  private folder for its worktrees and logs. Set it to your home folder and run \
+                  the command again. Nothing was locked or created."
+            .to_owned(),
+    })
+}
+
+/// The options of a resume that was given no private root, with the root its
+/// run recorded as the one given (`opts` holds its full id), and with them
+/// what [`route_resume`] answered. That root is answered only when it is the
+/// one today's home gives. This function only reads.
+///
+/// `None` in the second place means a run of the sequential engine, whose log
+/// was read the older way. Its opening record is in the options, and the resume
+/// compares that record under its locks. The caller goes on from what is
+/// answered here and does not route the log again: it lies in the checkout and
+/// can have changed since.
+///
+/// # Errors
+///
+/// First what [`route_resume`] refuses, or what the log of an older run is
+/// refused for, then what [`home_private_root`] refuses. An older run is
+/// refused in words of its own there. After those,
+/// [`UpstrokeError::Refused`] when the run recorded another folder than today's
+/// home gives, and [`UpstrokeError::Io`] when the links of today's folder cannot
+/// be resolved for another reason than that it does not exist, or when its drive
+/// or network share is away.
+pub fn under_todays_home(
+    opts: &ResumeOptions,
+) -> Result<(ResumeOptions, Option<RootDerived>), UpstrokeError> {
+    under_home_root(opts, home_private_root)
+}
+
+/// [`under_todays_home`], with the private root today's home gives taken from
+/// `home_root`, which is asked only after the log was read.
+fn under_home_root(
+    opts: &ResumeOptions,
+    home_root: impl FnOnce() -> Result<PathBuf, UpstrokeError>,
+) -> Result<(ResumeOptions, Option<RootDerived>), UpstrokeError> {
+    let (run_id, private_dir, opening, routed) = match route_resume(opts)? {
+        Some(root) => (
+            root.run_id().to_owned(),
+            root.private_dir().to_path_buf(),
+            None,
+            Some(root),
+        ),
+        None => {
+            let (run_id, opening) = older_opening_record(opts)?;
+            let private_dir = PathBuf::from(&opening.private_dir);
+            (run_id, private_dir, Some(opening), None)
+        }
+    };
+    let home_root = match home_root() {
+        Ok(root) => root,
+        // Setting it would only lead to the next refusal: no older run is resumed.
+        Err(UpstrokeError::Refused { .. }) if opening.is_some() => {
+            return Err(UpstrokeError::Refused {
+                message: "this run is from an older build (event schema 1 to 3), and this version \
+                          doesn't resume such a run. Start a new run. That needs HOME (on Windows \
+                          USERPROFILE) set to your home folder, and it holds no absolute path now. \
+                          Nothing was locked or created."
+                    .to_owned(),
+            });
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let root = recorded_root_in_home(&run_id, &private_dir, &home_root)?;
+    let mut accepted = opts.clone();
+    accepted.accepted_opening = opening;
+    accepted.run_id = run_id;
+    accepted.private_root = Some(root);
+    Ok((accepted, routed))
+}
+
+/// The options of a resume of a run of the sequential engine that was given the
+/// private root `given` (`opts` holds its full id): with the root its log
+/// recorded, in the recorded spelling, as the private root, and with the opening
+/// record that was read, which the resume compares under its locks. Every other
+/// option stays as it was. That root is answered only when it is `given`, as
+/// that is spelled or with its links resolved. This function only reads.
+///
+/// # Errors
+///
+/// First what the log of an older run is refused for. After that,
+/// [`UpstrokeError::Refused`] when the run recorded another folder than `given`,
+/// and [`UpstrokeError::Io`] when the links of `given` cannot be resolved for
+/// another reason than that it does not exist, or when its drive or network share
+/// is away.
+pub fn older_run_under_given_root(
+    opts: &ResumeOptions,
+    given: &Path,
+) -> Result<ResumeOptions, UpstrokeError> {
+    let (run_id, opening) = older_opening_record(opts)?;
+    let root = accepted_root(
+        &run_id,
+        Path::new(&opening.private_dir),
+        given,
+        |recorded| RootDerived::refuse_another_root(&run_id, recorded, given),
+    )?;
+    let mut accepted = opts.clone();
+    accepted.accepted_opening = Some(opening);
+    accepted.run_id = run_id;
+    accepted.private_root = Some(root);
+    Ok(accepted)
+}
+
+/// The full id of a run of the sequential engine, and the opening record of its
+/// log, which has to name that run.
+fn older_opening_record(opts: &ResumeOptions) -> Result<(String, RunStarted), UpstrokeError> {
+    // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+    let run_id = opts.run_id.clone();
+    let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
+    // The resume reads this log again under its locks and gives the warnings then.
+    let mut warnings = Vec::new();
+    let recorded = events::read_all(&log, &mut warnings)?;
+    let started = events::started_of(&recorded, &log)?;
+    events::ensure_supported_schema(started, &recorded, &log)?;
+    if started.run_id != run_id {
+        return Err(UpstrokeError::EventLog {
+            path: log,
+            message: format!(
+                "run_started id `{}` does not match directory `{run_id}`",
+                started.run_id
+            ),
+        });
+    }
+    // The rest of the log is dropped here, and the resume compares this record under its locks.
+    Ok((run_id, started.clone()))
+}
+
+/// The root of the private half a run recorded, when it is the one today's home
+/// gives, by the comparison of [`accepted_root`].
+///
+/// A home folder that other users can write in is not detected. They can
+/// replace the folder in it that is accepted here.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Refused`] for every other recorded path, and
+/// [`UpstrokeError::Io`] when resolving `home_root` fails for another reason
+/// than that it does not exist, or when its drive or network share is away.
+fn recorded_root_in_home(
+    run_id: &str,
+    private_dir: &Path,
+    home_root: &Path,
+) -> Result<PathBuf, UpstrokeError> {
+    accepted_root(run_id, private_dir, home_root, |recorded| {
+        UpstrokeError::Refused {
+            message: format!(
+                "run `{run_id}` recorded `{}` as the folder for its worktrees and logs, and \
+                 today's home folder gives `{}`. A resume goes on only in the folder today's home \
+                 folder gives. Nothing was locked, created or changed. If this run has event \
+                 schema 4 and you started it under another home folder, set HOME (on Windows \
+                 USERPROFILE) to that one and resume it again. Otherwise start a new run.",
+                recorded.display(),
+                home_root.display()
+            ),
+        }
+    })
+}
+
+/// The root of the private half a run recorded, in the recorded spelling, when
+/// it is `other`: as that is spelled, or with its links resolved. Paths are
+/// compared by their components. An `other` that does not exist is also compared
+/// with the links above it resolved.
+///
+/// `private_dir` is only compared and never followed, so the file system is not
+/// asked about it. The log lies in the checkout, where others can have chosen
+/// the path, and another user's link can lead to `other` now and be turned
+/// elsewhere later.
+///
+/// # Errors
+///
+/// What `refusal` answers for every other recorded path. It is given the
+/// recorded root, or the whole `private_dir` when that does not end in `runs`
+/// and the run's id. [`UpstrokeError::Io`] when resolving `other` fails for
+/// another reason than that it does not exist, or when its drive or network share
+/// is away.
+fn accepted_root(
+    run_id: &str,
+    private_dir: &Path,
+    other: &Path,
+    refusal: impl FnOnce(&Path) -> UpstrokeError,
+) -> Result<PathBuf, UpstrokeError> {
+    let recorded = root_before_the_run(run_id, private_dir);
+    if let Some(root) = recorded {
+        if root == other || is_resolved_form_of(root, other)? {
+            return Ok(root.to_path_buf());
+        }
+    }
+    Err(refusal(recorded.unwrap_or(private_dir)))
+}
+
+/// What stands before `runs/<run_id>` in a recorded private half, or `None`
+/// when the path does not end in those two or has nothing before them.
+fn root_before_the_run<'a>(run_id: &str, private_dir: &'a Path) -> Option<&'a Path> {
+    let mut components = private_dir.components();
+    let mut ends_in = |name: &str| {
+        components
+            .next_back()
+            .is_some_and(|component| component.as_os_str() == name)
+    };
+    if !(ends_in(run_id) && ends_in("runs")) {
+        return None;
+    }
+    let root = components.as_path();
+    (!root.as_os_str().is_empty()).then_some(root)
+}
+
+/// Whether `recorded` spells `other` with its links resolved. Only `other` is
+/// resolved.
+///
+/// On Windows two spellings count, because the resolved path carries the
+/// verbatim prefix `\\?\` there. A run of schema 4 recorded its folder with that
+/// prefix, and a run of the sequential engine without it. Elsewhere the two are
+/// the same.
+pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool, UpstrokeError> {
+    let resolved = match std::fs::canonicalize(other) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => nothing_stands_at(other)?,
+        Err(source) => {
+            return Err(UpstrokeError::Io {
+                path: other.to_path_buf(),
+                source,
+            });
+        }
+    };
+    Ok(resolved == recorded || crate::workspace_manager::strip_verbatim(resolved) == recorded)
+}
+
+/// For a `path` that was not found: the path with the links above it resolved, when nothing stands
+/// there. A link that leads nowhere, at `path` or above it, answers "not found" as well, and its
+/// target may be away for the moment only. So may the drive or network share that `path` lies on.
+///
+/// An ending such as `/` or `/.` is dropped first. With it the look would follow a link at `path`,
+/// and the walk upwards would pass that link by. A path with neither a root nor a drive starts at
+/// the current folder. An empty path is answered as it is.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Io`] with the path of such a link, drive or share, or of a place that cannot be
+/// looked at.
+pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
+    let failed = |at: &Path, source| UpstrokeError::Io {
+        path: at.to_path_buf(),
+        source,
+    };
+    let start = if path.as_os_str().is_empty() { "" } else { "." };
+    let path: PathBuf = Path::new(start).join(path).components().collect();
+    for place in path.ancestors() {
+        // The root, drive or share of the path. When it isn't found either, it is away.
+        let top = place.parent().is_none() && !place.as_os_str().is_empty();
+        match std::fs::symlink_metadata(place) {
+            Ok(_) => {
+                let standing =
+                    std::fs::canonicalize(place).map_err(|source| failed(place, source))?;
+                let missing: PathBuf = path.components().skip(place.components().count()).collect();
+                return Ok(standing.join(missing));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !top => {}
+            Err(source) => return Err(failed(place, source)),
+        }
+    }
+    Ok(path)
 }
 
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {

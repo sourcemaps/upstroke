@@ -2,6 +2,8 @@
 
 Config has two scopes (v2.1, widened 2026-11-23). The **machine level** is one directory, `~/.upstroke/`, and holds what is the operator's rather than a repository's: `pools.toml`, because subscriptions travel with the person — **pools are user-level**, discovered and written by `upstroke connect` — and an optional `upstroke.toml` of settings wanted in every repository on the machine. The **repo level** is the repository's own `upstroke.toml`: **routing and gates are repo-level overrides** on derived defaults. Both settings files are one schema, and the repository's is laid over the machine's and wins wherever both speak, except that it can't widen a container you set up ("Two scopes", below). A fresh repo on a fresh machine runs with zero config.
 
+The home directory is the value of `HOME`, on Windows of `USERPROFILE`; the other of the two counts only when that one isn't set. A value that isn't an absolute path names no home directory.
+
 `~/.upstroke/pools.toml` (written by `connect`, hand-editable):
 
 ```toml

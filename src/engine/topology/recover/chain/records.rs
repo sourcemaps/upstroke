@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::locks::LocksHeld;
+use crate::engine::topology::prelock;
 use crate::error::UpstrokeError;
 use crate::rundir::{self, CommitRecord, OwnerRecord, RepoKey};
 
@@ -15,24 +16,38 @@ pub struct RecordsVerified {
 impl RecordsVerified {
     pub fn verify(locks: LocksHeld, repo_key: &RepoKey) -> Result<Self, UpstrokeError> {
         let root = locks.root();
-        let run_id = root.run_id().to_owned();
-        let private = root.private_dir().to_path_buf();
+        let run_id = root.run_id();
+        let private = root.private_dir();
         let started = root.started();
 
-        if !private.is_dir() {
-            return Err(UpstrokeError::Refused {
-                message: format!(
-                    "run `{run_id}` records its private half at `{}` and nothing is \
-                     there. A missing schema-4 private half is not recreated: the \
-                     owner record, the commit record and every intent under it are the \
-                     only evidence of what this run owns, and inventing an empty one \
-                     would authorize deletions against a boundary nobody wrote.",
-                    private.display()
-                ),
-            });
+        // The same look as `prepare_resume` takes before the locks.
+        match std::fs::symlink_metadata(private) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+                return Err(UpstrokeError::Io {
+                    path: private.to_path_buf(),
+                    source,
+                });
+            }
+            // Something else stands there, or nothing does.
+            looked => {
+                if looked.is_err() {
+                    prelock::nothing_stands_at(private)?;
+                }
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "run `{run_id}` records its private half at `{}` and there is no \
+                         directory there. A missing schema-4 private half is not recreated: the \
+                         owner record, the commit record and every intent under it are the \
+                         only evidence of what this run owns, and inventing an empty one \
+                         would authorize deletions against a boundary nobody wrote.",
+                        private.display()
+                    ),
+                });
+            }
         }
 
-        let owner: OwnerRecord = read_record(&private.join(rundir::OWNER_RECORD), &run_id)?;
+        let owner: OwnerRecord = read_record(&private.join(rundir::OWNER_RECORD), run_id)?;
         let disagreement = |field: &str, recorded: &str, expected: &str| UpstrokeError::Refused {
             message: format!(
                 "the owner record at `{}` records {field} `{recorded}`, and this run \
@@ -42,12 +57,12 @@ impl RecordsVerified {
             ),
         };
         if owner.run_id != run_id {
-            return Err(disagreement("run id", &owner.run_id, &run_id));
+            return Err(disagreement("run id", &owner.run_id, run_id));
         }
         if owner.repo_key != repo_key.as_str() {
             return Err(disagreement("repo key", &owner.repo_key, repo_key.as_str()));
         }
-        let public = canonical_display(root.public_dir());
+        let public = canonical_display(root.public_dir())?;
         if owner.public_dir != public {
             return Err(disagreement("public directory", &owner.public_dir, &public));
         }
@@ -70,7 +85,7 @@ impl RecordsVerified {
             });
         }
 
-        let commit: CommitRecord = read_record(&private.join(rundir::COMMIT_RECORD), &run_id)?;
+        let commit: CommitRecord = read_record(&private.join(rundir::COMMIT_RECORD), run_id)?;
         if !rundir::is_run_started_sha256(&commit.run_started_sha256) {
             return Err(UpstrokeError::Refused {
                 message: format!(
@@ -130,22 +145,26 @@ fn read_record<T: serde::de::DeserializeOwned>(
     path: &Path,
     run_id: &str,
 ) -> Result<T, UpstrokeError> {
-    let text = std::fs::read_to_string(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            return UpstrokeError::Refused {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            prelock::nothing_stands_at(path)?;
+            return Err(UpstrokeError::Refused {
                 message: format!(
                     "run `{run_id}`'s private half has no `{}`. Without it this process \
                      cannot prove the half is this run's, and an unprovable private half \
                      is never written into.",
                     path.display()
                 ),
-            };
+            });
         }
-        UpstrokeError::Io {
-            path: path.to_path_buf(),
-            source,
+        Err(source) => {
+            return Err(UpstrokeError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
         }
-    })?;
+    };
     serde_json::from_str(&text).map_err(|error| UpstrokeError::Refused {
         message: format!(
             "run `{run_id}`'s record at `{}` is not the record this build understands \
@@ -155,9 +174,28 @@ fn read_record<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn canonical_display(path: &Path) -> String {
+fn canonical_display(path: &Path) -> Result<String, UpstrokeError> {
     std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
+        .map(|resolved| resolved.display().to_string())
+        .map_err(|source| UpstrokeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_public_folder_that_cannot_be_resolved_is_an_io_error() {
+        let tree = crate::workspace_manager::fixture::scratch("unresolved-public");
+        let missing = tree.path().join("missing");
+        match canonical_display(&missing) {
+            Err(UpstrokeError::Io { path, .. }) => {
+                assert_eq!(path, missing, "the error names the folder");
+            }
+            other => panic!("a folder that is not there was compared: {other:?}"),
+        }
+    }
 }

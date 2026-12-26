@@ -242,6 +242,18 @@ fn a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_
     resume_refusals_and_proofs::run_a_schema_4_resume_refuses_a_missing_private_half_or_a_changed_plan_and_warns_on_limits();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_whose_private_half_cannot_be_looked_at_is_an_io_error();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_private_half_is_refused_however_the_recorded_path_ends() {
+    resume_refusals_and_proofs::run_a_link_in_place_of_the_private_half_is_refused_however_the_recorded_path_ends();
+}
+
 #[test]
 fn a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings() {
     resume_refusals_and_proofs::run_a_schema_4_command_that_ends_in_an_error_still_shows_its_warnings();
@@ -255,6 +267,17 @@ fn a_schema_4_resume_refuses_a_retitled_frozen_plan_by_its_digest_before_any_loc
 #[test]
 fn a_schema_4_resume_proves_its_owner_and_commit_records_before_it_writes_its_include() {
     resume_refusals_and_proofs::run_a_schema_4_resume_proves_its_owner_and_commit_records_before_it_writes_its_include();
+}
+
+#[test]
+fn a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_does_not_look_into_an_execution_root_it_has_not_verified() {
+    resume_refusals_and_proofs::run_a_schema_4_resume_does_not_look_into_an_execution_root_it_has_not_verified();
 }
 
 #[cfg(unix)]

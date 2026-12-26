@@ -145,7 +145,7 @@ pub(super) fn run_the_engine_facade_exposes_exactly_the_items_the_packet_enumera
             "run_harness",
             "resume",
             "resume_with",
-            "resume_harness",
+            "resume_harness"
         ]
         .map(str::to_owned)
         .into_iter()
@@ -249,9 +249,16 @@ pub(super) fn run_the_engine_facade_exposes_exactly_the_items_the_packet_enumera
 const CONDUCTOR_MODULES: [&str; 2] = ["coordinator", "resume"];
 
 fn top_level_public_fns(production: &str) -> std::collections::BTreeSet<&str> {
+    top_level_fns(production, "pub fn ")
+}
+
+fn top_level_fns<'a>(
+    production: &'a str,
+    declaration: &str,
+) -> std::collections::BTreeSet<&'a str> {
     production
         .lines()
-        .filter_map(|line| line.strip_prefix("pub fn "))
+        .filter_map(|line| line.strip_prefix(declaration))
         .filter_map(|rest| rest.split(['(', '<', ' ']).next())
         .collect()
 }
@@ -306,7 +313,7 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
     let adapters = BuiltinAdapters;
 
     type Call<'a> = Box<dyn Fn() -> Result<RunReport, UpstrokeError> + 'a>;
-    let entry_points: Vec<(&str, Call<'_>)> = vec![
+    let public: Vec<(&str, Call<'_>)> = vec![
         ("run", Box::new(|| run(&run_opts))),
         ("run_with", Box::new(|| run_with(&run_opts, &adapters))),
         (
@@ -316,25 +323,28 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
         ("resume", Box::new(|| resume(&resume_opts))),
         (
             "resume_with",
-            Box::new(|| resume_with(&resume_opts, &adapters)),
+            Box::new(|| public_resume_with(&resume_opts, &adapters)),
         ),
         (
             "resume_harness",
-            Box::new(|| resume_harness(&resume_opts, &Harness::new(&adapters))),
+            Box::new(|| public_resume_harness(&resume_opts, &Harness::new(&adapters))),
         ),
     ];
 
-    let mut driven: Vec<&str> = entry_points.iter().map(|(name, _)| *name).collect();
-    driven.sort_unstable();
+    let names = |calls: &[(&str, Call<'_>)]| -> Vec<String> {
+        let mut names: Vec<String> = calls.iter().map(|(name, _)| (*name).to_owned()).collect();
+        names.sort_unstable();
+        names
+    };
     assert_eq!(
-        driven,
+        names(&public),
         public_facade_entry_points(),
         "a public engine entry point is not driven here; every one of them makes its caller a \
          write coordinator"
     );
-    assert_eq!(driven.len(), 6, "six entry points, and this is the count");
+    assert_eq!(public.len(), 6, "six entry points, and this is the count");
 
-    for (name, call) in &entry_points {
+    for (name, call) in &public {
         let before = crate::runner::host::containment_establishments();
         let outcome = call();
         assert!(
@@ -364,10 +374,13 @@ pub(super) fn run_every_public_write_coordinator_entry_point_establishes_contain
         .to_string();
     let refused_by_the_router: Vec<(&str, Call<'_>)> = vec![
         ("resume", Box::new(|| resume(&unknown))),
-        ("resume_with", Box::new(|| resume_with(&unknown, &adapters))),
+        (
+            "resume_with",
+            Box::new(|| public_resume_with(&unknown, &adapters)),
+        ),
         (
             "resume_harness",
-            Box::new(|| resume_harness(&unknown, &Harness::new(&adapters))),
+            Box::new(|| public_resume_harness(&unknown, &Harness::new(&adapters))),
         ),
     ];
     for (name, call) in &refused_by_the_router {

@@ -59,15 +59,22 @@ fn husk_answer(repo_root: &Path, wanted: &str) -> Option<UpstrokeError> {
     let husk_id = rundir::list_husks(repo_root)
         .into_iter()
         .find(|id| id.eq_ignore_ascii_case(wanted))?;
-    let repo_key = rundir::RepoKey::for_repo(repo_root).ok()?;
-    let report = rundir::husk_report(
-        repo_root,
-        &husk_id,
-        &repo_key,
-        &rundir::default_private_root(),
-    );
+    let Some(private_root) = crate::util::user_upstroke_dir() else {
+        return Some(UpstrokeError::Refused {
+            message: format!(
+                "run `{husk_id}` never recorded a committed run_started. No home folder is set as \
+                 an absolute path, so upstroke has no private folder to compare it with. Set HOME \
+                 (on Windows USERPROFILE) and ask again."
+            ),
+        });
+    };
+    let repo_key = match rundir::RepoKey::for_repo(repo_root) {
+        Ok(repo_key) => repo_key,
+        Err(error) => return Some(error),
+    };
+    let report = rundir::husk_report(repo_root, &husk_id, &repo_key, &private_root);
     let locator = report.locator.as_ref().map_or_else(
-        || " It records no private locator.".to_owned(),
+        || " No private locator could be read from it.".to_owned(),
         |path| format!(" Its private locator is {}.", path.display()),
     );
     Some(UpstrokeError::Refused {
@@ -344,9 +351,29 @@ mod tests {
             "and which of the three it is: {said}"
         );
         assert!(
-            said.contains("records no private locator"),
-            "and its locator, or that there is none: {said}"
+            said.contains("No private locator could be read from it."),
+            "and its locator, or that none could be read: {said}"
         );
+    }
+
+    /// The `.git` file here names a folder that is not there, so nobody can say which
+    /// repository the husk belongs to.
+    #[test]
+    fn status_asked_for_a_husk_id_says_why_the_repository_cannot_be_read() {
+        use crate::workspace_manager::fixture;
+
+        let tree = fixture::scratch("status-husk-unreadable");
+        let root = tree.path();
+        let husk = "01STATUSHUSK00000000000001";
+        fixture::create_dir(&rundir::public_dir(root, husk));
+        fixture::write_file(&root.join(".git"), b"gitdir: nowhere\n");
+        let why = rundir::RepoKey::for_repo(root).expect_err("no repository is there");
+
+        let Err(error) = load(root, Some(husk)) else {
+            panic!("a husk is not a run and status must not load one");
+        };
+
+        assert_eq!(error.to_string(), why.to_string());
     }
 
     #[test]

@@ -117,14 +117,39 @@ fn resume(opts: &ResumeOptions) -> Result<RunReport, UpstrokeError> {
     super::resume(opts)
 }
 
+/// The tests' `resume_with`, in front of the public one in the same way as [`resume_harness`].
 fn resume_with(
+    opts: &ResumeOptions,
+    adapters: &dyn AdapterSource,
+) -> Result<RunReport, UpstrokeError> {
+    resume_harness(opts, &Harness::new(adapters))
+}
+
+/// The tests' `resume_harness`, in front of the public one of the same name. It differs only when
+/// no private root is given: it goes on in the folder the log records, whatever today's home is.
+/// Like the public one it looks the typed id up first, because `route_resume` doesn't.
+/// A test of the public function calls [`public_resume_harness`].
+fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
+    let mut looked_up = opts.clone();
+    if opts.composed_from.is_none() {
+        looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    }
+    super::resume::resume_harness_where_recorded(&looked_up, harness)
+}
+
+/// `engine::resume_with` as a caller of the library reaches it.
+fn public_resume_with(
     opts: &ResumeOptions,
     adapters: &dyn AdapterSource,
 ) -> Result<RunReport, UpstrokeError> {
     super::resume_with(opts, adapters)
 }
 
-fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
+/// `engine::resume_harness` as a caller of the library reaches it.
+fn public_resume_harness(
+    opts: &ResumeOptions,
+    harness: &Harness<'_>,
+) -> Result<RunReport, UpstrokeError> {
     super::resume_harness(opts, harness)
 }
 
@@ -172,6 +197,17 @@ fn workspace_prepared_pin_target(
     workspace.prepared_pin_target(pin_ref)
 }
 
+fn workspace_ensure_run_exclusions(workspace: &Workspace) -> Result<(), UpstrokeError> {
+    workspace.ensure_run_exclusions()
+}
+
+fn workspace_recorded_objects_scope(
+    workspace: &Workspace,
+    private_root: Option<&Path>,
+) -> Result<crate::runner::host::ManagedRepository, UpstrokeError> {
+    workspace.recorded_objects_scope(private_root)
+}
+
 fn fs_write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     fs::write(path, contents)
 }
@@ -211,6 +247,11 @@ fn fs_set_permissions(path: impl AsRef<Path>, perm: fs::Permissions) -> std::io:
 #[cfg(unix)]
 fn fs_symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
     std::os::unix::fs::symlink(original, link)
+}
+
+#[cfg(unix)]
+fn fs_hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    fs::hard_link(original, link)
 }
 
 fn fs_create_file(path: impl AsRef<Path>) -> std::io::Result<fs::File> {
@@ -1228,6 +1269,7 @@ fn resume_options(repo: &Path, run_id: &str) -> ResumeOptions {
     opts.defer_backoff = Duration::ZERO;
     opts.wait_on_block = Some(Duration::ZERO);
     opts.private_root = Some(private_root_for(repo));
+    opts.legacy_resume = true;
     opts
 }
 

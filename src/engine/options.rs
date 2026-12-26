@@ -126,9 +126,14 @@ pub struct ResumeOptions {
     pub private_root: Option<PathBuf>,
     pub wait_on_block: Option<Duration>,
     pub budget_usd: Option<f64>,
+    /// The opening record of a run of schema 1 to 3, from the reading that accepted its folder.
+    /// The resume compares it with what the log holds under its locks.
+    pub(crate) accepted_opening: Option<crate::events::RunStarted>,
     pub(crate) amendment: Option<crate::topology::events::PlanAmended>,
     pub(crate) composed_from: Option<crate::topology::events::RunStarted4>,
     pub(crate) composed_over: Option<Vec<crate::topology::registry::TaskEntry>>,
+    #[cfg(test)]
+    pub(crate) legacy_resume: bool,
 }
 
 impl ResumeOptions {
@@ -145,9 +150,25 @@ impl ResumeOptions {
             private_root: None,
             wait_on_block: None,
             budget_usd: None,
+            accepted_opening: None,
             amendment: None,
             composed_from: None,
             composed_over: None,
+            #[cfg(test)]
+            legacy_resume: false,
+        }
+    }
+
+    /// Whether a run with a schema 1 to 3 log may go on. Only the tests of the engine that drove
+    /// those runs ask for it, and this goes with that engine.
+    pub(super) fn resumes_a_legacy_run(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.legacy_resume
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 }
@@ -166,6 +187,7 @@ impl std::fmt::Debug for ResumeOptions {
             .field("private_root", &self.private_root)
             .field("wait_on_block", &self.wait_on_block)
             .field("budget_usd", &self.budget_usd)
+            .field("accepted_opening", &self.accepted_opening)
             .field("amendment", &self.amendment)
             .field("composed_from", &self.composed_from)
             .field(

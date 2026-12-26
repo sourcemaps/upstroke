@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::engine::topology::prelock;
 use crate::error::UpstrokeError;
 use crate::rundir;
 use crate::topology::events::{RunStarted4, TopologyEvent, TopologyEventBody};
@@ -40,7 +41,8 @@ impl RootDerived {
         explicit_private_root: Option<&Path>,
         ceiling: u32,
     ) -> Result<Self, UpstrokeError> {
-        let run_id = rundir::resolve_run_id(repo_root, wanted_run_id)?;
+        // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+        let run_id = wanted_run_id.to_owned();
         let public_dir = rundir::public_dir(repo_root, &run_id);
         let log = public_dir.join(rundir::EVENT_LOG);
         let bytes = crate::util::read_file_bounded(&log).map_err(|source| UpstrokeError::Io {
@@ -69,7 +71,7 @@ impl RootDerived {
         }
 
         let end = bytes.iter().position(|byte| *byte == b'\n').unwrap_or(0);
-        let first_line = bytes[..end].to_vec();
+        let first_line = bytes.get(..end).unwrap_or_default().to_vec();
         let event: TopologyEvent =
             serde_json::from_slice(&first_line).map_err(|error| UpstrokeError::Refused {
                 message: format!(
@@ -86,22 +88,19 @@ impl RootDerived {
             });
         };
 
-        let private_dir = PathBuf::from(&started.private_dir);
-        let private_root = authorized_root(&private_dir, &run_id)?;
+        // Built from the checked parts, not taken as it is written: with an ending such as `/` or
+        // `/.` a look at the folder would follow a link that stands in its place.
+        let private_root = authorized_root(Path::new(&started.private_dir), &run_id)?;
+        let private_dir = private_root.join("runs").join(&run_id);
 
-        if let Some(explicit) = explicit_private_root {
-            let explicit = normalize(explicit);
-            if explicit != normalize(&private_root) {
-                return Err(UpstrokeError::Refused {
-                    message: format!(
-                        "run `{run_id}` records its private half under `{}`, and \
-                         `--private-root {}` names another root. A run always resumes \
-                         under the root it recorded — today's default is not authority — \
-                         so nothing was locked and nothing was touched.",
-                        private_root.display(),
-                        explicit.display()
-                    ),
-                });
+        if let Some(given) = explicit_private_root {
+            // The recorded root is compared by its components and never resolved. The log lies in
+            // the checkout, so others can have chosen that path, and a link on it can lead to the
+            // given root now and elsewhere later. Only the given root's links are resolved.
+            let is_given =
+                private_root == given || prelock::is_resolved_form_of(&private_root, given)?;
+            if !is_given {
+                return Err(Self::refuse_another_root(&run_id, &private_root, given));
             }
         }
 
@@ -114,6 +113,26 @@ impl RootDerived {
             first_line,
             started,
         })
+    }
+
+    /// The refusal of a resume that was given another private root than the one its run
+    /// recorded. The caller must not have locked or written anything yet, because the message
+    /// says so.
+    pub(crate) fn refuse_another_root(
+        run_id: &str,
+        recorded: &Path,
+        given: &Path,
+    ) -> UpstrokeError {
+        UpstrokeError::Refused {
+            message: format!(
+                "run `{run_id}` records its private folder under `{}`, and the private root given \
+                 is `{}`. A run goes on only in the folder it recorded. That path is compared as \
+                 it is written, and no link on it is followed. Nothing was locked, created or \
+                 changed.",
+                recorded.display(),
+                given.display()
+            ),
+        }
     }
 
     #[must_use]
@@ -187,8 +206,4 @@ fn authorized_root(private_dir: &Path, run_id: &str) -> Result<PathBuf, Upstroke
         return Err(malformed());
     }
     Ok(root)
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }

@@ -47,6 +47,163 @@ pub(super) fn resume_with_explicit_private_root_mismatch_refused_before_any_lock
     );
 }
 
+/// The recorded root is compared as the log spells it, and only the given one's
+/// links are resolved. So a recorded link that leads to the given root now is
+/// refused, and the two controls are the two ways a given root is accepted.
+pub(super) fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    // The links lie in a tree of their own, because the log names one before the fixture exists.
+    let tree = fixture_tree("compared-root-links");
+    let recording = |tag: &str, root: &std::path::Path| {
+        let locator = root.join("runs").join(RUN_ID);
+        Fixture::build(
+            tag,
+            Damage {
+                locator: Some(
+                    locator
+                        .to_str()
+                        .expect("the scratch path is UTF-8")
+                        .to_owned(),
+                ),
+                ..Damage::default()
+            },
+        )
+    };
+
+    let recorded_link = tree.path().join("recorded-link");
+    let fixture = recording("compared-recorded-link", &recorded_link);
+    link_directory(&fixture.private_root, &recorded_link);
+    assert_eq!(
+        std::fs::canonicalize(&recorded_link).expect("the recorded link resolves"),
+        std::fs::canonicalize(&fixture.private_root).expect("the given root resolves"),
+        "the premise: the recorded root is a link to the given one"
+    );
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    given.explicit_root = Some(fixture.private_root.clone());
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a recorded link is not the folder it leads to") {
+        UpstrokeError::Refused { message } => assert_eq!(
+            message,
+            format!(
+                "run `{RUN_ID}` records its private folder under `{}`, and the private root \
+                 given is `{}`. A run goes on only in the folder it recorded. That path is \
+                 compared as it is written, and no link on it is followed. Nothing was locked, \
+                 created or changed.",
+                recorded_link.display(),
+                fixture.private_root.display()
+            ),
+            "the refusal names both roots and says how they are compared"
+        ),
+        other => panic!("refused for another reason: {other}"),
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the refusal at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by a refusal that precedes the acquisition"
+    );
+
+    let accepted = fixture
+        .derive(Some(&recorded_link))
+        .expect("the recorded root, given as the log spells it, is accepted");
+    assert_eq!(
+        accepted.private_root(),
+        recorded_link,
+        "the run goes on under the root it recorded"
+    );
+
+    let folder = tree.path().join("recorded-folder");
+    mkdir(&folder);
+    let recorded = std::fs::canonicalize(&folder).expect("the recorded folder resolves");
+    let given_link = tree.path().join("given-link");
+    link_directory(&folder, &given_link);
+    assert_ne!(
+        given_link, recorded,
+        "the premise: the given root is spelled otherwise than the recorded one"
+    );
+    let accepted = recording("compared-given-link", &recorded)
+        .derive(Some(&given_link))
+        .expect("a given link that leads to the recorded root is accepted");
+    assert_eq!(
+        accepted.private_root(),
+        recorded,
+        "the run goes on under the root it recorded"
+    );
+}
+
+/// A given root whose links form a loop leads nowhere, and that is not the answer that the run
+/// recorded another folder.
+#[cfg(unix)]
+pub(super) fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
+    let fixture = Fixture::healthy("given-root-loop");
+    let looped = fixture.root.join("looped");
+    crate::workspace_manager::fixture::link_directory(&looped, &looped);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    given.explicit_root = Some(looped.clone());
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a given root that cannot be resolved is not the recorded one") {
+        UpstrokeError::Io { path, .. } => {
+            assert_eq!(path, looped, "the error names the given root")
+        }
+        other => panic!("the given root was compared although it cannot be resolved: {other}"),
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the error at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by an error that precedes the acquisition"
+    );
+}
+
+/// A given root that is a link whose target is away answers "not found", and that is not the answer
+/// that the run recorded another folder either, with an ending after it or without.
+#[cfg(unix)]
+pub(super) fn a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root() {
+    let fixture = Fixture::healthy("given-root-away");
+    let link = fixture.root.join("link");
+    crate::workspace_manager::fixture::link_directory(&fixture.root.join("away"), &link);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let mut given = Given::healthy(&fixture, &runtime, &certifies);
+    for ending in ["", "/", "/."] {
+        given.explicit_root = Some(format!("{}{ending}", link.display()).into());
+
+        let (outcome, _) = resume(&fixture, &harness, &given);
+
+        match outcome.expect_err("a given root that leads nowhere is not the recorded one") {
+            UpstrokeError::Io { path, .. } => assert_eq!(path, link, "the error names the link"),
+            other => panic!("ending `{ending}`: it was taken for another root: {other}"),
+        }
+    }
+    assert!(
+        any_lock_site_ran(&harness).is_empty(),
+        "the error at (a0) precedes every lock: {:?}",
+        any_lock_site_ran(&harness)
+    );
+    assert!(
+        !fixture.worktree_lock_file().exists(),
+        "no R25 lock file is created by an error that precedes the acquisition"
+    );
+}
+
 pub(super) fn malformed_recorded_locator_refused_before_any_lock() {
     for (tag, locator) in [
         ("no-runs", format!("/tmp/upstroke-pr7e-root/{RUN_ID}")),
@@ -135,6 +292,133 @@ pub(super) fn resume_refuses_missing_private_half() {
         !fixture.private_root.join("runs").join(RUN_ID).exists(),
         "the private half must still be absent: nothing recreates it"
     );
+}
+
+/// The folder above the private half is here a link to itself, so nobody can say whether the
+/// private half is there.
+#[cfg(unix)]
+pub(super) fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error() {
+    let fixture = Fixture::build(
+        "looped-private-half",
+        Damage {
+            no_private_half: true,
+            ..Damage::default()
+        },
+    );
+    let runs = fixture.private_root.join("runs");
+    crate::workspace_manager::fixture::link_directory(&runs, &runs);
+    let harness = harness();
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let given = Given::healthy(&fixture, &runtime, &certifies);
+
+    let (outcome, _) = resume(&fixture, &harness, &given);
+
+    match outcome.expect_err("a private half that cannot be looked at is not a missing one") {
+        UpstrokeError::Io { path, source } => {
+            assert_eq!(
+                path,
+                fixture.private(),
+                "the error names the private folder"
+            );
+            assert_ne!(
+                source.kind(),
+                std::io::ErrorKind::NotFound,
+                "the error is the one the file system gave: {source}"
+            );
+        }
+        other => panic!("the private half was taken for a missing one: {other}"),
+    }
+}
+
+/// A link whose target is away stands above the private half, and then in place of its owner record.
+/// Either is there again once the target is back, so neither is a missing one.
+#[cfg(unix)]
+pub(super) fn a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks() {
+    for (at_the_record, damage) in [
+        (
+            false,
+            Damage {
+                no_private_half: true,
+                ..Damage::default()
+            },
+        ),
+        (
+            true,
+            Damage {
+                no_owner_record: true,
+                ..Damage::default()
+            },
+        ),
+    ] {
+        let fixture = Fixture::build(&format!("private-away-{at_the_record}"), damage);
+        let link = if at_the_record {
+            fixture.private().join(crate::rundir::OWNER_RECORD)
+        } else {
+            fixture.private_root.join("runs")
+        };
+        crate::workspace_manager::fixture::link_directory(&fixture.root.join("away"), &link);
+        let harness = harness();
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(&fixture, &runtime, &certifies);
+
+        let (outcome, _) = resume(&fixture, &harness, &given);
+
+        match outcome.expect_err("what a link that leads nowhere hides is not missing") {
+            UpstrokeError::Io { path, .. } => assert_eq!(path, link, "the error names the link"),
+            other => panic!("{} was taken for a missing one: {other}", link.display()),
+        }
+    }
+}
+
+/// The recorded private half is a link here, and the half it leads to holds every record that
+/// proves the run. The look under the locks follows the link at no spelling of the recorded path.
+#[cfg(unix)]
+pub(super) fn a_link_in_place_of_the_private_half_is_refused_under_the_locks_however_the_recorded_path_ends()
+ {
+    for ending in ["", "/", "//", "/.", "/./"] {
+        // The link lies in a tree of its own, because the log names it before the fixture exists.
+        let tree = fixture_tree("linked-half-link");
+        let runs = tree.path().join("runs");
+        let link = runs.join(RUN_ID);
+        let fixture = Fixture::build(
+            "linked-half",
+            Damage {
+                locator: Some(format!("{}{ending}", link.display())),
+                ..Damage::default()
+            },
+        );
+        mkdir(&runs);
+        crate::workspace_manager::fixture::link_directory(&fixture.private(), &link);
+        let before = fixture.log_bytes();
+        let harness = harness();
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(&fixture, &runtime, &certifies);
+
+        let (outcome, _) = resume(&fixture, &harness, &given);
+
+        let text = match outcome {
+            Ok(_) => panic!("ending `{ending}`: the resume followed the link and went on"),
+            Err(refused) => message(&refused),
+        };
+        assert!(
+            text.contains(&format!(
+                "records its private half at `{}` and there is no directory there",
+                link.display()
+            )),
+            "ending `{ending}`: {text}"
+        );
+        assert!(
+            !any_lock_site_ran(&harness).is_empty(),
+            "ending `{ending}`: the premise: this is the look under the locks"
+        );
+        assert!(
+            fixture.log_bytes() == before,
+            "ending `{ending}`: the refused resume wrote the log"
+        );
+    }
 }
 
 pub(super) fn resume_refuses_missing_or_disagreeing_owner_record() {

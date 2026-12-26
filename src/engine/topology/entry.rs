@@ -162,7 +162,7 @@ pub fn prepare_fresh(
             })?)
         }
         None => {
-            let root = rundir::default_private_root();
+            let root = prelock::home_private_root()?;
             let mounts = mount_context(&analysis.config.runner, &opts.repo_root, &root)?;
             prelock::refuse_unspellable_default_root(&root)?;
             Authorization::Pending {
@@ -454,8 +454,9 @@ struct ResumeSettled {
 }
 
 pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, UpstrokeError> {
-    let run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
-    let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
+    // The full id. `resume_harness` looked it up once; a second look could lead to another run.
+    let run_id = opts.run_id.as_str();
+    let log = rundir::public_dir(&opts.repo_root, run_id).join(rundir::EVENT_LOG);
     let bytes = read_initial_log(&log)?;
     let Ok(header) = probe_header(&bytes) else {
         if opts.amendment.is_some() {
@@ -490,7 +491,7 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
         }
     }
 
-    RootDerived::derive(&opts.repo_root, &run_id, opts.private_root.as_deref()).map(Some)
+    RootDerived::derive(&opts.repo_root, run_id, opts.private_root.as_deref()).map(Some)
 }
 
 pub(super) fn read_initial_log(log: &Path) -> Result<Vec<u8>, UpstrokeError> {
@@ -519,11 +520,22 @@ pub fn prepare_resume(
     root: RootDerived,
 ) -> Result<ResumePrepared, UpstrokeError> {
     crate::workspace_manager::refuse_relative_repository_wide_names()?;
-    let run_id = root.run_id().to_owned();
+    let run_id = root.run_id();
+    // `root` goes on into the recovery, which uses it up, and this record is read after that.
     let started = root.started().clone();
     match std::fs::symlink_metadata(root.private_dir()) {
         Ok(metadata) if metadata.is_dir() => {}
-        _ => {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            return Err(UpstrokeError::Io {
+                path: root.private_dir().to_path_buf(),
+                source,
+            });
+        }
+        // Something else stands there, or nothing does.
+        looked => {
+            if looked.is_err() {
+                prelock::nothing_stands_at(root.private_dir())?;
+            }
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "run `{run_id}` records its private half at {}, which is not a directory \
@@ -559,7 +571,6 @@ pub fn prepare_resume(
     compare_recorded_gates(&config, &opts.repo_root, &started, &mut warnings);
 
     refuse_unshareable_width(started.limits.max_parallel, harness)?;
-    hold_recorded_case_policy(&started, &mut warnings)?;
     refuse_recorded_mount_targets(&started)?;
     refuse_withheld_recorded_mounts(&started, &opts.repo_root, root.private_root())?;
     let image_environment = match started.runner.kind {
@@ -594,7 +605,7 @@ pub fn prepare_resume(
 
 impl ResumePrepared {
     pub fn verify(self, opts: &ResumeOptions) -> Result<ResumeVerified, UpstrokeError> {
-        let Self { root, settled } = self;
+        let Self { root, mut settled } = self;
         let mut hooks = NoTopologyHooks::new();
 
         let workspace = Workspace::open(&opts.repo_root)?;
@@ -615,6 +626,10 @@ impl ResumePrepared {
             &mut hooks,
         )?;
         hold_recorded_execution_root(records.locks().root(), &manager)?;
+        // This looks into the recorded execution root, so it stands here: only now is that path
+        // known to be the workspace manager's own. The log that names it lies in the checkout,
+        // where others can have written it.
+        hold_recorded_case_policy(&settled.started, &mut settled.warnings)?;
         Ok(ResumeVerified {
             records,
             settled,
@@ -840,21 +855,52 @@ pub(crate) mod initial_log_read_fault {
 
     pub(crate) const INJECTED: &str = "injected failure of the initial complete log read";
 
+    struct Watched {
+        log: PathBuf,
+        hits: usize,
+        fails: bool,
+        change: Option<Box<dyn FnOnce()>>,
+    }
+
     thread_local! {
-        static ARMED: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+        static ARMED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     }
 
     #[must_use]
     pub(crate) struct Armed(());
 
+    /// Every reading of `log` on this thread fails, and is counted.
     pub(crate) fn arm(log: &Path) -> Armed {
-        ARMED.with(|armed| *armed.borrow_mut() = Some((log.to_path_buf(), 0)));
+        watch(log, true, None)
+    }
+
+    /// Every reading of `log` on this thread is counted and goes through. Only
+    /// a Unix test asks for this.
+    #[cfg(unix)]
+    pub(crate) fn arm_to_count(log: &Path) -> Armed {
+        watch(log, false, None)
+    }
+
+    /// `change` runs right before the first reading of `log` on this thread, when the id of its run
+    /// was looked up already. A test changes the checkout with it.
+    pub(crate) fn arm_to_change(log: &Path, change: impl FnOnce() + 'static) -> Armed {
+        watch(log, false, Some(Box::new(change)))
+    }
+
+    fn watch(log: &Path, fails: bool, change: Option<Box<dyn FnOnce()>>) -> Armed {
+        let watched = Watched {
+            log: log.to_path_buf(),
+            hits: 0,
+            fails,
+            change,
+        };
+        ARMED.with(|armed| *armed.borrow_mut() = Some(watched));
         Armed(())
     }
 
     impl Armed {
         pub(crate) fn hits(&self) -> usize {
-            ARMED.with(|armed| armed.borrow().as_ref().map_or(0, |(_, hits)| *hits))
+            ARMED.with(|armed| armed.borrow().as_ref().map_or(0, |watched| watched.hits))
         }
     }
 
@@ -866,8 +912,14 @@ pub(crate) mod initial_log_read_fault {
 
     pub(super) fn refuse(log: &Path) -> Result<(), UpstrokeError> {
         ARMED.with(|armed| match armed.borrow_mut().as_mut() {
-            Some((armed_log, hits)) if armed_log.as_path() == log => {
-                *hits += 1;
+            Some(watched) if watched.log == log => {
+                watched.hits += 1;
+                if let Some(change) = watched.change.take() {
+                    change();
+                }
+                if !watched.fails {
+                    return Ok(());
+                }
                 Err(UpstrokeError::Io {
                     path: log.to_path_buf(),
                     source: std::io::Error::other(INJECTED),
