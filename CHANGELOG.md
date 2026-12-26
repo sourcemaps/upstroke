@@ -241,13 +241,17 @@
   plugins, your own included, whatever your own Codex configuration says. An MCP server in your own
   Codex configuration can still apply; one that a plugin brings is off with the plugin. Codex's
   memories are off in an attempt too, if you had turned them on. Put what workers need in the plan.
-  Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt either: Codex could
-  run a command they allowed outside the sandbox, in a review too. The rules that forbid a command
-  are left out with them, so such a command can run, inside the sandbox. Where an administrator's
+  Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt either, nor do the
+  repository's where an administrator's configuration trusts the checkout: Codex could run a command
+  they allowed outside the sandbox, in a review too. The rules that forbid a command are left out
+  with them, so such a command can run, inside the sandbox. Where an administrator's
   `requirements.toml` lists the allowed permission profiles with `:read-only` and `:workspace` among
   them and no other setting of theirs decides otherwise, a Codex reviewer's commands can no longer
   write, and a Codex worker runs under `:workspace` even if you or the administrator made a wider
-  profile the default. Where an administrator's settings let a command ask to leave the sandbox,
+  profile the default. Without such a list, Codex now names only the checkout to the model as a
+  workspace root, not the folders your own configuration adds in
+  `[sandbox_workspace_write].writable_roots`; an attempt that may edit can still write to them.
+  Where an administrator's settings let a command ask to leave the sandbox,
   Codex's automatic reviewer can no longer say yes, even if you turned it on, unless the
   administrator sets or requires that reviewer. A permission-request hook still can. What an
   administrator sets for Codex can override this. On the host runner a command in an attempt can

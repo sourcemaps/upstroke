@@ -370,12 +370,13 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     // the question to a person; `codex exec` has none and refuses. That reviewer could agree.
     args.push("-c".to_owned());
     args.push(r#"approvals_reviewer="user""#.to_owned());
-    // When a user's rule allows a command, Codex can run it outside the sandbox named above. This
-    // leaves out all of the user's rules, those that forbid a command included.
+    // When a rule of the user's or the repository's allows a command, Codex can run it outside the
+    // sandbox named above. This leaves out all rules of both, those that forbid a command included.
     args.push("--ignore-rules".to_owned());
     // Where an administrator lists the allowed permission profiles, Codex does not count
     // `--sandbox` as a choice and can take a wider profile. This names the sandbox's own profile
-    // too. The user's `[sandbox_workspace_write]` settings apply only without such a list.
+    // too. The user's `[sandbox_workspace_write]` settings apply only without such a list, and
+    // Codex no longer names their `writable_roots` to the model as workspace roots.
     args.push("-c".to_owned());
     args.push(
         match run.profile.permissions {
