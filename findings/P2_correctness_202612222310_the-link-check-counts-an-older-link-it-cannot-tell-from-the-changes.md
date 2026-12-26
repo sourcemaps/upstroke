@@ -23,19 +23,18 @@ whether the change altered a name. Then the older link counts, and a change that
 fails.
 
 1. **The list cannot be read.** It holds a file whose name has a backslash in it or is not UTF-8.
-   Every link that leads out counts, and so does every one whose target has a `..` after a name: a
-   link the change made counts for that wherever it leads, and the check cannot tell whether the
-   change made it.
+   Every link that leads out counts, and so does every one with a `..` after a name in a target on
+   its way as the system goes, its own included: the check cannot tell whether the change altered
+   it.
 2. **The change brought everything there is in a folder on the link's way,** and the link leads out
    past it, as in `folder/../../outside`, or a target on its way as the system goes has a `..` after
    a name. A file the change only edited was there before, and so was its folder. One new file is
    enough where the folder holds nothing else. The check does not look at what the folder held
    before, so a change that replaced or removed every file of it counts like one that made it.
 3. **A name is spelled in another way than the file system lists it.**
-   - The change names an entry by a name the file system finds but does not list. Every link that
-     leads out counts, and every one whose target has a `..` after a name. A rename that changes
-     only the case of a name does this on Windows and macOS, and so does a changed name beyond ASCII
-     on a volume that stores another Unicode form.
+   - The change names an entry by a name the file system finds but does not list. The same links
+     count then as in case 1. A rename that changes only the case of a name does this on Windows and
+     macOS, and so does a changed name beyond ASCII on a volume that stores another Unicode form.
    - The link's own target spells a name on its way like that: in another case, in another Unicode
      form, or as a short name of Windows. That link counts.
    - Nothing is under a name on the way, and the change took something away in the same folder. The
@@ -71,66 +70,35 @@ the second, `s` is a link to `d/x` and `lib/x` a link to `q/../r`: one change ad
 although both readings end at `lib/r`. None of the 270 links in four usual layouts has such a target
 (pnpm, npm workspaces, a virtual environment, a macOS framework).
 
-## A link that takes more than 64 links to come to its end
+## A link that counts whoever made it
 
-A walk ends after 64 links, the link itself included, and the link counts then. It does so also when
-the operator committed it and no change altered it, because the check does not know where it leads.
-No system follows as many, so only a program that follows links itself can use such a link. This is
-meant: a few links that each go through the next one twice take more steps than there is time for.
-In a repository that holds such a link, every change with gates fails until the link is taken out or
-made to take fewer.
+Rules 4 to 11 of "The link check" in design 11 count a link whoever made it. While such a link is in
+the repository, every change with gates fails. The failure lists the links, ten at most, each with
+its target. The conditions stand in design 11 alone. The operator gets out of it like this:
 
-The same holds for a link that goes round in a loop, also for one that leads to itself. Programs
-leave a loop at different links, and Python's `realpath` takes what comes after a double slash there
-for a whole path: `packages` as a link to `packages//home/x` ends at `/home/x` (Python 3.12). No
-system opens such a link, except one that goes round only by the text of its targets: with `current`
-a link to `releases/v2` and `config` one to `current/../config/prod`, the system opens `config`, but
-Node's `realpathSync` does not come to an end (tried with Node 22). In a repository that holds a
-loop, every change that has gates fails until the operator takes it out. The failure lists the links
-of the loop and those that lead to it, ten at most, each with its target. The ones to take out are
-those that lead back to themselves.
+| Rule | What to do |
+|---|---|
+| 4, too many links | Take the link out, or make it take fewer |
+| 5, a loop | Take out the links that lead back to themselves. The others in the list only lead to them |
+| 6 and 7, the same text twice, long targets | Point the link straight at its end. Whole targets are added up, so a link counts too whose texts would each have fit |
+| 8, another spelling | Spell the target as the checkout lists it. On a volume that stores names in another form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled right |
+| 9 and 10, odd names on Windows | Write the target without the name, or rename the link with `.exe` or `.lnk` |
+| 11, a `..` behind a link on Windows | Point the link straight at its end |
 
-The same holds for a link whose way meets one link twice in the same text, which is one target with
-what was still to come after it. `realpath -m` of GNU coreutils 8.32 takes that for a loop, keeps
-the link as a plain name and reads the next targets from the wrong folder. The text is compared as
-it is written, so `k/k/N` and `k/k/./N` are two. It takes a text with one name in it twice, as in
-`k/k/N`, or a real loop. The check does not work out where that program ends. The same holds when
-the targets on a link's way have more than 4,095 bytes in all, 1,023 on macOS. That program keeps
-the text it still has to read in a buffer as long as a path of the system. When a text does not fit,
-it loses what was still to come, and can take a link for one of a loop after that. The check adds up
-whole targets, so it also counts a link whose texts would each have fit.
+A loop by the text alone can be a link that works: with `current` a link to `releases/v2` and
+`config` one to `current/../config/prod`, the system opens `config`, but Node's `realpathSync` does
+not come to an end (tried with Node 22).
 
-The same holds for a link whose way meets another link under a spelling the checkout does not list:
-another case, another Unicode form, a short name of Windows. Spell the target as the checkout lists
-it. A folder or a file under another spelling is no reason. On a volume that stores names in another
-form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled
-right.
+Rule 11 hits correct links. `logo` to `docs/current/img` is one, where `docs/current` is a link and
+`img` one to `../../../assets/img`. With `base.txt` a file, `d/t` a link to `../base.txt` and
+`d/alias` one to `t`, a link `preview` to `d/alias/notes` counts, though it has no end and no target
+leads out. The links of a macOS framework do not count.
 
-The same holds on Windows for a link when a target on its way has a name that the programs of Cygwin
-and MSYS can take for another: one with `"`, `*`, `:`, `<`, `>`, `?`, `|`, a control character or a
-character from U+F000 to U+F0FF, one that starts with a space, one that ends in a dot or a space,
-and one where nothing is but a link stands under the same name with `.exe` or `.lnk`. A changed name
-of the first kinds that the checkout does not list makes every link count that leads out, also when
-the change only removed it. An older link to an absolute target is not meant: it does not count
-while no change alters it or a name on its way. What those programs do with such names was not
-tried. The names in the checkout's list are looked up as they are written, also one such as `foo.`
-or `aux`, which Git for Windows writes only with `core.protectNTFS` off. Two links in one folder
-whose names differ only in case are not told apart where Windows ignores case; it lets no program
-make such a pair unless an administrator has allowed it (from memory).
-
-On Windows a name where nothing is counts as altered where the way leads out, but by itself not for
-the rule about a `..` on the way. So an older link that leads out past such a name makes every
-change with gates fail, until it is corrected. A correct link also counts there, in every change
-with gates, when its way goes past a link with more of the way after it and then comes to another
-link with a `..`. `logo` to `docs/current/img` is one, where `img` is a link to
-`../../../assets/img`. Point it straight at its end. A way through a linked folder with no such link
-behind it is no reason. The links of a macOS framework are of that kind. Where the first link leads
-is not asked, so a way past a link to a file counts too. With `base.txt` a file, `d/t` a link to
-`../base.txt` and `d/alias` one to `t`, a link `preview` to `d/alias/notes` makes every change with
-gates fail, though it has no end and no target leads out. The worker cannot cure that. The operator
-corrects `preview` or takes it out. A file that only programs of Cygwin and MSYS take for a link
-stops the run: use Git for Windows. Python 3.12.3's own functions ran on Linux, with stand-ins for
-opening a path and reading a link. None of these programs was tried on Windows.
+On Windows an older link that leads out past a name where nothing is makes every change with gates
+fail too, until it is corrected. Two links in one folder whose names differ only in case are not
+told apart where Windows ignores case; it lets no program make such a pair unless an administrator
+has allowed it (from memory). Python 3.12.3's own functions ran on Linux, with stand-ins for opening
+a path and reading a link. No program of Cygwin or MSYS was tried, and nothing was tried on Windows.
 
 ## A path that is too long to look at
 

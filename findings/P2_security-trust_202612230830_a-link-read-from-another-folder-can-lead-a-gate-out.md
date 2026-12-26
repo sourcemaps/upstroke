@@ -107,7 +107,7 @@ Only a check that refuses every `..` would cover the copies, and with them it wo
 links such as `packages/app/LICENSE` to `../../LICENSE`. A change that means harm has easier ways:
 its own code runs in the gates, as the operator's account (README, "Security").
 
-Item 1 of `design/11_design_verification_ladder.md` states the limit.
+"The link check" in `design/11_design_verification_ladder.md` states the limit.
 
 ## What the change that takes this up should do
 

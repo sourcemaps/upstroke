@@ -51,36 +51,13 @@
 - A change that adds or alters a symbolic link that leads out of its checkout, or alters a name on
   the way of one, now fails before its first gate, and the worker is told which link it is. A gate
   used to follow it: with `node_modules/` ignored, a worker's link to your installed packages was
-  committed, and an `npm ci` gate emptied your own folder. The check is made once before the first
-  gate, and again when a change is put on a head that has moved. A link has to stay inside in two
-  ways: as the system follows it, and as Node's `realpathSync` does, which drops a name and the `..`
-  after it from a target without looking at what the name is. A link the change made also fails when
-  its target has a `..` after a name, as in `a/../b`, because programs read that in different ways.
-  So does any link when the change altered a name on its way as the system goes, and a target on
-  that way has such a `..`. That can fail a harmless change, or two harmless ones once they meet in
-  the merged result, but only where a link with such a `..` was there before. A program that applies
-  a target to another folder than the link's own is not covered, nor is one that mixes the two ways
-  so that it meets an altered name only off the way as the system goes; none is known. On Windows a
-  name where nothing is counts as altered when the way leads out, but by itself not for the rule
-  about a `..` on the way. An absolute target always counts as outside, the null device too. A link
-  that takes more than 64 links to come to its end always counts, whoever made it, and so does one
-  that goes round in a loop, and one whose way meets a link under another spelling than the checkout
-  has, meets the same link twice in the same text, has more than 4,095 bytes of targets on it (1,023
-  on macOS), or on Windows has a name in a target that Cygwin's programs read as another, or goes
-  past a link with more of the way after it, as one to a folder has, to another link with a `..`:
-  programs can go wrong there. Where that first link leads is not asked, so one to a file or to
-  nothing counts too, also where no program goes wrong. While such a link is in the repository,
-  every change with gates fails. The failure names it, and you have to correct it or take it out. On
-  Linux and macOS a folder or a link in that checkout whose path is too long for the system to look
-  at fails the change too, whoever made it; on Windows an error for the length of a path stops the
-  run. On Windows a file that only Cygwin's programs take for a link stops the run. Any other link
-  you committed yourself does not count while no change alters it or a name on its way. What cannot
-  be told counts as altered: when the change holds a file name with a backslash or without UTF-8, or
-  brought everything there is in a folder on the link's way (a file it only edited was there
-  before), when the change or the link spells a name in another way than the file system lists it,
-  and when nothing is under a name on the way and the change took one away in the same folder that
-  can have been the same. A run that an older version started (schema 1 to 3) and this one resumes
-  is not checked (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
+  committed, and an `npm ci` gate emptied your own folder. A change also fails for some links of
+  which the check cannot tell where every program ends, and that can hit a harmless one. Some of
+  those count whoever made them: while one is in the repository, every change with gates fails, and
+  you have to correct it or take it out. All rules and limits are in
+  `design/11_design_verification_ladder.md`, "The link check". A run that an older version started
+  (schema 1 to 3) and this one resumes is not checked
+  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself

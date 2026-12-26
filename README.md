@@ -127,35 +127,16 @@ cmd = "cargo test"
   captured.
 - **An empty diff can never pass.**
 - **No gate starts on a change that leads a link out of its checkout.** Once, before the first gate,
-  upstroke follows every link there, once as the system does and once as Node's `realpathSync` does,
-  which drops a name and the `..` after it from a target without looking at what the name is. When
-  the change added or altered a link that leads out either way (for example a committed virtual
-  environment whose `python3` leads to `/usr/bin/python3`), or altered a name on that way, it fails
-  instead: `npm ci` through a link to your `node_modules` would empty that folder. This also covers
-  two changes that lead a link out only together. Where a build still resumes a run of event schema
-  1 to 3, that run's gates start without this check. An absolute target always counts as outside. A
-  link the change made also fails when its target has a `..` after a name, as in `a/../b`, because
-  programs read that in different ways. So does any link when the change altered a name on its way
-  as the system goes, and a target on that way has such a `..`. That can fail a harmless change, or
-  two harmless ones once they meet in the merged result, but only where a link with such a `..` was
-  there before. Each link is read from the folder it stands in: a program that copies it elsewhere,
-  or joins its target to a path that goes through another link, can still be led out, and so can one
-  that mixes the two ways so that it meets an altered name only off the way as the system goes; none
-  is known. On Windows a name where nothing is counts as altered when the way leads out, but by
-  itself not for the rule about a `..` on the way. A link that a gate's own script makes is not
-  looked at. On Linux and macOS a folder or a link whose path is too long for the system to look at
-  fails the change too, whoever made it; on Windows an error for the length of a path stops the run.
-  On Windows a file that only Cygwin's programs take for a link stops the run. A link that takes
-  more than 64 links to come to its end always counts, whoever made it, and so does one that goes
-  round in a loop, and one whose way meets a link under another spelling than the checkout has,
-  meets the same link twice in the same text, has more than 4,095 bytes of targets on it (1,023 on
-  macOS), or on Windows has a name in a target that Cygwin's programs read as another, or goes past
-  a link with more of the way after it, as one to a folder has, to another link with a `..`:
-  programs can go wrong there. Where that first link leads is not asked, so one to a file or to
-  nothing counts too, also where no program goes wrong. While such a link is in the repository,
-  every change with gates fails. The failure names it, and you have to correct it or take it out.
-  Any other link you committed yourself does not count while no change alters it or a name on its
-  way; what cannot be told counts as altered.
+  upstroke follows the links there as the system does and as Node's `realpathSync` does. When the
+  change leads one out (for example with a committed virtual environment whose `python3` leads to
+  `/usr/bin/python3`), it fails: `npm ci` through a link to your `node_modules` would empty that
+  folder. A change also fails for some links of which the check cannot tell where every program
+  ends, and that can hit a harmless one. Some of those count whoever made them: while one is in the
+  repository, every change with gates fails, and you have to correct it or take it out. The check
+  has limits: a program that reads links in another way, a link that a gate makes, or a command that
+  misreads an odd name can still lead a gate out. Where a build still resumes a run of event schema
+  1 to 3, that run's gates start without this check. All rules and limits:
+  [design/11](design/11_design_verification_ladder.md), "The link check".
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
