@@ -158,7 +158,10 @@ pub fn finalize(
             )?,
             CleanupStep::ExecutionRoot => {
                 inputs.manager.remove_staging_leftovers(hooks.effects())?;
-                execution_root_removed = inputs.manager.remove_execution_root(hooks.effects())?;
+                execution_root_removed = inputs.manager.remove_execution_root(
+                    hooks.effects(),
+                    crate::workspace_manager::RootRemoval::AtFinalization,
+                )?;
                 usize::from(execution_root_removed)
             }
         };

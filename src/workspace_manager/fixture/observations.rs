@@ -44,6 +44,8 @@ thread_local! {
     static SLEPT_PAUSES: Cell<u64> = const { Cell::new(0) };
     static MARKER_READ_ATTEMPT_OBSERVER: RefCell<Option<AttemptObserver>> =
         const { RefCell::new(None) };
+    static REFUSED_BARRIERS_OBSERVER: RefCell<Option<AttemptObserver>> =
+        const { RefCell::new(None) };
     static ACCESS_PLANT: RefCell<Option<AccessPlant>> = const { RefCell::new(None) };
     static WRITE_ACT: RefCell<Option<(WriteMoment, WriteAct)>> = const { RefCell::new(None) };
 }
@@ -161,6 +163,49 @@ pub(crate) fn observe_marker_read_attempts(observer: AttemptObserver) -> MarkerR
 pub(crate) fn note_marker_read_attempt(attempt: u32) {
     MARKER_READ_ATTEMPTS.with(|count| count.set(attempt));
     MARKER_READ_ATTEMPT_OBSERVER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(observer) = slot.as_mut() {
+                observer(attempt);
+            }
+        }
+    });
+}
+
+/// A live observation of this thread's refused attempts at a registration
+/// store's barriers (`repeat_while_a_handle_closes`), ended by dropping it.
+pub(crate) struct RefusedBarriersObservation {
+    /// Not `Send`: the observer is this thread's.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for RefusedBarriersObservation {
+    fn drop(&mut self) {
+        REFUSED_BARRIERS_OBSERVER.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Run `observer` after each attempt at a store's barriers that this thread
+/// was refused, on the thread that made it and before the next one, as
+/// [`observe_removal_attempts`] does for a removal.
+pub(crate) fn observe_refused_barriers(observer: AttemptObserver) -> RefusedBarriersObservation {
+    REFUSED_BARRIERS_OBSERVER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(observer);
+        }
+    });
+    RefusedBarriersObservation {
+        _not_send: PhantomData,
+    }
+}
+
+/// Attempt `attempt` at a store's barriers was refused: run the observer.
+/// Called from `crate::workspace_manager::note_refused_barriers`.
+pub(crate) fn note_refused_barriers(attempt: u32) {
+    REFUSED_BARRIERS_OBSERVER.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
             if let Some(observer) = slot.as_mut() {
                 observer(attempt);

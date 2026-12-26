@@ -59,7 +59,10 @@ impl UnpublishedRoot for WorkspaceManager {
     }
 
     fn remove(&self, hooks: &mut dyn EffectHooks) -> Result<bool, UpstrokeError> {
-        self.remove_execution_root(hooks)
+        self.remove_execution_root(
+            hooks,
+            crate::workspace_manager::RootRemoval::OfAbortedCreation,
+        )
     }
 }
 

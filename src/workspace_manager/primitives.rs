@@ -231,7 +231,9 @@ pub(crate) enum GitWorkingDirectory {
     /// run, and where the manager's reads run. A removal runs no Git child
     /// since #329 removed its `git worktree prune`, and is named here because
     /// it acts through what `<base>/.git` resolves to: the common git dir, from
-    /// which it removes its registration and the store it emptied.
+    /// which it removes its registration and the store it emptied. The execution
+    /// root's removal is named here for the same directory, which it syncs at
+    /// finalization together with the store.
     ManagedBase,
     /// The slot's checkout: where `add`, `write-tree`, `cherry-pick` and the
     /// per-worktree reads run.
@@ -282,9 +284,10 @@ impl Primitive {
     /// `Before` hook — the other half of the table, whose discovery paths the
     /// walk does not cover and whose boundary [`GitWorkingDirectory`] states.
     ///
-    /// Empty for a primitive that spawns no Git child inside its funnel: the
-    /// two intent primitives, and the two execution-root primitives, whose
-    /// only Git child is [`WorkspaceManager::revalidate`](super::WorkspaceManager::revalidate)'s enumeration
+    /// Empty for a primitive that neither spawns a Git child inside its funnel
+    /// nor acts on what a working directory's `.git` resolves to: the two intent
+    /// primitives and the creation of the execution root, whose only Git child
+    /// is [`WorkspaceManager::revalidate`](super::WorkspaceManager::revalidate)'s enumeration
     /// *before* the hook. What a primitive does before its `Before` hook is
     /// outside this table, as it is outside [`Self::acted_through`].
     ///
@@ -305,15 +308,14 @@ impl Primitive {
     pub(super) fn git_working_dirs(self) -> &'static [GitWorkingDirectory] {
         use GitWorkingDirectory as G;
         match self {
-            Self::CreateExecutionRoot
-            | Self::RemoveExecutionRoot
-            | Self::WriteIntent
-            | Self::RemoveIntent => &[],
+            Self::CreateExecutionRoot | Self::WriteIntent | Self::RemoveIntent => &[],
             // `RemoveWorktree` runs no Git child since #329; it keeps the base
-            // for the common git dir its registration is removed from (see
-            // `GitWorkingDirectory::ManagedBase`).
+            // for the common git dir its registration is removed from, and
+            // `RemoveExecutionRoot` names it for the barriers it takes there
+            // (see `GitWorkingDirectory::ManagedBase`).
             Self::AddWorktree
             | Self::RemoveWorktree
+            | Self::RemoveExecutionRoot
             | Self::SnapshotCommitTree
             | Self::CandidateCommitTree
             | Self::CreateRef

@@ -59,6 +59,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![cfg_attr(not(test), forbid(clippy::disallowed_macros))]
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -267,7 +268,7 @@ pub use self::inspect::{object_directory, temporary_object_files, unreachable_ob
 mod conflicts;
 
 mod root;
-pub use self::root::{FreshExecutionRoot, FreshRootFailure};
+pub use self::root::{FreshExecutionRoot, FreshRootFailure, RootRemoval};
 
 mod intents;
 mod objects;
@@ -326,14 +327,14 @@ mod worktree_ops;
 /// process closing its handles `d` after the removal starts is tolerated, and a
 /// test asserting only "more than one attempt" passes with the budget cut to two
 /// -- measured, and the reason this is not a local any more.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const ATTEMPTS: u32 = 40;
 
 /// How long [`remove_tree_once_handles_close`] sleeps between attempts.
 ///
 /// The loop sleeps *between* attempts and not after the last, so it sleeps
 /// `(ATTEMPTS - 1) * STEP`. See [`ATTEMPTS`] for why both are visible here.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const STEP: std::time::Duration = std::time::Duration::from_millis(25);
 
 #[cfg(windows)]
@@ -390,10 +391,161 @@ fn remove_tree_once_handles_close(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Run `attempt`, the barriers of a registration store that other removals of
+/// the repository take away and make again, and wait while the store is on its
+/// way out.
+///
+/// On Windows a removed directory keeps its name until the handle that removed
+/// it closes, and until then every open of it answers `ERROR_ACCESS_DENIED`:
+/// the state [`remove_tree_once_handles_close`] waits out, met here by a look
+/// at a directory another process is removing. The whole of `attempt` is made
+/// again ([`repeat_while_a_handle_closes`]), so it finds the store gone, or
+/// made again, and takes the barriers that fit. It syncs directories and
+/// deletes nothing, so a repeat costs only the syncs.
+#[cfg(windows)]
+fn barriers_once_handles_close<T>(
+    attempt: impl FnMut() -> Result<T, UpstrokeError>,
+) -> Result<T, UpstrokeError> {
+    repeat_while_a_handle_closes(attempt)
+}
+
+/// One attempt: a removed directory's name is gone at once here, so no look at
+/// it is refused for being on its way out.
+#[cfg(not(windows))]
+fn barriers_once_handles_close<T>(
+    attempt: impl FnOnce() -> Result<T, UpstrokeError>,
+) -> Result<T, UpstrokeError> {
+    attempt()
+}
+
+/// Win32's `ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`, which
+/// [`remove_tree_once_handles_close`] waits on too. By their numbers, because
+/// `windows-sys` is no dependency of the other platforms, whose tests run
+/// [`repeat_while_a_handle_closes`].
+#[cfg(any(windows, test))]
+const A_HANDLE_CLOSES: [i32; 2] = [5, 32];
+
+/// Make `attempt` again while the operating system refuses it with one of
+/// [`A_HANDLE_CLOSES`], within the budget of [`remove_tree_once_handles_close`].
+/// Every other outcome is returned at once, and so is the refusal that is still
+/// there after the last attempt.
+#[cfg(any(windows, test))]
+fn repeat_while_a_handle_closes<T>(
+    mut attempt: impl FnMut() -> Result<T, UpstrokeError>,
+) -> Result<T, UpstrokeError> {
+    let mut made = 1_u32;
+    loop {
+        let outcome = attempt();
+        let refused = match &outcome {
+            Err(UpstrokeError::Io { source, .. }) => source.raw_os_error(),
+            _ => None,
+        };
+        if !refused.is_some_and(|code| A_HANDLE_CLOSES.contains(&code)) {
+            return outcome;
+        }
+        note_refused_barriers(made);
+        if made >= ATTEMPTS {
+            return outcome;
+        }
+        made += 1;
+        std::thread::sleep(STEP);
+    }
+}
+
+/// Record that attempt `attempt` at a store's barriers was refused, so a test
+/// can act between two attempts: a seam of its own, because tests count the
+/// calls of [`note_removal_attempt`], whose shape and reasons it has.
+#[cfg(all(windows, not(test)))]
+#[inline]
+fn note_refused_barriers(_attempt: u32) {}
+
+/// The links followed from a registration store's name before the walk stops;
+/// an operating system refuses a longer chain itself.
+const STORE_LINKS: u32 = 40;
+
+impl WorkspaceManager {
+    /// The place that the link at `<common git dir>/worktrees` names, when
+    /// nothing is there. A store that is another repository's own goes that
+    /// way: that repository's Git removes it once it is empty, and the link is
+    /// left behind.
+    ///
+    /// `None` is every other store, which the caller proves or refuses itself:
+    /// no store at all, a directory, and a link that leads somewhere. It is
+    /// also the answer while something is still at the target pinned at
+    /// derivation: that store is not gone, the link was pointed elsewhere.
+    ///
+    /// For a pinned store the place is its target, wherever the link points
+    /// now: every registration this manager bound was below that target, and
+    /// the way a link spells a place that is gone cannot be compared with the
+    /// way the operating system spelled it while it was there. A manager
+    /// derived after the store went has pinned no target, so there the place is
+    /// read from the link, and from the links behind it. A link's text may end
+    /// in a separator, and a name that ends in one is what is behind a link and
+    /// not the link itself, so each place is taken without it. The callers sync
+    /// the directory above the place and delete nothing through the link.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of a link that can neither be followed nor be said to lead
+    /// nowhere, or of a pinned target that cannot be looked at. On Windows that
+    /// is also the state of a store on its way out, which
+    /// [`barriers_once_handles_close`] waits for.
+    fn store_gone_behind_link(&self) -> Result<Option<Cow<'_, Path>>, UpstrokeError> {
+        let mut place = self.common_git_dir.join("worktrees");
+        let is_link = |path: &Path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| containment::is_reparse_point(&metadata))
+        };
+        if !is_link(&place) {
+            return Ok(None);
+        }
+        match fs::metadata(&place) {
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpstrokeError::Io {
+                    path: place,
+                    source,
+                });
+            }
+        }
+        if let RegistrationStore::Pinned(target) = &self.store {
+            return match fs::symlink_metadata(target) {
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(Some(Cow::Borrowed(target.as_path())))
+                }
+                Err(source) => Err(UpstrokeError::Io {
+                    path: target.clone(),
+                    source,
+                }),
+            };
+        }
+        for _ in 0..STORE_LINKS {
+            if !is_link(&place) {
+                break;
+            }
+            let named = match fs::read_link(&place) {
+                Ok(named) => named,
+                Err(source) => {
+                    return Err(UpstrokeError::Io {
+                        path: place,
+                        source,
+                    });
+                }
+            };
+            let from = place.parent().unwrap_or(&place);
+            place = from.join(named).components().collect();
+        }
+        Ok(Some(Cow::Owned(canonical_prefix(&place).unwrap_or(place))))
+    }
+}
+
 /// Record that a removal attempt has completed, so a test can observe the retry.
 ///
-/// This is the only thing in this file that exists for a test, and it is here
-/// because nothing outside the loop can see an *attempt*. The funnel's `Before`
+/// This and `note_refused_barriers` are the only things in this file that exist
+/// for a test, and it is here because nothing outside the loop can see an
+/// *attempt*. The funnel's `Before`
 /// phase — the last seam a test otherwise has — fires before the primitive is
 /// entered, so a control built on it can only assume that its first attempt ran
 /// against the condition it planted. That assumption is what
@@ -1130,6 +1282,14 @@ pub(crate) mod fixture;
 #[inline]
 fn note_removal_attempt(attempt: u32) {
     fixture::note_removal_attempt(attempt);
+}
+
+/// The `#[cfg(test)]` half of the refused-barriers seam; see the production
+/// half beside [`repeat_while_a_handle_closes`].
+#[cfg(test)]
+#[inline]
+fn note_refused_barriers(attempt: u32) {
+    fixture::note_refused_barriers(attempt);
 }
 
 #[cfg(test)]

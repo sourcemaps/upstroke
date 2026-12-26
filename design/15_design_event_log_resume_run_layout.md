@@ -232,6 +232,21 @@ directory exchanged in at the same path, and an exchange between the check and t
 seen. Capture, the registry reads and their refusals are unchanged, and part 2's shared-ref residual
 stays as adopted.
 
+**What a removal syncs.** After a removal has deleted its registration, it syncs the store, the
+directory above the store and the common directory, which holds the store or the link to it. It does
+so even when it finds no registration left, and only then may the slot's intent go. Finalization
+syncs the same three before it removes the execution root, because no later step would. Removing the
+root of an aborted creation syncs none of them: that run never made a registration. On Windows a
+store that another removal is deleting refuses to be opened for a moment. The step then tries again
+a bounded number of times, and counts a store that is gone by then as absent. A store can also go
+behind its link, because another repository's own Git removes its store once that is empty. With no
+registration left to remove, a link that resolves to nothing counts as a store that is gone, and the
+directory above the place it names is synced if it is there. A sync that fails keeps the intent or
+the root, and the command can be resumed. One case stays: if an operator points the link elsewhere
+after a removal's sync has failed, the registration can come back after a power cut in the directory
+the link named before, which the repository no longer reads. How much of this survives a power cut
+depends on the file system and the drive (§19).
+
 **What stays outside it.**
 - A coordinator killed inside a Git write leaves that write's processes running on Unix. That they
   can no longer reach the slot its resume uses is the slot instances' doing, below, not this

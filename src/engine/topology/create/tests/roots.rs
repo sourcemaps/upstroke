@@ -775,6 +775,30 @@ fn a_root_already_there_before_the_run_is_refused_before_anything_is_published()
     );
 }
 
+/// The abort settles the root through the run's own `WorkspaceManager`, whose
+/// removal of it takes no barrier of the registration store: the run never made
+/// a registration, and a common git directory that refuses to be synced must
+/// not keep the husk.
+#[test]
+fn an_aborted_creation_settles_its_root_without_syncing_the_common_git_directory() {
+    use crate::engine::topology::create::root::{RootSettled, settle_unpublished_root};
+    use crate::workspace_manager::{FreshExecutionRoot, NoHooks};
+
+    let fixture = Fixture::new("abort-root-no-sync");
+    let manager = fixture.manager();
+    FreshExecutionRoot(&manager)
+        .create_execution_root(&mut NoHooks)
+        .expect("the creator claims the root");
+    assert!(scaffolding_only(manager.execution_root()));
+
+    let _fault = crate::util::fail_barriers_at(manager.common_git_dir());
+    assert_eq!(
+        settle_unpublished_root(&manager, &mut NoHooks),
+        RootSettled::Pruned
+    );
+    assert!(!manager.execution_root().exists(), "the root is gone");
+}
+
 #[test]
 fn a_kill_after_p3c_leaves_a_husk_the_census_keeps_with_its_root() {
     use crate::engine::topology::startup::RunDirOutcome;

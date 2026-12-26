@@ -6,14 +6,17 @@
 #![allow(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
+use std::borrow::Cow;
 use std::fs;
+use std::path::Path;
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, WorktreeSite};
 
 use super::{
-    EffectHooks, Primitive, WorkspaceManager, WriterProof, directory_is_empty, funnel,
-    sync_directory,
+    DurabilityLedger, EffectHooks, Leaf, Primitive, RegistrationStore, WorkspaceManager,
+    WriterProof, barriers_once_handles_close, directory_is_empty, funnel, refuse_reparse_points,
+    strip_verbatim, sync_directory,
 };
 
 /// How `Worktree.CreateExecutionRoot` makes the root itself.
@@ -82,6 +85,19 @@ pub enum FreshRootFailure {
     /// This call made the root, then failed: the root, whole or in part, is
     /// the caller's.
     Claimed(UpstrokeError),
+}
+
+/// Whose execution root [`WorkspaceManager::remove_execution_root`] removes,
+/// which decides whether the registration store is synced before it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootRemoval {
+    /// The root of a run that is finalized, whose removals may have deleted
+    /// registrations: the store's barriers are taken first.
+    AtFinalization,
+    /// The root of a run whose creation was aborted before it committed. It
+    /// never made a registration, so no barrier is taken and none can keep the
+    /// root.
+    OfAbortedCreation,
 }
 
 impl WorkspaceManager {
@@ -183,15 +199,24 @@ impl WorkspaceManager {
     /// follow-up C record, §5.4). The R18 site itself still removes only the
     /// scaffolding and the root.
     ///
+    /// **Then, at finalization, the registration store's barriers**, whether or
+    /// not the sweep removed anything, while the root is there and before the
+    /// site removes anything ([`Self::sync_registration_store`]). The root of
+    /// an aborted creation takes none ([`RootRemoval::OfAbortedCreation`]).
+    ///
     /// # Errors
     ///
-    /// The containment refusals, the sweep's refusals, or an I/O error.
+    /// The containment refusals, the sweep's refusals, at finalization the
+    /// refusal of a store that is no longer the one the manager was derived
+    /// over, or an I/O error.
     pub fn remove_execution_root(
         &self,
         hooks: &mut dyn EffectHooks,
+        removal: RootRemoval,
     ) -> Result<bool, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         self.sweep_earlier_instances(hooks)?;
+        let ledger = hooks.durability_ledger();
         funnel(
             hooks,
             EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot),
@@ -208,6 +233,9 @@ impl WorkspaceManager {
                             source,
                         });
                     }
+                }
+                if removal == RootRemoval::AtFinalization {
+                    barriers_once_handles_close(|| self.sync_registration_store(&ledger))?;
                 }
                 for scaffolding in [
                     self.hooks_dir(),
@@ -252,6 +280,57 @@ impl WorkspaceManager {
         )
     }
 
+    /// Take the barriers of a registration's removal once more, on the store
+    /// this manager was derived over: the store's, that of the directory above
+    /// it, and that of the common git directory, which holds the store or the
+    /// link to it.
+    ///
+    /// A removal refused its barrier is made again by the walk that finds its
+    /// slot, by its intent, its directory or its registration. An instance an
+    /// earlier incarnation's writer added has no intent, so once its checkout
+    /// and registration are deleted no walk finds it. The root's removal is the
+    /// run's last step, with none after it that would take the barrier, so one
+    /// refused here keeps the root and everything in it.
+    ///
+    /// The store is proven first, as it is for a removal that binds no
+    /// registration, because a barrier taken through a link to another
+    /// directory would answer for that directory: the repository's own must not
+    /// be a link, and the link of one pinned at derivation must still lead to
+    /// its target. A store that is gone, by its name or behind its link
+    /// ([`Self::store_gone_behind_link`]), has nothing to sync, and its absence
+    /// is held by the directory above it. Whether it is gone behind its link is
+    /// asked only of a store that could not be proven, because it may go while
+    /// it is being proven. The caller waits while another removal is taking the
+    /// store away ([`barriers_once_handles_close`]).
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a store that is a link where none was pinned, or whose
+    /// link leads to another directory, or an I/O error, which a removed link
+    /// is, and one that leads nowhere while the pinned target is still there.
+    fn sync_registration_store(&self, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
+        let named = self.common_git_dir.join("worktrees");
+        let proven = match &self.store {
+            RegistrationStore::Own => {
+                refuse_reparse_points(&self.common_git_dir, &named, Leaf::Directory)
+                    .map(|()| Cow::Owned(named))
+            }
+            RegistrationStore::Pinned(target) => {
+                refuse_another_store(&named, target).map(|()| Cow::Borrowed(target.as_path()))
+            }
+        };
+        let store = proven.or_else(|refused| self.store_gone_behind_link()?.ok_or(refused))?;
+        sync_directory_if_there(&store, ledger)?;
+        // A store at the root of its volume has nothing above it.
+        let above = store
+            .parent()
+            .filter(|above| *above != self.common_git_dir.as_path());
+        if let Some(above) = above {
+            sync_directory_if_there(above, ledger)?;
+        }
+        sync_directory(&self.common_git_dir, ledger)
+    }
+
     /// Terminal finalization's final sweep: every instance of an earlier
     /// incarnation, or untagged, that the execution root's slot namespaces or
     /// the registry hold ([`Self::earlier_instances`], sources 2 and 3 of
@@ -294,5 +373,44 @@ impl WorkspaceManager {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Refuse a registration store whose name, `named`, no longer leads to
+/// `pinned`, the target its link had when the manager was derived.
+///
+/// # Errors
+///
+/// The refusal, or the I/O error of resolving `named`.
+fn refuse_another_store(named: &Path, pinned: &Path) -> Result<(), UpstrokeError> {
+    let leads_to = fs::canonicalize(named)
+        .map(strip_verbatim)
+        .map_err(|source| UpstrokeError::Io {
+            path: named.to_path_buf(),
+            source,
+        })?;
+    if leads_to == pinned {
+        return Ok(());
+    }
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "refusing to remove the execution root: the registration store {} was a link to {} \
+             when this run's manager was derived, and it now leads to {}; whether the removals of \
+             this run are durable cannot be settled there, so the execution root is kept",
+            named.display(),
+            pinned.display(),
+            leads_to.display()
+        ),
+    })
+}
+
+/// [`sync_directory`] for a directory that may be gone, which then has nothing
+/// to sync.
+fn sync_directory_if_there(path: &Path, ledger: &DurabilityLedger) -> Result<(), UpstrokeError> {
+    match sync_directory(path, ledger) {
+        Err(UpstrokeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        other => other,
     }
 }

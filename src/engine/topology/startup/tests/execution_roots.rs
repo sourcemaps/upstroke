@@ -93,7 +93,10 @@ fn a_proven_husk_whose_execution_root_path_is_occupied_is_kept_until_the_path_is
         INCARNATION,
     )
     .expect("the manager")
-    .remove_execution_root(&mut crate::workspace_manager::NoHooks)
+    .remove_execution_root(
+        &mut crate::workspace_manager::NoHooks,
+        crate::workspace_manager::RootRemoval::AtFinalization,
+    )
     .expect("the root goes, by an authority that is not the census's");
     let report = fixture.run_census();
     assert_eq!(
@@ -132,7 +135,10 @@ fn a_target_absent_husk_whose_execution_root_path_is_occupied_keeps_its_marker()
         INCARNATION,
     )
     .expect("the manager")
-    .remove_execution_root(&mut crate::workspace_manager::NoHooks)
+    .remove_execution_root(
+        &mut crate::workspace_manager::NoHooks,
+        crate::workspace_manager::RootRemoval::AtFinalization,
+    )
     .expect("the root goes");
     let report = fixture.run_census();
     assert_eq!(
