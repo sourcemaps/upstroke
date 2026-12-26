@@ -30,17 +30,19 @@ fails.
    past it, as in `folder/../../outside`, or a target on its way as the system goes has a `..` after
    a name. A file the change only edited was there before, and so was its folder. One new file is
    enough where the folder holds nothing else. The check does not look at what the folder held
-   before, so a change that replaced or removed every file of it counts like one that made it.
+   before, so a change that replaced or removed everything in it counts like one that made it.
 3. **A name is spelled in another way than the file system lists it.**
-   - The change names an entry by a name the file system finds but does not list. The same links
-     count then as in case 1. A rename that changes only the case of a name does this on Windows and
-     macOS, and so does a changed name beyond ASCII on a volume that stores another Unicode form.
-   - The link's own target spells a name on its way like that: in another case, in another Unicode
-     form, or as a short name of Windows. That link counts.
-   - Nothing is under a name on the way, and the change took something away in the same folder. The
-     link counts when the two names differ only in the case of ASCII letters, or when one of them
-     has a character beyond ASCII, a control character, a `~` or a `:`, or ends in a dot or a space.
-     Only this one can happen on every system.
+   - The change names an entry that is listed under another spelling, in a folder that is still
+     there. The same links count then as in case 1. A rename that changes only the case of a name
+     does this on Windows and macOS, and so does a changed name beyond ASCII on a volume that stores
+     another Unicode form.
+   - A target on the link's way spells a name like that: in another case, in another Unicode form,
+     or as a short name of Windows. The link then counts as in case 2, whatever the change, and
+     always when that name is a link's (rule 8).
+   - Nothing is under a name on the way, or the system refuses it, and the change took something
+     away in the same folder. The link counts as in case 2 when the two names differ only in the
+     case of ASCII letters, or when one of them has a character beyond ASCII, a control character, a
+     `~` or a `:`, or ends in a dot or a space. Only this one can happen on every system.
 
 Case 3 was found by reading, and unit tests pin it with a made-up file system. No run on Windows or
 macOS has shown it.
@@ -80,10 +82,10 @@ its target. The conditions stand in design 11 alone. The operator gets out of it
 |---|---|
 | 4, too many links | Take the link out, or make it take fewer |
 | 5, a loop | Take out the links that lead back to themselves. The others in the list only lead to them |
-| 6 and 7, the same text twice, long targets | Point the link straight at its end. Whole targets are added up, so a link counts too whose texts would each have fit |
-| 8, another spelling | Spell the target as the checkout lists it. On a volume that stores names in another form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled right |
-| 9 and 10, odd names on Windows | Write the target without the name, or rename the link with `.exe` or `.lnk` |
-| 11, a `..` behind a link on Windows | Point the link straight at its end |
+| 6 and 7, the same text twice, long targets | Point the link straight at its end, or take it out if it has none. Whole targets are added up, so a link counts too whose texts would each have fit |
+| 8, another spelling | Spell each target on the way as the checkout lists it. On a volume that stores names in another form than Git (HFS+), a link that goes by a name beyond ASCII to another link cannot be spelled right |
+| 9 and 10, odd names on Windows | Write the target that has the name without it. Renaming the link with `.exe` or `.lnk` is enough only where the way stays inside |
+| 11, a `..` behind a link on Windows | Point the link straight at its end, or take it out if it has none |
 
 A loop by the text alone can be a link that works: with `current` a link to `releases/v2` and
 `config` one to `current/../config/prod`, the system opens `config`, but Node's `realpathSync` does
@@ -118,11 +120,12 @@ stops, as for any other error of a lookup.
 
 ## How a run gets out of it
 
-The worker is told the link, the name and what to do, and tries again.
+The worker is told the link and what to do, and tries again.
 
 - Case 1: give the file another name, or leave it as it was.
 - Case 2: keep one file of the folder under its name, or put the change's files into another folder.
-- Case 3: spell the name as it was before, or leave the entry as it was.
+- Case 3: spell the name as it was before, or leave the entry as it was. Where an older link's
+  target has the other spelling, only the operator can help, by writing it as the checkout lists it.
 
 Where the task needs exactly that change, the run cannot do it. The operator then points the link at
 a path inside the repository, or makes that commit by hand.

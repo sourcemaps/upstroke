@@ -25,20 +25,24 @@ and goes through each link it meets. The way by the text first shortens every ta
 away the name right before it, whatever that name is, as Node's `realpathSync` reads a target. Both
 read a target from the folder its link stands in. Neither stops at a file, at a name that is not
 there or at one the system refuses, because Python's `realpath` and `realpath -m` go on past them;
-below such a place nothing is looked up. Both end where they leave the checkout, and no rule asks
-about what comes after that. An absolute target leaves it, wherever it leads.
+below such a place nothing is looked up, and no name there counts as altered. Both end where they
+leave the checkout. A target is still read whole where its link is met, by rules 2, 7 and 11, also
+the part that the way does not come to; nothing else after that place is asked. An absolute target
+leaves the checkout, wherever it leads. On Windows so does one that starts with a slash, a backslash
+or a drive.
 
 **Altered.** A name is altered when the change added, removed or replaced what is there, or gave a
 link there another target. A file whose content alone changed is not altered, nor is a submodule at
 another commit. A folder is altered when every file, link and submodule in it is. What upstroke
 cannot tell counts as altered:
 
-- every name, when the change holds a file name with a backslash or without UTF-8, or names something
-  that the file system finds but lists under another spelling;
+- every name, when the change holds a file name with a backslash or without UTF-8, or names
+  something that is listed under another spelling in a folder that is still there;
 - a name on a way that the file system finds but lists under another spelling;
-- a name on a way under which nothing is, when the change took a name out of the same folder that can
-  have been the same: the two differ only in the case of ASCII letters, or one of them has a
-  character beyond ASCII, a control character, a `~` or a `:`, or ends in a dot or a space;
+- a name on a way under which nothing is, or that the system refuses, when the change took a name
+  out of the same folder that can have been the same: the two differ only in the case of ASCII
+  letters, or one of them has a character beyond ASCII, a control character, a `~` or a `:`, or ends
+  in a dot or a space;
 - on Windows, for rule 1 alone and when no other name on the way is altered, a name under which
   nothing is: programs of Cygwin and MSYS can have found a link there before the change.
 
@@ -62,9 +66,10 @@ Whoever made it and wherever it leads, a link also counts when one of its ways
    program can leave the loop at any of its links, and Python's `realpath` takes what comes after a
    double slash there for a whole path. No system opens such a link, unless it goes round only by the
    text; Node's `realpathSync` does not come to an end on that one;
-6. as the system goes only, comes to the same link twice in the same text, which is one target, as it
-   is written, with what was still to come after it. `realpath -m` of GNU coreutils 8.32 takes that
-   for a loop, also where the way has an end, and goes on from the wrong folder;
+6. as the system goes only, comes to the same link twice in the same text (on Windows with `\` read
+   as `/`), which is one target, as it is written, with what was still to come after it.
+   `realpath -m` of GNU coreutils 8.32 takes that for a loop, also where the way has an end, and
+   goes on from the wrong folder;
 7. has targets of more than 4,095 bytes in all (1,023 on macOS), each counted whenever it is read:
    that program loses the rest of a text that long;
 8. comes to a link under a spelling the checkout does not list, as a file system that ignores case
@@ -86,9 +91,10 @@ On Windows a link counts like that too when one of its ways
 **What this costs.** Rule 3 can fail a harmless change, or two harmless ones once they meet in the
 merged result, but only in a repository that already has a link with a `..` after a name in its
 target. The worker puts back what it altered; where the task needs that, only the operator can help,
-by writing that target anew. While a link that counts by rules 4 to 11 is in the repository, every
-change with gates fails, also where no program goes wrong, until the operator corrects it or takes it
-out. The same holds on Windows for a link that leaves the checkout past a name under which nothing is.
+by writing that target anew. While the repository has a link that counts by rules 4 to 11, or by
+rule 1 or 3 for a name listed under another spelling, every change with gates fails, also where no
+program goes wrong, until the operator corrects it or takes it out. The same holds on Windows for a
+link that leaves the checkout past a name under which nothing is.
 
 **Lookups.** On Linux and macOS a path that the check has to look at fails the attempt when it is too
 long for the system with the checkout's folder in front, whoever made it. That can be a folder, a

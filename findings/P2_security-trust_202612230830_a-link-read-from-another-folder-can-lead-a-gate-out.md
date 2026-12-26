@@ -64,10 +64,10 @@ the same target, and from there it leads beside the checkout, for the system too
 
 **Through a path that a gate writes itself.** `k/k` leads to `d/e`, `k/d/e/N` to `../../M`, `k/M` to
 `k/k/N`, and `k/d/e/k/N` to `../../../../file.txt`. Each link stays inside, and the check passes
-them. At the top of the checkout, `realpath -m k/k/N` of GNU coreutils 8.32 gives a `file.txt`
-beside the checkout; 9.4 gives the one in it. The old version keeps `k/k` as a plain name and reads
-the last target from there. A link with the target `k/k/N` counts; a path in a gate's own command is
-not looked at.
+them on Linux. At the top of the checkout, `realpath -m k/k/N` of GNU coreutils 8.32 gives a
+`file.txt` beside the checkout; 9.4 gives the one in it. The old version keeps `k/k` as a plain name
+and reads the last target from there. At the top, a link with the target `k/k/N` counts; a path in a
+gate's own command is not looked at.
 
 So a build script that copies a folder can leave a link that leads out. A later step of a gate that
 follows it reads or changes files beside the checkout.
