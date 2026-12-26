@@ -165,6 +165,10 @@ pub(super) fn finish(
     mut warnings: Vec<String>,
     amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunReport, UpstrokeError> {
+    for (agent, caps) in &driving.caps {
+        let adapter = harness.adapters.get(agent);
+        warnings.extend(adapter.and_then(|adapter| adapter.version_warning(caps)));
+    }
     let outcome = match drive(&mut run, driving, harness, amendment) {
         Ok(outcome) => outcome,
         Err(error) => return Err(error_with_warnings(error, warnings, run.warnings())),

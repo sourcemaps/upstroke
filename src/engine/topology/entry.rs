@@ -15,6 +15,7 @@ use self::drive::{Driving, FreshRecord, finish, fresh_record};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::agent::antigravity;
 use crate::config::{self, EngineLimits, OnTaskFailure};
 use crate::engine::options::{Harness, ResumeOptions, RunOptions};
 use crate::engine::preflight::normalized_plan_bytes;
@@ -55,6 +56,7 @@ use super::recover::{
 use super::run::TopologyRun;
 use super::seams::{IdSource, NoTopologyHooks, RealIds, SystemClock, TopologyHooks};
 use super::select::Ceiling;
+use super::start_check::start_checked;
 use super::startup::{CensusInputs, WorktreeLocked, startup_census};
 
 pub struct FreshPrepared {
@@ -268,6 +270,34 @@ impl FreshPrepared {
     }
 }
 
+/// Refuses a run with Antigravity among its `agents`, reviewers included, if the commit `base`
+/// records a repository of its own. The adapter refuses a checkout that holds a `.gitmodules`, but
+/// where the checkout lacks that file Git reads it from `HEAD`, and what it says there can undo the
+/// setting that keeps the Git the CLI runs out of submodules.
+///
+/// A resume asks again: the run may have begun before this check existed.
+pub(in crate::engine) fn refuse_recorded_repositories<'a>(
+    mut agents: impl Iterator<Item = &'a str>,
+    workspace: &Workspace,
+    base: &str,
+) -> Result<(), UpstrokeError> {
+    if !agents.any(|agent| agent == antigravity::ADAPTER_ID) {
+        return Ok(());
+    }
+    match workspace.recorded_repository(base)? {
+        None => Ok(()),
+        Some(path) => Err(UpstrokeError::Refused {
+            message: format!(
+                "an Antigravity agent cannot work in this repository: its commit records `{path}` \
+                 as a Git repository of its own (a submodule). The Antigravity CLI runs Git in a \
+                 checkout, and Git can then start programs that a submodule's own configuration \
+                 names, outside the limits upstroke sets. Upstroke cannot finish a task in such a \
+                 repository with another agent either."
+            ),
+        }),
+    }
+}
+
 impl FreshLeased {
     #[must_use]
     pub fn private_root(&self) -> &Path {
@@ -335,6 +365,7 @@ impl FreshLeased {
                 base,
             )?),
         };
+        let runner = start_checked(runner, harness.adapters.shared());
         let runner = profiled(runner, &analysis.config.pools);
         let census = startup_census(
             WorktreeLocked::from(worktree),
@@ -359,6 +390,7 @@ impl FreshLeased {
         )?;
         one_spelling(&include_spelling, &manager)?;
         let base_sha = workspace.head_sha_full()?;
+        refuse_recorded_repositories(agents.iter().map(String::as_str), &workspace, &base_sha)?;
 
         let normalized_plan = normalized_plan_bytes(&analysis.plan, &opts.plan_path)?;
         let inputs = FrozenInputs {
@@ -684,8 +716,15 @@ impl ResumeVerified {
                 base,
             )?),
         };
+        let runner = start_checked(runner, harness.adapters.shared());
         let runner = profiled(runner, &config.pools);
         one_spelling(&include_spelling, &manager)?;
+        let workspace = Workspace::open(&opts.repo_root)?;
+        refuse_recorded_repositories(
+            started.probed_agents.iter().map(String::as_str),
+            &workspace,
+            started.base_sha.as_str(),
+        )?;
         let paths = RunPaths::from_parts(
             root.public_dir().to_path_buf(),
             root.private_dir().to_path_buf(),

@@ -268,6 +268,11 @@ pub(super) fn preflight_with_recorded(
         }
     }
 
+    for (id, caps) in &caps {
+        let adapter = harness.adapters.get(id);
+        warnings.extend(adapter.and_then(|adapter| adapter.version_warning(caps)));
+    }
+
     if !analysis.gates.is_empty() {
         let mut shells: Vec<crate::gates::ShellKind> =
             analysis.gates.iter().map(|gate| gate.shell).collect();

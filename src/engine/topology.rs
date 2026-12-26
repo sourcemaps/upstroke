@@ -28,6 +28,7 @@ pub mod report;
 pub mod seams;
 pub mod select;
 pub mod settle;
+mod start_check;
 pub(crate) mod startup;
 
 pub mod preflight;

@@ -4,6 +4,7 @@
 #![forbid(clippy::disallowed_macros)]
 
 mod kept_index;
+mod recorded_repository;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

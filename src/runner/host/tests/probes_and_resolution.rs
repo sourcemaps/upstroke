@@ -96,6 +96,14 @@ pub(super) fn captured_lines(stream: &str) -> Vec<String> {
         .collect()
 }
 
+/// A path where nothing can be, because it lies below a scratch tree that this process made under
+/// a new name and has removed again; made once, so two runs name the same checkout.
+static ABSENT_CHECKOUT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+    crate::workspace_manager::fixture::scratch("absent-checkout")
+        .path()
+        .join("checkout")
+});
+
 pub(super) fn transparency_run(agent: &str, resume: Option<&str>) -> crate::agent::TaskRun {
     crate::agent::TaskRun {
         prompt: "Do the thing.".to_owned(),
@@ -109,7 +117,7 @@ pub(super) fn transparency_run(agent: &str, resume: Option<&str>) -> crate::agen
             max_turns: Some(30),
             extra_args: Vec::new(),
         },
-        workspace: PathBuf::from("."),
+        workspace: ABSENT_CHECKOUT.clone(),
         gate_cmds: Vec::new(),
         resume_session: resume.map(str::to_owned),
         settings_path: None,
