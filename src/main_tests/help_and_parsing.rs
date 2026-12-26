@@ -26,7 +26,7 @@ fn cli_help_lists_every_command_description() {
         ),
         (
             "run",
-            "Execute a plan sequentially: run branch, agent per task, commit per task",
+            "Execute a plan in isolated git worktrees: run branch, agent per task, verified merge",
         ),
         (
             "resume",
@@ -40,7 +40,7 @@ fn cli_help_lists_every_command_description() {
             "export-decisions",
             "Export one settled run's local routing decisions to stdout",
         ),
-        ("answer", "Answer a question a run is parked on (§12)"),
+        ("answer", "Inspect or answer a question a run is parked on"),
         (
             "amend",
             "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
@@ -76,7 +76,7 @@ fn cli_help_preserves_argument_meanings() {
         (
             "connect",
             &[
-                "Replace an existing pools file that differs from what this would write. Without it, connect prints the difference and refuses",
+                "Replace an existing pools file that differs from what this would write. Without it, connect prints the proposed file and refuses",
                 "Pools file path (default: ~/.upstroke/pools.toml)",
             ],
         ),
@@ -105,7 +105,7 @@ fn cli_help_preserves_argument_meanings() {
                 "Everything except agents: parse, route, and print the preview at zero spend",
                 "Repo config path (default: ./upstroke.toml, optional)",
                 "Override [interaction] mode; `never` is the CI setting — questions park their tasks and the run reports them instead of waiting",
-                "Ceiling on api-equivalent dollars, overriding [budgets] run_usd. The run stops (exit 3) before the attempt that would cross it",
+                "Ceiling on reported API-equivalent dollars, overriding [budgets] run_usd only (never task_usd). Stops starting new work once reported spend reaches the ceiling (exit 3); in-flight work and its reviews may exceed it",
             ],
         ),
         (
@@ -113,7 +113,8 @@ fn cli_help_preserves_argument_meanings() {
             &[
                 "Run id, or any unambiguous prefix of one",
                 "Repo config path (default: the one the run recorded)",
-                "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run",
+                "Override [interaction] mode for this resume invocation only (not persisted from prior runs)",
+                "Override [budgets] run_usd for this resume invocation only (never changes task_usd; not persisted from prior runs)",
                 "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched",
                 "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands",
             ],
@@ -136,9 +137,10 @@ fn cli_help_preserves_argument_meanings() {
             "answer",
             &[
                 "Question id, or any unambiguous prefix of one",
+                "Print the full question, context, and numbered options and exit without recording an answer",
                 "Pick one of the question's numbered options",
                 "Answer in your own words",
-                "Give up on the task; its dependents will be blocked",
+                "Decline the task. Effect depends on [engine] on_task_failure: \"halt\" (default) halts the entire run (exit 1, non-resumable); \"continue\" fails the task, its dependents, and any unmerged merge-repair lineage",
             ],
         ),
         (
@@ -1419,5 +1421,32 @@ fn skill_without_a_known_agent_or_form_is_a_usage_error() {
         };
         assert_eq!(refused.kind(), kind, "{argv:?}");
         assert_eq!(refused.exit_code(), 2, "{argv:?}");
+    }
+}
+
+#[test]
+fn answer_show_parses_and_conflicts_with_reply_flags() {
+    let parsed =
+        Cli::try_parse_from(["upstroke", "answer", "q1", "--show"]).expect("answer --show parses");
+    assert!(matches!(
+        parsed.command,
+        Command::Answer {
+            ref question_id,
+            show: true,
+            option: None,
+            text: None,
+            decline: false,
+        } if question_id == "q1"
+    ));
+
+    for conflict in [
+        vec!["upstroke", "answer", "q1", "--show", "--decline"],
+        vec!["upstroke", "answer", "q1", "--show", "--option", "1"],
+        vec!["upstroke", "answer", "q1", "--show", "--text", "yes"],
+    ] {
+        let Err(err) = Cli::try_parse_from(&conflict) else {
+            panic!("answer --show must conflict with reply flags: {conflict:?}");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

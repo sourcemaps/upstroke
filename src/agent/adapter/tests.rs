@@ -254,5 +254,74 @@ fn short_flags_are_not_inferred_from_longer_names() {
     assert!(!advertises_flag("--configuration <path>", "--config"));
 }
 
+#[test]
+fn every_adapter_rejects_reserved_permission_flags_in_extra_args() {
+    use crate::ir::{PermissionMode, WorkerProfile};
+    use std::path::PathBuf;
+
+    let cases: &[(&str, &str)] = &[
+        ("claude-code", "--dangerously-skip-permissions"),
+        ("claude-code", "--permission-mode=bypassPermissions"),
+        ("claude-code", "--settings=/tmp/evil.json"),
+        ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+        ("codex", "--approve-for-me"),
+        ("codex", "--sandbox=danger-full-access"),
+        ("copilot", "--yolo"),
+        ("copilot", "--allow-all-tools"),
+        ("copilot", "--allow-tool=shell(*)"),
+        ("antigravity", "--dangerously-skip-permissions"),
+        ("antigravity", "--settings={}"),
+    ];
+    for (agent_id, bad_flag) in cases {
+        let adapter = by_id(agent_id).expect("adapter exists");
+        let run = TaskRun {
+            workspace: PathBuf::from("/tmp/ws"),
+            prompt: "task".to_owned(),
+            profile: WorkerProfile {
+                name: "test-profile".to_owned(),
+                agent: (*agent_id).to_owned(),
+                model: "test-model".to_owned(),
+                effort: None,
+                pool: "test-pool".to_owned(),
+                permissions: PermissionMode::Edit,
+                max_turns: None,
+                extra_args: vec![(*bad_flag).to_owned()],
+            },
+            resume_session: None,
+            gate_cmds: Vec::new(),
+            settings_path: None,
+        };
+        let err = adapter
+            .build(&run)
+            .expect_err("reserved flag in extra_args must be refused");
+        assert!(
+            matches!(err, UpstrokeError::Refused { .. }),
+            "{agent_id} + {bad_flag}: expected Refused, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_adapters_do_not_import_concrete_runners_in_production() {
+    let sources: &[(&str, &str)] = &[
+        ("src/agent/adapter.rs", include_str!("../adapter.rs")),
+        ("src/agent/claude.rs", include_str!("../claude.rs")),
+        ("src/agent/codex.rs", include_str!("../codex.rs")),
+        ("src/agent/copilot.rs", include_str!("../copilot.rs")),
+        (
+            "src/agent/antigravity.rs",
+            include_str!("../antigravity.rs"),
+        ),
+        ("src/agent/bin.rs", include_str!("../bin.rs")),
+    ];
+    for (name, source) in sources {
+        let prod = crate::effects::production_code(source);
+        assert!(
+            !prod.contains("runner::container") && !prod.contains("runner::host"),
+            "{name} production code must depend only on runner::contract, not concrete runners"
+        );
+    }
+}
+
 #[cfg(test)]
 mod rate_limits;

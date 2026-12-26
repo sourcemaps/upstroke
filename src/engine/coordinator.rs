@@ -994,7 +994,7 @@ impl Run<'_> {
             },
         );
         let snapshot = events::CapacitySnapshot {
-            strategy: self.analysis.config.strategy.mode.clone(),
+            strategy: self.analysis.config.strategy.mode.to_string(),
             pools: estimates
                 .iter()
                 .map(|estimate| events::PoolSnapshot {

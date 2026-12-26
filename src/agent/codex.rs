@@ -324,6 +324,23 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
 /// Returns `UpstrokeError::Refused` when the checkout's path is not valid UTF-8, since Codex can
 /// only be told by that path, as text, to take no settings from the checkout.
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
+    super::adapter::reject_reserved_extra_args(
+        ADAPTER_ID,
+        &run.profile.name,
+        &run.profile.extra_args,
+        &[
+            "dangerously-bypass-approvals-and-sandbox",
+            "approve-for-me",
+            "full-auto",
+            "sandbox",
+            "ask-for-approval",
+            "model",
+            "json",
+            "s",
+            "a",
+            "m",
+        ],
+    )?;
     let mut args = vec!["exec".to_owned()];
     // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
     // session takes its sandbox from Codex's own configuration.

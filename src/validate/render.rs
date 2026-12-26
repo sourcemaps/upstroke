@@ -176,6 +176,35 @@ pub(super) fn effort_echo(cfg: &Config) -> String {
     format!("effort: implementation={implementation}, review={review}")
 }
 
+pub(super) fn budgets_echo(
+    configured: crate::config::Budgets,
+    cli_run_budget: Option<f64>,
+) -> String {
+    let effective_run = cli_run_budget.or(configured.run_usd);
+    match (effective_run, configured.task_usd) {
+        (None, None) => "budgets: no budget caps (unlimited spend)".to_owned(),
+        (Some(run), Some(task)) => {
+            let source = if cli_run_budget.is_some() {
+                "from --budget"
+            } else {
+                "from config"
+            };
+            format!("budgets: run_usd=${run:.2} [{source}], task_usd=${task:.2} [from config]")
+        }
+        (Some(run), None) => {
+            let source = if cli_run_budget.is_some() {
+                "from --budget"
+            } else {
+                "from config"
+            };
+            format!("budgets: run_usd=${run:.2} [{source}], task_usd=none (no task ceiling)")
+        }
+        (None, Some(task)) => {
+            format!("budgets: run_usd=none (no run ceiling), task_usd=${task:.2} [from config]")
+        }
+    }
+}
+
 pub(super) fn report(report: &Report) -> String {
     let id_width = column_width("id", report.rows.iter().map(|r| r.id.as_str()));
     let kind_width = column_width("kind", report.rows.iter().map(|r| r.kind.as_str()));
@@ -218,6 +247,7 @@ pub(super) fn report(report: &Report) -> String {
     }
     out.push(format_args!("{}", report.review));
     out.push(format_args!("{}", report.effort));
+    out.push(format_args!("{}", report.budgets));
     out.push(format_args!("{}", report.strategy));
     for line in report.capacity.lines() {
         out.push(format_args!("{line}"));

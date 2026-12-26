@@ -19,7 +19,7 @@ use super::raw::{RawKindRouting, RawRepoConfig, RawRoleEffort};
 use super::read::{bounded_name, toml_error_message};
 use super::types::{
     CompiledOverride, Config, DEFAULT_ATTEMPTS_PER, DEFAULT_REVIEW_PASS_TIMEOUT, EngineLimits,
-    KindChain, Pin, RunnerSelection, SecondOpinion, Strategy,
+    KindChain, Pin, RunnerSelection, SecondOpinion, Strategy, StrategyMode,
 };
 use super::{default_chain, note_interpretation};
 use crate::catalog;
@@ -54,7 +54,7 @@ pub(in crate::config) fn interpret(
     let mut implementation_effort_override = None;
     let mut review_effort_override = None;
     let mut strategy = Strategy {
-        mode: "conserve".to_owned(),
+        mode: StrategyMode::Conserve,
         spend_down_after: None,
         from_config: false,
     };
@@ -263,8 +263,11 @@ pub(in crate::config) fn interpret(
             });
         }
         if let Some(s) = routing.strategy {
-            let mode = s.mode.unwrap_or_else(|| "conserve".to_owned());
-            if !matches!(mode.as_str(), "conserve" | "value-max" | "deadline") {
+            let mode = s
+                .mode
+                .as_deref()
+                .map_or(StrategyMode::Conserve, StrategyMode::parse);
+            if !mode.is_known() {
                 warnings.warn(
                     format!(
                         "unknown routing strategy mode `{mode}` in {} (echoed, never acted on in \

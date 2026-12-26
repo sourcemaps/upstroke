@@ -183,8 +183,11 @@ fn durations_round_trip_through_their_own_spellings() {
 
 #[test]
 fn every_strategy_preview_says_it_changes_nothing() {
+    use crate::config::StrategyMode;
+
     for mode in ["conserve", "value-max", "deadline", "something-else"] {
-        let lines = strategy_preview(mode, &[]);
+        let parsed = StrategyMode::parse(mode);
+        let lines = strategy_preview(&parsed, &[]);
         assert!(
             lines.iter().any(|l| l.contains("read-only")),
             "{mode}: {lines:?}"
@@ -194,10 +197,12 @@ fn every_strategy_preview_says_it_changes_nothing() {
 
 #[test]
 fn the_strategy_preview_names_the_failover_for_an_exhausted_pool() {
+    use crate::config::StrategyMode;
+
     let mut obs = Observations::default();
     obs.exhausted.insert("claude-max".to_owned(), None);
     let estimates = estimate(&[pool("claude-max")], &obs);
-    let lines = strategy_preview("conserve", &estimates);
+    let lines = strategy_preview(&StrategyMode::Conserve, &estimates);
     let today = "today a rate limit only defers the task that hit it, except that a \
                  schema-4 run runs a worker's task again at once on another candidate pool \
                  of the same agent it does not hold exhausted (§19)";
@@ -369,7 +374,7 @@ fn a_report_of_everything_drawn_is_a_ceiling_of_zero_and_never_the_word_exhauste
         "only a rate-limit signal says exhausted (§13): {}",
         estimates[0].describe()
     );
-    let lines = strategy_preview("conserve", &estimates);
+    let lines = strategy_preview(&crate::config::StrategyMode::Conserve, &estimates);
     assert!(
         !lines.iter().any(|line| line.starts_with("exhausted now:")),
         "{lines:?}"

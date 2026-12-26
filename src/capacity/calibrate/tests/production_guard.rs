@@ -10,13 +10,35 @@ pub(super) fn run_prop_23_production_code_contains_no_floats_clocks_or_tracker_i
     for (name, source) in [
         ("calibrate.rs", include_str!("../../calibrate.rs")),
         ("handler.rs", include_str!("../../handler.rs")),
+        ("protocol/parse.rs", include_str!("../../protocol/parse.rs")),
+        (
+            "protocol/encode.rs",
+            include_str!("../../protocol/encode.rs"),
+        ),
+        (
+            "capacity_serve/client.rs",
+            include_str!("../../../capacity_serve/client.rs"),
+        ),
     ] {
         let production = production_code(source);
         assert!(
-            production.contains("pub fn"),
+            production.contains("fn "),
             "{name} production scan has no functions"
         );
         assert_eq!(forbidden_capacity_token(&production), None, "{name}");
+    }
+    // `protocol/types.rs` intentionally converts boundary `f64` USD inputs via `from_usd`,
+    // so assert it still touches no ambient clocks or `tracker`.
+    let types_prod = production_code(include_str!("../../protocol/types.rs"));
+    assert!(
+        types_prod.contains("fn "),
+        "protocol/types.rs production scan has no functions"
+    );
+    for forbidden in ["SystemTime", "Instant", "unix_seconds_now", "tracker"] {
+        assert!(
+            !types_prod.contains(forbidden),
+            "protocol/types.rs must not reference `{forbidden}`"
+        );
     }
     for (source, token) in [
         ("let x = 1.0f64;", "1.0f64"),

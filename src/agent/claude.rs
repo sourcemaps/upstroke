@@ -97,6 +97,24 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        super::adapter::reject_reserved_extra_args(
+            ADAPTER_ID,
+            &run.profile.name,
+            &run.profile.extra_args,
+            &[
+                "dangerously-skip-permissions",
+                "allow-dangerously-skip-permissions",
+                "permission-mode",
+                "settings",
+                "setting-sources",
+                "model",
+                "effort",
+                "output-format",
+                "resume",
+                "p",
+                "print",
+            ],
+        )?;
         cli().spec(&build_args(run))
     }
 

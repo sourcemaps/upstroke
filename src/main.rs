@@ -59,7 +59,7 @@ enum Command {
     #[command(about = "Discover installed agent CLIs and write ~/.upstroke/pools.toml")]
     Connect {
         #[arg(
-            help = "Replace an existing pools file that differs from what this would write. Without it, connect prints the difference and refuses"
+            help = "Replace an existing pools file that differs from what this would write. Without it, connect prints the proposed file and refuses"
         )]
         #[arg(long)]
         force: bool,
@@ -107,7 +107,9 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    #[command(about = "Execute a plan sequentially: run branch, agent per task, commit per task")]
+    #[command(
+        about = "Execute a plan in isolated git worktrees: run branch, agent per task, verified merge"
+    )]
     Run {
         #[arg(help = "Path to the plan file (annotated or bare markdown)")]
         plan: PathBuf,
@@ -125,7 +127,7 @@ enum Command {
         #[arg(long, value_enum)]
         interaction: Option<Interaction>,
         #[arg(
-            help = "Ceiling on api-equivalent dollars, overriding [budgets] run_usd. The run stops (exit 3) before the attempt that would cross it"
+            help = "Ceiling on reported API-equivalent dollars, overriding [budgets] run_usd only (never task_usd). Stops starting new work once reported spend reaches the ceiling (exit 3); in-flight work and its reviews may exceed it"
         )]
         #[arg(long)]
         budget: Option<f64>,
@@ -137,10 +139,13 @@ enum Command {
         #[arg(help = "Repo config path (default: the one the run recorded)")]
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(
+            help = "Override [interaction] mode for this resume invocation only (not persisted from prior runs)"
+        )]
         #[arg(long, value_enum)]
         interaction: Option<Interaction>,
         #[arg(
-            help = "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run"
+            help = "Override [budgets] run_usd for this resume invocation only (never changes task_usd; not persisted from prior runs)"
         )]
         #[arg(long)]
         budget: Option<f64>,
@@ -171,17 +176,24 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ExportFormat::Jsonl)]
         format: ExportFormat,
     },
-    #[command(about = "Answer a question a run is parked on (§12)")]
+    #[command(about = "Inspect or answer a question a run is parked on")]
     Answer {
         #[arg(help = "Question id, or any unambiguous prefix of one")]
         question_id: String,
+        #[arg(
+            help = "Print the full question, context, and numbered options and exit without recording an answer"
+        )]
+        #[arg(long, conflicts_with_all = ["option", "text", "decline"])]
+        show: bool,
         #[arg(help = "Pick one of the question's numbered options")]
         #[arg(long, conflicts_with_all = ["text", "decline"])]
         option: Option<usize>,
         #[arg(help = "Answer in your own words")]
         #[arg(long, conflicts_with = "decline")]
         text: Option<String>,
-        #[arg(help = "Give up on the task; its dependents will be blocked")]
+        #[arg(
+            help = "Decline the task. Effect depends on [engine] on_task_failure: \"halt\" (default) halts the entire run (exit 1, non-resumable); \"continue\" fails the task, its dependents, and any unmerged merge-repair lineage"
+        )]
         #[arg(long)]
         decline: bool,
     },
@@ -1083,8 +1095,12 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 let report = validate::run(&validate_options(plan, config)?)?;
                 print!("{}", report.render());
                 if let Some(budget) = budget {
+                    let task_note = match report.configured_budgets.task_usd {
+                        Some(task) => format!("task_usd=${task:.2} [from config]"),
+                        None => "task_usd=none (no task ceiling)".to_owned(),
+                    };
                     println!(
-                        "budget: ${budget:.2} would cap this run; nothing is spent in a dry run"
+                        "budget: run_usd=${budget:.2} [from --budget], {task_note}; nothing is spent in a dry run"
                     );
                 }
                 println!("dry run: no agents executed, nothing spent");
@@ -1159,11 +1175,16 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
         }
         Command::Answer {
             question_id,
+            show,
             option,
             text,
             decline,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
+            if show {
+                print!("{}", answer::show(&repo_root, &question_id)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             let reply = match (option, text, decline) {
                 (_, _, true) => Reply::Decline,
                 (Some(choice), _, _) => Reply::Option(choice),
