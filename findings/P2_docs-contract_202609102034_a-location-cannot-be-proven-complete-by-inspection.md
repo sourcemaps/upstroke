@@ -36,7 +36,7 @@ Each of the four rounds was preceded by a sweep of every location against a stat
 
 Owner, as the ledger records it: the findings-sweep owner — whoever schedules against this directory.
 
-**Record the limit where it is read, and stop the sweep's guarantees resting on completeness.** The in-tree half is `findings/README.md:47`, which describes `location:` and says nothing about what it can be trusted to mean; the other half is the sweep's own `PROCESS.md`, which this tree does not carry (it is corrected separately in #261) — so a repair of this row writes the README and the out-of-tree document together, and this `location:` reserves the half that is here. That is the same shape as `PR5D-TOOLBOX-DISCARDS-CLIPPY-OUTPUT`, whose site is wholly outside the tree.
+**Record the limit where it is read, and stop the sweep's guarantees resting on completeness.** The in-tree half is `findings/README.md:47`, which describes `location:` and says nothing about what it can be trusted to mean; the other half is the sweep's own `PROCESS.md`, which this tree does not carry (it is corrected separately in #261) — so a repair of this row writes the README and the out-of-tree document together, and this `location:` reserves the half that is here. That is the same shape as `PR5D-TOOLBOX-DISCARDS-CLIPPY-OUTPUT` (closed: `9bdb7b74:findings/P2_correctness_202608260903_the-build-wrapper-discards-every-diagnostic.md`), whose site is wholly outside the tree.
 
 Three candidate directions, none of them costed here:
 
