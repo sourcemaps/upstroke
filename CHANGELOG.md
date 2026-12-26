@@ -365,7 +365,10 @@
   `engine::resume_harness` now also go on only in the folder today's home folder gives. They used
   to go on wherever the run's log says. With `ResumeOptions::private_root` set, every resume
   refuses a run that recorded another folder, and it no longer follows a link on the recorded
-  path.
+  path. Library callers now receive an error from `RunPaths::new` and
+  `Workspace::recorded_objects_scope(None)` when no absolute home exists; use the explicit-root
+  forms. Configured container mounts also refuse when the default host credential exclusions
+  cannot be established.
 - `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
   home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's

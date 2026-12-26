@@ -93,11 +93,15 @@ marker and reciprocal-owner protocol.
 `upstroke resume` goes on only when the folder the run recorded is the one
 today's home folder gives, as it is spelled or with today's links resolved.
 Otherwise, or when no home folder is set as an absolute path, it refuses before
-it locks or writes anything. The recorded path is compared and never followed.
-The resume keeps to the log it compared: under its locks, the run's first line
-must still be the one its commit record names. A caller of the library can name
-a private root instead; the recorded folder must then be that one. This
-paragraph was added on 2026-12-23.
+that resume takes its worktree lease or run lock or writes anything. When an
+amendment is supplied, its offer has already observed whether the run is live;
+that observation can take and release an observation lock. The recorded path is
+compared and never followed. The resume keeps to the log it compared: under its
+locks, the committed first line is proved through a read/write handle before a
+torn tail is cut, and the normalized bytes and opening digest are proved again
+through the exact append handle before it is handed out. A caller of the
+library can name a private root instead; the recorded folder must then be that
+one. This paragraph was added on 2026-12-23.
 
 **A marker-less run directory is reclaimed only on a complete listing.** At
 startup the census may reclaim a public run directory that has no marker only
