@@ -1378,3 +1378,2093 @@ fn an_undecodable_rename_source_makes_the_region_repo_wide() {
         .collect();
     assert_eq!(paths, vec!["archive/auth.rs", "src/auth.rs"]);
 }
+
+/// A repository at `dir` with one committed file, `f.txt`, which the
+/// repository's own configuration then puts under a clean filter that writes
+/// `marker`, and which then holds new content of its committed length; its
+/// commit.
+#[cfg(unix)]
+fn a_repository_with_the_planted_filter(dir: &Path, marker: &Path) -> String {
+    create_dir(dir);
+    git(dir, &["init", "-q"]);
+    write_file(&dir.join("f.txt"), b"one\n");
+    git(dir, &["add", "f.txt"]);
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=tests@upstroke.local",
+            "commit",
+            "-q",
+            "-m",
+            "one",
+        ],
+    );
+    write_file(&dir.join(".gitattributes"), b"f.txt filter=planted\n");
+    git(
+        dir,
+        &[
+            "config",
+            "filter.planted.clean",
+            &format!("printf 'ran\\n' >> '{}'; cat", marker.display()),
+        ],
+    );
+    // The committed length, or Git sees the change without reading the file.
+    write_file(&dir.join("f.txt"), b"two\n");
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// `candidate_stage` holds after the declared resolutions: a conflicted path
+/// a repository now stands in, declared resolved, is recorded by the
+/// resolution's `git add` as one entry of mode 160000, and the staging stops
+/// there, before any Git starts inside the repository, returning
+/// `Ok(Some(sentence))` with the path in the sentence. Called directly,
+/// because the capture's own question would answer first.
+#[cfg(unix)]
+#[test]
+fn staging_stops_at_a_repository_a_declared_resolution_recorded() {
+    let fixture = Fixture::created("stage-resolution-repository");
+    let (slot, checkout, _) = a_conflicted_repair_slot(&fixture);
+    let marker = fixture.root.join("planted-ran");
+    super::fixture::remove_file(&checkout.join("a.txt"));
+    a_repository_with_the_planted_filter(&checkout.join("a.txt"), &marker);
+
+    let staged = fixture.manager.candidate_stage(
+        &mut NoHooks,
+        &slot,
+        &[DeclaredResolution {
+            path: "a.txt".to_owned(),
+            kind: ResolutionKind::Resolved,
+        }],
+    );
+    match staged {
+        Ok(Some(sentence)) => {
+            assert!(sentence.contains("`a.txt`"), "{sentence}");
+        }
+        other => panic!("the staging stops at the recorded repository: {other:?}"),
+    }
+    let recorded = git(&checkout, &["ls-files", "--stage", "--", "a.txt"]);
+    assert!(
+        recorded.starts_with("160000 "),
+        "the resolution's `git add` recorded the repository: {recorded}"
+    );
+    assert!(
+        !marker.exists(),
+        "no Git started inside the repository: {}",
+        marker.display()
+    );
+}
+
+/// `candidate_stage` holds with no declared resolution too: an index that
+/// records an entry of mode 160000 stops the staging, which returns
+/// `Ok(Some(sentence))` with the path in the sentence, and nothing more is
+/// staged.
+#[test]
+fn staging_stops_at_a_recorded_repository_without_a_resolution() {
+    let fixture = Fixture::created("stage-recorded-repository");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    git(
+        &checkout,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},vendored", fixture.head),
+        ],
+    );
+    write_file(&checkout.join("beside.txt"), b"untracked\n");
+
+    match fixture.manager.candidate_stage(&mut NoHooks, &slot, &[]) {
+        Ok(Some(sentence)) => {
+            assert!(sentence.contains("`vendored`"), "{sentence}");
+        }
+        other => panic!("the staging stops at the recorded repository: {other:?}"),
+    }
+    assert_eq!(
+        git(&checkout, &["ls-files", "--", "beside.txt"]),
+        "",
+        "the untracked file beside it is still not in the index"
+    );
+}
+
+/// The read of the index's unmerged entries starts Git inside no repository
+/// the index records, and still answers a conflict over one by its path.
+#[cfg(unix)]
+#[test]
+fn reading_the_unmerged_entries_enters_no_repository() {
+    let fixture = Fixture::created("unmerged-read-repository");
+    let recorded = |key: &str, marker: &Path| -> (Slot, PathBuf) {
+        let slot = fixture.add_task(&mut NoHooks, key, 1);
+        let checkout = fixture.manager.slot_path(&slot);
+        let commit = a_repository_with_the_planted_filter(&checkout.join("vendored"), marker);
+        git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{commit},vendored"),
+            ],
+        );
+        (slot, checkout)
+    };
+
+    let plain_marker = fixture.root.join("planted-ran-by-plain-git");
+    let (_, plain) = recorded("bravo", &plain_marker);
+    let listed = git_out(
+        &plain,
+        &["diff-files", "--name-status", "--diff-filter=U", "-z"],
+    );
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert!(
+        plain_marker.exists(),
+        "plain `diff-files` starts Git inside the recorded repository, so the marker \
+         measures something"
+    );
+
+    let marker = fixture.root.join("planted-ran");
+    let (slot, checkout) = recorded("alpha", &marker);
+    assert_eq!(
+        fixture
+            .manager
+            .unresolved_conflicts(&slot)
+            .expect("the unmerged read"),
+        Vec::<String>::new()
+    );
+    let unpicked = fixture
+        .manager
+        .proposal_state(&slot, &fixture.head)
+        .expect("the proposal's state");
+    assert!(
+        matches!(unpicked, ProposalState::Unclassified { .. }),
+        "nothing was picked here: {unpicked:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "the unmerged read started no Git inside the repository: {}",
+        marker.display()
+    );
+
+    let zero = "0".repeat(fixture.head.len());
+    git_with_input(
+        &checkout,
+        &["update-index", "--index-info"],
+        format!(
+            "0 {zero}\tvendored\n160000 {} 1\tvendored\n160000 {} 2\tvendored\n\
+             160000 {} 3\tvendored\n",
+            fixture.seed, fixture.head, fixture.side
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .unresolved_conflicts(&slot)
+            .expect("the unmerged read"),
+        vec!["vendored".to_owned()],
+        "a conflict over a recorded repository is still answered by its path"
+    );
+    match fixture
+        .manager
+        .proposal_state(&slot, &fixture.head)
+        .expect("the proposal's state")
+    {
+        ProposalState::Conflict { paths } => assert_eq!(
+            paths,
+            crate::topology::paths::PathSet::Prefixes {
+                paths: vec!["vendored".into()],
+            },
+            "the proposal's state names the same path"
+        ),
+        other => panic!("a conflict over a recorded repository is a conflict: {other:?}"),
+    }
+}
+
+/// The read of a slot's unstaged changes starts Git inside no repository the
+/// index records, also where the settings on submodules ask for that look. It
+/// still sees a commit made there, also where the settings hide it.
+#[cfg(unix)]
+#[test]
+fn reading_the_unstaged_changes_enters_no_repository() {
+    let fixture = Fixture::created("unstaged-read-repository");
+    let recorded = |key: &str, marker: &Path| -> (PathBuf, String) {
+        let slot = fixture.add_task(&mut NoHooks, key, 1);
+        let checkout = fixture.manager.slot_path(&slot);
+        let commit = a_repository_with_the_planted_filter(&checkout.join("vendored"), marker);
+        let entry = format!("160000,{commit},vendored");
+        git(&checkout, &["update-index", "--add", "--cacheinfo", &entry]);
+        (checkout, commit)
+    };
+    let ignoring = |checkout: &Path, what: &str| {
+        let modules = format!(
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = {what}\n"
+        );
+        write_file(&checkout.join(".gitmodules"), modules.as_bytes());
+        git(checkout, &["add", ".gitmodules"]);
+        git(&fixture.base, &["config", "diff.ignoreSubmodules", what]);
+    };
+    let plain_status = |checkout: &Path| {
+        git(
+            checkout,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--untracked-files=all",
+            ],
+        )
+    };
+    let read = |checkout: &Path| {
+        classify(
+            EffectSiteId::Object(ObjectSite::CandidateStage),
+            &ResidueTarget::new(&fixture.base).at(checkout),
+        )
+    };
+
+    let plain_marker = fixture.root.join("planted-ran-by-plain-git");
+    let (plain, _) = recorded("bravo", &plain_marker);
+    ignoring(&plain, "none");
+    let seen = plain_status(&plain);
+    assert!(
+        plain_marker.exists(),
+        "plain `git status` starts Git inside the recorded repository, so the marker measures \
+         something: {seen}"
+    );
+
+    let marker = fixture.root.join("planted-ran");
+    let (checkout, commit) = recorded("alpha", &marker);
+    ignoring(&checkout, "none");
+    let changed_files = read(&checkout);
+    assert!(
+        !marker.exists(),
+        "the read started no Git inside the repository"
+    );
+    assert_eq!(
+        changed_files,
+        ObjectResidue::After,
+        "`git add -A` could stage nothing here"
+    );
+
+    // Neither command reads a file of the repository, so neither runs the filter.
+    let vendored = checkout.join("vendored");
+    let next = git(
+        &vendored,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=tests@upstroke.local",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            &commit,
+            "-m",
+            "two",
+        ],
+    );
+    git(&vendored, &["update-ref", "HEAD", &next]);
+    ignoring(&checkout, "all");
+    let new_commit = read(&checkout);
+    assert!(!marker.exists(), "nor did the read of the new commit");
+    assert_ne!(
+        new_commit,
+        ObjectResidue::After,
+        "a commit the index does not record is not staged yet"
+    );
+    let hidden = plain_status(&checkout);
+    assert!(
+        !hidden.contains("M vendored"),
+        "plain `git status` leaves that commit out, so the settings hide something: {hidden}"
+    );
+}
+
+/// `candidate_diff` shows a submodule's change whatever the repository's
+/// settings would hide: the removal and the addition of an entry of mode
+/// 160000, between two trees written with plain Git, under a gitmodules file
+/// that says `ignore = all`, under `diff.ignoreSubmodules` set to `all`, and
+/// under `diff.submodule` set to `log` and then to `diff`. Each row starts
+/// with the settings of the others unset.
+#[test]
+fn the_candidate_diff_shows_a_submodules_change_whatever_the_settings_hide() {
+    let fixture = Fixture::created("candidate-diff-submodule");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let trees = |gitmodules: &str| -> (String, String) {
+        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
+        git(&checkout, &["add", ".gitmodules"]);
+        git(
+            &checkout,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},vendored", fixture.seed),
+            ],
+        );
+        let with = git(&checkout, &["write-tree"]);
+        git(&checkout, &["update-index", "--force-remove", "vendored"]);
+        (with, git(&checkout, &["write-tree"]))
+    };
+    let plain = "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n";
+    let ignored =
+        "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n";
+    for (what, gitmodules, setting) in [
+        ("the gitmodules file says `ignore = all`", ignored, None),
+        (
+            "`diff.ignoreSubmodules` is `all`",
+            plain,
+            Some(("diff.ignoreSubmodules", "all")),
+        ),
+        (
+            "`diff.submodule` is `log`",
+            plain,
+            Some(("diff.submodule", "log")),
+        ),
+        (
+            "`diff.submodule` is `diff`",
+            plain,
+            Some(("diff.submodule", "diff")),
+        ),
+    ] {
+        for key in ["diff.ignoreSubmodules", "diff.submodule"] {
+            let unset = git_out(&fixture.base, &["config", "--unset-all", key]);
+            assert!(
+                matches!(unset.status.code(), Some(0 | 5)),
+                "{what}: unsetting {key}: {unset:?}"
+            );
+        }
+        if let Some((key, value)) = setting {
+            git(&fixture.base, &["config", key, value]);
+        }
+        let (with, without) = trees(gitmodules);
+        for (direction, from, to, line) in [
+            ("the removal", &with, &without, "deleted file mode 160000"),
+            ("the addition", &without, &with, "new file mode 160000"),
+        ] {
+            let hidden = git(&checkout, &["diff", from, to, "--"]);
+            assert!(
+                !hidden.contains(line),
+                "{what}, {direction}: plain `git diff` leaves `{line}` out, so the setting \
+                 hides something: {hidden}"
+            );
+            let diff = fixture
+                .manager
+                .candidate_diff(&slot, from, to)
+                .expect("the candidate diff");
+            assert!(diff.contains(line), "{what}, {direction}: {diff}");
+        }
+    }
+}
+
+/// `changed_paths` names a submodule's change whatever the repository's
+/// settings would hide, as the candidate diff shows it: a base that holds an
+/// entry of mode 160000 and a gitmodules file, against an index that no longer
+/// holds the entry, and a base without the entry against an index that holds
+/// it, all written with plain Git, under a gitmodules file that says `ignore =
+/// all` and then under `diff.ignoreSubmodules` set to `all`.
+#[test]
+fn the_changed_paths_name_a_submodules_change_whatever_the_settings_hide() {
+    let fixture = Fixture::created("changed-paths-submodule");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    let entry = format!("160000,{},vendored", fixture.seed);
+    let add_the_entry = || {
+        git(
+            &checkout,
+            &["update-index", "--add", "--cacheinfo", entry.as_str()],
+        );
+    };
+    let remove_the_entry = || {
+        git(&checkout, &["update-index", "--force-remove", "vendored"]);
+    };
+    let commit_the_index = |message: &str| -> String {
+        let tree = git(&checkout, &["write-tree"]);
+        git(
+            &checkout,
+            &[
+                "-c",
+                "user.name=upstroke tests",
+                "-c",
+                "user.email=tests@upstroke.local",
+                "commit-tree",
+                &tree,
+                "-m",
+                message,
+            ],
+        )
+    };
+    for (what, gitmodules, setting) in [
+        (
+            "the gitmodules file says `ignore = all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n\tignore = all\n",
+            None,
+        ),
+        (
+            "`diff.ignoreSubmodules` is `all`",
+            "[submodule \"vendored\"]\n\tpath = vendored\n\turl = ./vendored\n",
+            Some("all"),
+        ),
+    ] {
+        if let Some(value) = setting {
+            git(&fixture.base, &["config", "diff.ignoreSubmodules", value]);
+        }
+        let named = |direction: &str, base: &str| {
+            let hidden = git(&checkout, &["diff", "--cached", "--name-status", base]);
+            assert!(
+                !hidden.contains("vendored"),
+                "{what}, {direction}: plain `git diff --cached --name-status` leaves the path \
+                 out, so the setting hides something: {hidden}"
+            );
+            let captured = fixture
+                .manager
+                .changed_paths(&slot, base)
+                .expect("the changed paths");
+            let paths: Vec<&str> = captured
+                .prefixes()
+                .expect("decoded")
+                .iter()
+                .map(GitPath::as_str)
+                .collect();
+            assert_eq!(paths, vec!["vendored"], "{what}, {direction}");
+        };
+        write_file(&checkout.join(".gitmodules"), gitmodules.as_bytes());
+        git(&checkout, &["add", ".gitmodules"]);
+        add_the_entry();
+        let holding = commit_the_index("a base that holds the entry");
+        remove_the_entry();
+        named("the removed entry", &holding);
+        let lacking = commit_the_index("a base without the entry");
+        add_the_entry();
+        named("the added entry", &lacking);
+        remove_the_entry();
+    }
+}
+
+/// The switches for the filters and the merge drivers, from the names the
+/// configuration lists ([`configured_program_switches`]): a filter's
+/// four and a merge driver's one, once for each program whatever keys name it
+/// and in a stable order, its name read whole between the key's first and last
+/// dot; nothing for a key with one dot or of another section; and a refusal
+/// naming the key for a name with an equals sign, which `-c` cannot carry.
+/// Pure, so pinned on every platform.
+#[test]
+fn the_switches_name_each_filter_and_driver_once_and_refuse_an_equals_sign() {
+    let filter = |name: &str| -> Vec<String> {
+        ["process=", "clean=", "smudge=", "required=false"]
+            .iter()
+            .flat_map(|setting| ["-c".to_owned(), format!("filter.{name}.{setting}")])
+            .collect()
+    };
+    let driver = |name: &str| -> Vec<String> {
+        vec![
+            "-c".to_owned(),
+            format!(
+                "merge.{name}.driver=git merge-file -L ours -L base -L theirs \
+                 --marker-size=%L %A %O %B || exit 1"
+            ),
+        ]
+    };
+    let switches = |names: &[u8]| -> Vec<String> {
+        configured_program_switches(names, &["filter", "merge"])
+            .expect("every name here can be switched off")
+            .into_iter()
+            .map(|switch| switch.into_string().expect("a UTF-8 switch"))
+            .collect()
+    };
+
+    assert_eq!(
+        switches(b"filter.lfs.clean\0filter.lfs.smudge\0filter.lfs.process\0filter.lfs.required\0"),
+        filter("lfs"),
+        "several keys of one filter give its four switches once"
+    );
+    assert_eq!(
+        switches(
+            b"merge.Our Driver.name\0filter.a.b.c.clean\0merge.Our Driver.driver\0\
+              filter..smudge\0filter.a.b.c.smudge\0"
+        ),
+        [filter(""), filter("a.b.c"), driver("Our Driver")].concat(),
+        "a name with dots, a name with a space and capitals and an empty name are each read \
+         whole and switched off once"
+    );
+    assert_eq!(
+        switches(
+            b"merge.conflictstyle\0merge.default\0filter.x\0core.hookspath\0\
+              diff.planted.textconv\0remote.origin.url\0\0"
+        ),
+        Vec::<String>::new(),
+        "a key with one dot and a key of another section name no program"
+    );
+    assert_eq!(switches(b""), Vec::<String>::new(), "nothing is listed");
+
+    for (names, key) in [
+        (&b"core.bare\0filter.a=b.clean\0"[..], "filter.a=b.clean"),
+        (&b"merge.=.driver\0"[..], "merge.=.driver"),
+    ] {
+        match configured_program_switches(names, &["filter", "merge"]) {
+            Err(UpstrokeError::Refused { message }) => {
+                assert!(
+                    message.contains(&format!("`{key}`")),
+                    "the refusal names the key: {message}"
+                );
+                assert!(
+                    message.contains("equals sign") && message.contains("rename"),
+                    "and says why the name cannot be switched off and to rename it: {message}"
+                );
+            }
+            other => panic!("a name with an equals sign is refused: {other:?}"),
+        }
+    }
+}
+
+/// The five hook events a command of the engine can reach, in the order the
+/// switches name them.
+const HOOK_EVENTS: [&str; 5] = [
+    "post-checkout",
+    "post-index-change",
+    "reference-transaction",
+    "prepare-commit-msg",
+    "post-commit",
+];
+
+/// The arguments an answer about configured hooks begins with, whatever the
+/// configuration names: each of [`HOOK_EVENTS`] switched off.
+fn events_switched_off() -> Vec<String> {
+    HOOK_EVENTS
+        .iter()
+        .flat_map(|event| ["-c".to_owned(), format!("hook.{event}.enabled=false")])
+        .collect()
+}
+
+/// The switches for the hooks the configuration names
+/// ([`configured_program_switches`] asked for `hook`): the five events first,
+/// also where nothing is named, and then one switch for each hook, once
+/// whatever keys name it, its name read whole between the key's first and last
+/// dot. A key with one dot, a key of another section and a key of a section
+/// that was not asked for give nothing, an equals sign in the name included;
+/// a hook's own name with an equals sign is refused by its key. Pure, so
+/// pinned on every platform.
+#[test]
+fn the_switches_name_each_configured_hook_once() {
+    let hook =
+        |name: &str| -> Vec<String> { vec!["-c".to_owned(), format!("hook.{name}.enabled=false")] };
+    let answer = |names: &[u8], sections: &[&'static str]| -> Vec<String> {
+        configured_program_switches(names, sections)
+            .expect("every name asked about here can be switched off")
+            .into_iter()
+            .map(|switch| switch.into_string().expect("a UTF-8 switch"))
+            .collect()
+    };
+
+    assert_eq!(
+        answer(b"", &["hook"]),
+        events_switched_off(),
+        "the events are switched off where the configuration names nothing"
+    );
+    assert_eq!(
+        answer(
+            b"hook.lint.command\0hook.My Hook.event\0hook.lint.event\0hook.a.b.c.command\0\
+              hook..command\0",
+            &["hook"]
+        ),
+        [
+            events_switched_off(),
+            hook(""),
+            hook("My Hook"),
+            hook("a.b.c"),
+            hook("lint")
+        ]
+        .concat(),
+        "an empty name, a name with a space and capitals and a name with dots are each read \
+         whole, and a hook two keys name is switched off once"
+    );
+    assert_eq!(
+        answer(
+            b"hook.jobs\0hooks.lint.command\0filter.lfs.clean\0filter.a=b.clean\0\
+              merge.ours.driver\0merge.=.driver\0core.hookspath\0\0",
+            &["hook"]
+        ),
+        events_switched_off(),
+        "a key with one dot and a key of another section name no hook"
+    );
+    match configured_program_switches(b"core.bare\0hook.a=b.command\0", &["hook"]) {
+        Err(UpstrokeError::Refused { message }) => assert!(
+            message.contains("`hook.a=b.command`")
+                && message.contains("a hook whose name contains an equals sign")
+                && message.contains("rename the hook"),
+            "the refusal names the key, says why the hook cannot be switched off and to \
+             rename it: {message}"
+        ),
+        other => panic!("a hook's name with an equals sign is refused: {other:?}"),
+    }
+
+    let one_of_each = b"merge.ours.driver\0hook.lint.command\0filter.lfs.clean\0";
+    let filters_and_drivers = answer(one_of_each, &["filter", "merge"]);
+    let (filter, driver) = filters_and_drivers.split_at(8);
+    assert_eq!(
+        answer(one_of_each, &["filter", "hook", "merge"]),
+        [
+            events_switched_off(),
+            filter.to_vec(),
+            hook("lint"),
+            driver.to_vec()
+        ]
+        .concat(),
+        "asked for all three, a filter, a hook and a merge driver each give theirs"
+    );
+    assert_eq!(
+        answer(
+            b"hook.lint.command\0hook.a=b.command\0",
+            &["filter", "merge"]
+        ),
+        Vec::<String>::new(),
+        "asked for filters and merge drivers alone, a hook's key gives nothing"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut wanted: Vec<OsString> = events_switched_off()
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        wanted.push(OsString::from("-c"));
+        wanted.push(OsString::from_vec(b"hook.\xff.enabled=false".to_vec()));
+        assert_eq!(
+            configured_program_switches(b"hook.\xff.command\0", &["hook"])
+                .expect("a name that is no UTF-8 can be switched off on Unix"),
+            wanted,
+            "a name's bytes are kept as they are"
+        );
+    }
+}
+
+/// Every command of the manager that can reach a hook has the configured
+/// hooks switched off, and no other command is changed. With one hook in the
+/// managed base's configuration, set after the manager was derived, the
+/// arguments [`WorkspaceManager::command`] gives a command are what it is
+/// started with, and between those every command has and its own stand: for
+/// `add -A` in a slot and for `update-ref` and `worktree add` at the base, the
+/// five events and then the hook by its name; for `rev-parse` in the slot and
+/// for `worktree list` and `for-each-ref` at the base, nothing. The names a
+/// machine's own configuration gives may stand there too, so the hook's switch
+/// is looked for among them; at the base they are hooks alone. The base is
+/// named as the manager spells it, because a temporary directory can have a
+/// second spelling. `worktree` is still seen as the command behind the
+/// switches: its environment goes without [`INDEX_SELECTOR`], and that of
+/// `update-ref` does not.
+#[test]
+fn every_command_that_can_reach_a_hook_switches_the_configured_ones_off() {
+    let fixture = Fixture::created("hook-switches-by-command");
+    let base = fixture.manager.base();
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    git(base, &["config", "hook.mine.command", "true"]);
+    git(base, &["config", "hook.mine.event", "post-commit"]);
+
+    let argv = |args: &[&str]| -> Vec<OsString> { args.iter().map(OsString::from).collect() };
+    let put_between = |cwd: &Path, args: &[&str]| -> Vec<String> {
+        let plain = fixture.manager.command(cwd, &argv(args));
+        let plain: Vec<&OsStr> = plain.get_args().collect();
+        let prepared = fixture
+            .manager
+            .prepared(cwd, &argv(args))
+            .expect("no name here stops a command");
+        let prepared: Vec<&OsStr> = prepared.get_args().collect();
+        let (every_commands, own) = plain.split_at(plain.len() - args.len());
+        assert!(
+            prepared.starts_with(every_commands) && prepared.ends_with(own),
+            "`git {}` is started with {prepared:?}, and every command has {every_commands:?}",
+            args.join(" ")
+        );
+        prepared[every_commands.len()..prepared.len() - own.len()]
+            .iter()
+            .map(|switch| switch.to_str().expect("a UTF-8 switch").to_owned())
+            .collect()
+    };
+
+    for (cwd, args) in [
+        (checkout.as_path(), &["add", "-A"][..]),
+        (base, &["update-ref", "refs/heads/moved", "HEAD"][..]),
+        (base, &["worktree", "add", "--detach", "beside"][..]),
+    ] {
+        let what = args.join(" ");
+        let switches = put_between(cwd, args);
+        assert!(
+            switches.starts_with(&events_switched_off()),
+            "`git {what}`: the events come first: {switches:?}"
+        );
+        let named: Vec<&[String]> = switches[2 * HOOK_EVENTS.len()..].chunks(2).collect();
+        assert!(
+            named.contains(&&["-c".to_owned(), "hook.mine.enabled=false".to_owned()][..]),
+            "`git {what}`: the hook is switched off by its name: {switches:?}"
+        );
+        assert!(
+            cwd != base
+                || named
+                    .iter()
+                    .all(|switch| switch.len() == 2 && switch[1].starts_with("hook.")),
+            "`git {what}`: at the base hooks alone are switched off: {switches:?}"
+        );
+    }
+    for (cwd, args) in [
+        (checkout.as_path(), &["rev-parse", "HEAD"][..]),
+        (base, &["worktree", "list", "--porcelain"][..]),
+        (base, &["for-each-ref", "refs/heads"][..]),
+    ] {
+        assert_eq!(
+            put_between(cwd, args),
+            Vec::<String>::new(),
+            "`git {}` reaches no hook and is started as it is",
+            args.join(" ")
+        );
+    }
+
+    let goes_without_the_selector = |args: &[&str]| -> bool {
+        fixture
+            .manager
+            .prepared(base, &argv(args))
+            .expect("no name here stops a command")
+            .get_envs()
+            .any(|(name, value)| name == OsStr::new(INDEX_SELECTOR) && value.is_none())
+    };
+    assert!(
+        goes_without_the_selector(&["worktree", "add", "--detach", "beside"]),
+        "a `git worktree` command at the base goes without {INDEX_SELECTOR}"
+    );
+    assert!(
+        !goes_without_the_selector(&["update-ref", "refs/heads/moved", "HEAD"]),
+        "and `git update-ref` keeps the one it inherits"
+    );
+}
+
+/// A hook whose name holds an equals sign, which no switch can carry, stops
+/// each command that could run it before Git does anything, on every version
+/// of Git, and stops no other. With a hook `a=b` in the managed base's
+/// configuration: a ref's move is refused and the ref stands where it stood; a
+/// slot's add is refused, after the tries a failed add is given, and nothing
+/// stands at its path; in a slot made before, the staging is refused and the
+/// index holds the bytes it held, and so is a proposal's pick, and the slot's
+/// head stands. Each refusal names the key. The read of the refs succeeds, and
+/// with a filter `a=b` in the hook's place so does the ref's move, because at
+/// the base a filter's name is not asked about.
+#[test]
+fn a_hook_named_with_an_equals_sign_stops_the_commands_that_could_run_it() {
+    let fixture = Fixture::created("hook-equals-sign");
+    let manager = &fixture.manager;
+    let base = &fixture.base;
+    let made = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = manager.slot_path(&made);
+    write_file(&checkout.join("beside.txt"), b"untracked\n");
+    let index = PathBuf::from(git(
+        &checkout,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ));
+    let index_before = fs::read(&index).expect("the slot's index");
+    let slot_head = git(&checkout, &["rev-parse", "HEAD"]);
+    let namespace = format!("{RUN_REF_ROOT}/run-1/integration");
+    let moved = format!("{namespace}/head");
+    git(base, &["update-ref", &moved, &fixture.seed]);
+    let unmade = fixture.task("bravo", 1);
+    manager
+        .write_intent(&mut NoHooks, &unmade)
+        .expect("the intent");
+
+    git(base, &["config", "hook.a=b.command", "true"]);
+    let move_the_ref = || {
+        manager.compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &moved,
+            &fixture.seed,
+            &fixture.head,
+        )
+    };
+    let refused = |what: &str, outcome: Result<(), UpstrokeError>| {
+        let message = match outcome {
+            Err(
+                UpstrokeError::Refused { message } | UpstrokeError::RegistryRefused { message },
+            ) => message,
+            other => panic!("{what} is refused: {other:?}"),
+        };
+        assert!(
+            message.contains("`hook.a=b.command`") && message.contains("rename the hook"),
+            "{what}: the refusal names the key: {message}"
+        );
+    };
+
+    refused("the ref's move", move_the_ref());
+    assert_eq!(
+        manager
+            .refs_under(&namespace)
+            .expect("the read of the refs"),
+        vec![(moved.clone(), fixture.seed.clone())],
+        "the ref stands where it stood, and the read of the refs is not stopped"
+    );
+    refused(
+        "the slot's add",
+        manager
+            .add_worktree(&mut NoHooks, &unmade, &fixture.head)
+            .map(|_| ()),
+    );
+    assert!(
+        !manager.slot_path(&unmade).exists(),
+        "nothing stands at the path of the slot that was not made"
+    );
+    refused(
+        "the staging",
+        manager
+            .candidate_stage(&mut NoHooks, &made, &[])
+            .map(|_| ()),
+    );
+    assert_eq!(
+        fs::read(&index).expect("the slot's index"),
+        index_before,
+        "the slot's index holds the bytes it held"
+    );
+    refused(
+        "the proposal's pick",
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &made, &fixture.side)
+            .map(|_| ()),
+    );
+    assert_eq!(
+        git(&checkout, &["rev-parse", "HEAD"]),
+        slot_head,
+        "the slot's head stands where it stood"
+    );
+
+    git(base, &["config", "--unset", "hook.a=b.command"]);
+    git(base, &["config", "filter.a=b.clean", "cat"]);
+    move_the_ref().expect("a filter's name stops no command at the managed base");
+    assert_eq!(
+        manager
+            .refs_under(&namespace)
+            .expect("the read of the refs"),
+        vec![(moved, fixture.head.clone())],
+        "the ref has moved"
+    );
+}
+
+/// `git worktree add` runs with the configured hooks switched off by name, on
+/// every version of Git: a program Git starts inherits what `-c` set, so the
+/// add itself shows its switches. A commit puts one file under the filter
+/// `probe`, whose smudge command appends the answer of `git config --get
+/// hook.mine.enabled` to a file outside the repository and copies its input.
+/// A slot added at that commit leaves `false` there while the configuration
+/// names the hook `mine`, and an empty file once it does not. The same run
+/// shows that the filters stay on at the managed base.
+#[cfg(unix)]
+#[test]
+fn a_worktree_add_runs_with_the_configured_hooks_switched_off() {
+    let fixture = Fixture::created("add-hook-switches");
+    let base = &fixture.base;
+    git(base, &["checkout", "-q", "--detach", &fixture.head]);
+    write_file(&base.join(".gitattributes"), b"probed filter=probe\n");
+    write_file(&base.join("probed"), b"probed\n");
+    git(base, &["add", "--", ".gitattributes", "probed"]);
+    git(base, &["commit", "-q", "-m", "a file under a filter"]);
+    let commit = git(base, &["rev-parse", "HEAD"]);
+    git(base, &["checkout", "-q", "main"]);
+
+    let answers = fixture.root.join("answers");
+    git(
+        base,
+        &[
+            "config",
+            "filter.probe.smudge",
+            &format!(
+                "git config --get hook.mine.enabled >> '{}'; cat",
+                answers.display()
+            ),
+        ],
+    );
+    git(base, &["config", "hook.mine.command", "true"]);
+    git(base, &["config", "hook.mine.event", "post-commit"]);
+    task_slot_at(&fixture, "alpha", &commit);
+    let answered = fs::read_to_string(&answers).expect("the smudge command ran");
+    assert!(
+        answered.lines().next().is_some() && answered.lines().all(|line| line == "false"),
+        "the hook is switched off in every program the add starts: {answered:?}"
+    );
+
+    super::fixture::remove_file(&answers);
+    git(base, &["config", "--remove-section", "hook.mine"]);
+    task_slot_at(&fixture, "bravo", &commit);
+    assert_eq!(
+        fs::read_to_string(&answers).expect("the smudge command ran"),
+        "",
+        "a hook the configuration does not name gets no switch"
+    );
+}
+
+/// Configure the hook `name` for `event` in the managed base: it appends the
+/// event's name to `marker`.
+#[cfg(unix)]
+fn configure_hook(fixture: &Fixture, name: &str, event: &str, marker: &Path) {
+    let command = format!("echo {event} >> '{}'; :", marker.display());
+    for (key, value) in [("event", event), ("command", command.as_str())] {
+        git(
+            &fixture.base,
+            &["config", &format!("hook.{name}.{key}"), value],
+        );
+    }
+}
+
+/// No hook the configuration names runs for a command of the engine. One is
+/// configured for each of [`HOOK_EVENTS`] and appends its event's name to a
+/// marker outside the repository. Its own name differs from the event's,
+/// because Git 2.55 refuses a hook that is named like an event. Through the
+/// manager two slots are added, a change is staged and written as a
+/// candidate's commit, a ref is created, moved and deleted, and a proposal is
+/// picked: the marker does not exist afterwards. Then plain Git, in the same
+/// repository, stages a file, commits it, adds a worktree and moves a ref: the
+/// marker holds all five events.
+///
+/// Before 2.54 Git runs no configured hook, the marker never exists, and this
+/// test shows nothing about the switches;
+/// [`every_command_that_can_reach_a_hook_switches_the_configured_ones_off`]
+/// and [`a_worktree_add_runs_with_the_configured_hooks_switched_off`] show
+/// them on every version.
+#[cfg(unix)]
+#[test]
+fn no_configured_hook_runs_for_an_engine_command() {
+    let fixture = Fixture::created("engine-runs-no-hook");
+    let manager = &fixture.manager;
+    let base = &fixture.base;
+    let marker = fixture.root.join("hooks-ran");
+    for event in HOOK_EVENTS {
+        configure_hook(&fixture, &format!("on-{event}"), event, &marker);
+    }
+
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    write_file(
+        &manager.slot_path(&slot).join("change.txt"),
+        b"the candidate's change\n",
+    );
+    manager
+        .candidate_stage(&mut NoHooks, &slot, &[])
+        .expect("the staging");
+    let tree = manager
+        .candidate_write_tree(&mut NoHooks, &slot)
+        .expect("the tree");
+    let candidate = manager
+        .candidate_commit_tree(&mut NoHooks, &tree, &fixture.head, "a candidate")
+        .expect("the commit");
+    let candidates = format!("{RUN_REF_ROOT}/run-1/candidates/kalpha/1");
+    manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateCandidates,
+            &candidates,
+            &fixture.head,
+        )
+        .expect("the ref is created");
+    manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &candidates,
+            &fixture.head,
+            &candidate,
+        )
+        .expect("the ref moves");
+    manager
+        .delete_ref_expected_old(
+            &mut NoHooks,
+            RefSite::DeleteCandidatesRef,
+            &candidates,
+            &candidate,
+        )
+        .expect("the ref is deleted");
+    let staging = fixture.add_task(&mut NoHooks, "bravo", 1);
+    manager
+        .proposal_cherry_pick(&mut NoHooks, &staging, &fixture.side)
+        .expect("the pick");
+    assert!(
+        !marker.exists(),
+        "a configured hook ran for the engine: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+
+    write_file(&base.join("plain.txt"), b"plain Git's own\n");
+    git(base, &["add", "--", "plain.txt"]);
+    git(base, &["commit", "-q", "-m", "plain Git's own"]);
+    let beside = fixture.root.join("plain-worktree");
+    git(
+        base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &beside.to_string_lossy(),
+        ],
+    );
+    git(base, &["update-ref", "refs/heads/plain", "HEAD"]);
+    if git_version() < (2, 54) {
+        assert!(
+            !marker.exists(),
+            "Git before 2.54 runs no configured hook: {}",
+            fs::read_to_string(&marker).unwrap_or_default()
+        );
+        return;
+    }
+    let ran = fs::read_to_string(&marker).expect("the hooks ran for plain Git");
+    let ran: std::collections::BTreeSet<&str> = ran.lines().collect();
+    assert_eq!(
+        ran,
+        HOOK_EVENTS.into_iter().collect(),
+        "each of the five hooks runs for plain Git"
+    );
+}
+
+/// The limit [`HOOK_EVENTS_SWITCHED_OFF`] states, held by a hook that only a
+/// new worktree's configuration names. The managed base's configuration
+/// includes a file on the condition that the Git directory lies below the
+/// repository's `worktrees`, and that file names a hook for post-index-change,
+/// which appends to a marker. So the read of the names at the base, before the
+/// add, answers none, and the add itself reaches the hook. On Git 2.54 the
+/// hook runs then. From 2.55 on the event is switched off and it does not, and
+/// before 2.54 Git runs no configured hook. In the slot that was made, Git
+/// reads the hook's name on every version, and an add by plain Git runs the
+/// hook from 2.54 on.
+#[cfg(unix)]
+#[test]
+fn a_hook_only_the_new_worktree_names_runs_in_no_add_from_git_2_55_on() {
+    let fixture = Fixture::created("hook-named-by-a-new-worktree");
+    let base = &fixture.base;
+    let marker = fixture.root.join("late-hook-ran");
+    let included = fixture.root.join("included");
+    let included_name = included.to_string_lossy();
+    for (key, value) in [
+        ("hook.late.event", "post-index-change".to_owned()),
+        (
+            "hook.late.command",
+            format!("echo ran >> '{}'; :", marker.display()),
+        ),
+    ] {
+        git(base, &["config", "--file", &included_name, key, &value]);
+    }
+    let worktrees = fixture.manager.common_git_dir().join("worktrees");
+    git(
+        base,
+        &[
+            "config",
+            &format!("includeIf.gitdir:{}/.path", worktrees.display()),
+            &included_name,
+        ],
+    );
+    let named = |directory: &Path| -> String {
+        let output = git_out(directory, &["config", "--get", "hook.late.event"]);
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    assert_eq!(named(base), "", "the base's configuration names no hook");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    assert_eq!(
+        marker.exists(),
+        git_version() == (2, 54),
+        "on Git 2.54 alone the hook runs while the engine adds the worktree that names it"
+    );
+    assert_eq!(
+        named(&fixture.manager.slot_path(&slot)),
+        "post-index-change",
+        "the slot's configuration names the hook"
+    );
+
+    if marker.exists() {
+        super::fixture::remove_file(&marker);
+    }
+    let beside = fixture.root.join("plain-worktree");
+    git(
+        base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &beside.to_string_lossy(),
+        ],
+    );
+    assert_eq!(
+        marker.exists(),
+        git_version() >= (2, 54),
+        "plain Git's add runs the hook from 2.54 on"
+    );
+}
+
+/// No hook of the user's runs in the Git that `git worktree add` starts, also
+/// when `core.unsetEnvVars` names `GIT_CONFIG_PARAMETERS`. Git for Windows then
+/// takes that variable, and every `-c` switch with it, out of its environment
+/// before it starts `git reset --hard` in the new worktree. The setting stands
+/// in the repository's configuration, which outranks the user's. A hook file
+/// for post-index-change leaves a file beside itself.
+///
+/// The engine's add leaves none. The control is the same command without its one
+/// switch: there the hook runs. With the setting gone as well it does not, so it
+/// is the setting that lets it run.
+#[cfg(windows)]
+#[test]
+fn a_users_list_of_unset_variables_takes_no_switch_from_an_engine_add() {
+    let fixture = Fixture::created("unset-env-vars");
+    let manager = &fixture.manager;
+    let base = manager.base();
+    let hooks = manager.common_git_dir().join("hooks");
+    let ran = hooks.join("post-index-change.ran");
+    write_file(
+        &hooks.join("post-index-change"),
+        b"#!/bin/sh\necho ran >> \"$0.ran\"\n",
+    );
+    git(
+        base,
+        &["config", "core.unsetEnvVars", "GIT_CONFIG_PARAMETERS"],
+    );
+
+    fixture.add_task(&mut NoHooks, "alpha", 1);
+    assert!(!ran.exists(), "the hook ran for the engine's add");
+
+    let add_without_the_switch = |beside: &str| {
+        let own = ["worktree", "add", "--detach", beside].map(OsString::from);
+        let command = manager
+            .prepared(base, &own)
+            .expect("no name here stops a command");
+        let mut args: Vec<&str> = command
+            .get_args()
+            .map(|arg| arg.to_str().expect("a UTF-8 argument"))
+            .collect();
+        let at = args
+            .windows(2)
+            .position(|pair| pair == ["-c", "core.unsetEnvVars=PERL5LIB"])
+            .expect("the engine's command carries the switch");
+        args.drain(at..at + 2);
+        git(base, &args);
+    };
+    add_without_the_switch("../beside-1");
+    assert!(
+        ran.exists(),
+        "without the switch the setting takes the engine's `-c` switches away"
+    );
+    super::fixture::remove_file(&ran);
+    git(base, &["config", "--unset", "core.unsetEnvVars"]);
+    add_without_the_switch("../beside-2");
+    assert!(!ran.exists(), "without the setting the hook is off");
+}
+
+/// One input [`a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver`]
+/// picks: a file, and its bytes at the base, on our side and on theirs.
+#[cfg(unix)]
+struct PickInput {
+    file: &'static str,
+    base: &'static [u8],
+    ours: &'static [u8],
+    theirs: &'static [u8],
+}
+
+/// Both sides change `lines.txt` in different lines, `same.txt` in the same
+/// line, and `binary.bin`, which holds a NUL byte.
+#[cfg(unix)]
+const PICK_INPUTS: [PickInput; 3] = [
+    PickInput {
+        file: "lines.txt",
+        base: b"1\n2\n3\n4\n5\n6\n7\n",
+        ours: b"one\n2\n3\n4\n5\n6\n7\n",
+        theirs: b"1\n2\n3\n4\n5\n6\nseven\n",
+    },
+    PickInput {
+        file: "same.txt",
+        base: b"base\n",
+        ours: b"ours\n",
+        theirs: b"theirs\n",
+    },
+    PickInput {
+        file: "binary.bin",
+        base: b"\0base\n",
+        ours: b"\0ours\n",
+        theirs: b"\0theirs\n",
+    },
+];
+
+/// Each of [`PICK_INPUTS`] as `(file, ours, theirs)`: two commits on one base
+/// that holds every input's file, each changing that file alone, made in the
+/// managed base with plain Git before anything names a program.
+#[cfg(unix)]
+fn pick_inputs(fixture: &Fixture) -> Vec<(&'static str, String, String)> {
+    let base = &fixture.base;
+    let commit = |parent: &str, files: &[(&str, &[u8])]| -> String {
+        git(base, &["checkout", "-q", "--detach", parent]);
+        for &(file, bytes) in files {
+            write_file(&base.join(file), bytes);
+            git(base, &["add", "--", file]);
+        }
+        git(base, &["commit", "-q", "-m", "a pick input"]);
+        git(base, &["rev-parse", "HEAD"])
+    };
+    let at_base: Vec<(&str, &[u8])> = PICK_INPUTS
+        .iter()
+        .map(|input| (input.file, input.base))
+        .collect();
+    let on = commit(&fixture.seed, &at_base);
+    let inputs = PICK_INPUTS
+        .iter()
+        .map(|input| {
+            (
+                input.file,
+                commit(&on, &[(input.file, input.ours)]),
+                commit(&on, &[(input.file, input.theirs)]),
+            )
+        })
+        .collect();
+    git(base, &["checkout", "-q", "main"]);
+    inputs
+}
+
+/// Neither pick starts a program the configuration names: not the clean, the
+/// smudge or the required setting of a filter every path is given, and not a
+/// merge driver, named once by an attribute and once by `merge.default`.
+/// `proposal_cherry_pick` picks in a staging slot and `repair_materialize` in
+/// a task's slot, each over every input of [`PICK_INPUTS`]: the different
+/// lines merge, and the same line and the NUL byte are a conflict, an error
+/// for the proposal and `Materialized::Conflict` for the repair, whose text
+/// shows Git's three-way markers. Each planted program appends a line to a
+/// marker outside the slots, and none stands after any pick. Every commit and
+/// every slot is made first: `git worktree add` runs at the managed base,
+/// where no filter and no merge driver is switched off.
+#[cfg(unix)]
+#[test]
+fn a_pick_in_a_slot_runs_no_configured_filter_and_no_merge_driver() {
+    struct Pick {
+        round: usize,
+        file: &'static str,
+        theirs: String,
+        staging: Slot,
+        staged: PathBuf,
+        repair: Slot,
+        repaired: PathBuf,
+    }
+
+    const MERGED: &[u8] = b"one\n2\n3\n4\n5\n6\nseven\n";
+    /// The lines of `same.txt`'s conflict: Git's three-way markers, labelled
+    /// as the switched-off driver labels them, around the two sides.
+    const CONFLICT: [&str; 5] = [
+        "<<<<<<< ours",
+        "ours",
+        "=======",
+        "theirs",
+        ">>>>>>> theirs",
+    ];
+    let fixture = Fixture::created("picks-run-no-program");
+    let marker = fixture.root.join("planted-ran");
+    let inputs = pick_inputs(&fixture);
+    let namings = ["an attribute", "`merge.default`"];
+    let mut picks = Vec::new();
+    for round in 0..namings.len() {
+        for (index, (file, ours, theirs)) in inputs.iter().enumerate() {
+            let staging = Slot::Staging {
+                sequence: u64::try_from(picks.len() + 1).expect("a small sequence"),
+            };
+            fixture
+                .manager
+                .write_intent(&mut NoHooks, &staging)
+                .expect("the staging intent");
+            let staged = fixture
+                .manager
+                .add_worktree(&mut NoHooks, &staging, ours)
+                .expect("the staging worktree");
+            let (repair, repaired, _) =
+                task_slot_at(&fixture, &format!("pick{round}{index}"), ours);
+            picks.push(Pick {
+                round,
+                file,
+                theirs: theirs.clone(),
+                staging,
+                staged,
+                repair,
+                repaired,
+            });
+        }
+    }
+
+    let planted =
+        |what: &str, then: &str| format!("printf '{what}\\n' >> '{}'; {then}", marker.display());
+    for (key, value) in [
+        ("filter.planted.clean", planted("clean", "cat")),
+        ("filter.planted.smudge", planted("smudge", "cat")),
+        ("filter.planted.required", "true".to_owned()),
+        ("merge.planted.driver", planted("driver", "exit 1")),
+    ] {
+        git(&fixture.base, &["config", key, &value]);
+    }
+    let attributes = fixture
+        .manager
+        .common_git_dir()
+        .join("info")
+        .join("attributes");
+    for (round, naming) in namings.iter().enumerate() {
+        if round == 0 {
+            write_file(&attributes, b"* filter=planted merge=planted\n");
+        } else {
+            write_file(&attributes, b"* filter=planted\n");
+            git(&fixture.base, &["config", "merge.default", "planted"]);
+        }
+        for pick in picks.iter().filter(|pick| pick.round == round) {
+            let what = format!("{}, the driver named by {naming}", pick.file);
+            let proposal =
+                fixture
+                    .manager
+                    .proposal_cherry_pick(&mut NoHooks, &pick.staging, &pick.theirs);
+            let materialized =
+                fixture
+                    .manager
+                    .repair_materialize(&mut NoHooks, &pick.repair, &pick.theirs);
+            if pick.file == "lines.txt" {
+                assert!(
+                    proposal.is_ok(),
+                    "{what}: the proposal merges: {proposal:?}"
+                );
+                assert!(
+                    matches!(materialized, Ok(Materialized::Clean)),
+                    "{what}: the repair merges: {materialized:?}"
+                );
+                for checkout in [&pick.staged, &pick.repaired] {
+                    assert_eq!(
+                        fs::read(checkout.join(pick.file)).expect("the merged file"),
+                        MERGED,
+                        "{what}: the different lines merge in {}",
+                        checkout.display()
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(proposal, Err(UpstrokeError::Git { .. })),
+                    "{what}: the proposal's conflict is an error: {proposal:?}"
+                );
+                assert!(
+                    matches!(materialized, Ok(Materialized::Conflict)),
+                    "{what}: the repair's conflict is materialized: {materialized:?}"
+                );
+                if pick.file == "same.txt" {
+                    for checkout in [&pick.staged, &pick.repaired] {
+                        let text = fs::read_to_string(checkout.join(pick.file))
+                            .expect("the conflicted file");
+                        let lines: Vec<&str> = text.lines().collect();
+                        assert!(
+                            CONFLICT.iter().all(|line| lines.contains(line)),
+                            "{what}: the conflict in {} shows the three-way markers: {text}",
+                            checkout.display()
+                        );
+                    }
+                }
+            }
+            assert!(
+                !marker.exists(),
+                "{what}: a planted program ran: {}",
+                fs::read_to_string(&marker).unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// No read that asks whether a slot's index differs from `HEAD` starts a diff
+/// program the configuration names: not a text conversion, not a driver's
+/// external diff and not `diff.external`, each planted alone as a program that
+/// appends a line to a marker outside the slots and then says that nothing
+/// changed. In a task's slot `repair_materialize` still sees its clean pick,
+/// `index_differs_from_head` says there is a change, and `proposal_state`
+/// reports one where a `CHERRY_PICK_HEAD` stands; in a staging slot the
+/// proposal's pick succeeds; and no marker stands. From Git 2.50 on the
+/// control shows the hazard: the plain read starts the program and answers
+/// that nothing changed. Every commit and every slot is made before the first
+/// setting.
+#[cfg(unix)]
+#[test]
+fn the_index_reads_of_a_slot_start_no_configured_diff_program() {
+    let fixture = Fixture::created("index-reads-no-program");
+    let marker = fixture.root.join("planted-ran");
+    let planted = format!("printf 'ran\\n' >> '{}'; :", marker.display());
+    let ways: [&[(&str, &str)]; 3] = [
+        &[("diff.planted.textconv", &planted)],
+        &[
+            ("diff.planted.command", &planted),
+            ("diff.planted.trustExitCode", "true"),
+        ],
+        &[("diff.external", &planted), ("diff.trustExitCode", "true")],
+    ];
+    let theirs = commit_changing_a(&fixture, &fixture.head, "theirs\n", "theirs");
+    let slots: Vec<_> = (1..)
+        .zip(ways)
+        .map(|(sequence, way)| {
+            let repair = task_slot_at(&fixture, &format!("way{sequence}"), &fixture.head);
+            let staging = Slot::Staging { sequence };
+            fixture
+                .manager
+                .write_intent(&mut NoHooks, &staging)
+                .expect("the staging intent");
+            fixture
+                .manager
+                .add_worktree(&mut NoHooks, &staging, &fixture.head)
+                .expect("the staging worktree");
+            (way, repair, staging)
+        })
+        .collect();
+    let info = fixture.manager.common_git_dir().join("info");
+    write_file(&info.join("attributes"), b"* diff=planted\n");
+
+    for (way, (repair, checkout, entry), staging) in slots {
+        let (named, _) = way[0];
+        for (key, value) in way {
+            git(&fixture.base, &["config", key, value]);
+        }
+        let materialized = fixture
+            .manager
+            .repair_materialize(&mut NoHooks, &repair, &theirs);
+        assert!(
+            matches!(materialized, Ok(Materialized::Clean)),
+            "{named}: the repair's pick is a change: {materialized:?}"
+        );
+        assert!(
+            index_differs_from_head(fixture.manager.base(), &checkout).expect("the index read"),
+            "{named}: the index differs from HEAD"
+        );
+        write_file(
+            &entry.join("CHERRY_PICK_HEAD"),
+            format!("{theirs}\n").as_bytes(),
+        );
+        let state = fixture
+            .manager
+            .proposal_state(&repair, &fixture.head)
+            .expect("the classifier reads the slot");
+        assert!(
+            matches!(
+                &state,
+                ProposalState::Unclassified { detail }
+                    if detail.ends_with("the index differs from HEAD")
+            ),
+            "{named}: the picked change is no empty pick: {state:?}"
+        );
+        let proposal = fixture
+            .manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, &theirs);
+        assert!(
+            proposal.is_ok(),
+            "{named}: the proposal's pick: {proposal:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "{named}: no read of the engine starts the program"
+        );
+
+        if git_version() >= (2, 50) {
+            let plain = git_out(&checkout, &["diff", "--cached", "--quiet"]);
+            assert!(
+                plain.status.success() && marker.exists(),
+                "{named}: the plain read starts the program and takes its word: {plain:?}"
+            );
+            super::fixture::remove_file(&marker);
+        }
+        for (key, _) in way {
+            git(&fixture.base, &["config", "--unset", key]);
+        }
+    }
+}
+
+/// The engine's two picks name their strategy and the proposal signs nothing,
+/// so no setting decides either: with `commit.gpgSign` on and `gpg.program` a
+/// planted executable, the proposal's pick succeeds, its commit carries no
+/// signature and the program never ran; and with `pull.twohead` set to
+/// `ours`, which a pick without a strategy takes, the proposal's tree holds the
+/// candidate's change and the repair's materialization is
+/// `Materialized::Clean`. Every slot is made before the settings.
+#[cfg(unix)]
+#[test]
+fn the_engines_picks_take_their_strategy_and_signing_from_no_setting() {
+    let fixture = Fixture::created("picks-take-no-setting");
+    let marker = fixture.root.join("planted-ran");
+    let signer = fixture.root.join("planted-gpg");
+    let staging_at_head = |sequence: u64| -> (Slot, PathBuf) {
+        let staging = Slot::Staging { sequence };
+        fixture
+            .manager
+            .write_intent(&mut NoHooks, &staging)
+            .expect("the staging intent");
+        let checkout = fixture
+            .manager
+            .add_worktree(&mut NoHooks, &staging, &fixture.head)
+            .expect("the staging worktree at the head");
+        (staging, checkout)
+    };
+    let (signing, _) = staging_at_head(1);
+    let (twohead, twohead_checkout) = staging_at_head(2);
+    let (repair, repaired, _) = task_slot_at(&fixture, "alpha", &fixture.head);
+    executable(
+        &signer,
+        &format!(
+            "#!/bin/sh\nprintf 'gpg\\n' >> '{}'\nexit 1\n",
+            marker.display()
+        ),
+    );
+
+    git(&fixture.base, &["config", "commit.gpgSign", "true"]);
+    git(
+        &fixture.base,
+        &["config", "gpg.program", &signer.to_string_lossy()],
+    );
+    let proposal = fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &signing, &fixture.side)
+        .expect("the pick signs nothing, so the signing program fails nothing");
+    let raw = git(&fixture.base, &["cat-file", "commit", &proposal]);
+    assert!(
+        !raw.contains("gpgsig"),
+        "the proposal carries no signature: {raw}"
+    );
+    assert!(
+        !marker.exists(),
+        "the signing program ran: {}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+    git(&fixture.base, &["config", "--unset", "commit.gpgSign"]);
+
+    git(&fixture.base, &["config", "pull.twohead", "ours"]);
+    let proposal = fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &twohead, &fixture.side)
+        .expect("the pick under `pull.twohead`");
+    assert_eq!(
+        git(
+            &fixture.base,
+            &["cat-file", "-p", &format!("{proposal}:c.txt")]
+        ),
+        "side",
+        "the proposal's tree holds the candidate's change"
+    );
+    assert_eq!(
+        fs::read_to_string(twohead_checkout.join("c.txt"))
+            .ok()
+            .as_deref(),
+        Some("side\n"),
+        "and so does its checkout"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .repair_materialize(&mut NoHooks, &repair, &fixture.side)
+            .expect("the materialization under `pull.twohead`"),
+        Materialized::Clean,
+        "the repair's materialization stages the candidate's change"
+    );
+    assert_eq!(
+        fs::read_to_string(repaired.join("c.txt")).ok().as_deref(),
+        Some("side\n"),
+        "and its checkout holds it"
+    );
+}
+
+/// The bytes [`filter_brought_back`] commits `docs/a` with.
+#[cfg(unix)]
+const COMMITTED: &[u8] = b"committed\n";
+
+/// The bytes a slot of [`filter_brought_back`] writes into `docs/a`: other
+/// bytes of the same length, because Git sees a change of size without
+/// reading the file, and so without starting a filter over it.
+#[cfg(unix)]
+const REWRITTEN: &[u8] = b"rewritten\n";
+
+#[cfg(unix)]
+const _: () = assert!(COMMITTED.len() == REWRITTEN.len());
+
+/// What [`filter_brought_back`] made.
+#[cfg(unix)]
+struct BroughtBack {
+    fixture: Fixture,
+    /// Where a planted filter appends a line each time it runs: in the
+    /// fixture's root, outside every slot.
+    marker: PathBuf,
+    /// The slot made for each key, with its checkout, in the keys' order.
+    slots: Vec<(Slot, PathBuf)>,
+}
+
+/// The set-up the tests below share, made before anything names a filter.
+///
+/// A commit on the fixture's head whose `docs/.gitattributes` says `* -filter`
+/// beside `docs/a` ([`COMMITTED`]), made in the managed base with plain Git,
+/// and a task slot at that commit for each of `keys`. In each slot the slot's
+/// own files bring the filter `name` back over `docs/a`: the committed
+/// attributes file is deleted from the disk, a root `.gitattributes` says
+/// `docs/* filter=<name>`, and `docs/a` holds [`REWRITTEN`]. Measured on Git
+/// 2.43.0 and 2.54.0, the staging there runs the filter `name` over the file.
+/// Each test configures the filter itself, afterwards.
+#[cfg(unix)]
+fn filter_brought_back(tag: &str, name: &str, keys: &[&str]) -> BroughtBack {
+    let fixture = Fixture::created(tag);
+    let base = &fixture.base;
+    git(base, &["checkout", "-q", "--detach", &fixture.head]);
+    write_file(&base.join("docs").join(".gitattributes"), b"* -filter\n");
+    write_file(&base.join("docs").join("a"), COMMITTED);
+    git(base, &["add", "--", "docs"]);
+    git(
+        base,
+        &["commit", "-q", "-m", "every filter switched off in docs"],
+    );
+    let commit = git(base, &["rev-parse", "HEAD"]);
+    git(base, &["checkout", "-q", "main"]);
+    let slots = keys
+        .iter()
+        .map(|key| {
+            let (slot, checkout, _) = task_slot_at(&fixture, key, &commit);
+            let attributes = checkout.join("docs").join(".gitattributes");
+            assert!(attributes.exists(), "the slot checks the attributes out");
+            super::fixture::remove_file(&attributes);
+            write_file(
+                &checkout.join(".gitattributes"),
+                format!("docs/* filter={name}\n").as_bytes(),
+            );
+            write_file(&checkout.join("docs").join("a"), REWRITTEN);
+            (slot, checkout)
+        })
+        .collect();
+    let marker = fixture.root.join("planted-ran");
+    BroughtBack {
+        fixture,
+        marker,
+        slots,
+    }
+}
+
+#[cfg(unix)]
+impl BroughtBack {
+    /// A planted filter's command: it appends `what` to the marker and copies
+    /// its input.
+    fn planted(&self, what: &str) -> String {
+        format!("printf '{what}\\n' >> '{}'; cat", self.marker.display())
+    }
+
+    /// No planted filter has run by the end of `what`.
+    fn assert_no_filter_ran(&self, what: &str) {
+        assert!(
+            !self.marker.exists(),
+            "{what}: a planted filter ran: {}",
+            fs::read_to_string(&self.marker).unwrap_or_default()
+        );
+    }
+
+    /// `candidate_stage` with no resolution in the first slot succeeds, no
+    /// planted filter runs, and the index holds `docs/a`'s bytes as they stand
+    /// on the disk.
+    fn assert_stages_unfiltered(&self, what: &str) {
+        let (slot, checkout) = &self.slots[0];
+        self.fixture
+            .manager
+            .candidate_stage(&mut NoHooks, slot, &[])
+            .unwrap_or_else(|error| panic!("{what}: the staging failed: {error:?}"));
+        self.assert_no_filter_ran(what);
+        let staged = git_out(checkout, &["cat-file", "blob", ":docs/a"]);
+        assert!(
+            staged.status.success(),
+            "{what}: the index holds no `docs/a`: {}",
+            String::from_utf8_lossy(&staged.stderr)
+        );
+        assert_eq!(
+            staged.stdout,
+            fs::read(checkout.join("docs").join("a")).expect("the file on the disk"),
+            "{what}: the index holds the file's bytes as they stand on the disk"
+        );
+    }
+}
+
+/// Set the modification time of the file at `path` to `seconds` after the
+/// epoch, as the parent module's `age_tracked_file` sets one. This file may
+/// not name `OpenOptions`, and on Unix a handle opened for reading is enough:
+/// the file's owner may set its times.
+#[cfg(unix)]
+fn date_file(path: &Path, seconds: u64) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)),
+            )
+        })
+        .unwrap_or_else(|error| panic!("dating {}: {error}", path.display()));
+}
+
+/// **The staging runs no filter a slot's own files bring back**
+/// ([`filter_brought_back`]): `candidate_stage` with no resolution, under a
+/// clean command, under a clean command with `required` set too, and under a
+/// `process` command, each configured in the repository once its slot is
+/// made. Each staging succeeds, no planted filter runs, and the index holds
+/// `docs/a`'s bytes as they stand on the disk.
+#[cfg(unix)]
+#[test]
+fn staging_runs_no_filter_an_attribute_brings_back() {
+    for (round, (what, settings)) in [
+        ("a clean command", &["clean"][..]),
+        (
+            "a clean command with `required` set",
+            &["clean", "required"][..],
+        ),
+        ("a process command", &["process"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let set_up =
+            filter_brought_back(&format!("stage-brings-back-{round}"), "planted", &["alpha"]);
+        for setting in settings {
+            let value = if *setting == "required" {
+                "true".to_owned()
+            } else {
+                set_up.planted(setting)
+            };
+            git(
+                &set_up.fixture.base,
+                &["config", &format!("filter.planted.{setting}"), &value],
+            );
+        }
+        set_up.assert_stages_unfiltered(what);
+    }
+}
+
+/// **Writing the tree runs no filter over a file dated in the future.** With
+/// `docs/a`'s modification time in the future before the staging, `write-tree`
+/// runs the filter once more after the staging has (measured on Git 2.43.0
+/// and 2.54.0). In [`filter_brought_back`]'s slot, the file dated in 2035 and
+/// a clean command configured, `candidate_stage` and then
+/// `candidate_write_tree` succeed, no planted filter runs, and the written
+/// tree holds the file's bytes.
+#[cfg(unix)]
+#[test]
+fn writing_the_tree_runs_no_filter_over_a_file_dated_in_the_future() {
+    /// 2035-01-01T00:00:00Z.
+    const IN_2035: u64 = 2_051_222_400;
+    let set_up = filter_brought_back("write-tree-brings-back", "planted", &["alpha"]);
+    let (slot, checkout) = &set_up.slots[0];
+    let file = checkout.join("docs").join("a");
+    date_file(&file, IN_2035);
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.planted.clean", &set_up.planted("clean")],
+    );
+
+    set_up.assert_stages_unfiltered("the staging of a file dated in 2035");
+    let tree = set_up
+        .fixture
+        .manager
+        .candidate_write_tree(&mut NoHooks, slot)
+        .expect("the tree is written");
+    set_up.assert_no_filter_ran("the tree's writing");
+    let written = git_out(
+        &set_up.fixture.base,
+        &["cat-file", "blob", &format!("{tree}:docs/a")],
+    );
+    assert!(
+        written.status.success(),
+        "the written tree holds no `docs/a`: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert_eq!(
+        written.stdout,
+        fs::read(&file).expect("the file on the disk"),
+        "the written tree holds the bytes of {}",
+        file.display()
+    );
+}
+
+/// **A filter named only in the slot's own configuration is switched off.**
+/// With `extensions.worktreeConfig` on, the clean command is set with `git
+/// config --worktree` in [`filter_brought_back`]'s slot alone, which Git
+/// reads in the slot and not in the managed base. The staging succeeds and no
+/// planted filter runs.
+#[cfg(unix)]
+#[test]
+fn a_filter_named_only_in_the_slots_own_configuration_is_switched_off() {
+    let set_up = filter_brought_back("worktree-config-brings-back", "planted", &["alpha"]);
+    let (_, checkout) = &set_up.slots[0];
+    let command = set_up.planted("clean");
+    git(
+        &set_up.fixture.base,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git(
+        checkout,
+        &["config", "--worktree", "filter.planted.clean", &command],
+    );
+    assert_eq!(
+        git(checkout, &["config", "--get", "filter.planted.clean"]),
+        command,
+        "the slot's configuration names the filter"
+    );
+    assert_eq!(
+        git_out(
+            &set_up.fixture.base,
+            &["config", "--get", "filter.planted.clean"]
+        )
+        .status
+        .code(),
+        Some(1),
+        "and the managed base's does not"
+    );
+
+    set_up.assert_stages_unfiltered("the staging under the slot's own configuration");
+}
+
+/// **A name with an equals sign stops the command before Git runs it.** A
+/// filter named `a=b`, which `-c` cannot switch off, with a clean command, in
+/// [`filter_brought_back`]'s slot: `candidate_stage` is refused with a
+/// message naming the key, no planted filter runs, and the slot's index holds
+/// the bytes it held before.
+#[cfg(unix)]
+#[test]
+fn a_name_with_an_equals_sign_stops_the_command_before_git_runs() {
+    let set_up = filter_brought_back("equals-sign-brings-back", "a=b", &["alpha"]);
+    let (slot, checkout) = &set_up.slots[0];
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.a=b.clean", &set_up.planted("clean")],
+    );
+    let index = PathBuf::from(git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    ));
+    let before = fs::read(&index).expect("the slot's index");
+
+    match set_up
+        .fixture
+        .manager
+        .candidate_stage(&mut NoHooks, slot, &[])
+    {
+        Err(UpstrokeError::Refused { message }) => assert!(
+            message.contains("`filter.a=b.clean`"),
+            "the refusal names the key: {message}"
+        ),
+        other => panic!("a filter named with an equals sign refuses the staging: {other:?}"),
+    }
+    set_up.assert_no_filter_ran("the refused staging");
+    assert_eq!(
+        fs::read(&index).expect("the slot's index"),
+        before,
+        "the index {} is as it was",
+        index.display()
+    );
+}
+
+/// **A read in a slot runs no configured filter.** In two slots of
+/// [`filter_brought_back`], plain Git stages the slots' files while nothing
+/// names a filter, and `docs/a` is then dated in 2001: its content is what the
+/// index records and its time is not. With a clean command configured, plain
+/// Git's `status` in the second slot runs the filter over the file, which is
+/// the premise; `read_only_git` in the first (`ReadAt::WorkTree`), with
+/// `status --porcelain`, succeeds, runs no planted filter, and lists the file
+/// as `M  docs/a`: changed in the index against the commit, and unchanged in
+/// the work tree.
+#[cfg(unix)]
+#[test]
+fn a_read_in_a_slot_runs_no_configured_filter() {
+    /// 2001-09-09T01:46:40Z.
+    const IN_2001: u64 = 1_000_000_000;
+    let set_up = filter_brought_back("read-brings-back", "planted", &["alpha", "bravo"]);
+    for (_, checkout) in &set_up.slots {
+        git(checkout, &["add", "-A"]);
+        date_file(&checkout.join("docs").join("a"), IN_2001);
+    }
+    git(
+        &set_up.fixture.base,
+        &["config", "filter.planted.clean", &set_up.planted("clean")],
+    );
+    let (_, read) = &set_up.slots[0];
+    let (_, premise) = &set_up.slots[1];
+
+    git(premise, &["status", "--porcelain"]);
+    assert!(
+        set_up.marker.exists(),
+        "plain Git's `status` runs the filter over the file, or the read below measures nothing"
+    );
+    super::fixture::remove_file(&set_up.marker);
+
+    let output = read_only_git(
+        ReadAt::WorkTree {
+            checkout: &set_up.fixture.base,
+        },
+        read,
+        &["status", "--porcelain"],
+    )
+    .expect("the read starts");
+    assert!(
+        output.status.success(),
+        "the read succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    set_up.assert_no_filter_ran("the read");
+    let listed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        listed.lines().any(|line| line == "M  docs/a"),
+        "the file's staged change is listed, and its content is what the index records, so \
+         the read lists no change in the work tree: {listed}"
+    );
+}
+
+/// The variable naming the file an `inherited_git_config_staging_helper`
+/// child writes at its end.
+#[cfg(unix)]
+const INHERITED_GIT_CONFIG_DONE: &str = "UPSTROKE_INHERITED_GIT_CONFIG_HELPER_DONE";
+
+/// **The names are read whatever `GIT_CONFIG` is inherited.** An inherited
+/// `GIT_CONFIG` makes `git config`, alone among Git's commands, read and write
+/// only the file it names, so a read of the names that kept it would list
+/// that file's keys and not the repository's. `inherited_git_config_staging_helper`
+/// runs with the variable naming an empty file, given by its absolute path,
+/// and does what [`staging_runs_no_filter_an_attribute_brings_back`] does
+/// with a clean command, and then what
+/// [`a_read_in_a_slot_runs_no_configured_filter`] does. A test name that
+/// matches nothing succeeds too, so the helper is named by its full path and
+/// writes a file at its end, and this test asserts that the file stands. The
+/// child is given a commit identity as well: the fixture's `git config
+/// user.*` writes go into the named file, and the child's global
+/// configuration is pinned empty.
+#[cfg(unix)]
+#[test]
+fn the_names_are_read_whatever_git_config_variable_is_inherited() {
+    let tree = scratch("inherited-git-config");
+    let inherited = tree.path().join("inherited.gitconfig");
+    write_file(&inherited, b"");
+    assert!(
+        inherited.is_absolute(),
+        "the inherited file is named by an absolute path: {}",
+        inherited.display()
+    );
+    let done = tree.path().join("helper-done");
+    let status = super::fixture::run_challenged_replacement_witness_child(
+        "workspace_manager::tests::snapshots_and_diffs::inherited_git_config_staging_helper",
+        &[
+            ("GIT_CONFIG", inherited.into_os_string()),
+            (INHERITED_GIT_CONFIG_DONE, done.clone().into_os_string()),
+            ("GIT_AUTHOR_NAME", OsString::from("upstroke tests")),
+            ("GIT_AUTHOR_EMAIL", OsString::from("tests@upstroke.local")),
+            ("GIT_COMMITTER_NAME", OsString::from("upstroke tests")),
+            (
+                "GIT_COMMITTER_EMAIL",
+                OsString::from("tests@upstroke.local"),
+            ),
+        ],
+    );
+    assert!(status.success(), "the helper ended {status:?}");
+    assert!(
+        done.exists(),
+        "the helper never reached its end, so it measured nothing"
+    );
+}
+
+/// `value` as a Git configuration file spells it, for any value without a
+/// newline: in double quotes, each backslash and double quote escaped.
+#[cfg(unix)]
+fn config_quoted(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The child of [`the_names_are_read_whatever_git_config_variable_is_inherited`],
+/// under the inherited `GIT_CONFIG`. In the second and the third slot, plain
+/// Git first stages the slot's files while nothing names a filter, and
+/// `docs/a` is then dated in 2001. `git config` would write the filter's
+/// setting into the file that variable names, so the setting is appended to
+/// the repository's own configuration file as text: `git config --file` reads
+/// it back from there, and a plain `git config` lists no such name. Then the
+/// staging of [`staging_runs_no_filter_an_attribute_brings_back`] in the
+/// first slot, and the read of [`a_read_in_a_slot_runs_no_configured_filter`]
+/// with its premise: plain Git's `status` in the third slot, and
+/// `read_only_git` in the second. The file [`INHERITED_GIT_CONFIG_DONE`]
+/// names is written last, after both.
+///
+/// `#[ignore]`-guarded for the reason `REPLACEMENT_WITNESS` is.
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn inherited_git_config_staging_helper() {
+    if std::env::var_os(REPLACEMENT_WITNESS).is_none() {
+        return;
+    }
+    let done = PathBuf::from(
+        std::env::var_os(INHERITED_GIT_CONFIG_DONE).expect("the file this child writes last"),
+    );
+    assert!(
+        std::env::var_os("GIT_CONFIG").is_some(),
+        "this child inherits a `GIT_CONFIG`"
+    );
+    /// 2001-09-09T01:46:40Z.
+    const IN_2001: u64 = 1_000_000_000;
+    let set_up = filter_brought_back(
+        "inherited-git-config-staging",
+        "planted",
+        &["alpha", "bravo", "charlie"],
+    );
+    for (_, slot_checkout) in set_up.slots.iter().skip(1) {
+        git(slot_checkout, &["add", "-A"]);
+        date_file(&slot_checkout.join("docs").join("a"), IN_2001);
+    }
+    let (_, checkout) = &set_up.slots[0];
+    let command = set_up.planted("clean");
+    let config = set_up.fixture.manager.common_git_dir().join("config");
+    let mut text = fs::read(&config).expect("the repository's own configuration");
+    text.extend_from_slice(
+        format!(
+            "[filter \"planted\"]\n\tclean = {}\n",
+            config_quoted(&command)
+        )
+        .as_bytes(),
+    );
+    write_file(&config, &text);
+    assert_eq!(
+        git(
+            checkout,
+            &[
+                "config",
+                "--file",
+                &config.to_string_lossy(),
+                "--get",
+                "filter.planted.clean"
+            ]
+        ),
+        command,
+        "the repository's own configuration names the filter"
+    );
+    assert_eq!(
+        git_out(checkout, &["config", "--get", "filter.planted.clean"])
+            .status
+            .code(),
+        Some(1),
+        "and a `git config` that obeys the inherited variable lists no such name"
+    );
+
+    set_up.assert_stages_unfiltered("the staging under an inherited `GIT_CONFIG`");
+
+    let (_, read) = &set_up.slots[1];
+    let (_, premise) = &set_up.slots[2];
+    git(premise, &["status", "--porcelain"]);
+    assert!(
+        set_up.marker.exists(),
+        "plain Git's `status` runs the filter over the file under the inherited `GIT_CONFIG` \
+         too, or the read below measures nothing"
+    );
+    super::fixture::remove_file(&set_up.marker);
+
+    let output = read_only_git(
+        ReadAt::WorkTree {
+            checkout: &set_up.fixture.base,
+        },
+        read,
+        &["status", "--porcelain"],
+    )
+    .expect("the read starts");
+    assert!(
+        output.status.success(),
+        "`read_only_git` under an inherited `GIT_CONFIG` succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    set_up.assert_no_filter_ran("`read_only_git` under an inherited `GIT_CONFIG`");
+    write_file(&done, b"done\n");
+}

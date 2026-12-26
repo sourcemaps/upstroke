@@ -530,7 +530,8 @@ impl TopologyRun {
                 defers,
                 resumable: plan.session_resume
                     && assessed.outcome.session_id.is_some()
-                    && capture.unresolved.is_empty(),
+                    && capture.unresolved.is_empty()
+                    && capture.refused.is_none(),
             },
             &policy,
         );

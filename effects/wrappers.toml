@@ -3332,8 +3332,8 @@ why_not_denied = "Its one caller, `run_overlapped`, names the one operation of i
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::IO::DeviceIoControl"
-files = ["src/workspace_manager/tests.rs"]
-why_not_denied = "Only one test reaches it, through its helper `plant_foreign_reparse_point`, to set a reparse point on a directory it made, and its module has the lint allowance."
+files = ["src/workspace_manager/fixture.rs", "src/workspace_manager/tests.rs"]
+why_not_denied = "Only two tests reach it, one through the helper `junction_storing` and one through `plant_foreign_reparse_point`, each to set a reparse point on a directory that the test or its helper made, and both helpers' modules have the lint allowance."
 
 [[windows_sys.undenied_effect]]
 path = "Win32::System::IO::GetOverlappedResult"

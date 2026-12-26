@@ -380,16 +380,107 @@ or resume reclaims what it then finds.
 **Engine Git children.** Every Git child the workspace manager starts runs with automatic
 maintenance off and attached (`maintenance.auto=false`, `gc.auto=0`, `gc.autoDetach=false`,
 `maintenance.autoDetach=false`), with rerere off (`rerere.enabled=false`), with
-`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, and with
-`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty, `GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`.
-So an engine command never starts maintenance that could prune a registration from a detached
-process; an engine cherry-pick neither applies a resolution recorded at some other time nor records
-one, and rerere state is no longer an input to it; an engine add never changes the repository's
-format; and a command that needs an object a partial clone lacks fails, naming it, until the
-operator fetches it. Git is told to sync the objects and refs an engine command writes before it
-returns, and so before any event the engine appends after it; on Git for Windows, a user's
-`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` keeps the `HEAD` of a new worktree out of this. How Git
-syncs (`core.fsyncMethod`) stays the user's setting (§19).
+`worktree.useRelativePaths=false`, with `core.fsync=committed,reference`, with
+`core.unsetEnvVars=PERL5LIB`, and with `GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL` empty,
+`GIT_TERMINAL_PROMPT=0` and `GIT_TEST_FSYNC=1`. So an engine command never starts maintenance that
+could prune a registration from a detached process; an engine cherry-pick neither applies a
+resolution recorded at some other time nor records one, and rerere state is no longer an input to
+it; an engine add never changes the repository's format; and a command that needs an object a
+partial clone lacks fails, naming it, until the operator fetches it. Git is told to sync the objects
+and refs an engine command writes before it returns, and so before any event the engine appends
+after it. Git hands these settings to the Git commands it starts itself in `GIT_CONFIG_PARAMETERS`.
+Git for Windows takes the variables that `core.unsetEnvVars` lists out of its environment before it
+starts a program, and a user's list can name that one. So every Git command of the engine, the v0.1
+path's too, sets that list to Git for Windows' own default. No Git command of the engine is given
+`GIT_ASK_YESNO` or `GIT_STRACE_COMMANDS`, by which Git for Windows starts a program that the
+environment names. Where Git would ask whether to try a deletion or a rename again, it takes "no",
+and the command fails. Which Git runs (`PATH`, `GIT_EXEC_PATH`) stays the operator's choice. Every
+Git command of the engine has `fetch.bundleURI` empty, because a Git that does not know
+`GIT_NO_LAZY_FETCH` would read a user's address there. The commands of `src/workspace.rs`, the
+capture's among them, have `GIT_ALLOW_PROTOCOL` empty too, but `GIT_NO_LAZY_FETCH` is taken from
+them: with it, Git 2.54 and 2.55 report no filter when the content of an attributes file is missing.
+Without it Git fails and names the object. A filter question Git cannot answer is a refusal, and in
+a capture it parks the task. These commands start neither the program of `core.alternateRefsCommand`
+nor one for signatures. How Git syncs (`core.fsyncMethod`) stays the user's setting (§19). The
+commands that can reach a hook run without any. `core.hooksPath` points at an empty directory, which
+keeps out the hooks of a hooks directory. Git 2.54 and later also take hooks from the configuration,
+so the engine reads their names right before each such command, at the managed base too, and
+switches each one off (`hook.<name>.enabled=false`), and with them the five events its commands can
+reach (`hook.<event>.enabled=false`), which Git obeys from 2.55 on. On Git 2.54 only the names
+count: a hook that is configured between the read and the command, or that only the configuration of
+a worktree names while the engine is adding it, still runs. A hook whose name holds `=` cannot be
+switched off by name, and the command fails before Git runs, on every version of Git.
+
+**Repositories and configured programs in a slot.** The engine's own Git runs on the host under
+either runner, over the files a role left behind and over merged candidates. A repository among
+them is more than data, because Git started inside one obeys that repository's configuration, which
+can name programs. An attribute is more than data too: it can select a filter or a merge driver the
+user configured, and that program can be a script a task has changed.
+
+So a schema 4 capture never lets Git enter a repository. Before any Git runs there, it checks from
+files alone that the worktree's `.git` file, read byte for byte as Git reads it, still names this
+run's registration, because Git obeys the configuration of whatever repository that file names.
+Before it stages anything it asks, with commands that start Git in no repository and run no filter,
+whether the slot's index records a repository (a submodule), whether one stands in the worktree
+where Git does not ignore it, in a tracked file's place included, and whether a clean or smudge
+filter that the configuration names, by any key, covers a path it could read while it stages. Every
+tracked path that still stands counts, changed or not, a link among them. If so, it stages nothing.
+A path a repair declares deleted is not such a path, because the engine only removes it, and neither
+is the worker's manifest. Nor is a path whose filter the configuration does not name: Git has no
+program for it and stages the file as it stands, and the review-input read refuses the tree if it
+still names the filter. A deleted attributes file answers from the index until the staging has taken
+it out, so a deleted rule whose filter is configured still parks the task, unless a repair declares
+the file deleted and the rule covers only untracked files. If the manifest is refused, nothing is
+staged, and a path under a filter is the answer before that refusal. The engine removes a declared
+deletion's file only when every folder on its way is a real one, never through a link. A repair's
+declared resolutions change the index, and so does a manifest that displaces a directory. Either can
+uncover any of these, so after each of the two the capture asks again, and on a hit it stages
+nothing more. The engine stages the resolutions in two steps. It first takes out of the index the
+paths declared deleted and those declared resolved where nothing stands. Then it asks everything
+again, and only then stages the others, which can make Git walk a folder. If a deletion is declared,
+an untracked file is asked about only after the first step, because a deleted ignore or attributes
+file can have decided about it, and nothing before reads it. A refusal then comes with those
+deletions applied. A tracked file is asked about before them, whatever they change for it, because
+each writes the index, and Git can then read a tracked file again. On Windows the question about a
+repository goes through a junction or a link to a folder, because Git goes through a junction, so
+the tracked paths behind a true directory link are asked about too, also for a filter; only a link
+whose target starts with a name, `.` or `..`, where the index records a link, is taken as it stands.
+In a tracked file's place, any entry named `.git` counts as a repository. It also refuses a worktree
+in which it cannot look at a path the index records, because a folder is closed to it, the absolute
+path is too long for the system, or the look fails in another way. On Linux and macOS a name of more
+than 255 bytes that the system refuses as too long is no such path: nothing can stand there. Git's
+listing of the untracked files shows a repository that Git does not ignore. A failure of that
+listing is itself a refusal: Upstroke cannot decide whether a repository stands there, stages
+nothing further, and asks the operator to check Git, memory and the disk before directing the next
+worker. A repository
+that Git ignores is neither recorded nor entered. A `.git` in a directory in which the index still
+records a file is no repository to Git, and the capture completes. The review-input read looks for a
+submodule in the captured tree and in the index before it runs `git status`.
+
+On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
+the workspace manager also switches off by name each filter and merge driver that the configuration
+read in that slot names.
+No question is asked inside one command that takes an attributes file out of the index, or between
+two paths of the second step, so there these switches alone keep an uncovered filter from starting.
+They alone also guard a path declared deleted that an earlier capture resolved, which Git can read
+again while it removes it. A file under a filter is then stored as it stands, and the task parks
+because the next question or the captured tree names the filter. A path under a merge driver
+gets Git's three-way merge. Where a command of the engine compares contents, it starts no external
+diff and no text conversion (`--no-ext-diff`, `--no-textconv`): either can be a script a task has
+changed, and Git would answer by what that program says. A name that holds `=` cannot be switched
+off, and the command fails before Git runs. `git worktree add` runs at the managed base and is not
+covered: no run starts over a path under a filter, and no capture or verification accepts one, so
+the commits it checks out have none. Git prints `unspecified` or `unset` for a path without a
+filter, and the same word for a path under a filter of that name. So while the configuration names a
+filter `unspecified` or `unset`, a path with that answer counts as one under a filter, at a run's
+start, in a capture and in a verification. The configuration is that of the checkout the question is
+asked in: a filter that only another worktree's configuration names is not seen. The engine's
+cherry-picks use the `ort` strategy and are not signed, whatever the configuration says.
+
+A container is given a copy of the index (§26) and is gone before the capture starts, so a worker
+there cannot change the answers. On the host runner a process that outlives its worker can still
+write between a question, or the read of the configured names, and the command after it; it already
+runs as the user, and that runner is no boundary against it.
 
 **On Windows** an add refuses at once, before any registry access, when the `$GIT_DIR` Git for
 Windows would be handed is longer than its budget of 220 bytes in UTF-8, the length Git checks; a

@@ -281,9 +281,11 @@ fn the_census_reads_past_a_test_module_declared_out_of_line() {
 
 const KEPT_INDEX_SOURCE: &str = include_str!("../kept_index.rs");
 
+const CAPTURE_CHECK_SOURCE: &str = include_str!("../capture_check.rs");
+
 #[test]
 fn every_git_child_of_this_module_is_built_where_replacements_are_refused() {
-    assert_git_census(KEPT_INDEX_SOURCE);
+    assert_git_census(KEPT_INDEX_SOURCE, CAPTURE_CHECK_SOURCE);
 }
 
 #[test]
@@ -299,10 +301,28 @@ fn the_census_rejects_an_extra_git_command_call_in_kept_index() {
         start + open + 1,
         "\n        let _ = super::git_command(&self.root, self.scope());",
     );
-    assert_git_census(&child);
+    assert_git_census(&child, CAPTURE_CHECK_SOURCE);
 }
 
-fn assert_git_census(kept_index: &str) {
+#[test]
+#[should_panic(expected = "every Git child of this module is a call of `git_command`")]
+fn the_census_rejects_an_extra_git_command_call_in_capture_check() {
+    let mut child = CAPTURE_CHECK_SOURCE.to_owned();
+    let start = child
+        .find("fn capture_problem(")
+        .expect("the capture's question");
+    let open = child
+        .get(start..)
+        .and_then(|method| method.find('{'))
+        .expect("the body of capture_problem");
+    child.insert_str(
+        start + open + 1,
+        "\n        let _ = super::git_command(&self.root, self.scope());",
+    );
+    assert_git_census(KEPT_INDEX_SOURCE, &child);
+}
+
+fn assert_git_census(kept_index: &str, capture_check: &str) {
     let source = include_str!("../../workspace.rs");
     let mut code = crate::effects::blank_comments_and_strings(source);
     assert_eq!(
@@ -336,7 +356,7 @@ fn assert_git_census(kept_index: &str) {
         );
     }
 
-    // Only the parent declares `mod tests`. Append the entire child after
+    // Only the parent declares `mod tests`. Append each entire child after
     // masking that span so the parent's builder and import offsets stay put.
     code.push('\n');
     code.push_str(&crate::effects::blank_comments_and_strings(kept_index));
@@ -355,6 +375,28 @@ fn assert_git_census(kept_index: &str) {
         assert!(
             child.contains(present),
             "the census missed `{present}` in kept_index"
+        );
+    }
+    let after_kept_index = code.len();
+    code.push('\n');
+    code.push_str(&crate::effects::blank_comments_and_strings(capture_check));
+    let child = code
+        .get(after_kept_index + 1..)
+        .expect("the capture_check source");
+    assert_eq!(
+        child.len(),
+        capture_check.len(),
+        "blanking shifted capture_check"
+    );
+    for present in [
+        "fn capture_problem(",
+        "fn repository_in_a_recorded_place<",
+        "fn is_real_directory(",
+        "fn on_disk(",
+    ] {
+        assert!(
+            child.contains(present),
+            "the census missed `{present}` in capture_check"
         );
     }
 
@@ -533,14 +575,19 @@ fn assert_git_census(kept_index: &str) {
     );
     assert_eq!(
         builder.matches("env_remove(").count(),
-        2,
-        "`git_command` removes the work tree's names and nothing else: {builder}"
+        4,
+        "`git_command` removes the work tree's names, the two that name a program and the one \
+         that hides a missing object, and nothing else: {builder}"
     );
     assert!(
         builder.contains("command.env_remove(INDEX_SELECTOR);")
-            && builder.contains("fornameinWORK_TREE_SELECTORS{command.env_remove(name);}"),
-        "the two removals are the index selector, for a `git worktree` command, and each of \
-         the four work-tree selectors, for a child in a work tree the engine made: {builder}"
+            && builder.contains("fornameinWORK_TREE_SELECTORS{command.env_remove(name);}")
+            && builder.contains("fornameinPROGRAM_VARIABLES{command.env_remove(name);}")
+            && builder.contains("command.env_remove(NO_LAZY_FETCH);"),
+        "the four removals are the index selector, for a `git worktree` command, each of the \
+         four work-tree selectors, for a child in a work tree the engine made, and, for every \
+         child, each of the two program variables and the one that hides a missing object: \
+         {builder}"
     );
     assert_eq!(
         WORK_TREE_SELECTORS.as_slice(),
@@ -553,10 +600,14 @@ fn assert_git_census(kept_index: &str) {
         "the census blanks string literals, so the names removed are read here"
     );
     assert_eq!(INDEX_SELECTOR, "GIT_INDEX_FILE");
+    assert_eq!(PROGRAM_VARIABLES, ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"]);
+    assert_eq!(NO_LAZY_FETCH, "GIT_NO_LAZY_FETCH");
     assert!(
         WORK_TREE_SELECTORS
             .iter()
             .chain([&INDEX_SELECTOR, &COMMON_DIR])
+            .chain(&PROGRAM_VARIABLES)
+            .chain([&NO_LAZY_FETCH])
             .all(|name| *name != NO_REPLACEMENT_OBJECTS.0),
         "a name `git_command` removes or replaces must never be the replacement variable"
     );

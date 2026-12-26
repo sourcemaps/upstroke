@@ -124,7 +124,13 @@ cmd = "cargo test"
   its own: it starts Claude Code's, Codex's or Antigravity's own CLI for the subscription pools it
   asks, and any request to a provider is that CLI's.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
-  captured.
+  captured. A task that leaves a Git repository of its own in its worktree is parked instead of
+  captured, unless Git ignores it or your repository still tracks a file in that directory. If Git
+  cannot finish the untracked-file listing that decides whether a repository stands there, the task
+  parks too; the question says to check Git, memory and the disk before directing the next worker. A
+  task that leaves a file under a clean or smudge filter is parked as well, and so is every task in
+  a repository that has a submodule. Upstroke's own Git runs no merge driver of yours: a change put
+  on a head that has moved gets Git's three-way merge.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one

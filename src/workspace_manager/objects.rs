@@ -13,10 +13,11 @@ use std::path::Path;
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, HookPhase, ObjectSite, SubEffectPoint};
+use crate::workspace::{WayTo, Workspace};
 
 use super::{
-    DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, Slot, WorkspaceManager,
-    consult, funnel, point,
+    DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, ResolutionKind, Slot,
+    WorkspaceManager, consult, funnel, point,
 };
 
 impl WorkspaceManager {
@@ -107,12 +108,16 @@ impl WorkspaceManager {
     /// resolution already staged (PR #249's fifth-round regression review;
     /// measured on git 2.43, `-u` exits 0 in the same state). The trailing
     /// slash matches the index's entries under the name and never the regular
-    /// file at it — a pathspec longer than a name cannot match that name —
-    /// and `icase` matches the directory in another case on a checkout that
-    /// folds case, while on one that does not it restages a directory the
-    /// `add -A -- .` stages anyway. Measured on git 2.43: with nothing under
-    /// the name in the index the pathspec matches nothing and `add -u` exits
-    /// 128, which is why the command runs only in that state.
+    /// file at it — a pathspec longer than a name cannot match that name — and
+    /// `icase` matches the directory in another case on a checkout that folds
+    /// case, while on one that does not it stages what changed in a directory
+    /// beside the manifest, which the `add -A -- .` would stage anyway. The
+    /// second case can leave the index with no file under a directory that is
+    /// still there, and a repository in it is then one to Git, so the capture's
+    /// questions are asked again after this command, whatever was asked before
+    /// it ([`Self::problem_after_resolutions`]). Measured on git 2.43: with
+    /// nothing under the name in the index the pathspec matches nothing and
+    /// `add -u` exits 128, which is why the command runs only in that state.
     pub(crate) const CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV: [&str; 4] =
         ["add", "-u", "--", ":(top,literal,icase).upstroke-resolved/"];
     /// The removal of the worker's manifest [`Self::candidate_stage`] runs
@@ -146,10 +151,23 @@ impl WorkspaceManager {
     /// exit 1). An unmerged path needed no override; the flag changes nothing
     /// there.
     pub(crate) const RESOLUTION_RM_ARGV: [&str; 4] = ["rm", "--quiet", "--force", "--"];
+    /// See [`Self::RESOLUTION_RM_ARGV`]: the same resolution where the plain
+    /// form could remove a file outside the worktree or would fail, so it
+    /// takes the path out of the index alone and touches no file. A plain
+    /// `git rm` removes the file a link on the way to the path leads to, and
+    /// exits 128 when a folder stands at the path (measured on git 2.43 and
+    /// 2.55).
+    pub(crate) const RESOLUTION_RM_CACHED_ARGV: [&str; 5] =
+        ["rm", "--quiet", "--force", "--cached", "--"];
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes no dynamic argument.
     pub(crate) const CANDIDATE_WRITE_TREE_ARGV: [&str; 1] = ["write-tree"];
-    /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the commit to pick.
-    pub(crate) const PROPOSAL_CHERRY_PICK_ARGV: [&str; 1] = ["cherry-pick"];
+    /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the commit to pick. The
+    /// strategy is named because the configuration can name another
+    /// (`pull.twohead`, which a pick without one takes). The pick is not
+    /// signed because the new commit is a function of its inputs, and
+    /// `commit.gpgSign` would start the signing program it names.
+    pub(crate) const PROPOSAL_CHERRY_PICK_ARGV: [&str; 3] =
+        ["cherry-pick", "--strategy=ort", "--no-gpg-sign"];
 
     /// The fixed words of the two commit-tree sites' one Git child, shared
     /// with the kill sampler that runs the same command (PR10's ST-07 residue
@@ -162,8 +180,11 @@ impl WorkspaceManager {
     pub(crate) const COMMIT_TREE_MESSAGE_FLAG: &str = "-m";
 
     /// The fixed words of `Object.RepairMaterialize`'s sampled Git child, the
-    /// cherry-pick, shared with the kill sampler for the same reason.
-    pub(crate) const REPAIR_CHERRY_PICK_ARGV: [&str; 2] = ["cherry-pick", "--no-commit"];
+    /// cherry-pick, shared with the kill sampler for the same reason. The
+    /// strategy is named because the configuration can name another
+    /// (`pull.twohead`, which a pick without one takes).
+    pub(crate) const REPAIR_CHERRY_PICK_ARGV: [&str; 3] =
+        ["cherry-pick", "--strategy=ort", "--no-commit"];
 
     // -----------------------------------------------------------------------
     // The Object group (R9 / R10 / R24 / R27)
@@ -182,14 +203,59 @@ impl WorkspaceManager {
     /// conflicted entries and the worker's manifest ([`super::RESOLUTION_MANIFEST`]):
     /// each is staged by its own `git add -- :(literal)<path>` or `git rm
     /// --quiet --force -- :(literal)<path>` ([`DeclaredResolution::argv`])
-    /// before the `add -A`, because `add -A` collapses every unmerged entry
-    /// unconditionally — an untouched conflicted file is staged with its
-    /// markers inside — and so destroys the very record of what was still
-    /// conflicted. The engine runs these and the worker never does: §4, "the
-    /// engine creates branches, stages, commits". The caller stages nothing
-    /// while any unmerged entry is undeclared (`AttemptContext::capture`
-    /// refuses first), so an ordinary capture passes an empty list and runs
-    /// the one `add -A` it always ran.
+    /// before the `add -A`, the paths that only leave the index first
+    /// ([`Self::stage_resolutions`]) — a deletion as `git rm --quiet --force
+    /// --cached` unless every folder on the way to its path is a real one and
+    /// none stands at the path ([`Self::resolution_argv`]) — because `add -A`
+    /// collapses every unmerged entry unconditionally — an untouched conflicted
+    /// file is staged with its markers inside — and so destroys the very record
+    /// of what was still conflicted. The engine runs these and the worker never
+    /// does: §4, "the engine creates branches, stages, commits". The caller stages
+    /// nothing while any unmerged entry is undeclared
+    /// (`AttemptContext::capture` refuses first), so an ordinary capture passes
+    /// an empty list and runs the one `add -A` it always ran.
+    ///
+    /// # The capture's questions are asked again
+    ///
+    /// The capture asks its four questions of the worktree before it calls
+    /// this (`Workspace::repository_problem`, then `Workspace::filter_problem`
+    /// without the paths declared deleted and, if there are any, without the
+    /// untracked files). Staging the declared resolutions changes the index they
+    /// were answered from: a resolution's
+    /// `git add` records a conflicted path that a repository now stands in as
+    /// one; a path declared deleted leaves the index, and a directory in which
+    /// the index then records no file is a repository to Git when it holds
+    /// one; an ignore file or an attributes file declared deleted no longer
+    /// hides or unsets anything. The staging under a directory the manifest
+    /// displaced (below) takes that directory's removed files out of the index
+    /// the same way. So after both, and before the `add -A`, the question is
+    /// asked again ([`Self::problem_after_resolutions`]) — all four when
+    /// either changed the index, and otherwise only whether the index records
+    /// a repository, since the capture has just asked the rest. When both are
+    /// to run, all four are asked between them as well, because the displaced
+    /// staging reads each changed file of its directory, and an attributes file
+    /// declared deleted can have uncovered a filter there. Nothing of the
+    /// engine's changes the index between the last question and the `add -A`. A
+    /// hit is returned as the sentence for the person, never as an error, and
+    /// nothing more is staged: neither the `add -A`, which would look inside
+    /// that repository or store a filtered file as it stands, nor the
+    /// manifest's removal.
+    ///
+    /// The declared resolutions are staged in two steps
+    /// ([`Self::stage_resolutions`]): first the paths that only leave the
+    /// index, each declared deletion and each path declared resolved where
+    /// nothing stands, then the others, whose `git add` can walk a folder. When
+    /// both steps have a path, all four questions are asked between them,
+    /// because an ignore or attributes file that left the index in the first
+    /// decides nothing any more. None is asked between two paths of one step,
+    /// or inside one command, so an attributes file that leaves the index there
+    /// can uncover a filter for a file that a later resolution of that step, or
+    /// the same command, then reads. No configured filter starts: each of these
+    /// commands runs with every filter and merge driver the configuration names
+    /// switched off by name ([`Self::program_switches`]), so the file is staged
+    /// as it stands. The question that follows then refuses the worktree, or,
+    /// after the `add -A`, the captured tree names the filter and the task
+    /// parks.
     ///
     /// # The manifest stays out of the candidate
     ///
@@ -209,8 +275,9 @@ impl WorkspaceManager {
     /// manifest stands where a directory of the repository's was (`Manifest`
     /// with `displaces_directory`) what the index still holds under the name
     /// is staged first, by [`Self::CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV`],
-    /// their deletions included. So the candidate never carries the worker's
-    /// manifest, and never silently omits a path of the repository's own.
+    /// their deletions included, before the capture's questions are asked
+    /// again. So the candidate never carries the worker's manifest, and never
+    /// silently omits a path of the repository's own.
     ///
     /// # The manifest does not outlive the capture
     ///
@@ -237,33 +304,46 @@ impl WorkspaceManager {
     /// revising to a deletion; what distinguishes them is whether the
     /// declaration is the current attempt's, and the manifest's presence is
     /// that record exactly when no completed capture leaves one behind. A
-    /// capture that refuses the manifest never reaches this funnel and leaves
-    /// it standing with nothing staged; one that fails inside this funnel
-    /// before the removal — the declared staging, the displaced staging or the
-    /// `add -A` returning a Git error — leaves it standing with whatever was
-    /// staged. A further capture of the worktree would read it again; the
-    /// driver makes none, because either outcome closes the generation
+    /// capture that refuses the worktree before anything is staged, or refuses
+    /// the manifest, never reaches this funnel and leaves it standing with
+    /// nothing staged; one that this funnel refuses after a declared resolution
+    /// leaves it standing with at most those staged, and the changes
+    /// under a directory it displaced; one that fails inside this funnel before
+    /// the removal — the declared staging, the displaced staging or the `add
+    /// -A` returning a Git error — leaves it standing with whatever was staged.
+    /// A further capture of the
+    /// worktree would read it again; the driver makes none, because each
+    /// outcome closes the generation
     /// ([`super::RESOLUTION_MANIFEST`]'s doc, `design/26` §26.4). Until PR #249's
     /// sixth repair round this paragraph said the next capture reads a refused
     /// manifest.
     ///
-    /// # Errors
+    /// # Returns and errors
     ///
-    /// The containment refusals or a Git error, which is
+    /// `None` when it staged the candidate; `Some` with the sentence for the
+    /// person when a question asked again found something, the worktree then
+    /// holding at most the declared resolutions staged, and, when it was the one
+    /// before the `add -A`, the changes under a directory the manifest
+    /// displaced. A stop is no error: the caller parks the attempt with the
+    /// sentence.
+    ///
+    /// The errors are the containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
     /// registration is not whole ([`Self::refused_if_pruned`]); and the
-    /// manifest name's own refusal of an answer read while it is not whole
+    /// refusal of an answer read while it is not whole, the question's own
+    /// ([`Self::problem_after_resolutions`]) or the manifest name's
     /// ([`Self::manifest_name`]).
     ///
-    /// A declared resolution's `git add` runs before that read, and it writes
-    /// a deleted `index` again, so a deletion that lands before it is not seen
-    /// there (R-REWRITE-index, with the engine's own command as the writer).
+    /// A declared resolution's `git add` runs before those reads, and it
+    /// writes a deleted `index` again, so a deletion that lands before it is
+    /// not seen there (R-REWRITE-index, with the engine's own command as the
+    /// writer).
     pub fn candidate_stage(
         &self,
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         resolutions: &[DeclaredResolution],
-    ) -> Result<(), UpstrokeError> {
+    ) -> Result<Option<String>, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
         funnel(
@@ -271,22 +351,34 @@ impl WorkspaceManager {
             EffectSiteId::Object(ObjectSite::CandidateStage),
             || {
                 self.revalidate_acted_through(Primitive::CandidateStage, Some(slot), None)?;
-                for resolution in resolutions {
-                    self.git_ok(&path, &resolution.argv())?;
+                if let Some(problem) = self.stage_resolutions(&path, resolutions)? {
+                    return Ok(Some(problem));
                 }
                 let name = self.manifest_name(&path)?;
-                if matches!(
+                let displaces = matches!(
                     &name,
                     ManifestName::Manifest {
                         displaces_directory: true,
                         ..
                     }
-                ) {
+                );
+                if displaces {
+                    if !resolutions.is_empty() {
+                        if let Some(problem) = self.problem_after_resolutions(&path, &name, true)? {
+                            return Ok(Some(problem));
+                        }
+                    }
                     let displaced: Vec<OsString> = Self::CANDIDATE_STAGE_DISPLACED_DIRECTORY_ARGV
                         .iter()
                         .map(OsString::from)
                         .collect();
                     self.git_ok(&path, &displaced)?;
+                }
+                let index_changed = displaces || !resolutions.is_empty();
+                if let Some(problem) =
+                    self.problem_after_resolutions(&path, &name, index_changed)?
+                {
+                    return Ok(Some(problem));
                 }
                 let mut argv: Vec<OsString> = Self::CANDIDATE_STAGE_ARGV
                     .iter()
@@ -314,10 +406,125 @@ impl WorkspaceManager {
                     clean.push(pathspec);
                     self.git_ok(&path, &clean)?;
                 }
-                Ok(())
+                Ok(None)
             },
         )
         .map_err(|error| self.refused_if_pruned(&path, error))
+    }
+
+    /// [`Self::candidate_stage`]'s staging of the declared resolutions; `Some`
+    /// with the sentence for the person when the question between its two steps
+    /// found something.
+    ///
+    /// First come the paths that only leave the index: each declared deletion,
+    /// and each path declared resolved where nothing stands. No untracked file
+    /// is read there. Then all four questions are asked, because an ignore or
+    /// attributes file among those paths decides nothing any more, and because
+    /// the capture leaves the untracked files to this question when a deletion
+    /// is declared. Only then does `git add` read what stands at the others.
+    fn stage_resolutions(
+        &self,
+        path: &Path,
+        resolutions: &[DeclaredResolution],
+    ) -> Result<Option<String>, UpstrokeError> {
+        if resolutions.is_empty() {
+            return Ok(None);
+        }
+        let worktree = Workspace::open_work_tree(path, &self.base)?;
+        let (leaving, staying): (Vec<&DeclaredResolution>, Vec<&DeclaredResolution>) =
+            resolutions.iter().partition(|resolution| {
+                resolution.kind == ResolutionKind::Deleted
+                    || worktree.nothing_stands_at(&resolution.path)
+            });
+        for resolution in &leaving {
+            self.git_ok(path, &self.resolution_argv(path, resolution)?)?;
+        }
+        if !leaving.is_empty() && !staying.is_empty() {
+            let name = self.manifest_name(path)?;
+            if let Some(problem) = self.problem_after_resolutions(path, &name, true)? {
+                return Ok(Some(problem));
+            }
+        }
+        for resolution in staying {
+            self.git_ok(path, &resolution.argv())?;
+        }
+        Ok(None)
+    }
+
+    /// The command that stages `resolution` in the worktree at `path`:
+    /// [`DeclaredResolution::argv`], except for a declared deletion whose way
+    /// is not real (`Workspace::way_to`), which takes
+    /// [`Self::RESOLUTION_RM_CACHED_ARGV`] with the same pathspec.
+    ///
+    /// `git rm` removes the file it finds at the path, and through a link on
+    /// the way that is a file outside the worktree. So the file is removed only
+    /// when every folder on the way is a real one. Otherwise the path leaves
+    /// the index alone, and the `add -A` after it stages what the worktree
+    /// holds there: the link as a link, a folder at the path with its files.
+    ///
+    /// The limit: the look comes before the command. On the host runner a
+    /// process that outlives its worker can put a link in a folder's place
+    /// between the two.
+    fn resolution_argv(
+        &self,
+        path: &Path,
+        resolution: &DeclaredResolution,
+    ) -> Result<Vec<OsString>, UpstrokeError> {
+        let mut argv = resolution.argv();
+        if resolution.kind == ResolutionKind::Deleted {
+            let worktree = Workspace::open_work_tree(path, &self.base)?;
+            if !matches!(worktree.way_to(&resolution.path)?, WayTo::Real) {
+                let pathspec = argv.pop();
+                argv = Self::RESOLUTION_RM_CACHED_ARGV
+                    .iter()
+                    .map(OsString::from)
+                    .chain(pathspec)
+                    .collect();
+            }
+        }
+        Ok(argv)
+    }
+
+    /// [`Self::candidate_stage`]'s question after the declared resolutions
+    /// and the staging under a directory the manifest displaced, right before
+    /// the `add -A` in the worktree at `path`, between the two when both are to
+    /// run, and between the two steps of the declared resolutions
+    /// ([`Self::stage_resolutions`]), as a sentence for the person who is
+    /// asked; `None` when it finds nothing.
+    ///
+    /// When any of them ran (`index_changed`) it asks all four of the
+    /// capture's questions again (`Workspace::capture_problem`), because they
+    /// changed the index those questions were answered from: a path taken out
+    /// of the index leaves behind a directory that is a repository to Git when
+    /// it holds one and the index records no file in it any more, and an
+    /// ignore file or an attributes file declared deleted no longer hides or
+    /// unsets anything.
+    /// `name` is what holds the manifest's name, which the filter question
+    /// leaves out exactly when the `add -A` does. When none ran it asks only
+    /// whether the index records a repository of its own
+    /// (`Workspace::recorded_repository_problem`), because the capture has just
+    /// asked the rest of the same index. None of these reads starts Git inside
+    /// a nested repository or runs a filter.
+    ///
+    /// The answer is read from the slot's index, so it is checked as it is
+    /// returned ([`Self::answered_whole`]).
+    fn problem_after_resolutions(
+        &self,
+        path: &Path,
+        name: &ManifestName,
+        index_changed: bool,
+    ) -> Result<Option<String>, UpstrokeError> {
+        let worktree = crate::workspace::Workspace::open_work_tree(path, &self.base)?;
+        let problem = if index_changed {
+            worktree.capture_problem(name)?
+        } else {
+            worktree.recorded_repository_problem()?
+        };
+        self.answered_whole(
+            path,
+            "the staging's read of the repositories and filters in its worktree",
+            problem,
+        )
     }
 
     /// `Object.CandidateWriteTree` — `git write-tree` in the task worktree.
@@ -506,8 +713,9 @@ impl WorkspaceManager {
         .map_err(|error| self.refused_if_pruned(&path, error))
     }
 
-    /// `Object.RepairMaterialize` — `git cherry-pick --no-commit` in a repair
-    /// worktree, and what it left there.
+    /// `Object.RepairMaterialize` — `git cherry-pick --strategy=ort --no-commit`
+    /// ([`Self::REPAIR_CHERRY_PICK_ARGV`]) in a repair worktree, and what it
+    /// left there.
     ///
     /// The merge objects it writes are referenced by that worktree's index: R9.
     ///
@@ -619,14 +827,12 @@ impl WorkspaceManager {
                         OsString::from("HEAD"),
                     ],
                 )?;
-                let output = self.git(
-                    &path,
-                    &[
-                        OsString::from(Self::REPAIR_CHERRY_PICK_ARGV[0]),
-                        OsString::from(Self::REPAIR_CHERRY_PICK_ARGV[1]),
-                        OsString::from(commit),
-                    ],
-                )?;
+                let mut pick: Vec<OsString> = Self::REPAIR_CHERRY_PICK_ARGV
+                    .iter()
+                    .map(OsString::from)
+                    .collect();
+                pick.push(OsString::from(commit));
+                let output = self.git(&path, &pick)?;
                 if output.status.success() {
                     let observed = if self.staged_against_head(&path)? {
                         Materialized::Clean
@@ -642,8 +848,9 @@ impl WorkspaceManager {
                 }
                 Err(UpstrokeError::Git {
                     message: format!(
-                        "git cherry-pick --no-commit {commit} failed in {} and left no unmerged \
-                         entry, so it is not the conflict a repair materializes through: {}",
+                        "git {} {commit} failed in {} and left no unmerged entry, so it is not \
+                         the conflict a repair materializes through: {}",
+                        Self::REPAIR_CHERRY_PICK_ARGV.join(" "),
                         path.display(),
                         String::from_utf8_lossy(&output.stderr).trim()
                     ),

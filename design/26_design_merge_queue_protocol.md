@@ -112,7 +112,9 @@ The queue uses cherry-pick semantics because the candidate is already one
 engine-owned commit. The fast path publishes that exact commit when its parent
 is still the integration head. The stale path creates one new linear commit and
 records both SHAs, preserving the v0.1 one-commit-per-task history without
-retaining ephemeral merge parents.
+retaining ephemeral merge parents. The pick uses Git's own three-way merge in
+place of any merge driver the user configured, and runs no filter (§15). A
+conflict becomes a repair, and a clean result reruns every gate and review.
 
 If a stale cherry-pick is empty because the candidate's complete change is
 already present, the queue does not manufacture an empty commit. It re-verifies
@@ -357,7 +359,11 @@ or `git rm` for a resolution by deletion). The engine refuses a result with any
 unmerged index entry the manifest did not declare resolved, before any gate or
 review runs; a declared resolution that is wrong reaches the ordinary gates and
 review, whose configured checks decide what is detected, since ground truth is
-the diff. A same-generation retry re-enters the worktree the previous attempt
+the diff. A path declared resolved behind a link is refused like an undeclared
+one, because what stands there is not the repository's file. On Windows so is a
+path declared deleted behind a link, because Git walks through a junction and
+would stage the path again. A same-generation retry re-enters the worktree the
+previous attempt
 left, and its manifest may revise a resolution that attempt declared: the index
 records which entries a capture resolved, and the engine reads those beside the
 unmerged ones. The manifest does not outlive a capture that completes with it
@@ -365,18 +371,46 @@ unmerged ones. The manifest does not outlive a capture that completes with it
 to govern removes it unread, as the last step of its staging — so a
 declaration is applied once, by the capture of the attempt that wrote it, and
 a later attempt declares afresh what it revises; what it does not name is
-captured as any path is. Two captures leave the manifest standing: one that
-refuses it, which stages nothing, and one that does not reach the removal — a
-Git error at staging, a held index lock, the process killed — which leaves
-whatever it had staged in the index. A further capture of that worktree would
-read the manifest again, and the driver makes none: a refusal fails the
-attempt as the worker's, with feedback naming the entries and spelling the
-grammar, and is not resumable; a capture error ends the attempt without a
-settlement, and the next resume's recovery settles it interrupted; either
-closes the generation, so the next attempt is dispatched into a fresh
+captured as any path is. Three captures leave the manifest standing: one that
+refuses the worktree, which has staged at most the declared resolutions
+and the changes under a directory the manifest displaced;
+one that refuses the manifest, which stages nothing; and one that does not
+reach the removal — a Git error at staging, a held index lock, the process
+killed — which leaves whatever it had staged in the index. A further capture of
+that worktree would read the manifest again, and the driver makes none: a
+refusal fails the attempt as the worker's, with feedback naming the entries and
+spelling the grammar, and is not resumable; a capture error ends the attempt
+without a settlement, and the next resume's recovery settles it interrupted;
+either closes the generation, so the next attempt is dispatched into a fresh
 generation and worktree whose worker resolves and declares afresh, and the
 closed generation's worktree, manifest included, is reclaimed like any closed
-generation's. Correcting a refused manifest in place, in a retained retry, is
+generation's. A capture also refuses a worktree whose index records a
+repository, one that holds a repository Git does not ignore, one with a path to
+stage under a clean or smudge filter the configuration names, and one in which
+it cannot look at a path the index records (§15). Git's listing of the untracked
+files shows a repository that Git does not ignore. A failure of that listing is
+itself a refusal: Upstroke cannot decide whether a repository stands there,
+stages nothing further, and asks the operator to check Git, memory and the disk
+before directing the next worker. A `.git` in a directory in
+which the index still records a file is no such repository. The capture asks
+about repositories, and about paths it cannot look at, before it reads the
+conflict. It asks about filters once it has read the manifest, leaving out the
+paths declared deleted and, if there are any, the untracked files. It then
+stages the resolutions that only take a path out of the index, asks everything
+again, and stages the others. It asks everything again after it stages the
+declared resolutions, and again
+after it stages the changes under a directory the manifest displaced; nothing of
+the engine's changes the index between the last question and the staging of the
+whole tree. On a refusal it
+stages nothing more. A completed worker's attempt settles like one whose change
+no reviewer can be shown: its cost is counted, no gate or review runs, and the
+task parks with a question. A failed worker keeps its own failure. Either way
+the generation closes, so a later attempt starts in a fresh worktree. If a
+folder's permissions keep the engine from removing the closed worktree, the run
+stops there, after the settlement, and so does each resume until they are
+restored. No task
+can therefore finish in a repository that has a submodule. Correcting a refused
+manifest in place, in a retained retry, is
 recorded as a successor (`PR249-REFUSED-MANIFEST-HANDOFF`) and not promised
 here. (Until PR #249's sixth repair round this paragraph said only a refused
 manifest stays and that the next capture reads it; that round's
@@ -772,8 +806,8 @@ verifies again under a new sequence. A cause that persists can end each resume e
 another verification starts, with no unavailable settlement and no question: where the resume first
 lists the registry, before its recovery settles the verification, for a fault such as a registration
 Git cannot list; at recovery's removal, for a destination or a registration it cannot remove; or at
-the new staging worktree or its cherry-pick, for a fault such as a failing filter. Such a fault that
-persists therefore stops the run at each resume until it is repaired, where an unavailable
+the new staging worktree, for a fault such as a failing filter, or at its cherry-pick. Such a fault
+that persists therefore stops the run at each resume until it is repaired, where an unavailable
 settlement would defer and then park.
 A cause that persists — a tree the snapshot's path cannot hold, a failing filter, a destination the
 filesystem will not write, a missing object — therefore stops the run at each resume until the

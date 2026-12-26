@@ -194,6 +194,7 @@ pub(super) fn forged() -> Box<Judged> {
             tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
             parent: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
             unresolved: Vec::new(),
+            refused: None,
         },
         assessed: crate::engine::topology::attempt::Assessment {
             outcome: crate::ir::Outcome {

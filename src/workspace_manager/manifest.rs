@@ -114,14 +114,21 @@ pub enum Materialized {
 /// capture of the attempt that wrote it: a same-generation retry that revises
 /// a resolution writes the manifest again, and one that revises nothing
 /// writes nothing, its edits and deletions captured by the ordinary `add -A`
-/// like any path's. Two captures leave a manifest standing: one that refuses
-/// it, which stages nothing, and one that does not reach the removal — a Git
-/// error at the declared staging or the `add -A`, a held `index.lock`, the
-/// process killed — which leaves whatever it had staged in the index (PR
-/// #249's sixth-round manifest-contract review executed the first two). A
-/// further capture of that worktree would read the manifest again; the driver
-/// makes none, since a refusal is not resumable and a capture error interrupts
-/// the attempt, and either closes the generation, so the next attempt is a
+/// like any path's. Four captures leave a manifest standing: one refused before
+/// anything is staged, because a Git repository stands in the worktree
+/// (`Workspace::repository_problem`, asked before the manifest is looked for)
+/// or a path under a filter does (`Workspace::filter_problem`, asked after it
+/// was read); one that refuses the manifest, which stages nothing either; one
+/// that `candidate_stage` refuses when it asks again before its `add -A`, which
+/// stages only the declared resolutions and the changes under a directory the
+/// manifest displaced; and one that does not reach the removal — a Git error at
+/// the declared staging or the `add -A`, a held `index.lock`, the process
+/// killed — which leaves whatever it had staged in the index (PR #249's
+/// sixth-round manifest-contract review
+/// executed the first two causes). A further capture of that worktree would
+/// read the manifest again; the driver makes none, since no refusal is
+/// resumable and a capture error interrupts
+/// the attempt, and each closes the generation, so the next attempt is a
 /// fresh generation and worktree (`design/26` §26.4; until that round this
 /// paragraph said only a refused manifest stays and that the next capture
 /// reads it). Nothing else leaves a manifest standing. Until PR #249's fifth
@@ -330,7 +337,10 @@ pub struct DeclaredResolution {
 impl DeclaredResolution {
     /// The staging command the engine runs for this resolution inside
     /// `Object.CandidateStage`: `git add -- :(literal)<path>` or
-    /// `git rm --quiet -- :(literal)<path>`.
+    /// `git rm --quiet --force -- :(literal)<path>`. A deletion whose path a
+    /// link leads to, or where a folder stands now, is staged by
+    /// [`WorkspaceManager::RESOLUTION_RM_CACHED_ARGV`] instead, with the same
+    /// pathspec (`WorkspaceManager::resolution_argv`).
     ///
     /// `:(literal)` because the path is an exact index entry and not a
     /// pattern: without it `a[1].txt` is a glob, and a path beginning with

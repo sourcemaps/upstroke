@@ -3,22 +3,25 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
+mod capture_check;
 mod kept_index;
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+pub(crate) use self::capture_check::{RepositoryAnswer, WayTo};
 use self::kept_index::{CheckoutCapture, TreeChange, controlled, rendered_paths, stopped_part_way};
 use crate::error::UpstrokeError;
 use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
 use crate::workspace_manager::{
-    Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, RegistryHold, WORK_TREE_SELECTORS,
-    keeps_common_dir, strip_verbatim, tolerant_registry_access,
+    Again, COMMON_DIR, INDEX_SELECTOR, NO_REPLACEMENT_OBJECTS, PROGRAM_VARIABLES, RegistryHold,
+    WORK_TREE_SELECTORS, configuration_names_filter, configured_hook_switches, keeps_common_dir,
+    strip_verbatim, tolerant_registry_access,
 };
 
 pub struct Workspace {
@@ -43,6 +46,14 @@ pub(crate) const REVIEW_DIFF_FLAGS: &[&str] = &[
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
+    // A gitmodules file's `ignore = all`, or `diff.ignoreSubmodules`, would
+    // otherwise leave a submodule's change out of the diff a reviewer judges.
+    "--ignore-submodules=none",
+    // With `diff.submodule` set to `log` or `diff`, Git writes a submodule's
+    // change in words of its own and leaves its mode line out, so the diff
+    // would not say that a repository was added or removed; `short` holds the
+    // `new file mode 160000` or `deleted file mode 160000` line.
+    "--submodule=short",
 ];
 
 pub(crate) const KEPT_PIN_SUFFIX: &str = "-kept";
@@ -66,6 +77,30 @@ const PRIVATE_INDEX_CONTROLS: [&str; 4] = [
 ];
 
 const REPLACE_REFS_REFUSED: [&str; 2] = ["-c", "core.useReplaceRefs=false"];
+
+/// Git for Windows' own list of variables to take out of its environment
+/// before it starts a program. A user's list can name `GIT_CONFIG_PARAMETERS`,
+/// which carries a command's `-c` switches to the Git it starts.
+const CHILD_SWITCHES_KEPT: [&str; 2] = ["-c", "core.unsetEnvVars=PERL5LIB"];
+
+/// Two programs or addresses of the user's that a command here never needs.
+/// Git asks the first for the references of each alternate object store, and
+/// `true` prints none. An empty `fetch.bundleURI` is off; a `git fetch` reads
+/// it before it asks whether a transport is allowed.
+const PROGRAMS_UNASKED: [&str; 4] = [
+    "-c",
+    "core.alternateRefsCommand=true",
+    "-c",
+    "fetch.bundleURI=",
+];
+
+/// Empty: Git refuses every transport before it starts one. A command that
+/// needs an object a partial clone lacks then fails and names it.
+const NO_TRANSPORT: (&str, &str) = ("GIT_ALLOW_PROTOCOL", "");
+
+/// Taken from every child. With it, Git 2.54 and 2.55 call a filter unspecified
+/// when the content of the attributes file is missing, and exit 0.
+const NO_LAZY_FETCH: &str = "GIT_NO_LAZY_FETCH";
 
 const AUTO_MAINTENANCE_REFUSED: [&str; 8] = [
     "-c",
@@ -103,13 +138,61 @@ fn git_command(directory: &Path, scope: GitScope<'_>) -> Command {
             }
         }
     }
+    for name in PROGRAM_VARIABLES {
+        command.env_remove(name);
+    }
+    command.env_remove(NO_LAZY_FETCH);
     command
         .arg("-C")
         .arg(directory)
         .args(REPLACE_REFS_REFUSED)
         .args(AUTO_MAINTENANCE_REFUSED)
-        .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1);
+        .args(CHILD_SWITCHES_KEPT)
+        .args(PROGRAMS_UNASKED)
+        .env(NO_REPLACEMENT_OBJECTS.0, NO_REPLACEMENT_OBJECTS.1)
+        .env(NO_TRANSPORT.0, NO_TRANSPORT.1);
     command
+}
+
+/// The first arguments of a [`git_command`] that runs no hook and no
+/// fsmonitor: `core.hooksPath` at `hooks_path`, an empty directory, which keeps
+/// out the hooks of a hooks directory, and [`configured_hook_switches`] for
+/// those the configuration names. `directory` and `checkout` are the command's
+/// own, `checkout` for a command in a work tree made from it.
+///
+/// This call reads the names, so it is made for each command, right before it,
+/// and a command that is tried again asks again. What a configured hook can
+/// still do on Git 2.54 is said at [`configured_hook_switches`].
+///
+/// # Errors
+///
+/// What [`configured_hook_switches`] refuses: a hook whose name holds an equals
+/// sign stops the command, on every version of Git.
+fn hookless_args(
+    hooks_path: &Path,
+    directory: &Path,
+    checkout: Option<&Path>,
+) -> Result<Vec<OsString>, UpstrokeError> {
+    let mut hooks_config = OsString::from("core.hooksPath=");
+    hooks_config.push(hooks_path);
+    let mut args = vec![
+        OsString::from("-c"),
+        hooks_config,
+        OsString::from("-c"),
+        OsString::from("core.fsmonitor=false"),
+    ];
+    args.extend(configured_hook_switches(directory, checkout)?);
+    Ok(args)
+}
+
+/// Which filters [`Workspace::filter_problem_for_paths`] refuses a path for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FiltersRefused {
+    /// Every filter an attribute names.
+    Named,
+    /// Only one the configuration names too, by any key. Git has no program
+    /// for any other and stages the file as it stands.
+    Configured,
 }
 
 impl Workspace {
@@ -271,13 +354,12 @@ impl Workspace {
         args: &[&str],
     ) -> Result<Output, UpstrokeError> {
         let hooks = PrivateHooksDir::create()?;
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(&hooks.path);
         let mut command = git_command(&self.root, self.scope());
-        command
-            .arg("-c")
-            .arg(hooks_config)
-            .args(["-c", "core.fsmonitor=false"]);
+        command.args(hookless_args(
+            &hooks.path,
+            &self.root,
+            self.checkout.as_deref(),
+        )?);
         if let Some(index) = &self.private_index {
             command
                 .args(PRIVATE_INDEX_CONTROLS)
@@ -318,13 +400,12 @@ impl Workspace {
         input: Vec<u8>,
     ) -> Result<Vec<u8>, UpstrokeError> {
         let hooks = PrivateHooksDir::create()?;
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(&hooks.path);
         let mut command = git_command(&self.root, self.scope());
-        command
-            .arg("-c")
-            .arg(hooks_config)
-            .args(["-c", "core.fsmonitor=false"]);
+        command.args(hookless_args(
+            &hooks.path,
+            &self.root,
+            self.checkout.as_deref(),
+        )?);
         if let Some(index) = &self.private_index {
             command
                 .args(PRIVATE_INDEX_CONTROLS)
@@ -531,7 +612,7 @@ impl Workspace {
 
     pub fn commit_subject(&self, sha: &str) -> Result<String, UpstrokeError> {
         Ok(self
-            .git(&["log", "-1", "--format=%s", sha, "--"])?
+            .git(&["log", "-1", "--no-show-signature", "--format=%s", sha, "--"])?
             .trim()
             .to_owned())
     }
@@ -643,7 +724,7 @@ impl Workspace {
             "--exclude-standard",
             "-z",
         ])?;
-        self.filter_problem_for_paths(paths, None, operation)
+        self.filter_problem_for_paths(paths, None, operation, FiltersRefused::Named)
     }
 
     fn refuse_worktree_filters_before(&self, operation: &str) -> Result<(), UpstrokeError> {
@@ -666,6 +747,16 @@ impl Workspace {
         if let Some(problem) = self.worktree_filter_problem("git status")? {
             return Ok(Some(problem));
         }
+        // `git status` starts Git inside every repository the current index
+        // records, so the tree and then that index are asked first; the tree
+        // alone does not answer for the index, because a caller may name an
+        // older tree than the one the index holds.
+        if let Some(problem) = self.tree_input_problem(tree_oid)? {
+            return Ok(Some(problem));
+        }
+        if let Some(problem) = self.recorded_repository_problem()? {
+            return Ok(Some(problem));
+        }
         let status = self.git_output_with_private_hooks(&[
             "status",
             "--porcelain=v1",
@@ -676,7 +767,7 @@ impl Workspace {
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
         {
-            if line.len() < 3 || line[1] != b' ' {
+            if line.len() < 3 || line.get(1) != Some(&b' ') {
                 return Ok(Some(format!(
                     "the staged task still has unstaged or dirty nested-worktree state (`{}`); gates could observe bytes absent from the reviewed commit",
                     String::from_utf8_lossy(line)
@@ -684,7 +775,7 @@ impl Workspace {
             }
         }
 
-        self.tree_input_problem(tree_oid)
+        Ok(None)
     }
 
     fn tree_input_problem(&self, tree_oid: &str) -> Result<Option<String>, UpstrokeError> {
@@ -694,14 +785,12 @@ impl Workspace {
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
         {
-            let tab = entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .ok_or_else(|| UpstrokeError::Git {
+            let mut at_tab = entry.splitn(2, |byte| *byte == b'\t');
+            let (Some(metadata), Some(path)) = (at_tab.next(), at_tab.next()) else {
+                return Err(UpstrokeError::Git {
                     message: "git ls-tree returned a malformed tree entry".to_owned(),
-                })?;
-            let metadata = &entry[..tab];
-            let path = &entry[tab + 1..];
+                });
+            };
             let mode = metadata
                 .split(|byte| *byte == b' ')
                 .next()
@@ -716,22 +805,47 @@ impl Workspace {
             paths.push(0);
         }
 
-        self.filter_problem_for_paths(paths, Some(tree_oid), "")
+        self.filter_problem_for_paths(paths, Some(tree_oid), "", FiltersRefused::Named)
     }
 
+    /// The first of `paths` that is under a filter, as a sentence, asked of the
+    /// attributes of `tree_oid`, or of the worktree's with none.
+    ///
+    /// `git check-attr` prints `unspecified` for a path without the attribute
+    /// and `unset` for one that has it taken away, and prints the same bytes
+    /// for a filter of that name. So where the configuration names such a
+    /// filter, a path with that answer is refused too. The names are read where
+    /// the question is asked, so a filter that only another worktree's
+    /// configuration names is not seen. With [`FiltersRefused::Configured`] a
+    /// filter the configuration does not name is passed over.
     fn filter_problem_for_paths(
         &self,
         paths: Vec<u8>,
         tree_oid: Option<&str>,
         operation: &str,
+        refused: FiltersRefused,
     ) -> Result<Option<String>, UpstrokeError> {
-        let attrs = if paths.is_empty() {
-            Vec::new()
+        let answered = if paths.is_empty() {
+            Ok(Vec::new())
         } else if let Some(tree_oid) = tree_oid {
             let source = format!("--source={tree_oid}");
-            self.git_output_with_input(&["check-attr", &source, "--stdin", "-z", "filter"], paths)?
+            self.git_output_with_input(&["check-attr", &source, "--stdin", "-z", "filter"], paths)
         } else {
-            self.git_output_with_input(&["check-attr", "--stdin", "-z", "filter"], paths)?
+            self.git_output_with_input(&["check-attr", "--stdin", "-z", "filter"], paths)
+        };
+        // No answer is a refusal, never "no filter".
+        let attrs = match answered {
+            Ok(attrs) => attrs,
+            Err(UpstrokeError::Git { message }) => {
+                return Ok(Some(format!(
+                    "Git cannot tell which files are under a clean or smudge filter ({}), so \
+                     Upstroke stages and judges nothing here. In a partial clone the content of \
+                     an attributes file can be missing: let Git fetch it (`git cat-file blob \
+                     <id>`), or have the next attempt leave Git's index alone.",
+                    message.lines().last().unwrap_or_default().trim()
+                )));
+            }
+            Err(error) => return Err(error),
         };
         let mut fields: Vec<&[u8]> = attrs.split(|byte| *byte == 0).collect();
         if fields.last().is_some_and(|field| field.is_empty()) {
@@ -742,28 +856,49 @@ impl Workspace {
                 message: "git check-attr returned malformed NUL-delimited output".to_owned(),
             });
         }
+        let mut configured: BTreeMap<&[u8], bool> = BTreeMap::new();
         for record in fields.chunks_exact(3) {
-            let path = record[0];
-            let attribute = record[1];
-            let value = record[2];
+            let [path, attribute, value] = *record else {
+                return Err(UpstrokeError::Git {
+                    message: "git check-attr returned malformed NUL-delimited output".to_owned(),
+                });
+            };
             if attribute != b"filter" {
                 return Err(UpstrokeError::Git {
                     message: "git check-attr returned an unexpected attribute".to_owned(),
                 });
             }
-            if !matches!(value, b"unspecified" | b"unset") {
-                let path = String::from_utf8_lossy(path);
-                let value = String::from_utf8_lossy(value);
-                return Ok(Some(if tree_oid.is_some() {
-                    format!(
-                        "candidate-tree path `{path}` uses clean/smudge filter `{value}`; the captured diff and gate worktree can contain different bytes"
-                    )
-                } else {
-                    format!(
-                        "working-tree path `{path}` uses clean/smudge filter `{value}`; refusing before {operation} can execute configured filter code"
-                    )
-                }));
+            let says_none = value == b"unspecified" || value == b"unset";
+            if says_none || refused == FiltersRefused::Configured {
+                let named = match configured.entry(value) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(unknown) => *unknown.insert(configuration_names_filter(
+                        &self.root,
+                        self.checkout.as_deref(),
+                        value,
+                    )?),
+                };
+                if !named {
+                    continue;
+                }
             }
+            let path = String::from_utf8_lossy(path);
+            let value = String::from_utf8_lossy(value);
+            return Ok(Some(if says_none {
+                format!(
+                    "the Git configuration names a clean/smudge filter `{value}`, and Git \
+                     prints that word for a path without a filter too, so Upstroke cannot \
+                     tell which paths the filter covers; rename the filter"
+                )
+            } else if tree_oid.is_some() {
+                format!(
+                    "candidate-tree path `{path}` uses clean/smudge filter `{value}`; the captured diff and gate worktree can contain different bytes"
+                )
+            } else {
+                format!(
+                    "working-tree path `{path}` uses clean/smudge filter `{value}`; refusing before {operation} can execute configured filter code"
+                )
+            }));
         }
         Ok(None)
     }
@@ -988,8 +1123,6 @@ impl Workspace {
         hooks_path: &Path,
         commit: &str,
     ) -> Result<(), UpstrokeError> {
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(hooks_path);
         tolerant_registry_access(
             &canonical_common_dir(&self.root)?,
             RegistryHold::Shared,
@@ -997,17 +1130,8 @@ impl Workspace {
             &mut || legacy_add_veto(path),
             &mut || {
                 let output = git_command(&self.root, GitScope::Registry)
-                    .arg("-c")
-                    .arg(&hooks_config)
-                    .args([
-                        "-c",
-                        "core.fsmonitor=false",
-                        "worktree",
-                        "add",
-                        "-q",
-                        "--detach",
-                        "--force",
-                    ])
+                    .args(hookless_args(hooks_path, &self.root, None)?)
+                    .args(["worktree", "add", "-q", "--detach", "--force"])
                     .arg(path)
                     .arg(commit)
                     .output()
@@ -1028,19 +1152,14 @@ impl Workspace {
     }
 
     fn verify_gate_worktree(&self, path: &Path, hooks_path: &Path) -> Result<(), UpstrokeError> {
-        let mut hooks_config = OsString::from("core.hooksPath=");
-        hooks_config.push(hooks_path);
         let output = git_command(
             path,
             GitScope::WorkTree {
                 checkout: &self.root,
             },
         )
-        .arg("-c")
-        .arg(hooks_config)
+        .args(hookless_args(hooks_path, path, Some(&self.root))?)
         .args([
-            "-c",
-            "core.fsmonitor=false",
             "status",
             "--porcelain=v1",
             "-z",
@@ -1147,7 +1266,7 @@ impl Workspace {
 
     pub fn commit(&self, message: &str) -> Result<String, UpstrokeError> {
         self.refuse_worktree_filters_before("git commit")?;
-        self.git_with_private_hooks(&["commit", "-q", "-m", message])?;
+        self.git_with_private_hooks(&["commit", "-q", "--no-gpg-sign", "-m", message])?;
         self.head_sha()
     }
 

@@ -182,6 +182,51 @@
   context and is shown as a space anywhere else, and any other control character is shown as its
   `\u{..}` escape; each was printed as it was, so a task's title, an acceptance criterion or an
   agent's words could move the cursor or clear the screen. What is recorded is unchanged.
+- A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
+  left where Git does not ignore it), a file to stage under a clean or smudge filter that your Git
+  configuration names, also by a rule the task has just deleted, or a file you track that Upstroke
+  cannot look at. A completed worker's task parks with a question, and its cost is counted. If
+  Git cannot finish the untracked-file listing that decides whether a repository stands there,
+  the task parks too; the question says to check Git, memory and the disk before directing the
+  next worker. To drop
+  such a rule, let the task empty the attributes file instead of deleting it. Without this, Git can
+  look inside such a repository under that repository's own configuration, outside the worker's
+  container, and one without a commit ends the run. The capture asks before it stages anything, and
+  again after a repair's declared resolutions, also between its deletions and the rest; a new file
+  counts by the ignore and attributes rules those deletions leave. A `.git` in a directory with
+  files you track is no such repository. If the worker left a folder that Upstroke may not open or
+  change, the run still stops when it removes that worktree: restore the folder's permissions and
+  resume. A conflict resolved by deletion never removes a file through a link. A path declared
+  resolved behind a link goes back to the worker, and on Windows so does one declared deleted.
+- In a task's or an integration's worktree, Upstroke's own Git runs no filter, no merge driver and
+  no diff program of yours, because each can run a script a task has changed. Where your driver
+  would resolve a file, a lock file for instance, the change gets Git's three-way merge: it
+  conflicts and is repaired, or merges and is judged by your gates. The merge strategy is `ort` and
+  the new commit is unsigned, whatever `pull.twohead` and `commit.gpgSign` say. A filter or merge
+  driver whose name contains `=` stops the run with a message; rename it. Rename a filter called
+  `unset` or `unspecified` too: Git's answer for a path under it is its answer for a path without a
+  filter, so where Upstroke meets that answer it refuses to start or parks the task. On Windows, a
+  configuration with so many filters, merge drivers and hooks that the command line grows too long
+  (about a hundred filters with 64-character names) stops the run too.
+- The review diff and the recorded paths always show a submodule's change, whatever `.gitmodules`,
+  `diff.ignoreSubmodules` or `diff.submodule` says.
+- Upstroke's own Git commands no longer run hooks from Git's configuration (`hook.<name>.command`,
+  new in Git 2.54). Hooks from a hooks directory were already off, with one exception that is closed
+  now: if your `core.unsetEnvVars` names `GIT_CONFIG_PARAMETERS`, Git for Windows kept Upstroke's
+  settings from the Git commands it starts itself, and a hook of yours could run while Upstroke made
+  a worktree. For its own Git commands Upstroke now sets that list to Git for Windows' default. Nor
+  do they pass on `GIT_ASK_YESNO` or `GIT_STRACE_COMMANDS`, by which Git for Windows starts a
+  program your environment names. Your own Git commands are unchanged. A hook whose name contains
+  `=` stops the run with a message, whatever your version of Git; rename it. On Git 2.54 a hook that
+  only a conditional include for new worktrees names can still run when Upstroke makes a worktree;
+  from Git 2.55 on none does.
+- No Git command of Upstroke contacts a remote. In a partial clone, one that needs an object your
+  repository does not hold fails and names it. If Git cannot read an attributes file for that
+  reason, Upstroke refuses the worktree and parks the task instead of guessing. Let Git fetch the
+  object (`git cat-file blob <id>`), then answer. Until now such a fetch could start a program your
+  Git configuration names, and with `GIT_NO_LAZY_FETCH` set, Git 2.54 and later could hide a filter.
+  Upstroke's Git also no longer starts the programs of `core.alternateRefsCommand` and of commit
+  signatures.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool

@@ -296,7 +296,8 @@ fn no_sampled_funnel_builds_its_argv_from_a_literal() {
              completed the same way, the argument of the separate `clean` child that removes \
              the worker's manifest; the declared-resolution children it runs before the \
              sampled `add -A` take their argv from `DeclaredResolution::argv`, whose fixed \
-             words are `RESOLUTION_ADD_ARGV` and `RESOLUTION_RM_ARGV`",
+             words are `RESOLUTION_ADD_ARGV` and `RESOLUTION_RM_ARGV`, or for a deletion behind \
+             a link from `resolution_argv`, whose fixed words are `RESOLUTION_RM_CACHED_ARGV`",
         ),
         (
             "src/workspace_manager/objects.rs",

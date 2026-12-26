@@ -13,7 +13,7 @@
 )]
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::error::UpstrokeError;
 
@@ -1001,33 +1001,44 @@ pub(super) enum Whole {
 /// The registration is whole when:
 ///
 /// 1. the checkout's `.git` is a regular file, not a link, that begins
-///    `gitdir:` and names an entry of this repository's own registration store
-///    (the entry's parent canonicalizes to `<common_git_dir>/worktrees`), a
-///    relative pointer resolved against the checkout;
+///    `gitdir: `, with one space, and whose rest without the line ends at its
+///    end names an entry of this repository's own registration store (it ends
+///    in a name, not in `..`, and its parent canonicalizes to
+///    `<common_git_dir>/worktrees`), a relative pointer resolved against the
+///    checkout;
 /// 2. that entry holds `gitdir`, `commondir`, `HEAD` and `index`, each a
 ///    regular file read without following a link, the first three non-empty;
 /// 3. the guarded child's Git takes the repository's common git dir:
 ///    - with no [`super::COMMON_DIR`] reported ([`ComposedCommonDir::Unknown`] or
-///      [`ComposedCommonDir::Absent`]), `commondir`, a relative one resolved
-///      against the entry, canonicalizes to the repository's common git dir.
-///      This is the check's original rule, unchanged;
+///      [`ComposedCommonDir::Absent`]), `commondir` without the line ends at
+///      its end, a relative one resolved against the entry, canonicalizes to
+///      the repository's common git dir;
 ///    - with a value reported ([`ComposedCommonDir::Present`]): (a) the store
 ///      of the repository `commondir` names, `<commondir>/worktrees`,
 ///      canonicalizes to the entry's parent, so the record names the
 ///      repository whose store holds the entry; and then (b) the value, a
 ///      relative one resolved against the checkout, where the guarded child
 ///      starts, canonicalizes to the repository's common git dir;
-/// 4. `gitdir`, a relative one resolved against the entry, canonicalizes to
-///    the checkout's `.git`.
+/// 4. `gitdir` without the line ends at its end, a relative one resolved
+///    against the entry, canonicalizes to the checkout's `.git`.
 ///
-/// Paths are compared as the same file, not by spelling. Anything else is
-/// [`Whole::No`], naming the first condition that failed and what was found
-/// there or the read's error; a read that fails, `NotFound` or not, is one. It
-/// calls only [`fs::symlink_metadata`], [`fs::read`] and [`fs::canonicalize`]:
-/// it starts no process, takes no lock and makes no registry access. It reads
-/// each file once and does not retry: a prune only removes names, so a name
-/// absent at the read stays absent, and the entry is written by no engine
-/// operation while it reads.
+/// So the check takes from `.git` and `commondir` exactly the bytes Git takes
+/// (`read_gitfile_gently` and `get_common_dir_noenv` in its `setup.c`): a blank
+/// that is not a line end at the end is part of the path for both. A looser
+/// reading finds a registration whole while Git opens another repository. On
+/// Windows the two can also differ about what a path means or where a link
+/// leads, so such a path is refused, and the entry's folder must be spelled as
+/// the store is.
+///
+/// Apart from that folder on Windows, paths are compared as the same file, not
+/// by spelling. Anything else is [`Whole::No`], naming the first condition that
+/// failed and what was found there or the read's error; a read that fails,
+/// `NotFound` or not, is one. It calls only [`fs::symlink_metadata`],
+/// [`fs::read`] and [`fs::canonicalize`] and, on Windows,
+/// `std::path::absolute`, which reads no file: it starts no process, takes no
+/// lock and makes no registry access. It reads each file once and does not
+/// retry: a prune only removes names, so a name absent at the read stays
+/// absent, and the entry is written by no engine operation while it reads.
 ///
 /// **Condition 3 with a reported value** is the external-prune follow-up's
 /// integration correction to its original check, which applied the first
@@ -1076,14 +1087,19 @@ fn registration_found(
 ) -> Result<(), String> {
     let pointer = checkout.join(".git");
     let text = registration_file(&pointer, true)?;
-    let Some(named) = text.strip_prefix(b"gitdir:") else {
-        return Err(format!("{} does not begin `gitdir:`", pointer.display()));
+    let Some(named) = text.strip_prefix(b"gitdir: ") else {
+        return Err(format!("{} does not begin `gitdir: `", pointer.display()));
     };
-    let entry = registration_path(checkout, named.trim_ascii(), &pointer)?;
+    let entry = registration_path(checkout, named, &pointer)?;
     let store = common_git_dir.join("worktrees");
-    let in_store = match entry.parent() {
-        Some(parent) => registration_canonical(parent)? == registration_canonical(&store)?,
-        None => false,
+    // An entry has a name. A path that ends in `..` has none, and the folder
+    // before the `..` says nothing of where it leads: with `link` a link to
+    // the store, `link/..` is no entry of it.
+    let in_store = match (entry.parent(), entry.file_name()) {
+        (Some(parent), Some(_)) => {
+            registration_canonical(parent)? == registration_canonical(&store)?
+        }
+        _ => false,
     };
     if !in_store {
         return Err(format!(
@@ -1092,6 +1108,22 @@ fn registration_found(
             entry.display(),
             store.display()
         ));
+    }
+    // On Windows the way to the store must also be spelled as the store is, so
+    // that no link stands on it: Git for Windows can follow one by other rules
+    // than the system, whose answer is read here. Git spells it so.
+    if cfg!(windows) {
+        let spelled = entry
+            .parent()
+            .and_then(|parent| std::path::absolute(parent).ok());
+        let real = strip_verbatim(registration_canonical(&store)?);
+        if spelled.as_ref() != Some(&store) && spelled != Some(real) {
+            return Err(format!(
+                "{} names {}, which Git for Windows can read as another path",
+                pointer.display(),
+                entry.display()
+            ));
+        }
     }
     for (name, non_empty) in [
         ("gitdir", true),
@@ -1103,7 +1135,10 @@ fn registration_found(
     }
     let commondir = entry.join("commondir");
     let named = registration_file(&commondir, false)?;
-    let common = registration_path(&entry, named.trim_ascii(), &commondir)?;
+    // Git resolves the links on the way to the entry before it goes back from
+    // it. Linux and macOS do so too; Windows takes the `..` away by text.
+    let real_entry = strip_verbatim(registration_canonical(&entry)?);
+    let common = registration_path(&real_entry, &named, &commondir)?;
     match composed {
         ComposedCommonDir::Unknown | ComposedCommonDir::Absent => {
             if registration_canonical(&common)? != registration_canonical(common_git_dir)? {
@@ -1144,7 +1179,7 @@ fn registration_found(
     }
     let gitdir = entry.join("gitdir");
     let named = registration_file(&gitdir, false)?;
-    let named_checkout = registration_path(&entry, named.trim_ascii(), &gitdir)?;
+    let named_checkout = registration_path(&real_entry, &named, &gitdir)?;
     if registration_canonical(&named_checkout)? != registration_canonical(&pointer)? {
         return Err(format!(
             "{} names {}, which is not this checkout's {}",
@@ -1181,18 +1216,25 @@ fn registration_metadata(path: &Path, non_empty: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The bytes of the regular file at `path`, checked first as
-/// [`registration_metadata`] checks it when `checked` (the checkout's `.git`,
-/// which nothing has checked yet).
+/// The bytes of the regular file at `path` without the line ends at its end,
+/// which is all Git takes off a `.git` file or a `commondir`. Any other blank
+/// is part of the path for Git, so it is part of the path here. The file is
+/// checked first as [`registration_metadata`] checks it when `checked` (the
+/// checkout's `.git`, which nothing has checked yet).
 fn registration_file(path: &Path, checked: bool) -> Result<Vec<u8>, String> {
     if checked {
         registration_metadata(path, false)?;
     }
-    fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))
+    let mut bytes =
+        fs::read(path).map_err(|error| format!("{} cannot be read: {error}", path.display()))?;
+    while let Some(b'\n' | b'\r') = bytes.last() {
+        bytes.pop();
+    }
+    Ok(bytes)
 }
 
 /// The path `named` spells, read from `file`, resolved against `base` when it
-/// is relative.
+/// is relative. A Windows path that Git can read as another one is refused.
 fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, String> {
     let path = decode_path(named).map_err(|error| {
         format!(
@@ -1201,11 +1243,36 @@ fn registration_path(base: &Path, named: &[u8], file: &Path) -> Result<PathBuf, 
             error.valid_up_to()
         )
     })?;
-    Ok(if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    })
+    // Git for Windows and the standard library read some Windows paths as two
+    // different ones, so only three forms go on: a drive letter with its slash,
+    // a share, and a relative path without a `:`. For Git any first character
+    // before a `:` is a drive, for the standard library only a letter. A drive
+    // without its slash, or a slash without a drive, starts from the folder a
+    // program runs in. Behind `\\?\` only Git still rewrites a name. Git
+    // writes none of these.
+    let read_otherwise = match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            !path.is_absolute() || !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::UNC(..))
+        }
+        Some(Component::RootDir) => !path.is_absolute(),
+        _ => cfg!(windows) && named.contains(&b':'),
+    };
+    // Git writes every `..` at the start. One after a name can stand behind a
+    // link: Windows takes both away by text, and Git for Windows follows the
+    // link first when the path is long.
+    let climbs_back = cfg!(windows)
+        && path
+            .components()
+            .skip_while(|part| !matches!(part, Component::Normal(_)))
+            .any(|part| matches!(part, Component::ParentDir));
+    if read_otherwise || climbs_back {
+        return Err(format!(
+            "{} names {}, which Git for Windows can read as another path",
+            file.display(),
+            path.display()
+        ));
+    }
+    Ok(base.join(path))
 }
 
 /// `path`, canonicalized, or why it cannot be.
