@@ -24,6 +24,14 @@ mod validation;
 mod workers;
 
 pub mod client;
+// The Windows test build uses all of this module, and an unmet expectation is an error.
+#[cfg_attr(
+    not(all(windows, test)),
+    expect(dead_code, reason = "no command calls the pipe transport yet")
+)]
+pub(crate) mod pipe_model;
+#[expect(dead_code, reason = "no command calls the pipe transport yet")]
+pub(crate) mod win_pipe;
 
 pub use client::{
     CapacityClient, CapacityPermit, FnClient, PermitOutcome, Unreached, acquire, settle,

@@ -693,6 +693,11 @@ pub(super) fn denylist_from(text: &str) -> ClippyToml {
 pub(super) struct Wrappers {
     pub(super) module: Vec<ModuleClassification>,
     pub(super) libc: LibcClassification,
+    /// The `[windows_sys]` table. The field cannot bear the crate's name: the
+    /// reader of `windows_sys` paths reads this file too, and refuses the
+    /// crate's name where no `::` follows it.
+    #[serde(rename = "windows_sys")]
+    pub(super) windows: WindowsSysClassification,
 }
 
 #[derive(Debug, Deserialize)]
@@ -717,6 +722,40 @@ pub(super) struct ModuleClassification {
 pub(super) struct LibcClassification {
     pub(super) effect: Vec<String>,
     pub(super) not_an_effect: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowsSysClassification {
+    pub(super) effect: Vec<WindowsSysEffect>,
+    pub(super) undenied_effect: Vec<WindowsSysUndeniedEffect>,
+    pub(super) not_an_effect: Vec<String>,
+}
+
+/// A Win32 function that is an effect and is denied, and the source files that
+/// may name it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowsSysEffect {
+    /// The path below the crate.
+    pub(super) path: String,
+    /// Relative to the repository root, with `/` between the parts. Empty when
+    /// no file may name the function.
+    pub(super) files: Vec<String>,
+}
+
+/// A Win32 function that is an effect and is not denied, the source files that
+/// may name it, and the reason there is no denial.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WindowsSysUndeniedEffect {
+    /// The path below the crate.
+    pub(super) path: String,
+    /// Relative to the repository root, with `/` between the parts. At least
+    /// one: these rows are for functions the tree calls.
+    pub(super) files: Vec<String>,
+    /// One sentence, not blank.
+    pub(super) why_not_denied: String,
 }
 
 pub(super) fn wrappers() -> Wrappers {
