@@ -514,6 +514,13 @@ credential location (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `CODEX_HOME`, and
 `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.copilot`, `~/.gemini`, compared as
 paths, never opened) is refused, as is a path the runtime's `--mount` option cannot
 carry exactly.
+The check compares resolved paths, and that is what "reach" means for a mount in this
+design. The run's Git includes the directory it writes objects to, wherever
+`GIT_OBJECT_DIRECTORY` or a link puts it. Another worktree of the repository, and an
+object store Git only borrows through alternates, stay the operator's to mount: a
+container reads borrowed objects only where that store is mounted, and read-only is
+enough. A second name the host gives a withheld folder or file (a bind mount, a second
+mount point, a hard link) is not recognised, so a configured mount must not use one.
 A build for a platform that is neither Unix nor Windows refuses configured mounts.
 The record is digested (a separate v2
 domain, so a record without mounts keeps its v1 digest and its exact bytes), written

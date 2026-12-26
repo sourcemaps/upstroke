@@ -327,7 +327,7 @@ impl FreshLeased {
                     incarnation: checked.incarnation().0.clone(),
                     repo_key: repo_key.as_str().to_owned(),
                 },
-                &opts.repo_root,
+                &workspace,
                 RepositoryGit {
                     git_dir: &worktree_git_dir,
                     common_dir: repository.common_dir(),
@@ -433,6 +433,7 @@ pub struct ResumePrepared {
 pub struct ResumeVerified {
     records: RecordsVerified,
     settled: ResumeSettled,
+    workspace: Workspace,
     worktree_git_dir: PathBuf,
     repo_key: RepoKey,
     incarnation: IncarnationId,
@@ -618,6 +619,7 @@ impl ResumePrepared {
         Ok(ResumeVerified {
             records,
             settled,
+            workspace,
             worktree_git_dir,
             repo_key,
             incarnation,
@@ -654,6 +656,7 @@ impl ResumeVerified {
                     image_environment,
                     mut warnings,
                 },
+            workspace,
             worktree_git_dir,
             repo_key,
             incarnation,
@@ -676,7 +679,7 @@ impl ResumeVerified {
                     incarnation: incarnation.0.clone(),
                     repo_key: repo_key.as_str().to_owned(),
                 },
-                &opts.repo_root,
+                &workspace,
                 RepositoryGit {
                     git_dir: &worktree_git_dir,
                     common_dir: repository.common_dir(),
@@ -799,7 +802,7 @@ fn recorded_image_environment(
 fn container_runner(
     policy: &RunnerPolicy,
     identity: RunIdentity,
-    repo_root: &Path,
+    workspace: &Workspace,
     git: RepositoryGit<'_>,
     base: Vec<(String, String)>,
 ) -> Result<ContainerRunner, UpstrokeError> {
@@ -807,7 +810,7 @@ fn container_runner(
     ContainerRunner::new(
         policy.clone(),
         identity,
-        repo_root,
+        workspace.root(),
         git,
         ContainerEnvironment::from_image(base),
         runtime,

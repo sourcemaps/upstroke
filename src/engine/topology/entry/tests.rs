@@ -511,6 +511,383 @@ fn the_common_directory_is_the_inherited_one_at_the_checkout_else_the_git_direct
     }
 }
 
+/// A real repository holding the folders `widget` and `other`, a folder beside it and a
+/// private root beside both, every one by its canonical path.
+struct Checkout {
+    _tree: ScratchTree,
+    top: PathBuf,
+    widget: PathBuf,
+    other: PathBuf,
+    beside: PathBuf,
+    private: PathBuf,
+}
+
+impl Checkout {
+    fn new(tag: &str) -> Self {
+        use crate::runner::container::resolve::canonical;
+        use crate::workspace_manager::fixture::{create_dir, git};
+
+        let tree = scratch(tag);
+        let made = |name: &str| {
+            let path = tree.path().join(name);
+            create_dir(&path);
+            canonical(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        };
+        let top = made("repo");
+        git(&top, &["init", "-q"]);
+        let widget = made("repo/widget");
+        let other = made("repo/other");
+        let beside = made("beside");
+        let private = made("private");
+        Self {
+            _tree: tree,
+            top,
+            widget,
+            other,
+            beside,
+            private,
+        }
+    }
+
+    /// The two folders a run or a resume is started in: the top level, and `widget`.
+    fn starts(&self) -> [&Path; 2] {
+        [&self.top, &self.widget]
+    }
+
+    /// What a refusal of a mount of `other` names: the repository's top level.
+    fn refusal(&self) -> String {
+        format!("lies inside `{}`", self.top.display())
+    }
+}
+
+/// MOUNT-CHECK-READS-THE-START-FOLDER: the repository a fresh run withholds from its mounts is
+/// the checkout's top level, not the folder the command was started in, so a mount of another
+/// folder of the same checkout refuses from `widget` as it does from the top level, and a mount
+/// of a folder beside the checkout is accepted from both. No container is started.
+#[test]
+fn a_mount_of_the_checkout_is_withheld_from_a_run_started_in_one_of_its_folders() {
+    use crate::runner::container::resolve::refuse_excluded;
+
+    let checkout = Checkout::new("entry-mount-start-folder");
+    let refusal = checkout.refusal();
+    for start in checkout.starts() {
+        let withheld = |source: &Path| {
+            let selection = config::RunnerSelection {
+                kind: RunnerKind::Container,
+                image: Some("ghcr.io/example/upstroke-runner:entry".to_owned()),
+                credential_volumes: BTreeMap::new(),
+                mounts: vec![config::RunnerMount {
+                    source: source.to_path_buf(),
+                    target: "/data".to_owned(),
+                    read_only: true,
+                }],
+                from_config: true,
+            };
+            let context =
+                mount_context(&selection, start, &checkout.private).unwrap_or_else(|error| {
+                    panic!("started in {}: no mount context: {error}", start.display())
+                });
+            assert!(
+                context.is_bound(),
+                "started in {}: a configured mount binds the context",
+                start.display()
+            );
+            refuse_excluded(source, context.excluded())
+        };
+        match withheld(&checkout.other) {
+            Err(reason) => assert!(
+                reason.contains(&refusal),
+                "started in {}: {reason}",
+                start.display()
+            ),
+            Ok(()) => panic!(
+                "started in {}: a mount of {} was accepted",
+                start.display(),
+                checkout.other.display()
+            ),
+        }
+        if let Err(reason) = withheld(&checkout.beside) {
+            panic!(
+                "started in {}: a mount beside the checkout was refused: {reason}",
+                start.display()
+            );
+        }
+    }
+}
+
+/// MOUNT-CHECK-READS-THE-START-FOLDER, the resume half: a recorded mount of another folder of
+/// the checkout refuses a resume started in `widget` as it does one started at the top level,
+/// naming the top level, and a recorded mount beside the checkout lets both continue.
+#[test]
+fn a_recorded_mount_of_the_checkout_is_withheld_from_a_resume_started_in_one_of_its_folders() {
+    use crate::topology::events::{MountSourceIdentity, MountSourceKind, RecordedMount};
+
+    let checkout = Checkout::new("entry-recorded-mount-start-folder");
+    let refusal = checkout.refusal();
+    let started_with = |source: &Path| {
+        let mut started = super::super::settle::tests::run_started();
+        started.runner = RunnerPolicy {
+            mounts: vec![RecordedMount {
+                source: source
+                    .to_str()
+                    .unwrap_or_else(|| panic!("{} is not UTF-8", source.display()))
+                    .to_owned(),
+                target: "/data".to_owned(),
+                read_only: true,
+                source_identity: MountSourceIdentity::Unix {
+                    kind: MountSourceKind::Directory,
+                    device: 1,
+                    inode: 1,
+                },
+            }],
+            ..container_policy(Some(IMAGE_ID))
+        };
+        started
+    };
+    let into_other = started_with(&checkout.other);
+    let into_beside = started_with(&checkout.beside);
+    for start in checkout.starts() {
+        match refuse_withheld_recorded_mounts(&into_other, start, &checkout.private) {
+            Err(error) => {
+                let said = error.to_string();
+                assert!(
+                    said.contains(&refusal),
+                    "started in {}: {said}",
+                    start.display()
+                );
+            }
+            Ok(()) => panic!(
+                "started in {}: a recorded mount of {} was accepted",
+                start.display(),
+                checkout.other.display()
+            ),
+        }
+        if let Err(error) = refuse_withheld_recorded_mounts(&into_beside, start, &checkout.private)
+        {
+            panic!(
+                "started in {}: a recorded mount beside the checkout was refused: {error}",
+                start.display()
+            );
+        }
+    }
+}
+
+/// The reference of the image [`mounting`] selects.
+const IMAGE_REFERENCE: &str = "ghcr.io/example/upstroke-runner:entry";
+
+/// A container selection whose one configured mount is of `source`.
+fn mounting(source: &Path) -> config::RunnerSelection {
+    config::RunnerSelection {
+        kind: RunnerKind::Container,
+        image: Some(IMAGE_REFERENCE.to_owned()),
+        credential_volumes: BTreeMap::new(),
+        mounts: vec![config::RunnerMount {
+            source: source.to_path_buf(),
+            target: "/data".to_owned(),
+            read_only: true,
+        }],
+        from_config: true,
+    }
+}
+
+/// PR818-CONTAINER-RUNNER-BINDS-START-FOLDER: the top level can move between the check a run
+/// makes before its lock and the checkout it opens for its work, so every container checks its
+/// mounts against the opened checkout, not against the folder the command was started in. Both
+/// ways the top level moves here leave `other` inside the opened checkout and `beside` outside
+/// it. A runner is built and asked for one plan; nothing is started.
+#[test]
+fn every_container_checks_its_mounts_against_the_checkout_the_run_opened() {
+    use crate::runner::container::resolve::{canonical, fixtures, resolve_container};
+    use crate::runner::invocation::{AttemptRole, InvocationId};
+    use crate::topology::events::{AttemptNumber, GenerationId};
+    use crate::topology::registry::TaskKey;
+    use crate::workspace_manager::fixture::{as_git_writes_it, git, rename};
+
+    const RUN_ID: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
+
+    struct Way {
+        name: &'static str,
+        moves_the_top_level: fn(&Checkout),
+    }
+
+    let ways = [
+        Way {
+            name: "`widget` lost its own `.git`",
+            moves_the_top_level: |checkout| {
+                rename(
+                    &checkout.widget.join(".git"),
+                    &checkout.private.join("widget.git"),
+                );
+            },
+        },
+        Way {
+            name: "`core.worktree` of `widget` names the outer top level",
+            moves_the_top_level: |checkout| {
+                let top = as_git_writes_it(&checkout.top);
+                git(&checkout.widget, &["config", "core.worktree", &top]);
+            },
+        },
+    ];
+
+    let runtime = FakeRuntime::new(ContainerTrace::off());
+    runtime.add_image(IMAGE_ID, None);
+    runtime.tag(IMAGE_REFERENCE, IMAGE_ID);
+
+    let mut wrong = Vec::new();
+    for Way {
+        name,
+        moves_the_top_level,
+    } in ways
+    {
+        let checkout = Checkout::new("entry-mount-opened-checkout");
+        git(&checkout.widget, &["init", "-q"]);
+        let accepted = |source: &Path| {
+            let selection = mounting(source);
+            let context = mount_context(&selection, &checkout.widget, &checkout.private)
+                .unwrap_or_else(|error| panic!("{name}: no mount context: {error}"));
+            resolve_container(&runtime, &selection, &context).unwrap_or_else(|refusal| {
+                panic!(
+                    "{name}: while `widget` is its own repository, a mount of {} is accepted: \
+                     {refusal}",
+                    source.display()
+                )
+            })
+        };
+        let into_other = accepted(&checkout.other);
+        let into_beside = accepted(&checkout.beside);
+
+        moves_the_top_level(&checkout);
+        let workspace = Workspace::open(&checkout.widget)
+            .unwrap_or_else(|error| panic!("{name}: the workspace opens from `widget`: {error}"));
+        assert_eq!(
+            canonical(workspace.root()).expect("the opened top level resolves"),
+            checkout.top,
+            "{name}: the premise: the workspace opened from `widget` is the outer checkout"
+        );
+        let git_dir = workspace
+            .worktree_git_dir()
+            .unwrap_or_else(|error| panic!("{name}: no Git directory: {error}"));
+        let repo_key = RepoKey::for_worktree_git_dir(&git_dir)
+            .unwrap_or_else(|error| panic!("{name}: no repository key: {error}"));
+        let gate = crate::runner::gate_request(
+            ShellKind::Sh.spec("exit 0"),
+            checkout.private.join("gate"),
+            std::time::Duration::from_secs(10),
+            InvocationId::attempt(
+                TaskKey(0),
+                GenerationId(0),
+                AttemptNumber(1),
+                AttemptRole::Gate(0),
+                0,
+            ),
+        );
+        let planned = |policy: &RunnerPolicy| {
+            container_runner(
+                policy,
+                RunIdentity {
+                    private_root: checkout.private.clone(),
+                    run_id: RUN_ID.to_owned(),
+                    run_dir: rundir::public_dir(&checkout.widget, RUN_ID),
+                    incarnation: "01KZTAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                    repo_key: repo_key.as_str().to_owned(),
+                },
+                &workspace,
+                fixtures::plain_checkout(&git_dir),
+                vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            )
+            .unwrap_or_else(|error| panic!("{name}: no container runner: {error}"))
+            .plan(&gate)
+        };
+        match planned(&into_other) {
+            Err(error) if error.to_string().contains(&checkout.refusal()) => {}
+            Err(error) => wrong.push(format!(
+                "{name}: a mount of `other` was refused for another reason: {error}"
+            )),
+            Ok(_) => wrong.push(format!("{name}: a mount of `other` was planned")),
+        }
+        if let Err(error) = planned(&into_beside) {
+            wrong.push(format!("{name}: a mount of `beside` was refused: {error}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// PR818-CONTAINER-RUNNER-BINDS-START-FOLDER, what stays allowed: another worktree of the
+/// repository, and an object store it borrows from through its `alternates` file, are neither
+/// the checkout the run integrates into nor its Git directories, so mounting them is the
+/// operator's decision. A mount of another folder of the checkout, asked in the same way,
+/// refuses.
+#[test]
+fn another_worktree_and_a_borrowed_object_store_are_the_operators_to_mount() {
+    use crate::runner::container::resolve::{canonical, refuse_excluded};
+    use crate::workspace_manager::fixture::{as_git_writes_it, create_dir, git};
+
+    let checkout = Checkout::new("entry-mount-operators-own");
+    git(
+        &checkout.top,
+        &[
+            "-c",
+            "user.name=upstroke tests",
+            "-c",
+            "user.email=tests@upstroke.local",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+    );
+    let second = checkout.beside.join("second");
+    let spelled = as_git_writes_it(&second);
+    git(
+        &checkout.top,
+        &["worktree", "add", "-q", "--detach", &spelled],
+    );
+    let lender = checkout.beside.join("lender.git");
+    create_dir(&lender);
+    git(&lender, &["init", "-q", "--bare"]);
+    let borrowed = lender.join("objects");
+    write_file(
+        &checkout.top.join(".git/objects/info/alternates"),
+        format!("{}\n", as_git_writes_it(&borrowed)).as_bytes(),
+    );
+
+    let shows = |listing: &str, key: &str, path: &Path| {
+        listing
+            .lines()
+            .filter_map(|line| line.strip_prefix(key))
+            .any(|shown| canonical(Path::new(shown)).is_ok_and(|shown| shown == path))
+    };
+    let worktrees = git(&checkout.top, &["worktree", "list", "--porcelain"]);
+    assert!(
+        shows(&worktrees, "worktree ", &second),
+        "the premise: the repository has the second worktree: {worktrees}"
+    );
+    let objects = git(&checkout.top, &["count-objects", "-v"]);
+    assert!(
+        shows(&objects, "alternate: ", &borrowed),
+        "the premise: the repository borrows from the second one: {objects}"
+    );
+
+    let asked = |source: &Path| {
+        let context = mount_context(&mounting(source), &checkout.top, &checkout.private)
+            .unwrap_or_else(|error| panic!("{}: no mount context: {error}", source.display()));
+        refuse_excluded(source, context.excluded())
+    };
+    for source in [&second, &borrowed] {
+        assert_eq!(
+            asked(source),
+            Ok(()),
+            "a mount of {} is the operator's decision",
+            source.display()
+        );
+    }
+    let refused = asked(&checkout.other).expect_err("a mount of the checkout itself refuses");
+    assert!(refused.contains(&checkout.refusal()), "{refused}");
+}
+
 /// G7-M2-REGRESSION-001-TLS-GUARD-SEND: `container_runtime::Armed` clears the seam of the
 /// thread it drops on, so it must never leave the thread that armed it. This is checked at
 /// compile time, not by a test that runs: for a `Send` type both impls below apply, the `_`

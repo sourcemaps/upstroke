@@ -183,7 +183,16 @@ impl MountContext {
         git: RepositoryGit<'_>,
         private_root: &Path,
     ) -> Result<Self, UpstrokeError> {
-        Self::bind_with(repo_root, git, private_root, &host_credential_locations())
+        let mut context =
+            Self::bind_with(repo_root, git, private_root, &host_credential_locations())?;
+        let objects = git_object_directory(git.common_dir)?;
+        if let Some(excluded) = &mut context.excluded {
+            excluded.push((
+                MountExclusion::AuthoritativeGit,
+                canonical_spelling(&objects),
+            ));
+        }
+        Ok(context)
     }
 
     pub fn bind_with(
@@ -266,6 +275,24 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
         locations.extend(DEFAULT_CREDENTIAL_HOMES.iter().map(|name| home.join(name)));
     }
     locations
+}
+
+fn git_object_directory(common_dir: &Path) -> Result<PathBuf, UpstrokeError> {
+    const VARIABLE: &str = "GIT_OBJECT_DIRECTORY";
+    let Some(named) = std::env::var_os(VARIABLE).map(PathBuf::from) else {
+        return Ok(common_dir.join("objects"));
+    };
+    if !named.is_absolute() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "[runner] mounts are configured and `{VARIABLE}` is `{}`, which is not an \
+                 absolute path; each Git process reads it from its own folder, so whether a \
+                 mount reaches the folder Git writes objects to cannot be decided",
+                named.display()
+            ),
+        });
+    }
+    Ok(named)
 }
 
 #[must_use]
