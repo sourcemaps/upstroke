@@ -1,5 +1,5 @@
 use crate::error::UpstrokeError;
-use crate::events::AttemptRecord;
+use crate::events::{AttemptRecord, RunOutcome};
 use crate::ir::{Answer, QuestionId};
 use crate::topology::events::{GenerationCloseReason, GenerationId, SequenceId, TopologyEventBody};
 use crate::topology::fold::TopologyFold;
@@ -433,6 +433,7 @@ pub(in crate::engine::topology) fn close_run<O: Operator + ?Sized>(
     let (fold, events, run_id) = {
         let (run, seams, hooks) = operator.parts();
         closure::confirm_derived(run.fold(), &outcome)?;
+        confirm_branch(run, manager, &outcome)?;
         let finished = closure::run_finished(run.fold(), outcome.clone());
         run.emit(
             TopologyEventBody::RunFinished { data: finished },
@@ -457,6 +458,40 @@ pub(in crate::engine::topology) fn close_run<O: Operator + ?Sized>(
         closed,
         report_written: finalized.report_written,
         execution_root_removed: finalized.execution_root_removed,
+    })
+}
+
+fn confirm_branch(
+    run: &TopologyRun,
+    manager: &WorkspaceManager,
+    outcome: &RunOutcome,
+) -> Result<(), UpstrokeError> {
+    let started = run.fold().started().ok_or_else(|| UpstrokeError::Refused {
+        message: "the run has no started record, so its integration branch cannot be compared \
+                  with its log; no end is recorded and every candidate ref is kept"
+            .to_owned(),
+    })?;
+    let authorized = integrate::authorized_head(started, run.events());
+    let refname = started.integration_ref.as_str();
+    let found = match manager.direct_ref_target(refname)? {
+        Some(found) if found == authorized.head.0 => return Ok(()),
+        Some(found) => format!("is at {found}"),
+        None => "names nothing".to_owned(),
+    };
+    let ending = match outcome {
+        RunOutcome::Complete => "complete",
+        RunOutcome::Halted => "halted",
+        RunOutcome::Parked => "parked, with questions still open",
+        RunOutcome::BudgetExceeded => "stopped at its budget",
+    };
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "this run was about to end as {ending}, but its integration ref `{refname}` {found} \
+             and the log authorizes {head}: {authority}. No end is recorded and every candidate \
+             ref is kept. Put `{refname}` back at {head} and resume the run",
+            head = authorized.head.0,
+            authority = authorized.describe(),
+        ),
     })
 }
 
