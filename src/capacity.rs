@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::events::{AttemptRecord, Event, PoolExhausted, ReviewPassOutcome, ReviewRecord};
 use crate::ladder::{AttemptFailure, FailureKind, FailureOrigin};
 use crate::topology::events::TopologyEvent;
+use crate::util::terminal::TerminalLines;
 
 pub mod calibrate;
 pub mod evidence;
@@ -1088,59 +1089,58 @@ pub fn report(
 
 impl CapacityReport {
     pub fn render(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut out = String::new();
+        let mut out = TerminalLines::default();
         for warning in &self.warnings {
-            let _ = writeln!(out, "warning: {warning}");
+            out.push(format_args!("warning: {warning}"));
         }
         let pooled = self.pooled.as_ref().filter(|p| p.has_live_windows);
         if self.pools.is_empty() && pooled.is_none() {
-            out.push_str(
+            out.push(format_args!(
                 "no pools connected. Run `upstroke connect` to discover the agent CLIs on this \
-                 machine and write ~/.upstroke/pools.toml.\n",
-            );
-            return out;
+                 machine and write ~/.upstroke/pools.toml."
+            ));
+            return out.into_string();
         }
         for status in &self.agents {
-            let _ = writeln!(
-                out,
+            out.push(format_args!(
                 "{} {}: {}",
                 status.agent,
                 status.version.as_deref().unwrap_or("(version unknown)"),
                 status.auth
-            );
+            ));
             for note in &status.notes {
-                let _ = writeln!(out, "  {note}");
+                out.push(format_args!("  {note}"));
             }
         }
-        out.push('\n');
+        out.push(format_args!(""));
         if let Some(pooled) = pooled {
-            let _ = writeln!(
-                out,
-                "{}",
-                calibrate::render_pooled_summary(pooled, self.verbose)
-            );
+            for line in calibrate::render_pooled_summary(pooled, self.verbose).lines() {
+                out.push(format_args!("{line}"));
+            }
             if self.verbose {
-                out.push('\n');
+                out.push(format_args!(""));
             }
         }
         if pooled.is_none() || self.verbose {
             for (pool, estimate) in self.pools.iter().zip(&self.estimates) {
-                let _ = writeln!(out, "{}", pool.describe());
-                let _ = writeln!(out, "  {}", estimate.describe());
+                out.push(format_args!("{}", pool.describe()));
+                out.push(format_args!("  {}", estimate.describe()));
                 for note in &estimate.notes {
-                    let _ = writeln!(out, "  - {note}");
+                    out.push(format_args!("  - {note}"));
                 }
             }
         }
-        out.push('\n');
-        let _ = writeln!(out, "scope: {} — {}", self.scope, self.gathered.describe());
-        let _ = writeln!(out, "strategy: {}", self.strategy);
+        out.push(format_args!(""));
+        out.push(format_args!(
+            "scope: {} — {}",
+            self.scope,
+            self.gathered.describe()
+        ));
+        out.push(format_args!("strategy: {}", self.strategy));
         for line in strategy_preview(&self.strategy, &self.estimates) {
-            let _ = writeln!(out, "  {line}");
+            out.push(format_args!("  {line}"));
         }
-        out
+        out.into_string()
     }
 }
 

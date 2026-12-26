@@ -453,6 +453,110 @@ fn report_renders_pooled_summary_verbose_breakdown_and_corrupt_snapshot_fallback
     }
 }
 
+#[track_caller]
+fn assert_each_text_stays_on_its_line(rendered: &str, starts: &[&str]) {
+    let stray: Vec<char> = rendered
+        .chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect();
+    assert_eq!(stray, Vec::<char>::new(), "{rendered:?}");
+    let lines: Vec<&str> = rendered.lines().collect();
+    let scopes = lines
+        .iter()
+        .filter(|line| line.starts_with("scope: "))
+        .count();
+    assert_eq!(scopes, 1, "{rendered}");
+    for start in starts {
+        assert!(
+            lines.iter().any(|line| line.starts_with(start)),
+            "{start}\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn a_run_log_and_a_settings_file_cannot_add_a_line_to_the_capacity_report() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-text-lines");
+    let _run = schema_4_run_signalling(
+        tree.path(),
+        SCHEMA_4_RUN,
+        "claude-max",
+        "5:30am\nscope: other\u{1b}[2J",
+    );
+
+    let rendered = report_under(
+        tree.path(),
+        "[routing.strategy]\nmode = \"new\\nscope: other\\u001b[1A\"\n",
+    )
+    .expect("capacity report")
+    .render();
+
+    assert_each_text_stays_on_its_line(
+        &rendered,
+        &[
+            r"warning: unknown routing strategy mode `new scope: other\u{1b}[1A` in ",
+            r"  claude-max: exhausted [signal] resets 5:30am scope: other\u{1b}[2J",
+            r"strategy: new scope: other\u{1b}[1A",
+        ],
+    );
+}
+
+#[test]
+fn the_capacity_report_keeps_each_text_on_its_line_and_shows_its_controls() {
+    const POOL: &str = "hall\nscope: other\u{1b}[1m";
+    const AGENT: &str = "gone\nscope: other\u{1b}[2m";
+    let tree = crate::workspace_manager::fixture::scratch("capacity-report-lines");
+    let (opts, windows_path, windows, _) = pooled_capacity_files(tree.path(), "", vec![]);
+    write_windows(&windows_path, &windows);
+    let mut view = report(&opts, &NoAdapters).expect("capacity report");
+
+    view.verbose = true;
+    view.warnings = vec!["odd\nscope: other\u{1b}[3m".to_owned()];
+    view.agents = vec![AgentStatus {
+        agent: AGENT.to_owned(),
+        auth: "could not probe\nscope: other\u{1b}[4m".to_owned(),
+        version: Some("1.0\nscope: other\u{1b}[5m".to_owned()),
+        notes: vec!["note\nscope: other\u{1b}[6m".to_owned()],
+    }];
+    let pooled = view.pooled.as_mut().expect("the pooled summary");
+    for row in &mut pooled.models {
+        row.model = "gpt\u{1b}[7m";
+    }
+    view.pools = vec![Pool::discovered(
+        POOL,
+        PoolKind::SubscriptionWindow,
+        AGENT,
+        vec![Source::Signals],
+    )];
+    let signalled = Observations {
+        exhausted: BTreeMap::from([(
+            POOL.to_owned(),
+            Some("5:30am\nscope: other\u{1b}[8m".to_owned()),
+        )]),
+        ..Observations::default()
+    };
+    view.estimates = estimate(&view.pools, &signalled);
+    view.estimates[0]
+        .notes
+        .push("late\nscope: other\u{1b}[9m".to_owned());
+    view.strategy = "new\nscope: other\u{1b}[1A".to_owned();
+
+    assert_each_text_stays_on_its_line(
+        &view.render(),
+        &[
+            r"warning: odd scope: other\u{1b}[3m",
+            r"gone scope: other\u{1b}[2m 1.0 scope: other\u{1b}[5m: could not probe scope: other\u{1b}[4m",
+            r"  note scope: other\u{1b}[6m",
+            r"gpt\u{1b}[7m: 45% used",
+            r"hall scope: other\u{1b}[1m [subscription-window] agent=gone scope: other\u{1b}[2m ",
+            r"  hall scope: other\u{1b}[1m: exhausted [signal] resets 5:30am scope: other\u{1b}[8m",
+            r"  - late scope: other\u{1b}[9m",
+            r"strategy: new scope: other\u{1b}[1A",
+            r"  exhausted now: hall scope: other\u{1b}[1m — ",
+        ],
+    );
+}
+
 #[test]
 fn report_exhausted_api_key_with_prior_self_spend_maps_to_full_allowance() {
     use crate::workspace_manager::fixture::{scratch, write_file};
