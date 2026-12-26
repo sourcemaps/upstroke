@@ -38,6 +38,7 @@ pub(super) fn assert_payload_independent_of_arguments() {
             gate_cmds: Vec::new(),
             resume_session: resume.map(str::to_owned),
             settings_path: None,
+            ordered_artifacts: Vec::new(),
         }
     }
 

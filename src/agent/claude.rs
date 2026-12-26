@@ -5,7 +5,8 @@
 mod output;
 mod probe;
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -156,6 +157,24 @@ fn effort_flag(effort: Effort) -> &'static str {
     }
 }
 
+/// The rule that allows writing one ordered artifact, or `None` when its path below the last
+/// `.upstroke` is missing or holds a character that could widen the pattern.
+fn artifact_rule(path: &Path) -> Option<String> {
+    let components: Vec<&OsStr> = path.iter().collect();
+    let start = components.iter().rposition(|name| *name == ".upstroke")?;
+    let tail: Vec<&str> = components
+        .into_iter()
+        .skip(start)
+        .map(|name| {
+            name.to_str().filter(|name| {
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(format!("Edit(//**/{})", tail.join("/")))
+}
+
 pub fn build_args(run: &TaskRun) -> Vec<String> {
     let mut args = vec![
         "-p".to_owned(),
@@ -163,9 +182,20 @@ pub fn build_args(run: &TaskRun) -> Vec<String> {
         "json".to_owned(),
         "--model".to_owned(),
         run.profile.model.clone(),
-        "--permission-mode".to_owned(),
-        "dontAsk".to_owned(),
     ];
+    if run.profile.permissions == PermissionMode::Edit {
+        let rules: Vec<String> = run
+            .ordered_artifacts
+            .iter()
+            .filter_map(|path| artifact_rule(path))
+            .collect();
+        // The flag takes every argument up to the next flag, so it never stands without a rule.
+        if !rules.is_empty() {
+            args.push("--allowedTools".to_owned());
+            args.extend(rules);
+        }
+    }
+    args.extend(["--permission-mode", "dontAsk"].map(str::to_owned));
     args.extend(settings_isolation());
     if let Some(effort) = run.profile.effort {
         args.push("--effort".to_owned());
@@ -189,7 +219,7 @@ pub fn build_args(run: &TaskRun) -> Vec<String> {
 
 pub fn permission_settings(profile: &WorkerProfile, gate_cmds: &[String]) -> Value {
     let mut allow: Vec<String> = match profile.permissions {
-        PermissionMode::Edit => ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit"]
+        PermissionMode::Edit => ["Read", "Glob", "Grep", "Edit(./**)"]
             .map(str::to_owned)
             .to_vec(),
         PermissionMode::ReadOnly => ["Read", "Glob", "Grep"].map(str::to_owned).to_vec(),
@@ -219,8 +249,23 @@ pub fn permission_settings(profile: &WorkerProfile, gate_cmds: &[String]) -> Val
                 "Edit(**/.upstroke/**)",
                 "Read(.upstroke/**)",
                 "Read(**/.upstroke/**)",
+                "EnterWorktree",
+                "Agent(isolation:*)",
+                "CronCreate",
+                "ScheduleWakeup",
+                "Edit(//**/projects/-*/**)",
+                "Edit(//**/projects/?--*/memory/**)",
+                "Edit(//**/agent-memory/*.md)",
+                // The class is every character but `.` and `/`.
+                "Edit(//**/agent-memory/[ --0-\u{ffff}]*/**/*.md)",
             ],
-        }
+        },
+        "autoMemoryEnabled": false,
+        "autoMemoryDirectory": "~/.claude/projects/-upstroke/memory",
+        "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR": "1",
+        },
     })
 }
 
@@ -265,6 +310,7 @@ mod tests {
             gate_cmds: Vec::new(),
             resume_session: None,
             settings_path: None,
+            ordered_artifacts: Vec::new(),
         }
     }
 
@@ -391,7 +437,13 @@ mod tests {
             .as_array()
             .expect("allow list");
         let allow: Vec<&str> = allow.iter().filter_map(Value::as_str).collect();
-        assert!(allow.contains(&"Edit"));
+        assert!(allow.contains(&"Edit(./**)"), "{allow:?}");
+        for bare in ["Edit", "Write", "NotebookEdit"] {
+            assert!(
+                !allow.contains(&bare),
+                "a bare `{bare}` allows every path: {allow:?}"
+            );
+        }
         assert!(allow.contains(&"Bash(cargo test)"));
         assert!(!allow.iter().any(|a| a == &"Bash"), "no blanket shell");
         let deny = settings["permissions"]["deny"].to_string();
@@ -667,21 +719,287 @@ mod tests {
     }
 
     #[test]
-    fn permission_settings_carry_permissions_as_their_only_top_level_key() {
+    fn permission_settings_name_exactly_these_allow_and_deny_rules() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "claude-rules")
+            .expect("a scratch directory for the settings files");
+        let gates = ["cargo test".to_owned(), "cargo check".to_owned()];
+        let deny = [
+            "WebFetch",
+            "WebSearch",
+            "Bash(curl:*)",
+            "Bash(wget:*)",
+            "Write(.claude/**)",
+            "Edit(.claude/**)",
+            "Write(**/.claude/**)",
+            "Edit(**/.claude/**)",
+            "Write(.git/**)",
+            "Edit(.git/**)",
+            "Write(.upstroke/**)",
+            "Edit(.upstroke/**)",
+            "Write(**/.upstroke/**)",
+            "Edit(**/.upstroke/**)",
+            "Read(.upstroke/**)",
+            "Read(**/.upstroke/**)",
+            "EnterWorktree",
+            "Agent(isolation:*)",
+            "CronCreate",
+            "ScheduleWakeup",
+            "Edit(//**/projects/-*/**)",
+            "Edit(//**/projects/?--*/memory/**)",
+            "Edit(//**/agent-memory/*.md)",
+            "Edit(//**/agent-memory/[ --0-\u{ffff}]*/**/*.md)",
+        ];
+        for (role, permissions, allow) in [
+            (
+                "worker",
+                PermissionMode::Edit,
+                vec![
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "Edit(./**)",
+                    "Bash(cargo test)",
+                    "Bash(cargo check)",
+                ],
+            ),
+            (
+                "reviewer",
+                PermissionMode::ReadOnly,
+                vec!["Read", "Glob", "Grep"],
+            ),
+        ] {
+            let path = ClaudeCodeAdapter
+                .materialize_permissions(&profile(permissions), &gates, tree.path(), role)
+                .expect("the settings file is written")
+                .expect("this adapter has a settings file");
+            let text = std::fs::read_to_string(&path).expect("read the settings file");
+            let written: Value = serde_json::from_str(&text).expect("the settings file is JSON");
+            assert_eq!(
+                written["permissions"]["allow"],
+                json!(allow),
+                "{role}: the whole allow list, in order"
+            );
+            assert_eq!(
+                written["permissions"]["deny"],
+                json!(deny),
+                "{role}: the whole deny list, in order"
+            );
+            for rule in written["permissions"]["allow"]
+                .as_array()
+                .expect("allow list")
+            {
+                let rule = rule.as_str().expect("a rule is a string");
+                assert!(
+                    !["Edit", "Write", "NotebookEdit"].contains(&rule),
+                    "{role}: a bare `{rule}` allows every path"
+                );
+                assert!(
+                    !rule.contains("artifacts"),
+                    "{role}: `{rule}` belongs on the command line, not in the settings file"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_ordered_artifact_gets_one_rule_on_the_command_line() {
+        fn joined(components: &[&str]) -> PathBuf {
+            components.iter().collect()
+        }
+        fn artifact(file_name: &str) -> PathBuf {
+            joined(&["repo", ".upstroke", "runs", "01ABC", "artifacts", file_name])
+        }
+        fn from_the_model_to_the_mode(run: &TaskRun) -> Vec<String> {
+            build_args(run)
+                .into_iter()
+                .skip_while(|arg| arg != "--model")
+                .take_while(|arg| arg != "--permission-mode")
+                .collect()
+        }
+
+        let nested = joined(&[
+            "home",
+            ".upstroke",
+            "workspaces",
+            "my repo (1)",
+            ".upstroke",
+            "runs",
+            "01ABC",
+            "artifacts",
+            "token-list_2.md",
+        ]);
+        let ordered = vec![artifact("notes.md"), nested];
+
+        for resume_session in [None, Some("sess-123".to_owned())] {
+            let mut run = task_run();
+            run.resume_session = resume_session;
+            run.ordered_artifacts = ordered.clone();
+            let args = build_args(&run);
+            let expected = [
+                "--model",
+                "claude-sonnet-5",
+                "--allowedTools",
+                "Edit(//**/.upstroke/runs/01ABC/artifacts/notes.md)",
+                "Edit(//**/.upstroke/runs/01ABC/artifacts/token-list_2.md)",
+                "--permission-mode",
+                "dontAsk",
+            ];
+            assert!(
+                args.windows(expected.len())
+                    .any(|window| window == expected),
+                "{:?}: {args:?}",
+                run.resume_session
+            );
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "--allowedTools").count(),
+                1,
+                "{:?}: {args:?}",
+                run.resume_session
+            );
+
+            run.profile = profile(PermissionMode::ReadOnly);
+            let args = build_args(&run);
+            assert!(
+                !args.iter().any(|arg| arg == "--allowedTools"),
+                "a read-only profile writes nothing, whatever it is handed: {args:?}"
+            );
+        }
+
+        let args = build_args(&task_run());
+        assert!(
+            !args.iter().any(|arg| arg == "--allowedTools"),
+            "nothing ordered, nothing allowed: {args:?}"
+        );
+
+        for refused in [
+            joined(&["repo", "runs", "01ABC", "artifacts", "notes.md"]),
+            artifact("no*tes.md"),
+            artifact("no)tes.md"),
+            artifact("no tes.md"),
+            artifact("no,tes.md"),
+            artifact("no[tes.md"),
+        ] {
+            let mut run = task_run();
+            run.ordered_artifacts = vec![refused.clone()];
+            let args = build_args(&run);
+            assert!(
+                !args.iter().any(|arg| arg == "--allowedTools"),
+                "{refused:?} gets no rule, and no rule means no flag: {args:?}"
+            );
+
+            run.ordered_artifacts = vec![refused.clone(), artifact("notes.md")];
+            assert_eq!(
+                from_the_model_to_the_mode(&run),
+                [
+                    "--model",
+                    "claude-sonnet-5",
+                    "--allowedTools",
+                    "Edit(//**/.upstroke/runs/01ABC/artifacts/notes.md)",
+                ],
+                "{refused:?} takes no rule from the path beside it"
+            );
+        }
+    }
+
+    #[test]
+    fn permission_settings_carry_no_top_level_key_but_these_four() {
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             let settings = permission_settings(&profile(permissions), &["cargo test".to_owned()]);
-            let keys: Vec<&str> = settings
+            let mut keys: Vec<&str> = settings
                 .as_object()
                 .expect("a settings object")
                 .keys()
                 .map(String::as_str)
                 .collect();
+            keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["permissions"],
+                [
+                    "autoMemoryDirectory",
+                    "autoMemoryEnabled",
+                    "env",
+                    "permissions"
+                ],
                 "{permissions:?}: the per-run settings carry no credential: {settings}"
             );
+            assert_eq!(
+                settings["env"],
+                json!({
+                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                    "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR": "1",
+                }),
+                "{permissions:?}: the per-run settings set these two variables and no other: \
+                 {settings}"
+            );
+            assert_eq!(
+                settings["autoMemoryDirectory"],
+                json!("~/.claude/projects/-upstroke/memory"),
+                "{permissions:?}: the user's own memory folder is replaced by a denied one: \
+                 {settings}"
+            );
         }
+    }
+
+    #[test]
+    fn no_attempt_shares_claude_codes_auto_memory_with_another() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "claude-memory")
+            .expect("a scratch directory for the settings files");
+        let mut failures: Vec<String> = Vec::new();
+        for (role, permissions, gates) in [
+            (
+                "worker",
+                PermissionMode::Edit,
+                vec!["cargo test".to_owned()],
+            ),
+            ("reviewer", PermissionMode::ReadOnly, Vec::new()),
+        ] {
+            let profile = profile(permissions);
+            let path = ClaudeCodeAdapter
+                .materialize_permissions(&profile, &gates, tree.path(), role)
+                .expect("the settings file is written")
+                .expect("this adapter has a settings file");
+            let text = std::fs::read_to_string(&path).expect("read the settings file");
+            let written: Value = serde_json::from_str(&text).expect("the settings file is JSON");
+            if written["autoMemoryEnabled"] != json!(false) {
+                failures.push(format!(
+                    "{role}: `autoMemoryEnabled` is not false: {written}"
+                ));
+            }
+            if written["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != json!("1") {
+                failures.push(format!(
+                    "{role}: `CLAUDE_CODE_DISABLE_AUTO_MEMORY` is not the string 1, so an \
+                     exported 0 turns the memory back on: {written}"
+                ));
+            }
+
+            let expected = path.to_string_lossy().into_owned();
+            for (start, resume_session) in [("fresh", None), ("resumed", Some("sess-123"))] {
+                let mut run = task_run();
+                run.profile = profile.clone();
+                run.gate_cmds = gates.clone();
+                run.resume_session = resume_session.map(str::to_owned);
+                run.settings_path = Some(path.clone());
+                let args = ClaudeCodeAdapter.build(&run).expect("a command").args;
+                let passed: Vec<Option<&String>> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| *arg == "--settings")
+                    .map(|(at, _)| args.get(at + 1))
+                    .collect();
+                if passed != [Some(&expected)] {
+                    failures.push(format!(
+                        "{role}, {start}: `--settings {expected}` is not passed exactly once: \
+                         {args:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Claude Code's auto memory is on for these attempts, so a note a worker saves is \
+             given to the reviewer of its change, outside the diff:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]

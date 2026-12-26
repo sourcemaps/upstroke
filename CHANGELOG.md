@@ -244,6 +244,21 @@
   `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
   it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
   none prints what it printed before.
+- Claude Code's auto memory is now off in every attempt, a reviewer's included. A note a worker
+  saved could reach the reviewer of its own change, later tasks and later runs, and in container
+  runs other repositories. Notes your own sessions saved are no longer given to attempts either;
+  put what workers need in the plan. Notes from earlier runs stay in `projects/<repository>/memory`
+  under Claude Code's configuration directory, where your own sessions still read them: look
+  through them. Measured on Linux with Claude Code 2.1.263 and 2.1.356 and nowhere else.
+- A Claude Code worker's file tools can now write only in its checkout and to the output artifacts
+  its task orders. Before, they could write to most files your account can write. Scratch files in
+  `/tmp` are refused too. A worker or reviewer can no longer open a Git worktree or schedule a
+  prompt through Claude Code's own tools, or save notes in its memory folders, where your own
+  sessions would read them. A worker therefore cannot change Markdown below a folder named
+  `agent-memory` in your repository. After a command that changes folder, the shell returns to the
+  checkout. Gate commands and reading are not limited by this: use a container or a separate
+  account for untrusted plans. Measured on Linux with Claude Code 2.1.263 and 2.1.356 and nowhere
+  else.
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).

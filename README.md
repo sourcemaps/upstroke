@@ -124,10 +124,16 @@ cmd = "cargo test"
   its own: it starts Claude Code's, Codex's or Antigravity's own CLI for the subscription pools it
   asks, and any request to a provider is that CLI's.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
-  captured.
+  captured. Claude Code's auto memory is off in every attempt, so none is given notes that another
+  attempt or your own sessions saved. Put what workers need in the plan.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
+  plus exactly your gate commands. A Claude Code worker's file tools can write only in its checkout
+  and to the output artifacts its task orders
+  ([design/20](design/20_design_safety_and_permissions.md)). Its gate commands can write wherever
+  your account can, and Claude Code workers and reviewers can read outside the checkout. A Claude
+  Code worker cannot change Markdown below a folder named `agent-memory`.
+  Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
   writes inside the working directory or turn off its built-in web search
   ([design/20](design/20_design_safety_and_permissions.md)). On the host runner

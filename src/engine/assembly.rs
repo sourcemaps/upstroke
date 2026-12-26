@@ -15,7 +15,7 @@ use crate::ir::{Effort, PermissionMode, Task, Tier, WorkerProfile};
 use crate::rundir::RunPaths;
 use crate::runner::{AgentId, CommandSpec};
 
-use super::attempt::{RetryBrief, materialize_prompt, pool_option};
+use super::attempt::{RetryBrief, artifact_path, materialize_prompt, pool_option};
 use super::topology::attempt::{
     AttemptPlan, AttemptPlans, GatePlan, InputsRequest, PlanRequest, ReviewInputs, ReviewerPlan,
 };
@@ -86,6 +86,12 @@ impl WorkerAssembly<'_> {
             gate_cmds: self.gate_cmds.to_vec(),
             resume_session: self.resume_session.clone(),
             settings_path,
+            ordered_artifacts: self
+                .task
+                .artifacts_out
+                .iter()
+                .map(|id| artifact_path(&self.paths.artifacts(), id.as_str()))
+                .collect(),
         };
 
         Ok(self

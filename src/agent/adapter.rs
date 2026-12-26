@@ -81,6 +81,9 @@ pub struct TaskRun {
     pub gate_cmds: Vec<String>,
     pub resume_session: Option<String>,
     pub settings_path: Option<PathBuf>,
+    /// The files outside its checkout that this attempt is ordered to write; empty for a
+    /// reviewer.
+    pub ordered_artifacts: Vec<PathBuf>,
 }
 
 #[must_use]
