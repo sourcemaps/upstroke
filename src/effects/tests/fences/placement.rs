@@ -11,9 +11,24 @@ use super::super::policy::marker_before;
 use super::super::{AllowlistEntry, allowlist, repo_root, scanned_sources};
 use super::file_level_denies;
 use crate::effects::{
-    ALLOWLIST_TOML, USED_GOVERNED_LINTS, blank_comments_and_strings, governed_allows,
-    normalize_lint,
+    ALLOWLIST_TOML, GovernedAllow, USED_GOVERNED_LINTS, blank_comments_and_strings,
+    governed_allows, normalize_lint,
 };
+
+fn is_a_backed_per_site_expectation(
+    source: &str,
+    allow: &GovernedAllow,
+    expect_sites: usize,
+) -> bool {
+    !allow.module_level
+        && allow.keywords == ["expect"]
+        && expect_sites > 0
+        && allow.reasoned
+        && allow
+            .lints
+            .iter()
+            .all(|lint| file_level_denies(source, lint))
+}
 
 pub(in crate::effects::tests) fn every_allow_of_a_governed_lint_is_module_level_and_in_the_allowlist()
  {
@@ -50,15 +65,7 @@ pub(in crate::effects::tests) fn every_allow_of_a_governed_lint_is_module_level_
         carried.insert(path.clone());
         let mut per_site = 0;
         for allow in &found {
-            if !allow.module_level
-                && allow.keywords == ["expect"]
-                && entry.expect_sites > 0
-                && allow.reasoned
-                && allow
-                    .lints
-                    .iter()
-                    .all(|lint| file_level_denies(&source, lint))
-            {
+            if is_a_backed_per_site_expectation(&source, allow, entry.expect_sites) {
                 per_site += 1;
                 continue;
             }
@@ -186,6 +193,33 @@ pub(in crate::effects::tests) fn the_placement_scan_refuses_an_allow_that_is_not
     let found = governed_allows(&mixed);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].lints, vec!["disallowed_macros".to_owned()]);
+
+    let mut misjudged = Vec::new();
+    for (fence, backed) in [
+        ("#![deny(clippy::disallowed_methods)]\n", true),
+        ("#![deny(disallowed_methods)]\n", false),
+        ("#![forbid(disallowed_methods)]\n", false),
+        ("#![deny(r#disallowed_methods)]\n", false),
+        ("#![deny(all)]\n", false),
+        ("#![forbid(style)]\n", false),
+    ] {
+        let source = format!(
+            "{fence}#[expect(clippy::disallowed_methods, reason = \"site 1 of 1\")]\nfn go() {{}}\n"
+        );
+        let found = governed_allows(&source);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        if found
+            .iter()
+            .any(|allow| is_a_backed_per_site_expectation(&source, allow, 1))
+            != backed
+        {
+            misjudged.push(fence);
+        }
+    }
+    assert!(
+        misjudged.is_empty(),
+        "a per-site expectation needs a file-level deny every Clippy reads: {misjudged:#?}"
+    );
 
     let mechanisms = 9;
     assert_eq!(mechanisms, 9);

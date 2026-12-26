@@ -27,14 +27,14 @@
         │      ▼ fail → retry (resume) → escalate rung → human │
         └──────┬───────────────────────────────────────────────┘
                ▼
-      events.jsonl ──► resume · status · ledger · questions ──► notifiers (CLI / desktop / Telegram / Slack)
+      events.jsonl ──► resume · status · ledger · questions ──► notifiers (CLI; desktop / Telegram / Slack not built)
 ```
 
 | Component | Responsibility |
 |---|---|
 | **PlanAdapter** | Parse a raw plan into the IR. One per format; `sniff()` for auto-detection. |
 | **Router** | Resolve each task to an escalation chain of abstract tiers from three sources (config defaults, designer annotations, user override), applying blast-radius floors and `min` clips. |
-| **Binder** | Resolve each tier to a concrete (agent × model × pool) at attempt time from everything connected — scoring capability fit (catalog), capacity headroom under the active strategy, and affinity; rebinds across pools on rate limits. Pins force fixed bindings. With a capacity handler (§13; decided 2026-11-25, amended 2026-12-16, stage 1 built on Unix; CLI dispatch for `capacity ask` and `capacity close` (Unix socket transport) and the pure client seam (§27) are built, with `upstroke run` binder integration still pending), the binder supplies ordered authorized `(agent, model)` candidates (one on session resume) and the handler grants one offered candidate's agent together with its pool (or no pool). |
+| **Binder** | Resolve each tier to a concrete (agent × model × pool) at attempt time from everything connected — scoring capability fit (catalog), capacity headroom under the active strategy, and affinity; rebinds across pools on rate limits. Pins force fixed bindings. Capacity headroom and affinity are designed and not used yet (§10). With a capacity handler, which `upstroke run` does not ask yet (§13, §27), the binder supplies ordered authorized `(agent, model)` candidates (one on session resume) and the handler grants one offered candidate's agent together with its pool (or no pool). |
 | **CapacityEngine** | Track every quota pool (windows, credits, dollars, local), estimate remaining capacity, expose strategy decisions (conserve / value-max / spend-down) to the router and scheduler. Its evidence is machine-level and read from disk: the event log of every run on the machine, and the provider reports the capacity tracker stored (§13). |
 | **Capacity tracker** | Outside the engine. `upstroke capacity --refresh` asks each pool's documented provider usage endpoint over HTTPS, through a `curl` subprocess, and stores the answer under the machine directory. It dispatches no agent, owns no git and writes no event log, and `run` and `resume` never call it (§4.2). |
 | **Scheduler** | Drain the DAG. Sequential in v0.1 — advancing past parked tasks to the next ready independent task. In v0.2 one coordinator owns events/admission while task pipelines run concurrently and one queue serializes integration. |
