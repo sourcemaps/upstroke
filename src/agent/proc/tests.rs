@@ -1539,6 +1539,10 @@ fn kill_tree_observes_the_windows_job_empty_before_it_returns() {
         "the direct child is not in the job that owns its tree"
     );
     if tree.job.contains(std::process::id()) != Some(false) {
+        #[expect(
+            clippy::mem_forget,
+            reason = "test avoids dropping the job handle when the current process is unexpectedly inside it so the panic reports the failure"
+        )]
         std::mem::forget(tree);
         let _ = std::fs::remove_dir_all(&scratch);
         panic!(
