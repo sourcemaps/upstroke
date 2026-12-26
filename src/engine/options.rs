@@ -88,9 +88,9 @@ impl RunOptions {
         super::topology::preflight::coordinator_environment
     }
 
-    pub(super) fn paths(&self, run_id: &str) -> RunPaths {
+    pub(super) fn paths(&self, run_id: &str) -> Result<RunPaths, UpstrokeError> {
         match &self.private_root {
-            Some(root) => RunPaths::with_private_root(&self.repo_root, run_id, root),
+            Some(root) => Ok(RunPaths::with_private_root(&self.repo_root, run_id, root)),
             None => RunPaths::new(&self.repo_root, run_id),
         }
     }

@@ -183,7 +183,15 @@ impl MountContext {
         git: RepositoryGit<'_>,
         private_root: &Path,
     ) -> Result<Self, UpstrokeError> {
-        Self::bind_with(repo_root, git, private_root, &host_credential_locations())
+        let home = crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+            message: "configured container mounts are refused because HOME (on Windows \
+                      USERPROFILE) holds no absolute path, so the default host credential folders \
+                      cannot be withheld; set it to the host home folder or remove every \
+                      configured mount"
+                .to_owned(),
+        })?;
+        let locations = host_credential_locations_under(Some(&home));
+        Self::bind_with(repo_root, git, private_root, &locations)
     }
 
     pub fn bind_with(
@@ -253,16 +261,18 @@ impl MountContext {
 
 #[must_use]
 pub fn host_credential_locations() -> Vec<PathBuf> {
+    host_credential_locations_under(crate::util::user_upstroke_dir().as_deref())
+}
+
+/// `upstroke_dir` is the home folder's `.upstroke`; the default locations lie beside it.
+fn host_credential_locations_under(upstroke_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut locations: Vec<PathBuf> = crate::runner::host::CREDENTIAL_LOCATIONS
         .iter()
         .filter_map(|(_, key)| std::env::var_os(key))
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .collect();
-    if let Some(home) = crate::util::user_upstroke_dir()
-        .as_deref()
-        .and_then(Path::parent)
-    {
+    if let Some(home) = upstroke_dir.and_then(Path::parent) {
         locations.extend(DEFAULT_CREDENTIAL_HOMES.iter().map(|name| home.join(name)));
     }
     locations

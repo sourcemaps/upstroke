@@ -566,7 +566,7 @@ pub(super) fn run_a_private_run_collision_refuses_before_early_error_cleanup() {
         "the allocation boundary must refuse before branch creation: {error}"
     );
     assert!(
-        rundir::scratch_tree::proves_absent(&opts.paths(RUN_ID).public),
+        rundir::scratch_tree::proves_absent(&opts.paths(RUN_ID).expect("a private root").public),
         "the refused coordinator leaves no public run directory"
     );
 }

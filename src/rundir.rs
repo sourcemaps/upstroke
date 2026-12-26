@@ -67,9 +67,19 @@ pub struct RunPaths {
 }
 
 impl RunPaths {
-    /// Layout for a fresh run, with the private half at its default root.
-    pub fn new(repo_root: &Path, run_id: &str) -> Self {
-        Self::with_private_root(repo_root, run_id, &default_private_root())
+    /// Layout for a fresh run, with the private half in the home folder's `.upstroke`.
+    ///
+    /// # Errors
+    ///
+    /// [`UpstrokeError::Refused`] when no home folder is set as an absolute path.
+    pub fn new(repo_root: &Path, run_id: &str) -> Result<Self, UpstrokeError> {
+        // An unavailable home must not grant authority over a shared fallback.
+        let root = util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+            message: "RunPaths::new needs HOME (on Windows USERPROFILE) to hold an absolute path; \
+                      call RunPaths::with_private_root to choose one explicitly"
+                .to_owned(),
+        })?;
+        Ok(Self::with_private_root(repo_root, run_id, &root))
     }
 
     /// Layout with an explicit private root — how tests stay out of the real
@@ -152,8 +162,8 @@ impl RunPaths {
 /// the repo would keep runs working on a machine with no `HOME` while silently
 /// dropping the isolation this module exists for — a security property that
 /// degrades quietly is worse than one that was never claimed.
-/// A new run and `upstroke resume` never use the fallback, because both are
-/// refused first when no home folder is set as an absolute path.
+/// Nothing in Upstroke writes in the fallback: a new run, `upstroke resume` and
+/// the library's own defaults are refused when no absolute home folder is set.
 pub fn default_private_root() -> PathBuf {
     util::user_upstroke_dir().unwrap_or_else(|| std::env::temp_dir().join("upstroke"))
 }

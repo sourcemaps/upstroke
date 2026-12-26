@@ -893,6 +893,58 @@ fn schema_4_run_options(repo: &Path, private: &Path) -> RunOptions {
     opts
 }
 
+#[cfg(unix)]
+const NO_HOME_MOUNTS: &str = "UPSTROKE_NO_HOME_MOUNTS";
+
+/// Without a home folder nobody can say where the user's own sign-ins lie, so no configured mount
+/// can be checked against them.
+#[cfg(unix)]
+#[test]
+fn configured_mounts_refuse_when_default_credential_exclusions_have_no_home() {
+    for home in ["", "relative"].map(std::ffi::OsStr::new) {
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "runner::container::resolve::tests::no_home_mounts_child",
+            &[("HOME", home), (NO_HOME_MOUNTS, home)],
+            Duration::from_secs(120),
+        );
+        let passed = ended.status.is_some_and(|status| status.success());
+        assert!(passed && ended.stdout.contains("1 passed"), "{ended}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn no_home_mounts_child() {
+    if std::env::var_os(NO_HOME_MOUNTS).is_none() {
+        return;
+    }
+    let (_tree, repo) = temp_repo("mounts-no-home");
+    let private_tree = scratch("mounts-no-home-private");
+    let private = private_tree.path();
+    let refusal_with = |mounts: &str| {
+        let config = format!(
+            "[runner]\nkind = \"container\"\nimage = \"{REFERENCE}\"\nmounts = [{mounts}]\n\
+             credential_volumes = {{ claude-code = \"{CLAUDE_VOLUME}\" }}\n"
+        );
+        fs::write(repo.join("upstroke.toml"), config).expect("config");
+        let opts = schema_4_run_options(&repo, private);
+        crate::engine::run_with(&opts, &RecordingAdapters::default())
+            .expect_err("the fixture has no container runtime")
+            .to_string()
+    };
+    let refused = "configured container mounts are refused because HOME (on Windows USERPROFILE) \
+                   holds no absolute path, so the default host credential folders cannot be \
+                   withheld; set it to the host home folder or remove every configured mount";
+    let mount = format!("{{ source = \"{}\", target = \"/data\" }}", repo.display());
+    assert_eq!(refusal_with(&mount), refused);
+    let control = refusal_with("");
+    assert!(
+        control.contains("runtime"),
+        "the control: without a mount the run gets as far as the runtime: {control}"
+    );
+}
+
 #[test]
 fn a_schema_4_host_run_under_a_held_lease_is_refused_by_the_worktree_lock() {
     let (_tree, repo) = temp_repo("schema4-host-control");

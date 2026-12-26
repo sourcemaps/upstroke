@@ -177,7 +177,7 @@ pub(super) fn run_harness_inner_with_id(
 
     let run_id = draw_run_id();
     let branch = format!("upstroke/run-{run_id}");
-    let paths = opts.paths(&run_id);
+    let paths = opts.paths(&run_id)?;
     paths.create_fresh()?;
     // Claim this run before publishing its first event. Keep the guard for the
     // whole run; process death releases the primary OS hold, while the lock
