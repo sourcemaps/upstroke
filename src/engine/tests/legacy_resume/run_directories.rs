@@ -337,8 +337,8 @@ pub(super) fn run_a_wrong_private_root_given_for_an_older_run_leaves_nothing_beh
                 format!(
                     "run `{run_id}` records its private folder under `{}`, and the private root \
                      given is `{}`. A run goes on only in the folder it recorded. That path is \
-                     compared as it is written, and no link on it is followed. Nothing was \
-                     locked, created or changed.",
+                     compared as it is written, and no link on it is followed. No lock is \
+                     held, and nothing was created or changed.",
                     own.display(),
                     other.display()
                 ),

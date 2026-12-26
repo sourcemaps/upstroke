@@ -754,8 +754,8 @@ fn a_runtime_that_reads_no_image_environment_refuses_rather_than_inventing_one()
 #[cfg(unix)]
 const NO_HOME_REFUSAL: &str = "HOME (on Windows USERPROFILE) holds no absolute path, so this run \
                                has no private folder for its worktrees and logs. Set it to your \
-                               home folder and run the command again. Nothing was locked or \
-                               created.";
+                               home folder and run the command again. No lock is held, and \
+                               nothing was created";
 
 /// The variables [`home_folder_child`] is told its scratch tree and its case
 /// by. Without both it does nothing.
@@ -1391,9 +1391,9 @@ fn other_folder_refusal(recorded: &Path, home_root: &Path) -> String {
     format!(
         "run `{RECORDED_RUN}` recorded `{}` as the folder for its worktrees and logs, and \
          today's home folder gives `{}`. A resume goes on only in the folder today's home folder \
-         gives. Nothing was locked, created or changed. If this run has event schema 4 and you \
-         started it under another home folder, set HOME (on Windows USERPROFILE) to that one and \
-         resume it again. Otherwise start a new run.",
+         gives. No lock is held, and nothing was created or changed. If this run has event schema \
+         4 and you started it under another home folder, set HOME (on Windows USERPROFILE) to that \
+         one and resume it again. Otherwise start a new run",
         recorded.display(),
         home_root.display()
     )
@@ -1803,6 +1803,36 @@ fn a_private_root_on_a_drive_that_is_away_is_an_io_error_and_not_another_folder(
     );
 }
 
+/// No folder can ever stand below a file, so the error names the file.
+fn is_not_a_directory<T: std::fmt::Debug>(answer: Result<T, UpstrokeError>, file: &Path) {
+    let Err(UpstrokeError::Io { path, source }) = answer else {
+        panic!("the file was taken for a folder: {answer:?}");
+    };
+    assert_eq!(path, file);
+    assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_ancestor_of_a_private_root_is_an_io_error() {
+    let scratch = Scratch::new("file-ancestor");
+    let file = scratch.path().join("home");
+    crate::workspace_manager::fixture::write_file(&file, b"a file");
+    let recorded = Path::new("C:\\recorded\\runs").join(RECORDED_RUN);
+    let answer = recorded_root_in_home(RECORDED_RUN, &recorded, &file.join(".upstroke"));
+    is_not_a_directory(answer, &std::fs::canonicalize(&file).expect("it resolves"));
+}
+
+#[test]
+fn only_a_directory_carries_the_missing_part_of_a_path() {
+    let scratch = Scratch::new("missing-part");
+    let file = scratch.path().join("file");
+    crate::workspace_manager::fixture::write_file(&file, b"a file");
+    must_carry(scratch.path(), Path::new("missing")).expect("a folder can hold more");
+    must_carry(&file, Path::new("")).expect("nothing is missing");
+    is_not_a_directory(must_carry(&file, Path::new("missing")), &file);
+}
+
 /// A root that does not exist cannot be resolved, but the links above it can, and a run of schema 4
 /// recorded its root with those resolved. On Windows that spelling carries the verbatim prefix too.
 #[test]
@@ -2013,8 +2043,8 @@ fn an_older_run_given_a_private_root_goes_on_only_in_the_one_it_recorded() {
                 format!(
                     "run `{RECORDED_RUN}` records its private folder under `{}`, and the private \
                      root given is `{}`. A run goes on only in the folder it recorded. That path \
-                     is compared as it is written, and no link on it is followed. Nothing was \
-                     locked, created or changed.",
+                     is compared as it is written, and no link on it is followed. No lock \
+                     is held, and nothing was created or changed.",
                     shown.display(),
                     given.display()
                 ),

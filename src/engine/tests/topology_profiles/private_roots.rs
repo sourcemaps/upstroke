@@ -360,8 +360,8 @@ const EMPTY_HOME_TREE: &str = "UPSTROKE_EMPTY_HOME_TREE";
 #[cfg(unix)]
 const EMPTY_HOME_REFUSAL: &str = "HOME (on Windows USERPROFILE) holds no absolute path, so this \
                                   run has no private folder for its worktrees and logs. Set it \
-                                  to your home folder and run the command again. Nothing was \
-                                  locked or created.";
+                                  to your home folder and run the command again. No lock is \
+                                  held, and nothing was created";
 
 /// `engine::resume` with HOME and USERPROFILE both empty, asked in the root of a
 /// checkout whose own `.upstroke` holds a settings file that is not valid TOML.
@@ -646,26 +646,72 @@ pub(super) fn run_the_default_root_check_judges_the_path_the_root_will_resolve_t
     );
 }
 
+/// Parks a run, and answers the options of its resume with an amendment as the offer left them.
+fn parked_and_amended(
+    tree: &Path,
+    repo: &Path,
+    source: &BorrowedObserved<'_>,
+) -> (RunReport, ResumeOptions) {
+    let parked = run_with(&topology_options(repo), source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(repo, &parked.run_id);
+    let edit = tree.join("edit.md");
+    fs_write(
+        &edit,
+        "## Implement the widget\n<!-- upstroke: id=t1 depends= -->\nMake it of oak.\n",
+    )
+    .expect("the edit file");
+    let mut amended = resume_options(repo, &parked.run_id);
+    let applied = crate::amend::offer(repo, &parked.run_id, &edit)
+        .expect("the offer composes")
+        .apply_to("The widget is made of oak.".to_owned(), &mut amended);
+    assert!(matches!(applied, Ok(true)), "{applied:?}");
+    (parked, amended)
+}
+
+/// Since the offer read it, the log was moved out of the checkout and a link to it put in its
+/// place.
+#[cfg(unix)]
+pub(super) fn run_an_amended_resume_refuses_a_link_replacing_its_log() {
+    let (tree, repo) = temp_engine_repo("topology-amend-linked-log");
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let (parked, amended) = parked_and_amended(tree.path(), &repo, &source);
+    let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
+    let before = fs::read(&log).expect("the parked run's log");
+    let archive = tree.path().join("archive.jsonl");
+    fs_rename(&log, &archive).expect("the log, moved out of the checkout");
+    fs_symlink(&archive, &log).expect("a link in its place");
+
+    let answer = public_resume_harness(&amended, &Harness::new(&source));
+
+    assert!(
+        fs::read(&archive).expect("the archive") == before,
+        "the amended resume wrote through the link: {answer:?}"
+    );
+    assert_eq!(fs::read_link(&log).expect("the link still stands"), archive);
+    let refusal = answer.expect_err("a link stands in the log's place");
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "{} is not a regular file, so it cannot be used as an event log",
+            log.display()
+        )
+    );
+}
+
 /// The folder of the amended run is gone since the offer read it, and its id is the beginning of
 /// another run's.
 pub(super) fn run_an_amended_resume_never_goes_on_with_another_run() {
     let (tree, repo) = temp_engine_repo("topology-amend-gone");
     let stub = ObservedStub::new(1);
     let source = BorrowedObserved(&stub);
-    let other = run_with(&topology_options(&repo), &source).expect("the run parks");
-    assert_eq!(other.outcome(), RunOutcome::Parked, "{other:#?}");
-    until_released(&repo, &other.run_id);
-    let edit = tree.path().join("edit.md");
-    fs_write(
-        &edit,
-        "## Implement the widget\n<!-- upstroke: id=t1 depends= -->\nMake it of oak.\n",
-    )
-    .expect("the edit file");
-    let mut amended = resume_options(&repo, &other.run_id);
-    let applied = crate::amend::offer(&repo, &other.run_id, &edit)
-        .expect("the offer composes")
-        .apply_to("The widget is made of oak.".to_owned(), &mut amended);
-    assert!(matches!(applied, Ok(true)), "{applied:?}");
+    let (other, mut amended) = parked_and_amended(tree.path(), &repo, &source);
+    let looked_up = amended.with_full_id().expect("nothing is looked up");
+    assert!(
+        std::ptr::eq(looked_up.as_ref().unwrap_or(&amended), &amended),
+        "the amended resume borrows its unchanged options"
+    );
 
     // As an offer on a run that is gone by now left the options.
     let gone = other

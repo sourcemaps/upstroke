@@ -54,8 +54,10 @@ pub fn resume_with(
 
 /// Resumes a run with the caller's own harness.
 ///
-/// The folder the run recorded is compared before anything is locked or written: with
-/// [`ResumeOptions::private_root`], or with the folder today's home gives when that is `None`.
+/// The folder the run recorded is compared before this resume takes its worktree lease or run lock
+/// or writes anything. Preparing an amendment offer may already have taken and released an
+/// observation lock. The folder is compared with [`ResumeOptions::private_root`], or with the one
+/// today's home gives when that is `None`.
 ///
 /// # Errors
 ///
@@ -70,12 +72,8 @@ pub fn resume_harness(
     // An id is looked up once: for an amendment when the offer was read, otherwise here. The
     // beginning of an id can lead to another run when the checkout changes between two lookups, and
     // the resume or its refusal would then be about that run.
-    // The caller's options stay as they are: this resume uses a copy that holds the full id.
-    let mut looked_up = opts.clone();
-    if opts.composed_from.is_none() {
-        looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
-    }
-    let opts = &looked_up;
+    let looked_up = opts.with_full_id()?;
+    let opts = looked_up.as_ref().unwrap_or(opts);
     let Some(given) = &opts.private_root else {
         let (opts, root) = super::topology::prelock::under_todays_home(opts)?;
         return resume_from(&opts, harness, root);

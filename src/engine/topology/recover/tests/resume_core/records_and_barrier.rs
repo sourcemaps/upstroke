@@ -93,8 +93,8 @@ pub(super) fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_
             format!(
                 "run `{RUN_ID}` records its private folder under `{}`, and the private root \
                  given is `{}`. A run goes on only in the folder it recorded. That path is \
-                 compared as it is written, and no link on it is followed. Nothing was locked, \
-                 created or changed.",
+                 compared as it is written, and no link on it is followed. No lock is held, \
+                 and nothing was created or changed.",
                 recorded_link.display(),
                 fixture.private_root.display()
             ),

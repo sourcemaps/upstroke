@@ -116,8 +116,8 @@ impl RootDerived {
     }
 
     /// The refusal of a resume that was given another private root than the one its run
-    /// recorded. The caller must not have locked or written anything yet, because the message
-    /// says so.
+    /// recorded. The caller must hold no lock and must not have created or changed anything yet,
+    /// because the message says so.
     pub(crate) fn refuse_another_root(
         run_id: &str,
         recorded: &Path,
@@ -127,8 +127,8 @@ impl RootDerived {
             message: format!(
                 "run `{run_id}` records its private folder under `{}`, and the private root given \
                  is `{}`. A run goes on only in the folder it recorded. That path is compared as \
-                 it is written, and no link on it is followed. Nothing was locked, created or \
-                 changed.",
+                 it is written, and no link on it is followed. No lock is held, and nothing was \
+                 created or changed.",
                 recorded.display(),
                 given.display()
             ),
@@ -182,7 +182,7 @@ fn authorized_root(private_dir: &Path, run_id: &str) -> Result<PathBuf, Upstroke
         message: format!(
             "run `{run_id}` records its private half at `{}`, which is not of the shape \
              `<root>/runs/{run_id}`. A locator of any other shape names a directory this \
-             run cannot prove is its own, so nothing was locked and nothing was touched.",
+             run cannot prove is its own, so no lock is held and nothing was created or changed.",
             private_dir.display()
         ),
     };

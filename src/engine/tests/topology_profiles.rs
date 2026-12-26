@@ -420,6 +420,12 @@ fn an_amended_resume_never_goes_on_with_another_run() {
 
 #[cfg(unix)]
 #[test]
+fn an_amended_resume_refuses_a_link_replacing_its_log() {
+    private_roots::run_an_amended_resume_refuses_a_link_replacing_its_log();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_schema_4_report_counts_every_integration_review_once() {
     integration_and_export::run_a_schema_4_report_counts_every_integration_review_once();
 }

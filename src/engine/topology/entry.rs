@@ -463,7 +463,7 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "an amendment is a record of a schema-4 run's log, and {} is not one. \
-                     Nothing was locked, appended or dispatched",
+                     No lock is held, and nothing was appended or dispatched",
                     log.display()
                 ),
             });
@@ -477,7 +477,7 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
                 return Err(UpstrokeError::Refused {
                     message: format!(
                         "an amendment is a record of a schema-4 run's log, and {} is not one. \
-                         Nothing was locked, appended or dispatched",
+                         No lock is held, and nothing was appended or dispatched",
                         log.display()
                     ),
                 });
@@ -496,6 +496,18 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
 
 pub(super) fn read_initial_log(log: &Path) -> Result<Vec<u8>, UpstrokeError> {
     initial_log_read_fault::refuse(log)?;
+    let metadata = std::fs::symlink_metadata(log).map_err(|source| UpstrokeError::Io {
+        path: log.to_path_buf(),
+        source,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "{} is not a regular file, so it cannot be used as an event log",
+                log.display()
+            ),
+        });
+    }
     crate::util::read_file_bounded(log).map_err(|source| UpstrokeError::Io {
         path: log.to_path_buf(),
         source,

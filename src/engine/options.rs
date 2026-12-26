@@ -8,10 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::agent::AdapterSource;
-#[cfg(test)]
 use crate::error::UpstrokeError;
 use crate::interaction::{self, AnswerSource, InteractionMode, Sleeper};
-use crate::rundir::RunPaths;
+use crate::rundir::{self, RunPaths};
 #[cfg(test)]
 use crate::workspace::Workspace;
 
@@ -170,6 +169,19 @@ impl ResumeOptions {
         {
             false
         }
+    }
+
+    /// A copy with the run's full id, or `None` when these options hold it already.
+    pub(super) fn with_full_id(&self) -> Result<Option<Self>, UpstrokeError> {
+        // GUARD amended_resume_borrows_unchanged_options:
+        // an amendment already carries the full id; only ordinary resume owns a copy
+        // in which the resolved id is substituted.
+        if self.composed_from.is_some() {
+            return Ok(None);
+        }
+        let mut looked_up = self.clone();
+        looked_up.run_id = rundir::resolve_run_id(&self.repo_root, &self.run_id)?;
+        Ok(Some(looked_up))
     }
 }
 

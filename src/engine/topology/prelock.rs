@@ -191,7 +191,7 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
     crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
         message: "HOME (on Windows USERPROFILE) holds no absolute path, so this run has no \
                   private folder for its worktrees and logs. Set it to your home folder and run \
-                  the command again. Nothing was locked or created."
+                  the command again. No lock is held, and nothing was created"
             .to_owned(),
     })
 }
@@ -340,9 +340,9 @@ fn recorded_root_in_home(
             message: format!(
                 "run `{run_id}` recorded `{}` as the folder for its worktrees and logs, and \
                  today's home folder gives `{}`. A resume goes on only in the folder today's home \
-                 folder gives. Nothing was locked, created or changed. If this run has event \
-                 schema 4 and you started it under another home folder, set HOME (on Windows \
-                 USERPROFILE) to that one and resume it again. Otherwise start a new run.",
+                 folder gives. No lock is held, and nothing was created or changed. If this run \
+                 has event schema 4 and you started it under another home folder, set HOME (on \
+                 Windows USERPROFILE) to that one and resume it again. Otherwise start a new run",
                 recorded.display(),
                 home_root.display()
             ),
@@ -429,8 +429,8 @@ pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool,
 ///
 /// # Errors
 ///
-/// [`UpstrokeError::Io`] with the path of such a link, drive or share, or of a place that cannot be
-/// looked at.
+/// [`UpstrokeError::Io`] with the path of such a link, drive or share, of a file that `path` lies
+/// below, or of a place that cannot be looked at.
 pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
     let failed = |at: &Path, source| UpstrokeError::Io {
         path: at.to_path_buf(),
@@ -446,6 +446,7 @@ pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
                 let standing =
                     std::fs::canonicalize(place).map_err(|source| failed(place, source))?;
                 let missing: PathBuf = path.components().skip(place.components().count()).collect();
+                must_carry(&standing, &missing)?;
                 return Ok(standing.join(missing));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !top => {}
@@ -453,6 +454,19 @@ pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
         }
     }
     Ok(path)
+}
+
+/// Windows answers "not found" for a path below a file too, so the walk upwards can end at one.
+fn must_carry(standing: &Path, missing: &Path) -> Result<(), UpstrokeError> {
+    let failed = |source| UpstrokeError::Io {
+        path: standing.to_path_buf(),
+        source,
+    };
+    // An existing file cannot carry reconstructed missing components.
+    if missing.as_os_str().is_empty() || std::fs::metadata(standing).map_err(failed)?.is_dir() {
+        return Ok(());
+    }
+    Err(failed(std::io::ErrorKind::NotADirectory.into()))
 }
 
 pub fn refuse_unspellable_default_root(root: &Path) -> Result<(), UpstrokeError> {
