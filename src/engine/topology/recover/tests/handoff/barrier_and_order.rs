@@ -228,7 +228,7 @@ pub(super) fn run_resume_recreates_an_open_no_attempt_worktree_at_its_base() {
 pub(super) fn run_an_inherited_lease_on_an_ordinary_task_is_refused_at_the_barrier_before_step_g() {
     let repair = {
         let TopologyEventBody::TaskDispatched { mut data } = dispatched() else {
-            unreachable!("`dispatched` builds a `TaskDispatched`")
+            panic!("`dispatched` builds a `TaskDispatched`")
         };
         data.lease = LeaseGrant::InheritedLineage { root: TaskKey(1) };
         TopologyEventBody::TaskDispatched { data }

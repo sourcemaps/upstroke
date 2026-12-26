@@ -1182,6 +1182,10 @@ fn unix_reaper_reparent_helper() {
     }
     std::fs::write(&ready, forked.to_string()).expect("announce the pipe holder");
     thread::sleep(Duration::from_secs(120));
+    #[expect(
+        clippy::mem_forget,
+        reason = "subprocess helper simulates abrupt termination without running supervisor Drop"
+    )]
     std::mem::forget(supervisor);
 }
 
@@ -2879,6 +2883,10 @@ fn unix_reaper_container_helper() {
         return;
     }
     thread::sleep(Duration::from_secs(120));
+    #[expect(
+        clippy::mem_forget,
+        reason = "subprocess helper simulates abrupt termination without running supervisor Drop"
+    )]
     std::mem::forget(supervisor);
 }
 

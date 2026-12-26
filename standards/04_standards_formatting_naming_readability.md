@@ -17,4 +17,4 @@ operation when the name explains a policy; do not extract one-line wrappers that
 Comments explain why, an invariant, a safety argument or a platform constraint; they do not narrate
 syntax. A stale comment is a defect and changes with the code it describes.
 
-Enforced by: `cargo fmt --check`; review for naming and readability.
+Enforced by: `cargo fmt --check`; `no_repository_file_overrides_what_ci_compiles_or_runs` (forbidding `rustfmt.toml` / `.rustfmt.toml`) and `no_source_file_uses_rustfmt_skip` in `src/effects/tests.rs`; review for naming and readability.

@@ -202,7 +202,7 @@ fn repair_kill_child() {
         &mut run.emitter,
         &request,
     );
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 fn dispatch_repair(

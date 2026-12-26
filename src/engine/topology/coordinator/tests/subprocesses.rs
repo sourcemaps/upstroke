@@ -725,6 +725,10 @@ pub(in super::super) fn run_hosted_linked_registry_child() {
     let Wide { run, env } = resumed;
     drop(run);
     let crate::engine::topology::scaffold::WideEnv { fixture, .. } = env;
+    #[expect(
+        clippy::mem_forget,
+        reason = "parent test inspects and cleans up the fixture tree after child exit"
+    )]
     std::mem::forget(fixture);
 }
 

@@ -352,7 +352,9 @@ fn probe_extensions(base: &Path) -> Option<PathBuf> {
         let candidate = if ext.is_empty() {
             base.to_path_buf()
         } else {
-            PathBuf::from(format!("{}{ext}", base.display()))
+            let mut raw = base.as_os_str().to_os_string();
+            raw.push(&ext);
+            PathBuf::from(raw)
         };
         if candidate.is_file() {
             return Some(candidate);

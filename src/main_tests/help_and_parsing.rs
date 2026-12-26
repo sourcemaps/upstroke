@@ -1421,3 +1421,15 @@ fn skill_without_a_known_agent_or_form_is_a_usage_error() {
         assert_eq!(refused.exit_code(), 2, "{argv:?}");
     }
 }
+
+#[test]
+fn the_export_format_option_offers_jsonl_and_csv_only() {
+    use clap::ValueEnum as _;
+
+    let offered = CliExportFormat::value_variants()
+        .iter()
+        .filter_map(CliExportFormat::to_possible_value)
+        .map(|value| value.get_name().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(offered, ["jsonl", "csv"]);
+}

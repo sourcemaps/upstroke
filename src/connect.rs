@@ -202,11 +202,11 @@ mod tests {
         }
 
         fn build(&self, _run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
-            unreachable!("connect never spawns an attempt")
+            panic!("connect never spawns an attempt")
         }
 
         fn parse(&self, _out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
-            unreachable!("connect never parses an attempt")
+            panic!("connect never parses an attempt")
         }
 
         fn discover(

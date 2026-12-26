@@ -170,22 +170,26 @@ pub(super) fn settlements<'a>(
     Ok(out)
 }
 
+pub(super) struct AttemptStart<'a> {
+    pub(super) ts: &'a str,
+    pub(super) attempt: u32,
+    pub(super) rung: u32,
+    pub(super) data: &'a events::AttemptStarted,
+}
+
 pub(super) fn build_row(
     context: &RunContext<'_>,
-    start_event: &Event,
+    start: AttemptStart<'_>,
     task: &Task,
     chain: &events::ChainSummary,
     settlement: Option<&Settlement<'_>>,
 ) -> Result<Row, UpstrokeError> {
-    let EventBody::AttemptStarted {
+    let AttemptStart {
+        ts: start_ts,
         attempt,
         rung,
         data,
-        ..
-    } = &start_event.body
-    else {
-        unreachable!()
-    };
+    } = start;
     let failure = settlement.and_then(|done| done.record.failure.as_ref());
     let kind = failure
         .map(|f| f.kind)
@@ -201,7 +205,7 @@ pub(super) fn build_row(
     let identity = format!(
         "run `{}`, {}",
         context.run_id,
-        key_text(&(task.id.to_string(), *attempt, *rung))
+        key_text(&(task.id.to_string(), attempt, rung))
     );
     let duration_ms = record
         .map(|record| duration_ms(context.events_path, &identity, record.duration))
@@ -225,12 +229,12 @@ pub(super) fn build_row(
         run_id: context.run_id.to_owned(),
         upstroke_version: context.upstroke_version.to_owned(),
         run_started_at: context.started_at.to_owned(),
-        attempt_started_at: start_event.ts.clone(),
+        attempt_started_at: start_ts.to_owned(),
         attempt_finished_at: settlement.map(|done| done.ts.to_owned()),
         task_id: task.id.to_string(),
         task_title: task.title.clone(),
-        attempt: *attempt,
-        rung: *rung,
+        attempt,
+        rung,
         task_features: TaskFeatures {
             kind: task_kind(task.kind).to_owned(),
             suggested_tier: task.suggested_tier.map(|value| tier(value).to_owned()),

@@ -100,13 +100,13 @@ impl ContainerRuntime for WedgedRuntime {
         crate::runner::container::runtime::CreatedContainer,
         crate::runner::container::runtime::RuntimeError,
     > {
-        unreachable!("a census creates nothing")
+        panic!("a census creates nothing")
     }
     fn start(
         &self,
         _covered: crate::runner::container::CoveredStart<'_>,
     ) -> Result<(), crate::runner::container::runtime::RuntimeError> {
-        unreachable!("a census starts nothing")
+        panic!("a census starts nothing")
     }
     fn stop(
         &self,
@@ -125,7 +125,7 @@ impl ContainerRuntime for WedgedRuntime {
         crate::runner::container::runtime::Settled,
         crate::runner::container::runtime::RuntimeError,
     > {
-        unreachable!("reclaim refuses before `rm` when termination cannot be observed")
+        panic!("reclaim refuses before `rm` when termination cannot be observed")
     }
 }
 

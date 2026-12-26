@@ -6176,6 +6176,10 @@ fn id_unread_kill_helper() {
     // Keep the repository: the parent inspects it after this process dies,
     // and `Fixture`'s destructor would remove it — which is also exactly
     // what an aborting process does not run.
+    #[expect(
+        clippy::mem_forget,
+        reason = "parent test inspects and cleans up the repository after abort simulation"
+    )]
     std::mem::forget(fixture);
 
     struct KillAtIdUnread;
@@ -6195,7 +6199,7 @@ fn id_unread_kill_helper() {
         }
     }
     let _ = manager.candidate_commit_tree(&mut KillAtIdUnread, &tree, &head, "candidate");
-    unreachable!("the funnel aborts at IdUnread");
+    panic!("the funnel aborts at IdUnread");
 }
 
 // -----------------------------------------------------------------------
@@ -10107,6 +10111,10 @@ fn instance_kill_child() {
     };
     let head = fixture.head.clone();
     // The parent owns the tree; this process dies without its destructor.
+    #[expect(
+        clippy::mem_forget,
+        reason = "parent test owns the fixture tree while this child simulates an abort"
+    )]
     std::mem::forget(fixture);
 
     struct KillAt(HookPhase);
@@ -10158,6 +10166,10 @@ fn late_add_child() {
     let dead = of_incarnation(&fixture, "inc-0");
     let slot = fixture.task("alpha", 1);
     let head = fixture.head.clone();
+    #[expect(
+        clippy::mem_forget,
+        reason = "parent test owns the fixture tree across child crash simulation"
+    )]
     std::mem::forget(fixture);
     dead.write_intent(&mut NoHooks, &slot)
         .expect("the dead incarnation's intent");

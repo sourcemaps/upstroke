@@ -3064,7 +3064,7 @@ fn publication_kill_child() {
         Injection::Kill,
     );
     let _ = publish(&dir, &mut hooks);
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 #[test]
@@ -5678,6 +5678,10 @@ fn fail_at_the_bound_holding_a_stopped_child_on_a_worker_that_never_answers() {
     let (never_sent, never) = std::sync::mpsc::channel::<()>();
     // Forgotten, so that no unwinding of this thread can end the worker's
     // wait: the worker holds the owner for as long as this process lives.
+    #[expect(
+        clippy::mem_forget,
+        reason = "keeps channel open for the lifetime of the test process so the parked worker stays blocked"
+    )]
     std::mem::forget(never_sent);
     let (answered, _holding) = on_a_thread_within(Duration::from_secs(1), move || {
         let _held = parked;
@@ -6757,6 +6761,10 @@ fn a_close_the_policy_refuses_fails_the_setup_after_the_child_is_reaped(errno: l
     // The policy refuses this thread's own close of the sentinel too, so
     // the stream is forgotten rather than dropped into an error a drop
     // cannot report; the process ends with the scenario.
+    #[expect(
+        clippy::mem_forget,
+        reason = "seccomp policy refuses close() on the sentinel fd; process exits immediately"
+    )]
     std::mem::forget(sentinel);
 }
 

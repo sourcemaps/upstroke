@@ -75,7 +75,7 @@ pub(super) fn started() -> EventBody {
 pub(super) fn legacy_started() -> EventBody {
     let mut body = started();
     let EventBody::RunStarted { data } = &mut body else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.schema = 2;
     data.normalized_plan_digest = None;

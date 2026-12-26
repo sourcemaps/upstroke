@@ -336,7 +336,7 @@ pub(super) fn run_an_explicit_null_detail_survives_the_strict_door() {
          failed attempt's settlement is unreadable",
     );
     let TopologyEventBody::AttemptFinished { data } = parsed.body else {
-        unreachable!("built as an attempt_finished")
+        panic!("built as an attempt_finished")
     };
     assert_eq!(
         data.record

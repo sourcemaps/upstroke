@@ -22,4 +22,7 @@ effect, MSRV and target support in proportion to risk.
 `cargo deny` is the intended mechanism for the licence, advisory and source checks; until its
 configuration lands they are review duties.
 
-Enforced by: the locked MSRV check and all-feature builds; SHA pins and the rest by review.
+Enforced by: the locked MSRV check and all-feature builds; `every_workflow_pins_every_external_action_to_a_full_commit_sha`,
+`cargo_lock_links_no_http_or_tls_client_crate`, `cargo_toml_pins_release_overflow_unwind_lints_and_tokio_features`,
+and `no_repository_file_adds_a_host_unit_the_macos_cross_checks_cannot_reach` in `src/effects/tests.rs`;
+licence/advisory checks by review until `cargo deny` lands.

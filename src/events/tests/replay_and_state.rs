@@ -129,7 +129,7 @@ fn resume_repairs_each_attempt_settlement_transition_prefix() {
             ..
         } = &mut finished
         else {
-            unreachable!();
+            panic!("unexpected variant in test fixture");
         };
         data.failure = Some(FailureRecord {
             kind: match &transition {
@@ -181,7 +181,7 @@ fn resume_repairs_each_attempt_settlement_transition_prefix() {
 fn defer_then_sessionless_fresh_attempt_never_resumes_stale_session() {
     let mut first = attempt_finished("t1", 1, 0, "small");
     let EventBody::AttemptFinished { data, .. } = &mut first else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.session_id = Some("stale-session".to_owned());
 
@@ -193,7 +193,7 @@ fn defer_then_sessionless_fresh_attempt_never_resumes_stale_session() {
         ..
     } = &mut second
     else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.session_id = None;
     data.failure = Some(FailureRecord {
@@ -242,7 +242,7 @@ fn atomic_attempt_parking_discards_the_finished_sessions_tree_identity() {
         ..
     } = &mut finished
     else {
-        unreachable!("the helper always returns an attempt settlement");
+        panic!("the helper always returns an attempt settlement");
     };
     data.failure = Some(FailureRecord {
         kind: FailureKind::ReviewInputTooLarge,

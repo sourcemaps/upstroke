@@ -26,4 +26,5 @@ replay. Never update shadow state and then emit. Schema changes preserve or deli
 supported historical runs, and an interrupted or truncated tail has defined recovery.
 
 Enforced by: behavioural tests and platform CI; the effect denylist for raw filesystem calls outside
-the funnel; review for atomicity, durability and ownership.
+the funnel; `no_production_code_builds_paths_from_format` in `src/effects/tests.rs`; review for
+atomicity, durability and ownership.

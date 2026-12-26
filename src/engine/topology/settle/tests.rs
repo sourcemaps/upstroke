@@ -730,7 +730,7 @@ fn settlement_kill_child() {
                 data: Box::new(settled.event),
             }),
         );
-        unreachable!("the kill at Event.Append/Synced must have taken this process");
+        panic!("the kill at Event.Append/Synced must have taken this process");
     }
 
     let mut request = finished(ALEPH, 0, 1, Next::AskHuman(QuestionKind::Unblock));
@@ -754,7 +754,7 @@ fn settlement_kill_child() {
         question,
         &mut killer,
     );
-    unreachable!("the kill at RunDir.WriteQuestionPayload must have taken this process");
+    panic!("the kill at RunDir.WriteQuestionPayload must have taken this process");
 }
 
 fn spawn_kill_child(dir: &Path, site: &str) -> ProcessOutput {

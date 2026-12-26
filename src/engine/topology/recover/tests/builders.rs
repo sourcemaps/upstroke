@@ -284,7 +284,7 @@ pub(super) fn run_started(
 
 pub(super) fn dispatched_at(base: &CommitSha) -> TopologyEventBody {
     let TopologyEventBody::TaskDispatched { mut data } = dispatched() else {
-        unreachable!("`dispatched` builds a `TaskDispatched`")
+        panic!("`dispatched` builds a `TaskDispatched`")
     };
     data.base_sha = base.clone();
     TopologyEventBody::TaskDispatched { data }
@@ -454,7 +454,7 @@ pub(super) fn attempt_finished_failing(
 ) -> TopologyEventBody {
     let TopologyEventBody::AttemptFinished { mut data } = attempt_finished(attempt, settlement)
     else {
-        unreachable!("attempt_finished builds an attempt_finished")
+        panic!("attempt_finished builds an attempt_finished")
     };
     data.record.failure = Some(crate::events::FailureRecord {
         kind,

@@ -304,7 +304,7 @@ fn a_known_null_survives_the_strict_door_and_an_unknown_null_does_not() {
     let parsed: TopologyEvent =
         serde_json::from_value(value.clone()).expect("an explicit null is a known value");
     let TopologyEventBody::AttemptFinished { data } = parsed.body else {
-        unreachable!("built as an attempt_finished")
+        panic!("built as an attempt_finished")
     };
     assert_eq!(data.record.cost_usd, None);
     assert_eq!(data.record.session_id, None);

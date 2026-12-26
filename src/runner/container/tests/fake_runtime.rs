@@ -755,7 +755,7 @@ fn a_cancel_whose_cleanup_fails_still_refuses_with_the_integrity_error() {
             ContainerSite::Remove => (true, false, false),
             ContainerSite::UnmountGitView => (false, true, true),
             ContainerSite::RemoveIntent => (false, false, true),
-            _ => unreachable!("only the four cancel steps are armed"),
+            _ => panic!("only the four cancel steps are armed"),
         };
         assert_eq!(
             (container_left, view_left, intent_left),

@@ -213,7 +213,7 @@ fn pre_upgrade_digest_fields_cannot_bless_a_legacy_snapshot() {
     };
     let mut start = legacy_started();
     let EventBody::RunStarted { data } = &mut start else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.normalized_plan_digest = Some(spoofed.clone());
 

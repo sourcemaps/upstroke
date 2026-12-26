@@ -6426,6 +6426,10 @@ fn the_lease_kill_guard(case: &str) {
             "lease-kill collection FAILED: the fixture at {} is kept for what may still need it",
             fixture.root.display()
         ));
+        #[expect(
+            clippy::mem_forget,
+            reason = "keeps fixture tree alive on failed collection for post-mortem diagnostics"
+        )]
         std::mem::forget(fixture);
     }
     assert!(
@@ -7127,6 +7131,10 @@ fn the_handoff_guard(case: &str, lines: &[&str]) {
             "handoff collection FAILED: the fixture at {} is kept for what may still need it",
             fixture.root.display()
         ));
+        #[expect(
+            clippy::mem_forget,
+            reason = "keeps fixture tree alive on failed collection for post-mortem diagnostics"
+        )]
         std::mem::forget(fixture);
     }
     assert!(

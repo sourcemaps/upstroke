@@ -101,7 +101,7 @@ fn schema_three_rejects_incomplete_review_identity_without_legacy_defaults() {
 
     let complete = || {
         let EventBody::RunStarted { mut data } = started() else {
-            unreachable!();
+            panic!("unexpected variant in test fixture");
         };
         let plan = data.reviews.as_mut().expect("review plan");
         plan.enabled = Some(true);
@@ -140,7 +140,7 @@ fn schema_three_rejects_incomplete_review_identity_without_legacy_defaults() {
 
     let mut undecided = attempt_finished("t1", 1, 0, "small");
     let EventBody::AttemptFinished { data, .. } = &mut undecided else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.failure = Some(FailureRecord {
         kind: FailureKind::GateFailed,
@@ -244,7 +244,7 @@ fn schema_three_rejects_human_outage_and_review_input_decision_contradictions() 
             ..
         } = &mut finished
         else {
-            unreachable!();
+            panic!("unexpected variant in test fixture");
         };
         data.failure = Some(FailureRecord {
             kind,
@@ -280,7 +280,7 @@ fn legacy_schema_two_spend_question_without_task_parked_is_unsettled() {
         ..
     } = &mut failed
     else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     data.failure = Some(FailureRecord {
         kind: FailureKind::GateFailed,
@@ -462,7 +462,7 @@ fn schema_three_binds_task_committed_to_the_immediately_prepared_object() {
         ..
     } = &success
     else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     let prepared = (**prepared).clone();
     let committed = EventBody::TaskCommitted {
@@ -490,7 +490,7 @@ fn schema_three_binds_task_committed_to_the_immediately_prepared_object() {
         ..
     } = &mut wrong_branch
     else {
-        unreachable!();
+        panic!("unexpected variant in test fixture");
     };
     wrong_prepared.branch_ref = "refs/heads/unrelated".to_owned();
     let branch_error = replay(

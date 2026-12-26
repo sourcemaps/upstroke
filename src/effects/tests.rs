@@ -25,6 +25,7 @@ mod fences;
 mod macros;
 mod modules;
 mod records;
+mod standards_gates;
 mod tokens;
 
 use ci_workflow::host_unit_complaints;
@@ -1455,4 +1456,49 @@ fn crate_under_test_rustc_args_handles_preexisting_target_root_with_only_rustc_i
         "triple-named host root must omit CACHEDIR.TAG"
     );
     crate_under_test::assert_untagged_host_root_args(&host_triple_deps);
+}
+
+#[test]
+fn cargo_toml_pins_release_overflow_unwind_lints_and_tokio_features() {
+    standards_gates::cargo_toml_pins_release_overflow_unwind_lints_and_tokio_features();
+}
+
+#[test]
+fn cargo_lock_links_no_http_or_tls_client_crate() {
+    standards_gates::cargo_lock_links_no_http_or_tls_client_crate();
+}
+
+#[test]
+fn every_workflow_pins_every_external_action_to_a_full_commit_sha() {
+    standards_gates::every_workflow_pins_every_external_action_to_a_full_commit_sha();
+}
+
+#[test]
+fn no_library_module_uses_anyhow_or_clap() {
+    standards_gates::no_library_module_uses_anyhow_or_clap();
+}
+
+#[test]
+fn no_test_uses_bare_ignore_without_a_reason() {
+    standards_gates::no_test_uses_bare_ignore_without_a_reason();
+}
+
+#[test]
+fn no_source_file_uses_rustfmt_skip() {
+    standards_gates::no_source_file_uses_rustfmt_skip();
+}
+
+#[test]
+fn no_production_code_uses_panicking_split_at() {
+    standards_gates::no_production_code_uses_panicking_split_at();
+}
+
+#[test]
+fn no_production_code_builds_paths_from_format() {
+    standards_gates::no_production_code_builds_paths_from_format();
+}
+
+#[test]
+fn production_rc_and_rwlock_are_frozen_to_reviewed_sites() {
+    standards_gates::production_rc_and_rwlock_are_frozen_to_reviewed_sites();
 }

@@ -83,7 +83,7 @@ pub(super) fn run_recovery_kill_child() {
         &mut hooks,
         &mut warnings,
     );
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 pub(super) fn run_kill_during_recovery_repeats_recovery() {

@@ -394,7 +394,7 @@ pub(in super::super) fn run_closure_kill_child() {
         halts_run: false,
     };
     let _ = run.step(&seams, &mut hooks);
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 pub(in super::super) fn run_kill_inside_closure_recovers() {

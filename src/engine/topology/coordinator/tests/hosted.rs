@@ -1020,5 +1020,9 @@ pub(super) fn run_no_request_child(
     drop(run);
     let crate::engine::topology::scaffold::WideEnv { fixture, .. } = env;
     // The parent checks the tree after this child exits and owns its cleanup.
+    #[expect(
+        clippy::mem_forget,
+        reason = "parent test inspects and cleans up the fixture tree after child exit"
+    )]
     std::mem::forget(fixture);
 }

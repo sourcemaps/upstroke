@@ -227,9 +227,9 @@ excused() {
   sed -n "${from},${to}p" "$doc" | grep -qiE "$marker"
 }
 
-for doc in CLAUDE.md CONTRIBUTING.md; do
+for doc in CLAUDE.md AGENTS.md CONTRIBUTING.md; do
   [[ -f "$doc" ]] || { error "$doc is missing: this gate requires it"; continue; }
-  rooted=$(grep -oE '`(src|infra|\.github|acceptance|decisions|proposals|reviews|findings|examples|fixtures|docs)/[A-Za-z0-9_./-]*`' "$doc" | tr -d '`' || true)
+  rooted=$(grep -oE '`(src|infra|\.github|\.config|scripts|standards|design|effects|acceptance|decisions|proposals|reviews|findings|examples|fixtures|docs)/[A-Za-z0-9_./-]*`' "$doc" | tr -d '`' || true)
   bare=$(grep -oE '`[A-Za-z0-9][A-Za-z0-9_.-]*\.(md|toml|lock)`' "$doc" | tr -d '`' || true)
   while IFS= read -r path; do
     [[ -z "$path" ]] && continue
@@ -1039,6 +1039,277 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
   c5_probe "no-tracked-src-rs" fail "found no tracked src/*.rs files"
 
   rm -rf "$c5_repo"
+
+  # --- C8. AGENTS.md stays in sync with CLAUDE.md (or is a thin pointer) -----
+  if [[ -f AGENTS.md && -f CLAUDE.md ]]; then
+    python3 - <<'PY' || error "C8: AGENTS.md drifted from CLAUDE.md"
+import pathlib, sys
+
+agents = pathlib.Path("AGENTS.md").read_text().splitlines()
+claude = pathlib.Path("CLAUDE.md").read_text().splitlines()
+
+# Accept either a thin pointer (<= 15 lines referencing CLAUDE.md) or
+# exact parity except lines 1 and 3 (title and CLI intro).
+if len(agents) <= 15 and any("CLAUDE.md" in line for line in agents):
+    sys.exit(0)
+if len(agents) != len(claude):
+    print(f"AGENTS.md has {len(agents)} lines vs CLAUDE.md {len(claude)} lines", file=sys.stderr)
+    sys.exit(1)
+diffs = [i + 1 for i, (a, c) in enumerate(zip(agents, claude)) if a != c]
+bad = [ln for ln in diffs if ln not in (1, 3)]
+if bad:
+    print(f"AGENTS.md and CLAUDE.md differ outside lines 1 and 3 at lines: {bad}", file=sys.stderr)
+    sys.exit(1)
+PY
+  fi
+
+  # --- C9. standards/SWEEP.md table integrity --------------------------------
+  if [[ -f standards/SWEEP.md ]]; then
+    python3 - <<'PY' || error "C9: standards/SWEEP.md failed integrity check"
+import pathlib, re, sys
+
+text = pathlib.Path("standards/SWEEP.md").read_text()
+queue = []
+swept = []
+in_swept = False
+errors = []
+
+for lineno, line in enumerate(text.splitlines(), 1):
+    if line.startswith("## Swept files"):
+        in_swept = True
+        continue
+    if line.startswith("## ") and not line.startswith("## Swept files"):
+        in_swept = False
+    if not in_swept:
+        m = re.match(r"^- row \d+:\s+`([^`]+)`", line)
+        if m:
+            queue.append((lineno, m.group(1)))
+    else:
+        m = re.match(r"^\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*(\d{4}-\d{2}-\d{2})\s*\|$", line)
+        if m:
+            path, commit_col, _date = m.group(1), m.group(2).strip(), m.group(3)
+            swept.append((lineno, path, commit_col))
+
+if len(swept) < 50:
+    errors.append(f"domain check failed: expected >= 50 swept rows, found {len(swept)}")
+
+seen_q = set()
+for lineno, p in queue:
+    if not pathlib.Path(p).is_file():
+        errors.append(f"SWEEP.md:{lineno} queue path does not exist: {p}")
+    if p in seen_q:
+        errors.append(f"SWEEP.md:{lineno} duplicate queue path: {p}")
+    seen_q.add(p)
+
+seen_s = set()
+for lineno, p, commit_col in swept:
+    if not pathlib.Path(p).is_file():
+        errors.append(f"SWEEP.md:{lineno} swept path does not exist: {p}")
+    if p in seen_s:
+        errors.append(f"SWEEP.md:{lineno} duplicate swept path: {p}")
+    seen_s.add(p)
+    if not re.fullmatch(r"`[0-9a-f]{7,40}`", commit_col):
+        errors.append(f"SWEEP.md:{lineno} swept row `{p}` has non-SHA commit cell: {commit_col!r}")
+
+overlap = sorted(seen_q & seen_s)
+if overlap:
+    errors.append(f"SWEEP.md paths listed in both queue and swept tables: {overlap}")
+
+if errors:
+    for e in errors:
+        print(e, file=sys.stderr)
+    sys.exit(1)
+PY
+  else
+    error "C9: standards/SWEEP.md is missing"
+  fi
+
+  # --- C10. PR template, 8-category/13-prefix parity, and findings/ schema ---
+  python3 - <<'PY' || error "C10: PR template, vocabulary parity, or findings schema failed"
+import pathlib, re, subprocess, sys
+
+errors = []
+canonical_cats = {
+    "correctness",
+    "crash-consistency",
+    "liveness",
+    "security-trust",
+    "compatibility",
+    "performance",
+    "portability",
+    "docs-contract",
+}
+
+# 1. Live PR template passes the live validate-pr-body.sh validator.
+tpl_bytes = pathlib.Path(".github/pull_request_template.md").read_text()
+tpl_check = subprocess.run(
+    ["bash", ".github/scripts/validate-pr-body.sh", "docs: validate pull request template"],
+    input=tpl_bytes,
+    capture_output=True,
+    text=True,
+)
+if tpl_check.returncode != 0:
+    errors.append(f".github/pull_request_template.md failed validate-pr-body.sh: {tpl_check.stderr.strip()}")
+
+# 2. 8-category token parity across policy & review scripts.
+for script_path in [
+    ".github/scripts/validate-pr-body.sh",
+    ".github/scripts/validate-pr-branch.sh",
+    ".github/scripts/classify-ci-paths.sh",
+    "scripts/lane.sh",
+    "scripts/pr-review-parse.py",
+]:
+    content = pathlib.Path(script_path).read_text()
+    missing = [c for c in sorted(canonical_cats) if c not in content]
+    if missing:
+        errors.append(f"{script_path} missing canonical categories: {missing}")
+
+# 3. Every branch prefix accepted by validate-pr-branch.sh resolves through scripts/lane.sh.
+sample_branches = [
+    "feature/example-lane",
+    "refactor/example-lane",
+    "docs/example-lane",
+    "standards/example-lane",
+    "ci/example-lane",
+    "gate/example-lane",
+    "findings/example-lane",
+    "fix-P0/correctness_example",
+    "fix-P1/correctness_example",
+    "fix-P2/correctness_example",
+    "bulk-fix-P2/example-batch",
+    "fix-P3/docs-contract_example",
+    "bulk-fix-P3/docs-contract-batch",
+]
+lane_check = subprocess.run(
+    ["bash", "-c", 'source scripts/lane.sh; for b in "$@"; do lane_for "$b" >/dev/null || exit 1; done', "_", *sample_branches],
+    capture_output=True,
+    text=True,
+)
+if lane_check.returncode != 0:
+    errors.append(f"scripts/lane.sh failed to map sample branches: {lane_check.stderr.strip()}")
+
+# 4. Every findings/ file (except README.md and PROCESS.md) obeys canonical grammar, frontmatter parity, and unique id.
+finding_files = sorted(
+    fp for fp in pathlib.Path("findings").glob("*.md")
+    if fp.name not in ("README.md", "PROCESS.md")
+)
+if len(finding_files) < 50:
+    errors.append(f"findings domain check failed: expected >= 50 findings, found {len(finding_files)}")
+fname_re = re.compile(
+    r"^(P[0-3])_(correctness|crash-consistency|liveness|security-trust|compatibility|performance|portability|docs-contract)_(\d{12})_([a-z0-9-]+)\.md$"
+)
+required_keys = {"id", "severity", "disposition", "category", "pr", "reviewed_sha", "location", "provenance", "first_bad", "guard"}
+seen_ids = {}
+for fp in finding_files:
+    m = fname_re.match(fp.name)
+    if not m:
+        errors.append(f"findings/{fp.name}: filename does not match canonical grammar")
+        continue
+    file_sev, file_cat = m.group(1), m.group(2)
+    lines = fp.read_text().splitlines()
+    if not lines or lines[0].strip() != "---":
+        errors.append(f"findings/{fp.name}: missing opening YAML frontmatter ---")
+        continue
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        errors.append(f"findings/{fp.name}: missing closing YAML frontmatter ---")
+        continue
+    fm = {}
+    id_count = 0
+    for ln in lines[1:end]:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        km = re.match(r"^([a-z_]+):\s*(.*)$", ln)
+        if km:
+            k, v = km.group(1), km.group(2).strip()
+            if k == "id":
+                id_count += 1
+            fm[k] = v
+    if id_count != 1:
+        errors.append(f"findings/{fp.name}: expected 1 id: field, found {id_count}")
+    missing_k = sorted(required_keys - set(fm))
+    if missing_k:
+        errors.append(f"findings/{fp.name}: missing frontmatter keys {missing_k}")
+    if fm.get("severity") != file_sev:
+        errors.append(f"findings/{fp.name}: severity {fm.get('severity')!r} != filename {file_sev!r}")
+    if fm.get("category") != file_cat:
+        errors.append(f"findings/{fp.name}: category {fm.get('category')!r} != filename {file_cat!r}")
+    fid = fm.get("id", "")
+    if fid:
+        if fid in seen_ids:
+            errors.append(f"findings/{fp.name}: duplicate id {fid!r} (also in {seen_ids[fid]})")
+        seen_ids[fid] = fp.name
+
+if errors:
+    for e in errors[:25]:
+        print(e, file=sys.stderr)
+    sys.exit(1)
+PY
+
+  # --- C11. scripts/classify-delegation.sh fixture suite ---------------------
+  del_script="$root/scripts/classify-delegation.sh"
+  if [[ ! -x "$del_script" ]]; then
+    error "C11: missing executable $del_script"
+  else
+    del_tmp="$(mktemp -d)"
+    del_repo="$del_tmp/repo"
+    del_git() {
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+        git -C "$del_repo" "$@"
+    }
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+      git init -q -b master "$del_repo"
+    del_git config user.email ci@upstroke.local
+    del_git config user.name "upstroke CI"
+    del_git config commit.gpgsign false
+    mkdir -p "$del_repo/src/util" "$del_repo/src/effects" "$del_repo/scripts" "$del_repo/.github/workflows"
+    printf 'fn ok() {}\n' > "$del_repo/src/util/terminal.rs"
+    printf 'fn test() {}\n' > "$del_repo/src/effects/tests.rs"
+    printf '#!/usr/bin/env bash\n' > "$del_repo/scripts/lane.sh"
+    printf 'name: CI\n' > "$del_repo/.github/workflows/ci.yml"
+    printf '# CLAUDE\n' > "$del_repo/CLAUDE.md"
+    printf '# MAINTAINING\n' > "$del_repo/MAINTAINING.md"
+    printf 'allow = true\n' > "$del_repo/clippy.toml"
+    del_git add .
+    del_git commit -q -m "seed"
+    del_base="$(del_git rev-parse HEAD)"
+
+    del_expect() {
+      local label="$1" want_rc="$2" want_sub="$3" head_sha="$4" got_rc=0 got_out=""
+      got_out="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE "$BASH" "$del_script" --repo "$del_repo" --base "$del_base" --head "$head_sha" 2>&1)" || got_rc=$?
+      if (( got_rc != want_rc )); then
+        error "C11 [$label]: exit $got_rc, want $want_rc (out: $got_out)"
+      elif [[ -n "$want_sub" && "$got_out" != *"$want_sub"* ]]; then
+        error "C11 [$label]: output missing '$want_sub' (out: $got_out)"
+      fi
+    }
+
+    del_git checkout -q -b b-subject "$del_base"
+    printf '// regression test\n' >> "$del_repo/src/util/terminal.rs"
+    del_git commit -qam "subject change"
+    del_expect "subject-only" 0 "SUBJECT_ONLY" "$(del_git rev-parse HEAD)"
+
+    for pair in \
+      "first-limb-workflow|.github/workflows/ci.yml|first-limb:instrument" \
+      "first-limb-scripts|scripts/lane.sh|first-limb:instrument" \
+      "first-limb-effects|src/effects/tests.rs|first-limb:instrument" \
+      "first-limb-clippy|clippy.toml|first-limb:instrument" \
+      "second-limb-claude|CLAUDE.md|second-limb:policy-rule" \
+      "second-limb-maintaining|MAINTAINING.md|second-limb:policy-rule"
+    do
+      IFS='|' read -r lbl rel want_kind <<< "$pair"
+      del_git checkout -q -b "b-$lbl" "$del_base"
+      printf '# touched\n' >> "$del_repo/$rel"
+      del_git commit -qam "$lbl"
+      del_expect "$lbl" 2 "$want_kind" "$(del_git rev-parse HEAD)"
+    done
+
+    del_expect "bad-sha-fail-closed" 1 "cannot resolve head commit" "0000000000000000000000000000000000000000"
+    rm -rf "$del_tmp"
+  fi
 fi
 
 if (( failed )); then
