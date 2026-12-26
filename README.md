@@ -124,7 +124,8 @@ cmd = "cargo test"
   its own: it starts Claude Code's, Codex's or Antigravity's own CLI for the subscription pools it
   asks, and any request to a provider is that CLI's.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
-  captured.
+  captured. Claude Code's auto memory is off in every attempt, so none is given notes that another
+  attempt or your own sessions saved. Put what workers need in the plan.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one

@@ -220,7 +220,11 @@ pub fn permission_settings(profile: &WorkerProfile, gate_cmds: &[String]) -> Val
                 "Read(.upstroke/**)",
                 "Read(**/.upstroke/**)",
             ],
-        }
+        },
+        "autoMemoryEnabled": false,
+        "env": {
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        },
     })
 }
 
@@ -667,21 +671,90 @@ mod tests {
     }
 
     #[test]
-    fn permission_settings_carry_permissions_as_their_only_top_level_key() {
+    fn permission_settings_carry_no_top_level_key_but_these_three() {
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             let settings = permission_settings(&profile(permissions), &["cargo test".to_owned()]);
-            let keys: Vec<&str> = settings
+            let mut keys: Vec<&str> = settings
                 .as_object()
                 .expect("a settings object")
                 .keys()
                 .map(String::as_str)
                 .collect();
+            keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["permissions"],
+                ["autoMemoryEnabled", "env", "permissions"],
                 "{permissions:?}: the per-run settings carry no credential: {settings}"
             );
+            assert_eq!(
+                settings["env"],
+                json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}),
+                "{permissions:?}: the per-run settings set this one variable and no other: \
+                 {settings}"
+            );
         }
+    }
+
+    #[test]
+    fn no_attempt_shares_claude_codes_auto_memory_with_another() {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "claude-memory")
+            .expect("a scratch directory for the settings files");
+        let mut failures: Vec<String> = Vec::new();
+        for (role, permissions, gates) in [
+            (
+                "worker",
+                PermissionMode::Edit,
+                vec!["cargo test".to_owned()],
+            ),
+            ("reviewer", PermissionMode::ReadOnly, Vec::new()),
+        ] {
+            let profile = profile(permissions);
+            let path = ClaudeCodeAdapter
+                .materialize_permissions(&profile, &gates, tree.path(), role)
+                .expect("the settings file is written")
+                .expect("this adapter has a settings file");
+            let text = std::fs::read_to_string(&path).expect("read the settings file");
+            let written: Value = serde_json::from_str(&text).expect("the settings file is JSON");
+            if written["autoMemoryEnabled"] != json!(false) {
+                failures.push(format!(
+                    "{role}: `autoMemoryEnabled` is not false: {written}"
+                ));
+            }
+            if written["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != json!("1") {
+                failures.push(format!(
+                    "{role}: `CLAUDE_CODE_DISABLE_AUTO_MEMORY` is not the string 1, so an \
+                     exported 0 turns the memory back on: {written}"
+                ));
+            }
+
+            let expected = path.to_string_lossy().into_owned();
+            for (start, resume_session) in [("fresh", None), ("resumed", Some("sess-123"))] {
+                let mut run = task_run();
+                run.profile = profile.clone();
+                run.gate_cmds = gates.clone();
+                run.resume_session = resume_session.map(str::to_owned);
+                run.settings_path = Some(path.clone());
+                let args = ClaudeCodeAdapter.build(&run).expect("a command").args;
+                let passed: Vec<Option<&String>> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| *arg == "--settings")
+                    .map(|(at, _)| args.get(at + 1))
+                    .collect();
+                if passed != [Some(&expected)] {
+                    failures.push(format!(
+                        "{role}, {start}: `--settings {expected}` is not passed exactly once: \
+                         {args:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Claude Code's auto memory is on for these attempts, so a note a worker saves is \
+             given to the reviewer of its change, outside the diff:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]
