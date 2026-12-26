@@ -331,7 +331,7 @@ fn promote_candidate<O: Operator + ?Sized>(
     capture: &super::super::attempt::Capture,
     record: AttemptRecord,
 ) -> Result<(), UpstrokeError> {
-    let actual_paths =
+    let (actual_paths, _) =
         manager.changed_paths_pausing(operator.registry().effects(), site.slot, &capture.parent)?;
     let (judged, run_id) =
         operator

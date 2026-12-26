@@ -24,10 +24,20 @@ use super::types::{
 };
 use super::{AttemptSite, Judgement, Judging, Verdict, captured_object_id};
 
+mod links;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotOf {
-    Tree { tree: ObjectId, parent: ObjectId },
-    Commit(ObjectId),
+    Tree {
+        tree: ObjectId,
+        parent: ObjectId,
+    },
+    Commit {
+        commit: ObjectId,
+        /// The commit the change is judged against. It does not go into the snapshot, and it is
+        /// `commit` itself where the head holds the change already.
+        onto: ObjectId,
+    },
 }
 
 impl SnapshotOf {
@@ -37,7 +47,7 @@ impl SnapshotOf {
                 tree: tree.clone(),
                 parent: parent.clone(),
             },
-            Self::Commit(commit) => SnapshotInput::Commit(commit.clone()),
+            Self::Commit { commit, onto: _ } => SnapshotInput::Commit(commit.clone()),
         }
     }
 }
@@ -253,7 +263,13 @@ impl Judge<'_> {
                 .snapshot(subject.names, subject.names.gates(), &subject.snapshot)
                 .map_err(JudgeError::Other)?;
             let mut composed = Vec::with_capacity(subject.gates.len());
+            failure = self
+                .link_failure(subject, &snapshot)
+                .map_err(JudgeError::Other)?;
             for (index, gate) in subject.gates.iter().enumerate() {
+                if failure.is_some() {
+                    break;
+                }
                 let invocation = subject
                     .identities
                     .gate(u32::try_from(index).unwrap_or(u32::MAX), 0);
@@ -317,6 +333,11 @@ impl Judge<'_> {
                 if refused {
                     break;
                 }
+            }
+            // No gate ran, so none reported a common directory, and an empty list reads as an
+            // unknown one.
+            if composed.is_empty() {
+                composed.push(self.manager.composed_common_dir(snapshot.path()));
             }
             if let super::super::dispatch::Whole::No(found) =
                 super::super::dispatch::registration_whole_under(
@@ -470,6 +491,30 @@ impl Judge<'_> {
             reviews,
             failure,
         })
+    }
+
+    /// The failure of the first gate, which then does not run, when a link in the checkout at
+    /// `snapshot` leads out by the change or is not sure to stay: a gate that followed it could
+    /// leave the change.
+    fn link_failure(
+        &mut self,
+        subject: &Subject<'_>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<AttemptFailure>, UpstrokeError> {
+        let Some(first) = subject.gates.first() else {
+            return Ok(None);
+        };
+        let base = match &subject.snapshot {
+            SnapshotOf::Tree { parent, .. } => parent,
+            SnapshotOf::Commit { onto, .. } => onto,
+        };
+        let (changed, edited) = self.manager.changed_paths_pausing(
+            self.hooks.effects(),
+            snapshot.slot(),
+            base.as_str(),
+        )?;
+        let failure = links::failure(&first.name, snapshot.path(), &changed, &edited)?;
+        Ok(failure.as_ref().map(crate::engine::classify::gate_failure))
     }
 
     fn snapshot(

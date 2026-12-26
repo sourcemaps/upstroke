@@ -50,6 +50,16 @@
   On Unix, `upstroke capacity serve` answers over a local socket; `upstroke capacity ask` sends it
   a request and `upstroke capacity close` a close. Windows refuses all three. The command takes no
   live window readings, so it does not rank pools by them. No run asks for capacity yet.
+- A change that adds or alters a symbolic link that leads out of its checkout, or alters a name on
+  the way of one, now fails before its first gate, and the worker is told which link it is. A gate
+  used to follow it: with `node_modules/` ignored, a worker's link to your installed packages was
+  committed, and an `npm ci` gate emptied your own folder. A change also fails for some links of
+  which the check cannot tell where every program ends, and that can hit a harmless one. Some of
+  those count whoever made them: while one is in the repository, every change with gates fails, and
+  you have to correct it or take it out. All rules and limits are in
+  `design/11_design_verification_ladder.md`, "The link check". A run that an older version started
+  (schema 1 to 3) and this one resumes is not checked
+  (`A-COMMITTED-LINK-TAKES-A-GATE-OUT-OF-ITS-CHECKOUT`).
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
   optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself

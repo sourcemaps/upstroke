@@ -360,3 +360,40 @@ fn a_relative_object_directory_refuses_a_schema_4_run_and_its_resume_before_any_
 fn relative_object_directory_topology_helper() {
     git_env_and_object_graph::run_relative_object_directory_topology_helper();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_operators_packages_fails_the_attempt_before_a_gate_empties_them() {
+    git_env_and_object_graph::run_a_link_to_the_operators_packages_fails_the_attempt_before_a_gate_empties_them();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_the_run_complete() {
+    git_env_and_object_graph::run_a_link_inside_the_checkout_and_an_earlier_link_out_of_it_let_the_run_complete();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_folder_that_leads_older_links_out_fails_the_attempt_before_a_gate_follows_them() {
+    git_env_and_object_graph::run_a_new_folder_that_leads_older_links_out_fails_the_attempt_before_a_gate_follows_them();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_fails_only_the_attempt_when_the_registry_is_a_link() {
+    git_env_and_object_graph::run_a_link_out_fails_only_the_attempt_when_the_registry_is_a_link();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn linked_registry_topology_helper() {
+    git_env_and_object_graph::run_linked_registry_topology_helper();
+}
+
+#[cfg(unix)]
+#[test]
+fn two_changes_that_together_lead_a_link_out_are_not_merged_and_no_gate_follows_it() {
+    git_env_and_object_graph::run_two_changes_that_together_lead_a_link_out_are_not_merged_and_no_gate_follows_it();
+}

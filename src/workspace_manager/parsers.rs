@@ -38,6 +38,7 @@
     clippy::disallowed_macros
 )]
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::str::Utf8Error;
@@ -283,8 +284,8 @@ pub(super) fn decode_path(bytes: &[u8]) -> Result<PathBuf, Utf8Error> {
 /// One variant per shape the grammar refuses, each naming the field it stopped
 /// at (fields are counted from zero across the whole answer), so a test can say
 /// which refusal it saw and a caller that chooses to record the reason has one
-/// to record. Today the one caller, [`decode_changed_paths`], has one action
-/// for all of them and says so at its match.
+/// to record, as `unresolved_conflicts` does. [`decode_changed_paths`] has one
+/// action for all of them and says so at its match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum NameStatusError {
     /// The bytes do not end at a field boundary. `-z` terminates every field
@@ -331,8 +332,13 @@ fn is_normalised_repository_path(path: &str) -> bool {
             .all(|component| !matches!(component, "" | "." | ".."))
 }
 
-/// Read `git diff --name-status -M -z` bytes as the paths they name, sorted
-/// and deduplicated, or the first shape the grammar refuses.
+/// Read `git diff --name-status -M -z` bytes as two lists, each sorted and
+/// deduplicated, or the first shape the grammar refuses. The first list is
+/// every path they name. The second is the edited ones among them: the paths
+/// that Git marks `M` and that no other record names.
+///
+/// An edited path was there before the change, and so were the folders it is
+/// in. It can be a link or a submodule as well as a file.
 ///
 /// # The record grammar
 ///
@@ -354,14 +360,17 @@ fn is_normalised_repository_path(path: &str) -> bool {
 /// # Errors
 ///
 /// [`NameStatusError`], the first refusal in field order.
-pub(super) fn changed_path_records(bytes: &[u8]) -> Result<Vec<GitPath>, NameStatusError> {
-    let mut paths = Vec::new();
+pub(super) fn changed_path_records(
+    bytes: &[u8],
+) -> Result<(Vec<GitPath>, Vec<GitPath>), NameStatusError> {
     if bytes.is_empty() {
-        return Ok(paths);
+        return Ok((Vec::new(), Vec::new()));
     }
     let Some(body) = bytes.strip_suffix(b"\0") else {
         return Err(NameStatusError::Unterminated);
     };
+    let mut edited = BTreeSet::new();
+    let mut others = BTreeSet::new();
     let mut fields = body.split(|byte| *byte == 0).enumerate();
     while let Some((record, status)) = fields.next() {
         if status.is_empty() {
@@ -369,6 +378,11 @@ pub(super) fn changed_path_records(bytes: &[u8]) -> Result<Vec<GitPath>, NameSta
         }
         let Some(endpoints) = status_endpoints(status) else {
             return Err(NameStatusError::UnknownStatus { field: record });
+        };
+        let named = if status == b"M" {
+            &mut edited
+        } else {
+            &mut others
         };
         for _ in 0..endpoints {
             let Some((field, path)) = fields.next() else {
@@ -379,7 +393,7 @@ pub(super) fn changed_path_records(bytes: &[u8]) -> Result<Vec<GitPath>, NameSta
             }
             match std::str::from_utf8(path) {
                 Ok(decoded) if is_normalised_repository_path(decoded) => {
-                    paths.push(GitPath::from(decoded));
+                    named.insert(GitPath::from(decoded));
                 }
                 Ok(_) => return Err(NameStatusError::UnsafePath { field }),
                 Err(error) => {
@@ -391,9 +405,11 @@ pub(super) fn changed_path_records(bytes: &[u8]) -> Result<Vec<GitPath>, NameSta
             }
         }
     }
+    edited.retain(|path| !others.contains(path));
+    // Cloned, because an edited path stands in both lists.
+    let mut paths: Vec<GitPath> = others.into_iter().chain(edited.iter().cloned()).collect();
     paths.sort();
-    paths.dedup();
-    Ok(paths)
+    Ok((paths, edited.into_iter().collect()))
 }
 
 /// The path field of every record in `git ls-files --stage -z` or
@@ -455,12 +471,14 @@ pub(super) fn decode_index_path(record: &[u8]) -> Result<String, String> {
 /// The reason ends here, at the one site that decides, and not at its source.
 /// The parent's `changed_paths` is the layer that knows the slot and the base,
 /// and whether the reason is recorded is that layer's decision; until it makes
-/// one, the arm below is the only place a [`NameStatusError`] is dropped, and
-/// it spells every variant so that a new one is a decision here too.
+/// one, a [`NameStatusError`] is dropped in the arm below, which spells every
+/// variant so that a new one is a decision here too. `changed_paths_pausing`
+/// drops the same one once more: it reads the edited paths from the same bytes,
+/// and a list that is refused has none.
 #[must_use]
 pub fn decode_changed_paths(bytes: &[u8]) -> PathSet {
     match changed_path_records(bytes) {
-        Ok(paths) => PathSet::Prefixes { paths },
+        Ok((paths, _)) => PathSet::Prefixes { paths },
         Err(
             NameStatusError::Unterminated
             | NameStatusError::EmptyField { .. }
@@ -892,7 +910,8 @@ mod tests {
         bytes.extend_from_slice(&status_record(b"T", &[b"link"]));
         bytes.extend_from_slice(&status_record(b"U", &[b"conflict"]));
         bytes.extend_from_slice(&status_record(b"X", &[b"unknown"]));
-        let records = changed_path_records(&bytes).expect("well formed");
+        bytes.extend_from_slice(&status_record(b"M", &[b"src/edited.rs"]));
+        let (records, edited) = changed_path_records(&bytes).expect("well formed");
         let paths: Vec<&str> = records.iter().map(GitPath::as_str).collect();
         assert_eq!(
             paths,
@@ -903,14 +922,21 @@ mod tests {
                 "src/added.rs",
                 "src/auth.rs",
                 "src/copy.rs",
+                "src/edited.rs",
                 "src/gone.rs",
                 "src/lib.rs",
                 "unknown",
             ],
             "sorted, and `src/lib.rs` once though two records name it"
         );
-        assert!(
-            changed_path_records(b"").expect("an empty diff").is_empty(),
+        assert_eq!(
+            edited,
+            vec![GitPath::from("src/edited.rs")],
+            "without `src/lib.rs`, which is the source of a copy too"
+        );
+        assert_eq!(
+            changed_path_records(b"").expect("an empty diff"),
+            (Vec::new(), Vec::new()),
             "no bytes is an empty diff, not a refusal"
         );
     }

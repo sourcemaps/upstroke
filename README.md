@@ -126,6 +126,17 @@ cmd = "cargo test"
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**
+- **No gate starts on a change that leads a link out of its checkout.** Once, before the first gate,
+  upstroke follows the links there as the system does and as Node's `realpathSync` does. When the
+  change leads one out (for example with a committed virtual environment whose `python3` leads to
+  `/usr/bin/python3`), it fails: `npm ci` through a link to your `node_modules` would empty that
+  folder. A change also fails for some links of which the check cannot tell where every program
+  ends, and that can hit a harmless one. Some of those count whoever made them: while one is in the
+  repository, every change with gates fails, and you have to correct it or take it out. The check
+  has limits: a program that reads links in another way, a link that a gate makes, or a command that
+  misreads an odd name can still lead a gate out. Where a build still resumes a run of event schema
+  1 to 3, that run's gates start without this check. All rules and limits:
+  [design/11](design/11_design_verification_ladder.md), "The link check".
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
   plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
   holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file

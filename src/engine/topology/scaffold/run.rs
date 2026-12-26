@@ -165,6 +165,8 @@ impl super::super::integrate::Verification for Run {
         let adapters = ScaffoldAdapters::new();
         let proposed = crate::workspace_manager::ObjectId::new(request.proposed.0.clone())
             .expect("the proposed commit is an object id");
+        let onto = crate::workspace_manager::ObjectId::new(request.head.0.clone())
+            .expect("the request's head is an object id");
         let identities = super::super::identity::SequenceIdentities::new(request.sequence);
         let mut judge = Judge {
             manager: &manager,
@@ -182,7 +184,10 @@ impl super::super::integrate::Verification for Run {
         };
         match judge.judge(
             &Subject {
-                snapshot: SnapshotOf::Commit(proposed),
+                snapshot: SnapshotOf::Commit {
+                    commit: proposed,
+                    onto,
+                },
                 disposal: SnapshotDisposal::AfterTheTerminal,
                 names: JudgeNames::Integration {
                     sequence: u64::from(request.sequence.0),

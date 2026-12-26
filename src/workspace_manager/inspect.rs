@@ -17,14 +17,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::UpstrokeError;
-use crate::topology::paths::PathSet;
+use crate::topology::paths::{GitPath, PathSet};
 
 use super::{
     Again, EffectHooks, InstanceTag, NoHooks, ObjectId, Quiescence, ReadAt, Refusal, RegistryHold,
     Slot, SlotInstance, SnapshotObject, VerifyFailure, Whole, WorkspaceManager, WorktreeRecord,
     administrative_residue_at, canonical_prefix, decode_changed_paths, decode_path, holds_anything,
-    parse_worktree_records, read_only_git, read_only_git_ok, registration_whole, sleep_for,
-    strip_verbatim, tolerant_registry_access,
+    parse_worktree_records, parsers, read_only_git, read_only_git_ok, registration_whole,
+    sleep_for, strip_verbatim, tolerant_registry_access,
 };
 
 impl WorkspaceManager {
@@ -461,11 +461,16 @@ impl WorkspaceManager {
     /// is not whole.
     pub fn changed_paths(&self, slot: &Slot, base: &str) -> Result<PathSet, UpstrokeError> {
         self.changed_paths_pausing(&mut NoHooks, slot, base)
+            .map(|(changed, _)| changed)
     }
 
     /// [`Self::changed_paths`], its revalidation's registry list waiting out its pauses through `hooks`
     /// ([`EffectHooks::registry_pause`]): the form the topology coordinator's
     /// own calls take (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.13).
+    ///
+    /// Beside the set it gives the edited paths: those that Git marks `M` and
+    /// that no other record names, sorted and each once. They were there before
+    /// the change. A repo-wide set has none, because its list was refused.
     ///
     /// # Errors
     ///
@@ -475,7 +480,7 @@ impl WorkspaceManager {
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         base: &str,
-    ) -> Result<PathSet, UpstrokeError> {
+    ) -> Result<(PathSet, Vec<GitPath>), UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
         let output = self
@@ -486,15 +491,24 @@ impl WorkspaceManager {
                     OsString::from("--cached"),
                     OsString::from("--name-status"),
                     OsString::from("-M"),
+                    OsString::from("--ignore-submodules=none"),
                     OsString::from("-z"),
                     OsString::from(base),
+                    // So that Git reads `base` as the commit when a file has that name too.
+                    OsString::from("--"),
                 ],
             )
             .map_err(|error| self.refused_if_pruned(&path, error))?;
+        let changed = decode_changed_paths(&output);
+        let edited = match parsers::changed_path_records(&output) {
+            Ok((_, edited)) => edited,
+            // `decode_changed_paths` made the set repo-wide for the same refusal.
+            Err(_) => Vec::new(),
+        };
         self.answered_whole(
             &path,
             "the promotion's read of the changed paths",
-            decode_changed_paths(&output),
+            (changed, edited),
         )
     }
 
