@@ -947,6 +947,26 @@ fn kill_tree_settles_the_whole_unix_group_before_it_returns() {
         !every_pipe_writer_is_gone(fd),
         "the fixture holds no pipe, so this test would pass vacuously"
     );
+    // A member of the group that is this test's own child. `kill_tree` ends it
+    // with the rest of the group, and nothing reaps it until after the cleanup
+    // signal: while it is unreaped, the group's number cannot be used again.
+    // It holds none of the pipes, so it cannot keep the polled one open.
+    let mut keeper = Command::new("sleep")
+        .arg("60")
+        .process_group(pgid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn a member that keeps the group's number");
+    let keeper_pid = i32::try_from(keeper.id()).expect("pid fits");
+    // SAFETY: `getpgid` takes a pid by value; `keeper` is this test's own
+    // unreaped child, so the pid is still its.
+    let keeper_group = unsafe { libc::getpgid(keeper_pid) };
+    assert_eq!(
+        keeper_group, pgid,
+        "the keeper joined the group that kill_tree targets"
+    );
 
     kill_tree(
         &mut NoHooks,
@@ -961,11 +981,29 @@ fn kill_tree_settles_the_whole_unix_group_before_it_returns() {
         thread::sleep(Duration::from_millis(10));
         settled = every_pipe_writer_is_gone(fd);
     }
-    // SAFETY: a negative pid names the group; this is cleanup for the
-    // failing case and a no-op for the passing one.
+    // A group whose members are all unreaped still answers on Linux; on macOS
+    // it answers an error, so the check is Linux's alone.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `kill` takes a pid and a signal by value; signal 0 only
+        // asks whether the group exists and delivers nothing.
+        let group_answers = unsafe { libc::kill(-pgid, 0) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            group_answers, 0,
+            "the group kill_tree targeted is gone, so its number is free and the \
+             cleanup signal could reach another group: {error}"
+        );
+    }
+    // SAFETY: `kill` takes a pid and a signal by value. The negative pid names
+    // the group `kill_tree` targeted, and the number is still that group's:
+    // `keeper`, this test's own child and a member of it, is collected only
+    // below. This is cleanup for the failing case; in the passing one every
+    // member, `keeper` included, has already died.
     unsafe {
         let _ = libc::kill(-pgid, libc::SIGKILL);
     }
+    let keeper_collected = wait_for_exit(&mut keeper, Duration::from_secs(10)).is_some();
     drop(stderr);
     drop(tree);
     let _ = std::fs::remove_dir_all(&scratch);
@@ -973,6 +1011,10 @@ fn kill_tree_settles_the_whole_unix_group_before_it_returns() {
         settled,
         "kill_tree returned while a member of the child's process group was still \
          running and still holding its pipes: only the direct child was killed"
+    );
+    assert!(
+        keeper_collected,
+        "the member that kept the group's number was not collected within ten seconds"
     );
 }
 
@@ -2069,6 +2111,23 @@ fn terminal_interrupt_helper() {
     if let Some(finish) = std::env::var_os("UPSTROKE_FINISH") {
         command.env("UPSTROKE_FINISH", finish);
     }
+    // Set before the monitor starts and the reaper forks, which both happen
+    // inside `run_with_timeout`.
+    for (variable, refused) in [
+        (
+            "UPSTROKE_TEST_MONITOR_REFUSED_SIGCONTS",
+            &termination::SIGCONTS_TO_REFUSE,
+        ),
+        (
+            "UPSTROKE_TEST_REAPER_REFUSED_SIGCONTS",
+            &termination::REAPER_SIGCONTS_TO_REFUSE,
+        ),
+    ] {
+        if let Some(count) = std::env::var_os(variable) {
+            let count = count.to_string_lossy().parse().expect("a SIGCONT count");
+            refused.store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     let result = run_with_timeout(command, "", Duration::from_secs(30));
     if std::env::var_os("UPSTROKE_EXPECT_JOB_CONTROL_REFUSAL").is_some() {
         let error = result.expect_err("host-owned SIGCONT must refuse default stop proxying");
@@ -2264,6 +2323,24 @@ fn spawn_signal_helper(tag: &str, expect_return: bool, ignore_sighup: bool) -> S
     }
     if tag == "custom-aux-signal" {
         helper.env("UPSTROKE_CUSTOM_AUX_SIGNAL_HANDLER", "1");
+    }
+    // SIGCONTs refused by the monitor and by the reaper: the sender a tag
+    // names refuses its first three, the other every one, so that it cannot
+    // continue the group in the named sender's place.
+    let refused_sigconts = match tag {
+        "job-control-reaper-refused" => Some((u32::MAX, 3)),
+        "job-control-monitor-refused-sigstop" | "job-control-monitor-refused-sigtstp" => {
+            Some((3, u32::MAX))
+        }
+        _ => None,
+    };
+    if let Some((monitor, reaper)) = refused_sigconts {
+        helper
+            .env(
+                "UPSTROKE_TEST_MONITOR_REFUSED_SIGCONTS",
+                monitor.to_string(),
+            )
+            .env("UPSTROKE_TEST_REAPER_REFUSED_SIGCONTS", reaper.to_string());
     }
     let blocked_signal = if tag == "job-control-cont-blocked" {
         Some(libc::SIGCONT)
@@ -2641,6 +2718,20 @@ fn terminal_input_and_output_stops_cover_the_isolated_tree() {
 #[test]
 fn uncatchable_sigstop_covers_the_isolated_tree() {
     assert_stop_covers_the_isolated_tree(libc::SIGSTOP, "job-control-sigstop");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_sigcont_is_sent_again_until_it_continues_the_isolated_tree() {
+    // The reaper's resume after SIGSTOP, then the monitor's after SIGSTOP and
+    // after SIGTSTP; `spawn_signal_helper` says which SIGCONTs each refuses.
+    for (signal, tag) in [
+        (libc::SIGSTOP, "job-control-reaper-refused"),
+        (libc::SIGSTOP, "job-control-monitor-refused-sigstop"),
+        (libc::SIGTSTP, "job-control-monitor-refused-sigtstp"),
+    ] {
+        assert_stop_covers_the_isolated_tree(signal, tag);
+    }
 }
 
 #[cfg(unix)]

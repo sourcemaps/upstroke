@@ -1705,6 +1705,29 @@ mod termination {
     static PROBE_PID: AtomicI32 = AtomicI32::new(-1);
     static HANDLED_TERMINATION_MASK: AtomicU8 = AtomicU8::new(0);
     static STATE: OnceLock<Result<Arc<Mutex<State>>, String>> = OnceLock::new();
+    /// Test-only: how many more SIGCONTs `sigcont_refused` answers as refused
+    /// in this process without sending them. Zero refuses none.
+    #[cfg(test)]
+    pub(super) static SIGCONTS_TO_REFUSE: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    /// Test-only: what a reaper copies over `SIGCONTS_TO_REFUSE` when
+    /// `reaper_loop` starts, so the reaper and the monitor refuse apart.
+    #[cfg(test)]
+    pub(super) static REAPER_SIGCONTS_TO_REFUSE: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    /// Test-only: when set, `guard_loop` holds its READY back until the
+    /// reader of its acknowledgement pipe has gone, for ten seconds at most,
+    /// so a launch gives up on a guard that is alive at its READY write. Set
+    /// before the launch; the fork carries it to the guard. Clear changes
+    /// nothing.
+    #[cfg(all(test, target_os = "linux"))]
+    static GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES: AtomicBool = AtomicBool::new(false);
+    /// Test-only: how many milliseconds `end_unready_guard` sleeps before it
+    /// does anything else, so a guard has time to act on whatever its caller
+    /// did before the call. Zero sleeps not at all.
+    #[cfg(all(test, target_os = "linux"))]
+    static GUARD_ENDING_DELAY_MS: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
 
     const GUARD_READY: u8 = 0x91;
     const GUARD_ARM: u8 = 0xa1;
@@ -2336,6 +2359,8 @@ mod termination {
     }
 
     fn monitor(state: Arc<Mutex<State>>) -> ! {
+        // Groups that refused SIGCONT, sent it again each pass until taken.
+        let mut refused = Vec::new();
         loop {
             let terminating = PENDING_TERMINATION.load(Ordering::SeqCst);
             if terminating != 0 {
@@ -2362,10 +2387,13 @@ mod termination {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 };
+                // Every way out of a suspend that does not end the process
+                // sends SIGCONT again.
+                refused.clear();
                 if !stop_groups(&groups) {
                     let groups = end_suspend(&state);
                     if PENDING_TERMINATION.load(Ordering::SeqCst) == 0 {
-                        signal_groups(&groups, libc::SIGCONT);
+                        continue_groups(&groups, &mut refused);
                     }
                     continue;
                 }
@@ -2390,7 +2418,7 @@ mod termination {
                     SUSPEND_ARMED.store(false, Ordering::SeqCst);
                     guard.disarm();
                     let groups = end_suspend(&state);
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                     continue;
                 }
 
@@ -2401,7 +2429,7 @@ mod termination {
                         guard.disarm();
                         let groups = end_suspend(&state);
                         if PENDING_TERMINATION.load(Ordering::SeqCst) == 0 {
-                            signal_groups(&groups, libc::SIGCONT);
+                            continue_groups(&groups, &mut refused);
                         }
                         continue;
                     }
@@ -2421,16 +2449,24 @@ mod termination {
                 let terminating = PENDING_TERMINATION.load(Ordering::SeqCst) != 0;
                 let _ = CONTINUE_REQUESTED.swap(false, Ordering::SeqCst);
                 if !terminating {
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                 }
                 continue;
             }
 
             if CONTINUE_REQUESTED.swap(false, Ordering::SeqCst) {
                 if let Some(groups) = groups_when_registered(&state, false) {
-                    signal_groups(&groups, libc::SIGCONT);
+                    continue_groups(&groups, &mut refused);
                 } else {
                     CONTINUE_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            }
+
+            // Only a group in a snapshot is signalled: its lease keeps the
+            // number from being reused. No snapshot: the next pass tries.
+            if !refused.is_empty() {
+                if let Some(groups) = groups_when_registered(&state, false) {
+                    refused.retain(|pgid| groups.contains(pgid) && sigcont_refused(*pgid));
                 }
             }
 
@@ -2939,9 +2975,18 @@ mod termination {
         cleanup_delay_ms: u64,
         containers: Option<&ReaperContainers>,
     ) -> ! {
+        // A test's refusals for this reaper replace the monitor's it was
+        // forked with.
+        #[cfg(test)]
+        SIGCONTS_TO_REFUSE.store(
+            REAPER_SIGCONTS_TO_REFUSE.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         let mut pgid = 0_i32;
         let mut anchor = 0_i32;
         let mut mirrored_parent_stop = false;
+        // A resume the group refused, sent again after the next stable run.
+        let mut resume_owed = false;
         let mut parent_running_polls = 0_u8;
         if !write_raw(ack_fd, &[REAPER_READY]) {
             unsafe { libc::_exit(1) };
@@ -3010,12 +3055,17 @@ mod termination {
                 match process_is_stopped(parent) {
                     Some(true) if !mirrored_parent_stop => {
                         mirrored_parent_stop = unsafe { libc::kill(-pgid, libc::SIGSTOP) } == 0;
+                        // Stopped again, the group is continued by the next
+                        // resume anyway.
+                        if mirrored_parent_stop {
+                            resume_owed = false;
+                        }
                         parent_running_polls = 0;
                     }
                     Some(true) => parent_running_polls = 0,
-                    state @ Some(false) if mirrored_parent_stop => {
+                    state @ Some(false) if mirrored_parent_stop || resume_owed => {
                         if parent_has_stably_resumed(state, &mut parent_running_polls) {
-                            let _ = unsafe { libc::kill(-pgid, libc::SIGCONT) };
+                            resume_owed = sigcont_refused(pgid);
                             mirrored_parent_stop = false;
                             parent_running_polls = 0;
                         }
@@ -3144,19 +3194,17 @@ mod termination {
                 Ordering::SeqCst,
             );
             PROBE_PID.store(-1, Ordering::SeqCst);
-            for fd in [self.command_fd, self.ack_fd, self._command_keepalive_fd] {
-                close_fd(fd);
-            }
             // The same ending the descriptor-configuration failure makes, with
             // this site's own wait and this site's own answer to an interrupted
-            // one: `kill` then `waitpid` asking for no exit status, made again
-            // while it is interrupted, which is what this site has always done
-            // — now up to `INTERRUPTED_WAIT_ATTEMPTS` times rather than without
-            // a bound. Killing the guard closes its probe pipe, so the
+            // one: `kill`, then the pipes closed, then `waitpid` asking for no
+            // exit status, made again while it is interrupted — up to
+            // `INTERRUPTED_WAIT_ATTEMPTS` times rather than without a bound.
+            // Killing the guard closes its probe pipe, so the
             // descriptor-scrubbed grandchild exits as well.
             end_unready_guard(
                 self.pid,
                 self.identity,
+                [self.command_fd, self.ack_fd, self._command_keepalive_fd],
                 EndingWait::AskingForNoStatus,
                 EndingRetry::WhileInterrupted,
             )
@@ -3471,14 +3519,12 @@ mod termination {
         close_fd(probe[0]);
         close_fd(probe[1]);
         if !set_nonblocking(command[1]) {
-            for fd in [command[0], command[1], ack[0]] {
-                close_fd(fd);
-            }
             // The wait this site has always made: once, asking for no exit
             // status. An interrupted wait is reported, not made again.
             let end = describe_helper_end(end_unready_guard(
                 pid,
                 identity,
+                [command[0], command[1], ack[0]],
                 EndingWait::AskingForNoStatus,
                 EndingRetry::Once,
             ));
@@ -3506,14 +3552,12 @@ mod termination {
             } else {
                 describe_ready_wait("guard", wait, &[])
             };
-            for fd in [command[0], command[1], ack[0]] {
-                close_fd(fd);
-            }
             // The wait this site has always made: once, collecting the exit
             // status. An interrupted wait is reported, not made again.
             let end = describe_helper_end(end_unready_guard(
                 pid,
                 identity,
+                [command[0], command[1], ack[0]],
                 EndingWait::CollectingStatus,
                 EndingRetry::Once,
             ));
@@ -3572,24 +3616,46 @@ mod termination {
         let _ = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
     }
 
+    /// Ends a guard its caller is giving up on, and closes `fds`, the
+    /// command pipe's two ends and the acknowledgement pipe's read end that
+    /// the caller still holds. The signal goes first: closing those pipes
+    /// is itself enough to end a guard, so a guard alive until now would
+    /// otherwise be reported as having already exited.
     fn end_unready_guard(
         pid: libc::pid_t,
         identity: libc::c_int,
+        fds: [libc::c_int; 3],
         wait: EndingWait,
         retry: EndingRetry,
     ) -> HelperEnd {
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            let delay = GUARD_ENDING_DELAY_MS.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(u64::from(delay)));
+            }
+        }
         #[cfg(target_os = "linux")]
         if identity >= 0 {
-            return end_helper_through_identity(identity, EndingRest::Resuming);
+            // As `Reaper::abandon` does: the signal and the wait, then the
+            // pipes.
+            let end = end_helper_through_identity(identity, EndingRest::Resuming);
+            for fd in fds {
+                close_fd(fd);
+            }
+            return end;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = identity;
         // SAFETY: `pid` is the child returned by fork and has not been
         // reaped. A failed setup acknowledgement must not leave it alive.
-        // The calls and their order are master's; only their answers are
-        // kept, for the message below.
         let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
         let kill_errno = if killed == 0 { 0 } else { last_errno() };
+        // Before the wait, so a guard whose signal was refused still ends,
+        // through its closed pipes, within the wait.
+        for fd in fds {
+            close_fd(fd);
+        }
         let (waited_pid, wait_errno, status) =
             wait_for_an_ended_helper(pid, wait, retry, EndingRest::Resuming);
         HelperEnd {
@@ -3707,6 +3773,10 @@ mod termination {
     ) -> ! {
         let [first, second, third, fourth] = probe_pid.to_ne_bytes();
         let ready = [GUARD_READY, first, second, third, fourth];
+        #[cfg(all(test, target_os = "linux"))]
+        if GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES.load(Ordering::SeqCst) {
+            wait_for_the_reader_to_go(ack_fd);
+        }
         if !write_raw(ack_fd, &ready) {
             unsafe { libc::_exit(1) };
         }
@@ -3811,6 +3881,27 @@ mod termination {
                 armed = false;
                 stopping = false;
                 wake = false;
+            }
+        }
+    }
+
+    /// Test-only: poll the write end `fd` until its reader has gone, for ten
+    /// seconds at most. With no events asked for, `poll` answers only an
+    /// error condition, and a pipe's write end raises `POLLERR` once no
+    /// reader is left.
+    #[cfg(all(test, target_os = "linux"))]
+    fn wait_for_the_reader_to_go(fd: libc::c_int) {
+        for _ in 0..100 {
+            let mut write_end = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `write_end` is valid storage for the one entry named,
+            // for the duration of the call, and the timeout is finite.
+            let polled = unsafe { libc::poll(&mut write_end, 1, 100) };
+            if polled > 0 {
+                return;
             }
         }
     }
@@ -4402,6 +4493,45 @@ mod termination {
         if fd >= 0 {
             // SAFETY: callers transfer ownership of each raw descriptor here.
             let _ = unsafe { libc::close(fd) };
+        }
+    }
+
+    /// Sends SIGCONT to `pgid`'s group and answers whether it was refused:
+    /// `kill` failed and not with ESRCH, which says only that the group is
+    /// gone. No allocation, lock or formatting, so the forked reaper may call
+    /// it.
+    fn sigcont_refused(pgid: i32) -> bool {
+        #[cfg(test)]
+        if SIGCONTS_TO_REFUSE
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        // SAFETY: `pgid` is an agent's private group, so the negative id
+        // targets that group alone and never Upstroke's own.
+        let sent = unsafe { libc::kill(-pgid, libc::SIGCONT) };
+        sent != 0 && last_errno() != libc::ESRCH
+    }
+
+    /// Sends SIGCONT to each group of a snapshot and records in `refused` the
+    /// groups that refused it, for the monitor to send again. Says so on
+    /// standard error once, when `refused` stops being empty.
+    fn continue_groups(groups: &[i32], refused: &mut Vec<i32>) {
+        let none_refused = refused.is_empty();
+        for &pgid in groups {
+            refused.retain(|owed| *owed != pgid);
+            if sigcont_refused(pgid) {
+                refused.push(pgid);
+            }
+        }
+        if none_refused && !refused.is_empty() {
+            let _ = write_raw(
+                libc::STDERR_FILENO,
+                b"upstroke: an agent's process group refused SIGCONT; sending it again until the group takes it\n",
+            );
         }
     }
 
@@ -5559,6 +5689,16 @@ mod termination {
             assert!(
                 errno == libc::EWOULDBLOCK || errno == libc::EAGAIN,
                 "the exclusive probe failed for an unrelated reason: {errno}"
+            );
+        }
+
+        #[test]
+        fn an_ended_isolated_tree_is_not_a_refused_sigcont() {
+            // No system hands out `i32::MAX` as a group, so `kill` answers
+            // ESRCH: the group is gone, which is the ordinary end of an agent.
+            assert!(
+                !sigcont_refused(i32::MAX),
+                "a group that does not exist was answered as a refused SIGCONT"
             );
         }
 
@@ -7519,6 +7659,78 @@ mod termination {
             ));
         }
 
+        /// A guard that is alive when it is given up on is ended by the
+        /// signal, at each of the three sites that give up on one. The pause
+        /// `GUARD_ENDING_DELAY_MS` puts at the start of `end_unready_guard`
+        /// gives a guard whose pipes were closed before the signal the time
+        /// to end on them, and its status then says it had already exited.
+        ///
+        /// - `ready-failure`: the guard holds READY back until its reader
+        ///   goes, so `spawn_guard`'s READY wait runs out on a live guard;
+        /// - `abort-setup`: a guard that started, given up on by
+        ///   `Guard::abort_setup`;
+        /// - `descriptor-failure`: `fcntl` refused on the command pipe's
+        ///   write end, as `guard_descriptor_failure_end_helper` does.
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "subprocess helper"]
+        fn guard_ending_order_helper() {
+            const BY_THE_SIGNAL: &str = "killed by signal 9";
+
+            let Some(shape) = fixture_variable("UPSTROKE_GUARD_ENDING_ORDER_HELPER") else {
+                return;
+            };
+            GUARD_ENDING_DELAY_MS.store(500, Ordering::SeqCst);
+            match shape.as_str() {
+                "ready-failure" => {
+                    // Set before the launch, so the fork carries it to the
+                    // guard.
+                    GUARD_HOLDS_READY_UNTIL_ITS_READER_GOES.store(true, Ordering::SeqCst);
+                    let Err(message) = spawn_guard(quiet_signal_policy()) else {
+                        panic!("a guard that held its READY back was accepted as launched")
+                    };
+                    assert!(
+                        message.contains("; ending it: ") && message.ends_with(BY_THE_SIGNAL),
+                        "the guard given up on at its READY was not ended by the signal: \
+                         {message}"
+                    );
+                }
+                "abort-setup" => {
+                    let guard = spawn_guard(quiet_signal_policy()).expect("spawn private guard");
+                    let end = describe_helper_end(guard.abort_setup());
+                    assert!(
+                        end.ends_with(BY_THE_SIGNAL),
+                        "the aborted guard was not ended by the signal: {end}"
+                    );
+                }
+                "descriptor-failure" => {
+                    // As in `guard_descriptor_failure_end_helper`: taking a
+                    // pair and giving it back learns the number of the
+                    // command pipe's write end.
+                    let [command_read, command_write] =
+                        create_cloexec_pipe().expect("a stand-in for the launch's command pipe");
+                    close_fd(command_read);
+                    close_fd(command_write);
+                    refuse_fcntl_on(command_write);
+                    let Err(message) = spawn_guard(quiet_signal_policy()) else {
+                        panic!(
+                            "a guard whose descriptors could not be configured was accepted as \
+                             launched"
+                        )
+                    };
+                    assert!(
+                        message.starts_with(
+                            "configuring Unix job-control guard descriptors; ending it: "
+                        ) && message.ends_with(BY_THE_SIGNAL),
+                        "the guard given up on at its descriptors was not ended by the signal: \
+                         {message}"
+                    );
+                }
+                other => panic!("unknown shape {other}"),
+            }
+            assert_no_child_left_asking_for_no_status(&format!("the {shape} shape"));
+        }
+
         /// The mirror of `assert_no_child_left_asking_for_no_status`, for the
         /// one case where production leaves a child on purpose: a wait that is
         /// answered `EINTR` every time collects nothing, whether it is made
@@ -7840,12 +8052,15 @@ mod termination {
                 answer_call_with(libc::SYS_kill, seccomp_succeed_without_acting());
             }
 
+            // The stand-in has no guard pipes, and `close_fd` ignores `-1`.
+            let no_pipes = [-1; 3];
             let began = Instant::now();
             let end = match shape.as_str() {
                 // `spawn_guard`'s READY failure, with that site's arguments.
                 "ready-failure" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::CollectingStatus,
                     EndingRetry::Once,
                 ),
@@ -7854,6 +8069,7 @@ mod termination {
                 "descriptor-failure" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::AskingForNoStatus,
                     EndingRetry::Once,
                 ),
@@ -7861,6 +8077,7 @@ mod termination {
                 "abort-setup" => end_unready_guard(
                     stand_in,
                     identity,
+                    no_pipes,
                     EndingWait::AskingForNoStatus,
                     EndingRetry::WhileInterrupted,
                 ),
