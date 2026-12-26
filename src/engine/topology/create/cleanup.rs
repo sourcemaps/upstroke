@@ -19,7 +19,7 @@ use super::{Aborted, Prefix, RootClaim};
 ///
 /// The trichotomy T-RUNSTART's `resume_action` names, plus the append-error
 /// protocol's three answers. Every variant that does not say "removed" deletes
-/// nothing.
+/// neither half of the run directory.
 #[derive(Debug)]
 pub enum Disposition {
     /// `RunDir.CreatePublicDir` itself failed: no run directory came to exist.
@@ -45,8 +45,9 @@ pub enum Disposition {
         /// The removal error, as the operator sees it.
         detail: String,
     },
-    /// Retained and reported, nothing deleted. P3a is this, and so is every
-    /// unprovable shape.
+    /// Retained and reported, neither half deleted. P3a is this, and so is
+    /// every unprovable shape. An execution root this creator claimed was
+    /// settled first, so it may be gone.
     Retained {
         reason: RetainReason,
         locator: PathBuf,
@@ -190,7 +191,7 @@ impl Disposition {
                 public.display()
             ),
             Self::Retained { reason, locator } => format!(
-                "both halves are retained and reported, with nothing deleted: {reason}. The \
+                "both halves are retained and reported, and neither half was deleted: {reason}. The \
                  private half is at {}; the deferred `upstroke runs prune` is the only path that \
                  removes it",
                 locator.display()
@@ -329,9 +330,14 @@ impl Refused {
 /// **The proof is the existing one.** Every conjunct of
 /// [`prove_private_half_ownership`] passes for the creator at P3b–P5: it wrote
 /// the marker and the owner record itself, statements apart, with the same run
-/// id, repo key, canonical paths, incarnation and runner digest. So the creator
-/// needs no second `PrivateHalfProof` constructor — and adding one would cost
-/// the field privacy that makes the token unforgeable.
+/// id, repo key, canonical paths, incarnation and runner digest. There is one
+/// exception: a repository whose canonical path is not Unicode, or holds
+/// U+FFFD. The owner record holds that path as text with U+FFFD, the proof
+/// refuses every such text and answers `Retained`, and the creator keeps and
+/// reports both halves — and still settles the execution root it claimed,
+/// which is its own by its exclusive claim and never by the proof. So the
+/// creator needs no second `PrivateHalfProof` constructor — and adding one
+/// would cost the field privacy that makes the token unforgeable.
 ///
 /// **The probe containers are not removed here.** `crash_reconstruction` gives
 /// them to step (a) of the next write command's census, which reclaims by the
@@ -473,14 +479,40 @@ pub(super) fn stat_after_error<R: UnpublishedRoot + ?Sized>(
             let _ = remove_unbound_husk(&public, shape, hooks.rundir());
             Disposition::PublicHalfRemoved(shape)
         }
-        // **P3a, and every other unprovable shape: nothing is removed.** Not
-        // the private half, which is unprovable, and not the public half
+        // **P3a, and every other unprovable shape: neither half is removed.**
+        // Not the private half, which is unprovable, and not the public half
         // either — the marker inside it is the private half's only locator, so
         // removing it would orphan a directory no census, no `status` and no
         // deferred prune could ever reach again.
-        PrivateHalfOwnership::Retained(reason) => Disposition::Retained {
-            reason,
-            locator: private,
-        },
+        //
+        // **The root is still settled first, as in the other two arms.** A
+        // root this creator claimed at P3c is its own by that exclusive claim,
+        // never by the husk's proof, so a proof that cannot authenticate the
+        // husk says nothing about the root; and the commit record was found
+        // absent a few statements earlier, so the run never committed and the
+        // root is no run's. A husk the creator cannot prove — one whose
+        // canonical public path is not Unicode, or holds U+FFFD — would
+        // otherwise leave the root on disk with no message naming it. One it
+        // cannot settle is named, with both halves kept. The one exception is
+        // `PossiblyCommitted`: the run may have committed, the root is then the
+        // run's, and nothing is touched.
+        PrivateHalfOwnership::Retained(reason) => {
+            if aborted.root == RootClaim::Owned
+                && !matches!(reason, RetainReason::PossiblyCommitted)
+            {
+                if let RootSettled::Kept(detail) = settle_unpublished_root(root, hooks.effects()) {
+                    return Disposition::ExecutionRootRetained {
+                        root: root.path().to_path_buf(),
+                        public,
+                        locator: Some(private),
+                        detail,
+                    };
+                }
+            }
+            Disposition::Retained {
+                reason,
+                locator: private,
+            }
+        }
     }
 }

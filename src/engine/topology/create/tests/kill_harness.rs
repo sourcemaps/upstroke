@@ -35,7 +35,8 @@ pub(in super::super) fn plant_husk_with_a_torn_first_line(
     let owner = OwnerRecord {
         run_id: RUN_ID.to_owned(),
         repo_key: fixture.repo_key.as_str().to_owned(),
-        public_dir: canonical_string(&public),
+        public_dir: canonical_string(&public)
+            .expect("the planted public directory resolves, as P0 requires of a created one"),
         incarnation: INCARNATION.to_owned(),
         runner: policy.clone(),
     };
@@ -53,7 +54,8 @@ pub(in super::super) fn plant_husk_with_a_torn_first_line(
         let commit = CommitRecord {
             run_id: RUN_ID.to_owned(),
             repo_key: fixture.repo_key.as_str().to_owned(),
-            public_dir: canonical_string(&public),
+            public_dir: canonical_string(&public)
+                .expect("the planted public directory resolves for its commit record"),
             incarnation: INCARNATION.to_owned(),
             run_started_sha256: first_line_digest(line.committed_bytes())
                 .expect("the line carries a commit marker"),

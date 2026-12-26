@@ -70,8 +70,13 @@
 //!   shows the record present, and including when the stat cannot answer.
 //! * **The creator uses the existing `PrivateHalfProof` constructor.** Every
 //!   conjunct of `prove_private_half_ownership` passes for the creator at
-//!   P3b–P5 — it published both records itself, one incarnation ago — so a
-//!   second constructor would buy nothing and would cost the field privacy six
+//!   P3b–P5 — it published both records itself, one incarnation ago — with
+//!   one exception: in a repository whose canonical path is not Unicode, or
+//!   holds U+FFFD, the public-path conjunct fails, because the owner record
+//!   holds that path as text with U+FFFD and the proof refuses every such text.
+//!   There the proof answers `Retained`, so the creator keeps and reports both
+//!   halves, and it still settles the execution root it claimed. A second
+//!   constructor would buy nothing and would cost the field privacy six
 //!   compile-fail fixtures rest on.
 //!
 //! # The execution root (R18)
@@ -528,10 +533,14 @@ fn p5b_publish_commit_record(
             },
         ));
     };
+    let public_dir = match canonical_string(&public) {
+        Ok(text) => text,
+        Err(error) => return Err(p5.abort(Prefix::P5, error)),
+    };
     let commit = CommitRecord {
         run_id: facts.checked().run_id().to_owned(),
         repo_key: facts.repo_key().as_str().to_owned(),
-        public_dir: canonical_string(&public),
+        public_dir,
         incarnation: facts.checked().incarnation().0.clone(),
         run_started_sha256,
     };

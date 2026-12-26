@@ -511,6 +511,191 @@ fn a_refusal_after_p3c_settles_the_claimed_root_before_either_half() {
     );
 }
 
+/// A fixture whose repository is named with the bytes `repo` and 0xFF, so the
+/// canonical path of its public directory is not Unicode text and the
+/// creator's own husk cannot be proved: the owner record holds that path
+/// rendered with U+FFFD, and the proof refuses every such text.
+///
+/// The repository is pointed at before `Fixture::manager` runs, so the
+/// execution root P3c claims is this repository's.
+#[cfg(target_os = "linux")]
+fn unprovable_fixture(tag: &str) -> Fixture {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut fixture = Fixture::new(tag);
+    let repo = fixture.root.join(std::ffi::OsStr::from_bytes(b"repo\xFF"));
+    create_private_dir(&repo, &mut NoRunDirHooks)
+        .expect("the repository whose name holds the byte 0xFF");
+    fixture.repo = repo;
+    let canonical = std::fs::canonicalize(&fixture.repo).expect("the repository resolves");
+    assert!(
+        canonical.to_str().is_none(),
+        "the canonical path of the repository named with 0xFF is text, so the proof would not \
+         refuse its husk for the reason this fixture is about"
+    );
+    fixture
+}
+
+/// A refusal after P3c settles the root this creator claimed even when the
+/// husk's proof answers `Retained` (`PR787-CREATOR-ABORT-LEAVES-CLAIMED-ROOT`).
+///
+/// The root is this creator's by its exclusive claim, never by the husk's
+/// proof, and the commit record was found absent before the proof ran. So a
+/// husk the creator cannot prove its own keeps both halves, and the root goes.
+///
+/// **Linux only, because only there can the repository be made.** A Linux
+/// name is bytes; macOS's filesystems refuse a name that is not UTF-8, and a
+/// Windows name is UTF-16.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_after_p3c_settles_the_claimed_root_of_a_husk_it_cannot_prove() {
+    let fixture = unprovable_fixture("p3c-unprovable-settled");
+    let root = RealRoot {
+        manager: fixture.manager(),
+        twist: Twist::None,
+    };
+    let (outcome, hooks) = run_over(&fixture, &root, true);
+    let refused = outcome.expect_err("the shell probe refused");
+    assert_eq!(
+        refused.reached,
+        Prefix::P3c,
+        "the refusal came at another prefix, so the root this test is about was never claimed or \
+         the run went past P4"
+    );
+    let Disposition::Retained {
+        ref reason,
+        ref locator,
+    } = *refused.disposition
+    else {
+        panic!(
+            "the husk whose canonical public path is not text was not retained, so either the \
+             proof proved it on a lossy record or the root kept it: {:?}",
+            refused.disposition
+        );
+    };
+    assert_eq!(
+        reason.owner_field(),
+        Some(crate::rundir::OwnerField::PublicDir),
+        "the husk was retained for a reason other than its public path, so this fixture is not \
+         the shape the finding is about: {reason}"
+    );
+    assert_eq!(
+        locator,
+        &fixture.private(),
+        "the retention names another private half than the one this run made"
+    );
+    assert!(
+        matches!(
+            std::fs::symlink_metadata(root.manager.execution_root()),
+            Err(ref gone) if gone.kind() == std::io::ErrorKind::NotFound
+        ),
+        "the execution root this creator claimed is still on disk, and nothing names it: a \
+         retained husk's proof says nothing about who made the root, so only this creator could \
+         have removed it"
+    );
+    assert!(
+        fixture.public().join(MARKER).is_file(),
+        "the marker is gone, so the private half of a husk nobody could prove has no locator left"
+    );
+    assert!(
+        fixture.private().join(OWNER_RECORD).is_file(),
+        "the owner record is gone, so the private half of a husk nobody could prove was touched"
+    );
+    for site in [RunDirSite::RemovePrivateHusk, RunDirSite::RemovePublicHusk] {
+        assert!(
+            !hooks.observed(EffectSiteId::RunDir(site), HookPhase::Before),
+            "`RunDir.{}` ran for a husk the creator could not prove its own",
+            site.name()
+        );
+    }
+    let sentence = refused.disposition.describe();
+    assert!(
+        sentence.contains("neither half was deleted"),
+        "the report does not say what it kept, so it may read as if the claimed root were kept \
+         too: {sentence}"
+    );
+}
+
+/// The root of a husk the creator cannot prove, when it cannot be settled
+/// either, is named rather than silently left
+/// (`PR787-CREATOR-ABORT-LEAVES-CLAIMED-ROOT`).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_claimed_root_that_cannot_be_settled_is_named_when_the_husk_cannot_be_proved() {
+    let fixture = unprovable_fixture("p3c-unprovable-kept");
+    let root = RealRoot {
+        manager: fixture.manager(),
+        twist: Twist::ContentAfterClaim,
+    };
+    let (outcome, hooks) = run_over(&fixture, &root, true);
+    let refused = outcome.expect_err("the shell probe refused");
+    assert_eq!(
+        refused.reached,
+        Prefix::P3c,
+        "the refusal came at another prefix, so the root this test is about was never claimed or \
+         the run went past P4"
+    );
+    let Disposition::ExecutionRootRetained {
+        root: ref kept,
+        ref public,
+        ref locator,
+        ref detail,
+    } = *refused.disposition
+    else {
+        panic!(
+            "a claimed root holding content this run did not make was not named, so the operator \
+             is not told it is still on disk: {:?}",
+            refused.disposition
+        );
+    };
+    assert_eq!(
+        kept,
+        root.manager.execution_root(),
+        "the report names another root than the one this creator claimed"
+    );
+    assert_eq!(
+        public,
+        &fixture.public(),
+        "the report names another public directory than this run's"
+    );
+    assert_eq!(
+        locator.as_ref(),
+        Some(&fixture.private()),
+        "the report does not name the private half kept with the root, so the operator cannot \
+         find it"
+    );
+    assert!(
+        detail.contains("theirs"),
+        "the report does not say why the root could not be settled: {detail}"
+    );
+    assert_eq!(
+        names_of(root.manager.execution_root())
+            .iter()
+            .filter(|name| *name == "theirs")
+            .count(),
+        1,
+        "content this run did not make was touched"
+    );
+    assert!(
+        names_of(&root.manager.execution_root().join("theirs")).is_empty(),
+        "the foreign directory's state changed, so cleanup reached into content it did not make"
+    );
+    assert!(
+        fixture.public().join(MARKER).is_file() && fixture.private().join(OWNER_RECORD).is_file(),
+        "a half of the husk that locates the kept root was deleted"
+    );
+    for site in [
+        EffectSiteId::Worktree(crate::topology::effects::WorktreeSite::RemoveExecutionRoot),
+        EffectSiteId::RunDir(RunDirSite::RemovePrivateHusk),
+        EffectSiteId::RunDir(RunDirSite::RemovePublicHusk),
+    ] {
+        assert!(
+            !hooks.observed(site, HookPhase::Before),
+            "{site:?} ran although the root holds content this run did not make"
+        );
+    }
+}
+
 #[test]
 fn a_failure_after_the_claim_leaves_a_root_that_is_this_creators_to_settle() {
     let fixture = Fixture::new("p3c-claimed-then-failed");

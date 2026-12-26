@@ -21,6 +21,11 @@ use super::{Aborted, Prefix, Request, RootClaim, UnpublishedRoot};
 
 /// P0 — `RunDir.CreatePublicDir`. The directory is **bare**: T-RUNSTART's own
 /// word, and the census's reclaim of a bare directory depends on it.
+///
+/// The directory just made must resolve ([`canonical_string`]): the owner
+/// record and the commit record name it by its canonical path, and a run whose
+/// public directory has none is refused here rather than recorded by a
+/// spelling.
 pub(super) fn p0_create_public_dir(
     checked: PreLockChecked,
     request: &Request<'_>,
@@ -32,10 +37,16 @@ pub(super) fn p0_create_public_dir(
     );
     let created = create_public_dir(&paths.public, hooks.rundir());
     let p0 = PublicDirCreated::new(checked, paths, request.repo_key.clone());
-    match created {
-        Ok(()) => Ok(p0),
-        Err(error) => Err(p0.abort(Prefix::Nothing, error)),
+    if let Err(error) = created {
+        return Err(p0.abort(Prefix::Nothing, error));
     }
+    // Nothing names a private half yet: no marker is staged, so the proof
+    // finds a bare directory, and the abort's own cleanup removes it as
+    // `PublicHalfRemoved(Bare)` and leaves nothing behind.
+    if let Err(error) = canonical_string(&p0.facts().paths().public) {
+        return Err(p0.abort(Prefix::P0, error));
+    }
+    Ok(p0)
 }
 
 /// P1 — `RunDir.StageMarker` then `RunDir.PublishMarker`: write `.creating.tmp`,
@@ -101,12 +112,21 @@ pub(super) fn p3b_publish_owner_record(
     let facts = p3a.facts();
     let public = facts.paths().public.clone();
     let private = facts.paths().private.clone();
+    // The proof compares this with `canonicalize(<public>)`, so it is the
+    // canonical path rather than one assembled from the repo root — but not
+    // taken the way the proof takes it. The proof keeps only a canonical path
+    // that is exact text; this renders it lossily, so a canonical path that is
+    // not Unicode is written here with U+FFFD, and the proof refuses every
+    // record that holds it ([`canonical_string`]). P0 already refused a public
+    // directory that does not resolve.
+    let public_dir = match canonical_string(&public) {
+        Ok(text) => text,
+        Err(error) => return Err(p3a.abort(Prefix::P3a, error)),
+    };
     let owner = OwnerRecord {
         run_id: facts.checked().run_id().to_owned(),
         repo_key: facts.repo_key().as_str().to_owned(),
-        // The proof compares this against `canonicalize(<public>)`, so it is
-        // taken the same way rather than assembled from the repo root.
-        public_dir: canonical_string(&public),
+        public_dir,
         incarnation: facts.checked().incarnation().0.clone(),
         // The full policy, not its digest: the marker carries the digest and the
         // proof compares the two.
@@ -352,16 +372,30 @@ fn staged(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-/// A path as the records spell it: canonical when the filesystem can say, and
-/// the path itself when it cannot.
+/// A path as the records spell it: its canonical path, rendered as text.
 ///
-/// The fallback matters and is deliberate: the proof compares the record against
-/// `canonicalize(<public>)` with the same fallback, so a filesystem that will
-/// not canonicalize produces two equal non-canonical strings rather than one
-/// canonical and one not.
-pub(super) fn canonical_string(path: &Path) -> String {
+/// **A path that does not resolve is an error, never its spelling.** A
+/// spelling that passes through links can be pointed at another directory
+/// later and then is that directory's canonical path, so a record holding it
+/// would name whichever directory is there when it is read. P0 asks this of
+/// the public directory it just made and refuses the run when it fails, before
+/// anything names a private half.
+///
+/// A path that resolves but is not Unicode is still rendered, with
+/// `to_string_lossy()`. Such a record holds U+FFFD, and the proof refuses every
+/// text that holds it, so the run can be created and only its husk is kept:
+/// reported and retained rather than reclaimed.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Filesystem`] when `fs::canonicalize` cannot resolve the
+/// path.
+pub(super) fn canonical_string(path: &Path) -> Result<String, UpstrokeError> {
     std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+        .map(|canonical| canonical.to_string_lossy().into_owned())
+        .map_err(|source| UpstrokeError::Filesystem {
+            operation: "resolve the run's public directory",
+            path: path.to_path_buf(),
+            source,
+        })
 }
