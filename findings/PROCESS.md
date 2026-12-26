@@ -684,8 +684,9 @@ amends the delegation rule itself — at any of the sites step 7 names, this sec
 the owner's, or carries a delegation the owner wrote for that pull request, and no class delegation
 reaches it. The second limb is what stops a delegate from licensing the next gate change by
 rewriting the rule, and a delegation written before the amendment existed is not the owner's read of
-it. Never push to `master` directly. Delete the batch branch and every member fix branch after the
-merge — a fix branch left behind still reads as a live claim on its module.
+it. On the first limb only, the dated exception at the end of `MAINTAINING.md` step 7 stands until
+2 January 2027 at 24:00Z. Never push to `master` directly. Delete the batch branch and every member
+fix branch after the merge — a fix branch left behind still reads as a live claim on its module.
 
 **Which is why every fix commit carries its finding in a trailer.** The branches are deleted; the
 trailer is what survives them, and it is how a landed commit is attributed to the finding it closed:

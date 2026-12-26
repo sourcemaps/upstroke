@@ -241,7 +241,8 @@ source, documentation, workflows, release machinery and this file.
    gate reads to check against the tree, **and the change's own regression tests**. **A `yes`, or an
    honest *I cannot tell*, leaves the pull request with the owner** — or with a delegation the owner
    wrote for that pull request, the written per-pull-request form kept for exactly this case and
-   disclosed in the body as it always was.
+   disclosed in the body as it always was. The dated exception at the end of this step reaches some
+   of the changes that get a `yes`, and none that get an *I cannot tell*.
 
    **That line is not "is it a test", and it is not "can its assertions be edited".** Both are true
    of every test in the tree, so a rule resting on either takes the whole repository with it. It is
@@ -308,7 +309,8 @@ source, documentation, workflows, release machinery and this file.
    `PR274-NOTHING-ENFORCES-THE-GATE-CONTROL-EXCEPTION`. A property is what an eye can apply to a
    path nobody wrote down, and a list is not; that is the whole reason the rule is written as one,
    and why the unsure case goes to the owner rather than through. **A delegation written for a class
-   of pull requests does not satisfy the exception, however it is worded.** One covering, say, every
+   of pull requests does not satisfy the exception, however it is worded**, the dated exception at
+   the end of this step being the only one. One covering, say, every
    P1 fix is written before the pull requests it covers exist, so it cannot be the occasion of a
    read of any of their diffs: it satisfies the standing form and not this, and one that says in
    terms that it reaches pull requests which change what the checks run reaches none of them
@@ -317,6 +319,41 @@ source, documentation, workflows, release machinery and this file.
    owner, who merges it or writes a delegation for that pull request. Nothing written outside this
    rule lifts that cost, and an amendment to this rule is the owner's act under the second limb.
    Never push to `master` directly. Delete the branch.
+
+   **Dated exception for stricter checks and needed entries, until 2 January 2027 at 24:00Z.** The
+   owner approved it by number, with the pull request that wrote it here, and it ends by itself.
+   Until then it also qualifies every sentence in this document, `CLAUDE.md`, `AGENTS.md` and
+   `findings/PROCESS.md` that leaves such a change with the owner. It lifts the bar on a class
+   delegation for the first limb only, and only where every change to a first-limb file, each by
+   itself with the comments and line breaks that belong to it and never on balance, does one of two
+   things. Either it makes a check stricter: everything the check refused before is still refused,
+   and nothing is removed from what it covers. Or it adds the entry that this pull request's own new
+   code needs, for exactly that code: no wider pattern, no lower minimum, and no maximum raised by
+   more than that code itself adds. Nothing added or widened in `effects/allowlist.toml` qualifies,
+   because a row there frees a whole file.
+
+   The bar stands because words written before a diff exists cannot supply a read of it. Here two
+   fresh readers supply that read on the final head: `gemini-4-neon` at `xhigh`, and a Claude
+   session that neither reviews nor leads the pull request. Neither wrote or repaired any of the
+   change. Each reads the whole diff against every condition here and writes the result into the
+   pull request with its model and the head's SHA. One doubt from either, *I cannot tell* included,
+   leaves the pull request with the owner. Any later change voids both reads.
+
+   The exception never reaches the second limb or any other merge, review or triage rule, in prose
+   or script, itself included; a change that loosens, skips or removes a check, for new code too;
+   workflow permissions, environments or secrets; who may approve; a release or the release
+   workflow; anything that can spend money or change a spending limit; a deletion outside the
+   repository, or code that makes one, other than a temporary folder that the same test has made, by
+   that exact path; or a pull request that leaves open, which means unrepaired, a security finding
+   that a review raised on it, or makes one already on file worse. For the last of these both
+   readers check the findings filed on the first-limb files it changes, and write down which they
+   looked at; an older one that the change does not affect does not count.
+
+   Everything else this document requires stays, and the body says that the merge used this
+   exception. It reaches no merge outside the merge queue. Nothing enters the queue under it after
+   20:00Z on 2 January 2027, and a pull request that is not on `master` by 24:00Z is taken out of
+   the queue and goes back to the owner. The owner gets a daily list of what merged this way, with
+   the changed lines.
 
 ### Serious P1
 
@@ -685,7 +722,9 @@ request only where **nothing in the diff can change what a required check runs, 
 what it ran, and nothing in the diff amends that rule**; anything else is the owner's to merge, or
 carries a delegation the owner wrote for that pull request — not one written for a class of pull
 requests, which cannot have been the occasion of a read of a diff that did not yet exist. Either way
-the owner has read the diff that moved the boundary.
+the owner has read the diff that moved the boundary. Until 2 January 2027 at 24:00Z the dated
+exception at the end of step 7 puts two other readers in the owner's place, for stricter checks and
+needed entries only.
 
 **The second clause is there because this boundary is prose and nothing but the owner guards it.** A
 pull request that rewrites the delegation rule touches no gate and changes no pass criterion, so the
@@ -991,4 +1030,4 @@ Changes to event or replay schemas, Git/ref handling, agent permissions, `upstro
 design, CI, release, or rules deserve an especially narrow pull request and a focused fresh-context
 review. A pull request can edit ordinary Actions workflows, so the independent review is the trust
 boundary for changes to the gates themselves, and the owner reads those diffs line by line before
-merging.
+merging, or, where the dated exception at the end of step 7 applies, its two readers do.
