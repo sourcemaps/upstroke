@@ -24,6 +24,8 @@ use self::hooks::apply_io;
 use self::hooks::apply_phase;
 pub use self::hooks::{NoHooks, SpawnHooks};
 
+pub(crate) mod stop;
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn memoised_outcome<T>(memo: &Result<T, String>) -> Result<(), String> {
     match memo {
@@ -1667,9 +1669,12 @@ fn exited_unreaped(pid: libc::id_t) -> std::io::Result<bool> {
 /// or sets a job-control request flag (`SUSPEND_REQUESTED` / `CONTINUE_REQUESTED`)
 /// and returns. A detached monitor thread owns the `STATE` mutex, process-group
 /// termination, and job-control forwarding, then restores the default disposition
-/// and re-raises a terminating signal. Inside `State`, `spawning` closes the race
-/// between `Command::spawn` and pid registration: the monitor cannot terminate or
-/// suspend the parent while `spawning` is nonzero.
+/// and re-raises a terminating signal. For a terminating signal it first asks the
+/// listeners of `stop`, and between the kill and the re-raise it waits for the
+/// records they owe, for at most `stop::RECORD_BOUND`. With no listener it does
+/// not wait. Inside `State`, `spawning` closes the race between `Command::spawn`
+/// and pid registration: the monitor cannot terminate or suspend the parent while
+/// `spawning` is nonzero.
 #[cfg(unix)]
 mod termination {
     use std::path::PathBuf;
@@ -1696,7 +1701,9 @@ mod termination {
     #[cfg(target_os = "linux")]
     use self::helper_wait::{rest_between_polls, wait_status_of};
 
-    static PENDING_TERMINATION: AtomicI32 = AtomicI32::new(0);
+    pub(super) static PENDING_TERMINATION: AtomicI32 = AtomicI32::new(0);
+    /// A terminating signal came while an earlier one was already pending.
+    static REPEATED_TERMINATION: AtomicBool = AtomicBool::new(false);
     static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
     static CONTINUE_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SUSPEND_ARMED: AtomicBool = AtomicBool::new(false);
@@ -2230,12 +2237,12 @@ mod termination {
                 notify_guard(signal);
             }
             _ => {
-                let _ = PENDING_TERMINATION.compare_exchange(
-                    0,
-                    signal,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                if PENDING_TERMINATION
+                    .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    REPEATED_TERMINATION.store(true, Ordering::SeqCst);
+                }
                 notify_guard(signal);
             }
         }
@@ -2336,14 +2343,22 @@ mod termination {
     }
 
     fn monitor(state: Arc<Mutex<State>>) -> ! {
+        // The listeners the pending signal asked, once.
+        let mut asked = None;
         loop {
             let terminating = PENDING_TERMINATION.load(Ordering::SeqCst);
             if terminating != 0 {
+                // Before anything is killed: a coordinator must know why its processes end.
+                let asked = asked.get_or_insert_with(super::stop::ask);
                 let Some(groups) = groups_when_registered(&state, true) else {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 };
                 signal_groups(&groups, libc::SIGKILL);
+                // The snapshot's leases hold the threads that reap these groups, and those
+                // threads carry the prices the wait below is for.
+                drop(groups);
+                asked.wait(|| REPEATED_TERMINATION.swap(false, Ordering::SeqCst));
 
                 // SAFETY: all isolated children have been synchronously sent
                 // SIGKILL. Restore the ordinary terminal semantics and

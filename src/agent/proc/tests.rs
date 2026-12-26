@@ -3597,6 +3597,64 @@ fn a_lost_group_settles_unresolved_even_when_the_leader_reaps_cleanly() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
+    let begun = Instant::now();
+    let listeners = stop::Listeners::new();
+    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counting = || {
+        let asked = Arc::clone(&asked);
+        move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
+    let first = listeners.listen(counting());
+    let second = listeners.listen(counting());
+
+    let signalled = listeners.ask();
+    assert_eq!(asks(), 2, "each listener is asked once");
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            signalled.wait(|| false);
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        first.owes(false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the second listener still owes its record"
+        );
+        drop(second);
+    });
+    let waited = begun.elapsed();
+    assert!(
+        waited < stop::RECORD_BOUND,
+        "the wait ends with the last record, not at its bound: {waited:?}"
+    );
+
+    first.owes(true);
+    drop(first);
+    listeners.ask().wait(|| false);
+    assert_eq!(asks(), 2, "a listener that is gone is not asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeated_signal_ends_a_stops_wait_only_after_its_grace() {
+    let listeners = stop::Listeners::new();
+    let _owing = listeners.listen(|| {});
+    let begun = Instant::now();
+    listeners.ask().wait(|| true);
+    let waited = begun.elapsed();
+    assert!(
+        waited >= stop::REPEAT_GRACE && waited < stop::RECORD_BOUND,
+        "a repeat is the same request at first, and then ends the wait: {waited:?}"
+    );
+}
+
 #[cfg(all(test, unix))]
 pub(in crate::agent::proc) mod container_reaper;
 #[cfg(all(test, unix))]

@@ -112,7 +112,8 @@ impl AgentAdapter for TopologyStub {
                 detail: None,
                 session_id: None,
                 usage: None,
-                cost_usd: Some(0.01),
+                // A process without an exit code was stopped or killed: it reported no price.
+                cost_usd: out.code.map(|_| 0.01),
                 transcript_path: PathBuf::new(),
                 duration: out.duration,
             });
@@ -307,6 +308,43 @@ fn the_signal_tests_helper_is_settled_when_the_command_delivering_its_signal_nev
 #[ignore = "subprocess helper"]
 fn topology_signalled_child() {
     signal_recovery::run_topology_signalled_child();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_while_a_gate_runs_keeps_the_price_its_worker_reported() {
+    signal_recovery::run_a_signal_while_a_gate_runs_keeps_the_price_its_worker_reported();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_while_a_reviewer_runs_keeps_the_price_its_worker_reported() {
+    signal_recovery::run_a_signal_while_a_reviewer_runs_keeps_the_price_its_worker_reported();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_during_a_merge_check_keeps_the_price_its_first_reply_reported() {
+    signal_recovery::run_a_signal_during_a_merge_check_keeps_the_price_its_first_reply_reported();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_beside_a_stuck_pipeline_ends_the_process_at_its_bound() {
+    signal_recovery::run_a_signal_beside_a_stuck_pipeline_ends_the_process_at_its_bound();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_signal_ends_the_wait_for_a_stuck_pipeline() {
+    signal_recovery::run_a_second_signal_ends_the_wait_for_a_stuck_pipeline();
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn topology_priced_child() {
+    signal_recovery::run_topology_priced_child();
 }
 
 #[cfg(unix)]

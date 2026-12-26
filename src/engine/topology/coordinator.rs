@@ -88,6 +88,13 @@ impl TopologyRun {
                 ),
             })?;
         let ledger = hooks.effects().durability_ledger();
+        // Asked by the signal monitor, on its thread. The registration outlives the coordinator.
+        let stop = crate::agent::proc::stop::listen({
+            let outbox = outbox.clone();
+            move || {
+                let _ = outbox.send(ToCoordinator::Shutdown);
+            }
+        });
         let mut coordinator = Coordinator {
             run: self,
             seams,
@@ -123,7 +130,8 @@ impl TopologyRun {
             injector: Injector(injector),
             runtime,
         };
-        let outcome = coordinator.drive();
+        let outcome = coordinator.drive(&stop);
+        stop.recorded();
         coordinator.join();
         drop(coordinator);
         self.reopen();
@@ -195,10 +203,22 @@ impl TopologyRun {
 // The appends made past the stop are O14(b)'s record of the review passes a
 // verification charged, which an integration's recording point leaves to
 // `finish`, and the record of each kept attempt's charge: `finish` makes them in
-// that order after its last receive, every transition having returned and before
-// anything settles or closes, with the stop lifted for each append alone. A wait
-// that begins with an interrupt recorded does not wait. The run reopens when the
+// that order after its last receive, and after each receive once a terminating
+// signal is requested, every transition having returned and before anything
+// settles or closes, with the stop lifted for each append alone. A wait that
+// begins with an interrupt recorded does not wait. The run reopens when the
 // coordinator is gone.
+//
+// A signal that ends the process (`agent::proc::stop`) is a shutdown the signal
+// monitor asks for before it kills the agents. The handler stores the signal
+// first, and `heed_stop` reads it before each admission pass, before the pipeline
+// of a verification is spawned, before a received message is applied, before the
+// end of `finish` and at each `Before` of a transition, so an end the monitor
+// caused is never settled as a failure. A halt whose closure has not begun is left
+// to the next process. What the monitor waits for is `finish`'s records: at rest no
+// charge is kept that the log would take, so none is owed. After the last one this
+// thread parks until the signal ends the process, so that the command's own exit
+// does not end it first.
 struct Coordinator<'s> {
     run: &'s mut TopologyRun,
     seams: &'s RunSeams<'s>,
@@ -242,7 +262,10 @@ struct Unrecorded {
 }
 
 impl Coordinator<'_> {
-    fn drive(&mut self) -> Result<Progress, UpstrokeError> {
+    fn drive(
+        &mut self,
+        stop: &crate::agent::proc::stop::Registration<'_>,
+    ) -> Result<Progress, UpstrokeError> {
         loop {
             if let Err(error) = self.admit() {
                 self.fail(error);
@@ -251,7 +274,12 @@ impl Coordinator<'_> {
                 return self.finish();
             }
             if self.live.is_empty() {
-                match self.idle() {
+                // At rest no charge is kept that the log would take, so a signal has nothing to
+                // wait for.
+                stop.owes(false);
+                let rested = self.idle();
+                stop.owes(true);
+                match rested {
                     Ok(progress @ Progress::Finished { .. }) => return Ok(progress),
                     Ok(_) => continue,
                     Err(error) => {
@@ -265,7 +293,10 @@ impl Coordinator<'_> {
     }
 
     fn receive_one(&mut self) {
-        match self.next_message() {
+        let received = self.next_message();
+        // Read before the message is acted on: the end it reports may be the signal's doing.
+        self.heed_stop();
+        match received {
             Ok((origin, message)) => {
                 if let Err(error) = self.handle(origin, message) {
                     self.fail(error);

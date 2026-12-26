@@ -282,6 +282,29 @@ impl Coordinator<'_> {
         self.cancel_all();
     }
 
+    /// Ends the command as a shutdown. A halt whose closure has not begun is left to the next
+    /// process, which finds it in the fold. An error that ends the command stays its error.
+    pub(super) fn shut_down(&mut self) {
+        if !matches!(self.interrupt, Some(Interrupt::Failed(_))) {
+            self.interrupt = Some(Interrupt::Shutdown);
+        }
+        self.cancel_all();
+    }
+
+    /// Shuts down once a signal has asked the process to end. The handler stores the signal
+    /// before anything is killed, so whoever calls this before acting on a message never takes a
+    /// process the monitor killed for an ordinary failure.
+    pub(super) fn heed_stop(&mut self) {
+        if crate::agent::proc::stop::requested()
+            && !matches!(
+                self.interrupt,
+                Some(Interrupt::Shutdown | Interrupt::Failed(_))
+            )
+        {
+            self.shut_down();
+        }
+    }
+
     pub(super) fn keep_discarded(
         &mut self,
         reported: Option<(SequenceId, TaskKey)>,
@@ -359,11 +382,10 @@ impl Coordinator<'_> {
         }
     }
 
-    pub(super) fn finish(&mut self) -> Result<Progress, UpstrokeError> {
-        self.cancel_all();
-        while !self.live.is_empty() {
-            self.receive_one();
-        }
+    /// Records what has been charged and no event of the log holds yet: the open verification's
+    /// passes, then each attempt's charge. After an append that failed the log takes no other,
+    /// so a later call only warns.
+    fn record_charges(&mut self) {
         if let Some(charged) = self.take_verification_charge() {
             if let Err(append) = self
                 .run
@@ -372,9 +394,22 @@ impl Coordinator<'_> {
                 self.supersede(super::super::run::superseded, append, None);
             }
         }
+        self.record_attempts_charged();
+    }
+
+    pub(super) fn finish(&mut self) -> Result<Progress, UpstrokeError> {
+        self.cancel_all();
+        while !self.live.is_empty() {
+            self.receive_one();
+            // The process may end before the last pipeline returns, so nothing kept waits for it.
+            if crate::agent::proc::stop::requested() {
+                self.record_charges();
+            }
+        }
         // Before anything settles or closes: after an `attempt_interrupted` the fold takes no
         // charge for that attempt.
-        self.record_attempts_charged();
+        self.record_charges();
+        self.heed_stop();
         let unresolved = std::mem::take(&mut self.unresolved);
         match self.interrupt.take() {
             Some(Interrupt::Halt) if unresolved.is_empty() => {
@@ -499,6 +534,17 @@ impl crate::workspace_manager::EffectHooks for Coordinator<'_> {
         site: crate::topology::effects::EffectSiteId,
         phase: crate::topology::effects::HookPhase,
     ) -> crate::topology::effects::Injection {
+        // A transition that a signal finds under way stops at its next effect, as it would stop
+        // there if the process died, and the next process takes it up from the log.
+        if phase == crate::topology::effects::HookPhase::Before
+            && crate::agent::proc::stop::requested()
+        {
+            self.heed_stop();
+            self.run.stop(
+                "a signal asked this process to end, so what is left is for the next process"
+                    .to_owned(),
+            );
+        }
         if let Some(why) = self.run.stopped().map(str::to_owned) {
             if let crate::topology::effects::HookPhase::Point {
                 mode: crate::topology::effects::InjectionMode::Kill,
