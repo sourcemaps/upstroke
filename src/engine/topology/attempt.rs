@@ -581,14 +581,14 @@ fn capture_tree(
     // refusal of what the manifest says, is the answer only when no path is
     // under a filter. The staging changes the index both answers were read
     // from, so it asks again (`candidate_stage`), and a hit there is refused
-    // the same way with only the declared resolutions staged, and the changes
-    // under a directory the manifest displaced.
+    // the same way with at most the declared resolutions staged, and the
+    // changes under a directory the manifest displaced.
     //
     // Four captures leave a manifest standing: one refused before anything is
     // staged, for a repository before the manifest is looked for or for a path
     // under a filter after it was read; one whose manifest is refused, which
-    // stages nothing either; one the staging refuses after the declared
-    // resolutions, which stages only those and the changes under a directory
+    // stages nothing either; one the staging refuses after a declared
+    // resolution, which stages at most those and the changes under a directory
     // the manifest displaced; and one that fails before the manifest's
     // removal. A further capture of this worktree would read the manifest
     // again, and the driver makes none — no refusal is resumable and a
@@ -602,6 +602,18 @@ fn capture_tree(
         .map(|resolution| resolution.path.as_str())
         .collect();
     let name = manager.manifest_name(site.worktree);
+    // With a declared deletion the staging asks about the untracked files
+    // itself, after the deletions and before its first `git add`: a deleted
+    // ignore or attributes file can have decided about them, and nothing before
+    // that question reads one. A tracked file is asked about here all the same,
+    // because each deletion writes the index, and Git can then read it again.
+    let deletions_come_first =
+        !deleted.is_empty() && plan.as_ref().is_ok_and(|plan| plan.refused.is_empty());
+    let held = if deletions_come_first {
+        held.recorded_only()
+    } else {
+        held
+    };
     if let Some(refusal) = super::dispatch::read_in_whole_checkout(
         manager,
         site.worktree,

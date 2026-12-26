@@ -189,11 +189,12 @@
   such a rule, let the task empty the attributes file instead of deleting it. Without this, Git can
   look inside such a repository under that repository's own configuration, outside the worker's
   container, and one without a commit ends the run. The capture asks before it stages anything, and
-  again after a repair's declared resolutions. A `.git` in a directory with files you track is no
-  such repository. If the worker left a folder that Upstroke may not open or change, the run still
-  stops when it removes that worktree: restore the folder's permissions and resume. A conflict
-  resolved by deletion never removes a file through a link. A path declared resolved behind a link
-  goes back to the worker, and on Windows so does one declared deleted.
+  again after a repair's declared resolutions, also between its deletions and the rest; a new file
+  counts by the ignore and attributes rules those deletions leave. A `.git` in a directory with
+  files you track is no such repository. If the worker left a folder that Upstroke may not open or
+  change, the run still stops when it removes that worktree: restore the folder's permissions and
+  resume. A conflict resolved by deletion never removes a file through a link. A path declared
+  resolved behind a link goes back to the worker, and on Windows so does one declared deleted.
 - In a task's or an integration's worktree, Upstroke's own Git runs no filter, no merge driver and
   no diff program of yours, because each can run a script a task has changed. Where your driver
   would resolve a file, a lock file for instance, the change gets Git's three-way merge: it

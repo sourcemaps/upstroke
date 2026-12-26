@@ -423,26 +423,33 @@ run's registration, because Git obeys the configuration of whatever repository t
 Before it stages anything it asks, with commands that start Git in no repository and run no filter,
 whether the slot's index records a repository (a submodule), whether one stands in the worktree
 where Git does not ignore it, in a tracked file's place included, and whether a clean or smudge
-filter that the configuration names covers a path whose content it would stage. If so, it stages
-nothing. A path a repair declares deleted is not such a path, because the engine only removes it,
-and neither is the worker's manifest. Nor is a path whose filter the configuration does not name:
-Git has no program for it and stages the file as it stands, and the review-input read refuses the
-tree if it still names the filter. A deleted attributes file answers from the index until the
-staging has taken it out, so a deleted rule whose filter is configured still parks the task. The
-engine removes a declared deletion's file only when every folder on its way is a real one, never
-through a link. A repair's declared resolutions change the index, and so does a manifest that
-displaces a directory. Either can uncover any of these, so after each of the two the capture asks
-again, and on a hit it stages nothing more. Between two declared resolutions it asks again only
-about repositories and paths it cannot look at, and only before it stages a folder that stands at a
-path declared resolved, because no other resolution makes Git walk a folder.
-On Windows the question about a repository goes through a junction or a link to a folder, because
-Git goes through a junction; only a link whose target starts with a name, `.` or `..`, where the
-index records a link, is taken as it stands. In a tracked file's place,
-any entry named `.git` counts as a repository. It also refuses a
-worktree in which it cannot look at a path the index records, because a folder is closed to it, the
-absolute path is too long for the system, or the look fails in another way. On Linux and macOS a
-name of more than 255 bytes that the system refuses as too long is no such path: nothing can stand
-there. A repository
+filter that the configuration names, by any key, covers a path it could read while it stages. Every
+tracked path that still stands counts, changed or not, a link among them. If so, it stages nothing.
+A path a repair declares deleted is not such a path, because the engine only removes it, and neither
+is the worker's manifest. Nor is a path whose filter the configuration does not name: Git has no
+program for it and stages the file as it stands, and the review-input read refuses the tree if it
+still names the filter. A deleted attributes file answers from the index until the staging has taken
+it out, so a deleted rule whose filter is configured still parks the task, unless a repair declares
+the file deleted and the rule covers only untracked files. If the manifest is refused, nothing is
+staged, and a path under a filter is the answer before that refusal. The engine removes a declared
+deletion's file only when every folder on its way is a real one, never through a link. A repair's
+declared resolutions change the index, and so does a manifest that displaces a directory. Either can
+uncover any of these, so after each of the two the capture asks again, and on a hit it stages
+nothing more. The engine stages the resolutions in two steps. It first takes out of the index the
+paths declared deleted and those declared resolved where nothing stands. Then it asks everything
+again, and only then stages the others, which can make Git walk a folder. If a deletion is declared,
+an untracked file is asked about only after the first step, because a deleted ignore or attributes
+file can have decided about it, and nothing before reads it. A refusal then comes with those
+deletions applied. A tracked file is asked about before them, whatever they change for it, because
+each writes the index, and Git can then read a tracked file again. On Windows the question about a
+repository goes through a junction or a link to a folder, because Git goes through a junction, so
+the tracked paths behind a true directory link are asked about too, also for a filter; only a link
+whose target starts with a name, `.` or `..`, where the index records a link, is taken as it stands.
+In a tracked file's place, any entry named `.git` counts as a repository. It also refuses a worktree
+in which it cannot look at a path the index records, because a folder is closed to it, the absolute
+path is too long for the system, or the look fails in another way. On Linux and macOS a name of more
+than 255 bytes that the system refuses as too long is no such path: nothing can stand there. A
+repository
 that Git ignores is neither recorded nor entered. A `.git` in a directory in which the index still
 records a file is no repository to Git, and the capture completes. The review-input read looks for a
 submodule in the captured tree and in the index before it runs `git status`.
@@ -450,10 +457,11 @@ submodule in the captured tree and in the index before it runs `git status`.
 On every command it runs in a slot, except `rev-parse`, `ls-files` and reads of the object store,
 the workspace manager also switches off by name each filter and merge driver that the configuration
 read in that slot names.
-No question about a filter is asked between two declared resolutions, or inside one
-command that takes an attributes file out of the index, so there these switches alone keep an
-uncovered filter from starting. A file under a filter is then stored as it stands, and the task
-parks because the next question or the captured tree names the filter. A path under a merge driver
+No question is asked inside one command that takes an attributes file out of the index, or between
+two paths of the second step, so there these switches alone keep an uncovered filter from starting.
+They alone also guard a path declared deleted that an earlier capture resolved, which Git can read
+again while it removes it. A file under a filter is then stored as it stands, and the task parks
+because the next question or the captured tree names the filter. A path under a merge driver
 gets Git's three-way merge. Where a command of the engine compares contents, it starts no external
 diff and no text conversion (`--no-ext-diff`, `--no-textconv`): either can be a script a task has
 changed, and Git would answer by what that program says. A name that holds `=` cannot be switched

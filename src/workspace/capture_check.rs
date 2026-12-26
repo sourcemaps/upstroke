@@ -38,13 +38,25 @@ pub(crate) enum RepositoryAnswer {
 }
 
 /// The paths a staging of a worktree could read, as
-/// [`Workspace::repository_problem`] listed them.
+/// [`Workspace::repository_problem`] listed them. Owned, because the listings
+/// end with the call.
 pub(crate) struct HeldPaths {
     /// The recorded paths that are still there, each once, in the index's
     /// order.
     recorded: Vec<Vec<u8>>,
     /// The untracked paths Git does not ignore.
     untracked: Vec<Vec<u8>>,
+}
+
+impl HeldPaths {
+    /// The same without the untracked paths, for a capture with a declared
+    /// deletion: its staging asks about those once the deletions are applied.
+    pub(crate) fn recorded_only(self) -> Self {
+        Self {
+            untracked: Vec::new(),
+            ..self
+        }
+    }
 }
 
 /// How the worktree's folders lead to a path, as [`Workspace::way_to`] finds
@@ -84,11 +96,11 @@ impl Workspace {
     /// runs a filter.
     ///
     /// The limit: the answer is what the worktree held when it was asked. The
-    /// staging asks again after a repair's declared resolutions and after the
-    /// changes under a directory the manifest displaced, because both change
-    /// the index the answer was read from; on the host runner a process that
-    /// outlives its worker can still write there between a question and the
-    /// staging.
+    /// staging asks again after a repair's declared resolutions, between those
+    /// that only leave the index and the others, and after the changes under a
+    /// directory the manifest displaced, because each changes the index the
+    /// answer was read from; on the host runner a process that outlives its
+    /// worker can still write there between a question and the staging.
     pub(crate) fn capture_problem(
         &self,
         manifest: &ManifestName,
@@ -209,9 +221,9 @@ impl Workspace {
     ///
     /// - a recorded path among `deleted`, the paths the worker declared
     ///   deleted and the capture accepted, spelt as the index spells them: the
-    ///   staging only removes such a path and reads no content of it. An
-    ///   untracked path is never left out this way, also when it stands under
-    ///   a path declared deleted, because the staging adds it;
+    ///   staging removes such a path, and no filter runs for it. An untracked
+    ///   path is never left out this way, also when it stands under a path
+    ///   declared deleted, because the staging adds it;
     /// - the worker's resolution manifest, when `manifest` holds one the
     ///   ignore rules do not keep out: the staging leaves that one path out by
     ///   the spelling the checkout lists it by, and so does this. A second
@@ -291,14 +303,10 @@ impl Workspace {
         Ok(WayTo::Real)
     }
 
-    /// Whether staging `path`, as the index spells it, can make Git walk a
-    /// folder: one stands there, on Windows a link to one among them, or the
-    /// look failed and does not say that nothing stands there.
-    pub(crate) fn a_folder_may_stand_at(&self, path: &str) -> bool {
-        let looked = self.look(path.as_bytes());
-        looked.is_real_directory()
-            || looked.is_windows_folder_link()
-            || matches!(looked, Looked::Refused(_))
+    /// Whether nothing stands at `path`, as the index spells it. Staging such
+    /// a path only takes it out of the index.
+    pub(crate) fn nothing_stands_at(&self, path: &str) -> bool {
+        matches!(self.look(path.as_bytes()), Looked::Nothing)
     }
 
     /// The third question's walk over the paths the index records, each path

@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::error::UpstrokeError;
 use crate::topology::effects::{EffectSiteId, HookPhase, ObjectSite, SubEffectPoint};
-use crate::workspace::{RepositoryAnswer, WayTo, Workspace};
+use crate::workspace::{WayTo, Workspace};
 
 use super::{
     DeclaredResolution, EffectHooks, ManifestName, Materialized, Primitive, ResolutionKind, Slot,
@@ -203,13 +203,14 @@ impl WorkspaceManager {
     /// conflicted entries and the worker's manifest ([`super::RESOLUTION_MANIFEST`]):
     /// each is staged by its own `git add -- :(literal)<path>` or `git rm
     /// --quiet --force -- :(literal)<path>` ([`DeclaredResolution::argv`])
-    /// before the `add -A` — a deletion as `git rm --quiet --force --cached`
-    /// unless every folder on the way to its path is a real one and none stands
-    /// at the path ([`Self::resolution_argv`]) — because `add -A` collapses
-    /// every unmerged entry unconditionally — an untouched conflicted file is
-    /// staged with its markers inside — and so destroys the very record of what
-    /// was still conflicted. The engine runs these and the worker never does:
-    /// §4, "the engine creates branches, stages, commits". The caller stages
+    /// before the `add -A`, the paths that only leave the index first
+    /// ([`Self::stage_resolutions`]) — a deletion as `git rm --quiet --force
+    /// --cached` unless every folder on the way to its path is a real one and
+    /// none stands at the path ([`Self::resolution_argv`]) — because `add -A`
+    /// collapses every unmerged entry unconditionally — an untouched conflicted
+    /// file is staged with its markers inside — and so destroys the very record
+    /// of what was still conflicted. The engine runs these and the worker never
+    /// does: §4, "the engine creates branches, stages, commits". The caller stages
     /// nothing while any unmerged entry is undeclared
     /// (`AttemptContext::capture` refuses first), so an ordinary capture passes
     /// an empty list and runs the one `add -A` it always ran.
@@ -218,8 +219,9 @@ impl WorkspaceManager {
     ///
     /// The capture asks its four questions of the worktree before it calls
     /// this (`Workspace::repository_problem`, then `Workspace::filter_problem`
-    /// without the paths declared deleted), and staging the declared
-    /// resolutions changes the index they were answered from: a resolution's
+    /// without the paths declared deleted and, if there are any, without the
+    /// untracked files). Staging the declared resolutions changes the index they
+    /// were answered from: a resolution's
     /// `git add` records a conflicted path that a repository now stands in as
     /// one; a path declared deleted leaves the index, and a directory in which
     /// the index then records no file is a repository to Git when it holds
@@ -239,20 +241,21 @@ impl WorkspaceManager {
     /// that repository or store a filtered file as it stands, nor the
     /// manifest's removal.
     ///
-    /// Between two declared resolutions one question is asked, and only in one
-    /// place: before a path declared resolved at which a folder stands, whether
-    /// a repository stands in the worktree
-    /// ([`Self::problem_before_resolution`]). `git add` walks such a folder, and
-    /// an ignore file that an earlier resolution removed can have hidden a
-    /// repository in it. No other resolution walks one. No question about a
-    /// filter is asked there, and none can be asked inside one command.
-    /// An attributes file that leaves the index there
-    /// can uncover a filter for a file that the next resolution, or the same
-    /// command, then reads. No configured filter starts: each of these commands
-    /// runs with every filter and merge driver the configuration names switched
-    /// off by name ([`Self::program_switches`]), so the file is staged as it
-    /// stands. The question that follows then refuses the worktree, or, after
-    /// the `add -A`, the captured tree names the filter and the task parks.
+    /// The declared resolutions are staged in two steps
+    /// ([`Self::stage_resolutions`]): first the paths that only leave the
+    /// index, each declared deletion and each path declared resolved where
+    /// nothing stands, then the others, whose `git add` can walk a folder. When
+    /// both steps have a path, all four questions are asked between them,
+    /// because an ignore or attributes file that left the index in the first
+    /// decides nothing any more. None is asked between two paths of one step,
+    /// or inside one command, so an attributes file that leaves the index there
+    /// can uncover a filter for a file that a later resolution of that step, or
+    /// the same command, then reads. No configured filter starts: each of these
+    /// commands runs with every filter and merge driver the configuration names
+    /// switched off by name ([`Self::program_switches`]), so the file is staged
+    /// as it stands. The question that follows then refuses the worktree, or,
+    /// after the `add -A`, the captured tree names the filter and the task
+    /// parks.
     ///
     /// # The manifest stays out of the candidate
     ///
@@ -348,13 +351,8 @@ impl WorkspaceManager {
             EffectSiteId::Object(ObjectSite::CandidateStage),
             || {
                 self.revalidate_acted_through(Primitive::CandidateStage, Some(slot), None)?;
-                for (done, resolution) in resolutions.iter().enumerate() {
-                    if done > 0 {
-                        if let Some(problem) = self.problem_before_resolution(&path, resolution)? {
-                            return Ok(Some(problem));
-                        }
-                    }
-                    self.git_ok(&path, &self.resolution_argv(&path, resolution)?)?;
+                if let Some(problem) = self.stage_resolutions(&path, resolutions)? {
+                    return Ok(Some(problem));
                 }
                 let name = self.manifest_name(&path)?;
                 let displaces = matches!(
@@ -414,6 +412,45 @@ impl WorkspaceManager {
         .map_err(|error| self.refused_if_pruned(&path, error))
     }
 
+    /// [`Self::candidate_stage`]'s staging of the declared resolutions; `Some`
+    /// with the sentence for the person when the question between its two steps
+    /// found something.
+    ///
+    /// First come the paths that only leave the index: each declared deletion,
+    /// and each path declared resolved where nothing stands. No untracked file
+    /// is read there. Then all four questions are asked, because an ignore or
+    /// attributes file among those paths decides nothing any more, and because
+    /// the capture leaves the untracked files to this question when a deletion
+    /// is declared. Only then does `git add` read what stands at the others.
+    fn stage_resolutions(
+        &self,
+        path: &Path,
+        resolutions: &[DeclaredResolution],
+    ) -> Result<Option<String>, UpstrokeError> {
+        if resolutions.is_empty() {
+            return Ok(None);
+        }
+        let worktree = Workspace::open_work_tree(path, &self.base)?;
+        let (leaving, staying): (Vec<&DeclaredResolution>, Vec<&DeclaredResolution>) =
+            resolutions.iter().partition(|resolution| {
+                resolution.kind == ResolutionKind::Deleted
+                    || worktree.nothing_stands_at(&resolution.path)
+            });
+        for resolution in &leaving {
+            self.git_ok(path, &self.resolution_argv(path, resolution)?)?;
+        }
+        if !leaving.is_empty() && !staying.is_empty() {
+            let name = self.manifest_name(path)?;
+            if let Some(problem) = self.problem_after_resolutions(path, &name, true)? {
+                return Ok(Some(problem));
+            }
+        }
+        for resolution in staying {
+            self.git_ok(path, &resolution.argv())?;
+        }
+        Ok(None)
+    }
+
     /// The command that stages `resolution` in the worktree at `path`:
     /// [`DeclaredResolution::argv`], except for a declared deletion whose way
     /// is not real (`Workspace::way_to`), which takes
@@ -448,47 +485,14 @@ impl WorkspaceManager {
         Ok(argv)
     }
 
-    /// [`Self::candidate_stage`]'s question before a declared resolution that
-    /// follows another one in the worktree at `path`, as a sentence for the
-    /// person who is asked; `None` when it finds nothing.
-    ///
-    /// It asks only before a path declared resolved at which a folder may stand
-    /// (`Workspace::a_folder_may_stand_at`), and only the three questions about
-    /// repositories (`Workspace::repository_problem`). None of these reads
-    /// starts Git inside a nested repository or runs a filter.
-    ///
-    /// The answer is read from the slot's index, so it is checked as it is
-    /// returned ([`Self::answered_whole`]).
-    fn problem_before_resolution(
-        &self,
-        path: &Path,
-        resolution: &DeclaredResolution,
-    ) -> Result<Option<String>, UpstrokeError> {
-        if resolution.kind != ResolutionKind::Resolved {
-            return Ok(None);
-        }
-        let worktree = Workspace::open_work_tree(path, &self.base)?;
-        if !worktree.a_folder_may_stand_at(&resolution.path) {
-            return Ok(None);
-        }
-        let problem = match worktree.repository_problem()? {
-            RepositoryAnswer::Problem(problem) => Some(problem),
-            RepositoryAnswer::Held(_) => None,
-        };
-        self.answered_whole(
-            path,
-            "the staging's read of the repositories before a declared resolution",
-            problem,
-        )
-    }
-
     /// [`Self::candidate_stage`]'s question after the declared resolutions
     /// and the staging under a directory the manifest displaced, right before
-    /// the `add -A` in the worktree at `path`, and between the two when both
-    /// are to run, as a sentence for the person who is asked; `None` when it
-    /// finds nothing.
+    /// the `add -A` in the worktree at `path`, between the two when both are to
+    /// run, and between the two steps of the declared resolutions
+    /// ([`Self::stage_resolutions`]), as a sentence for the person who is
+    /// asked; `None` when it finds nothing.
     ///
-    /// When either of the two ran (`index_changed`) it asks all four of the
+    /// When any of them ran (`index_changed`) it asks all four of the
     /// capture's questions again (`Workspace::capture_problem`), because they
     /// changed the index those questions were answered from: a path taken out
     /// of the index leaves behind a directory that is a repository to Git when
@@ -496,7 +500,7 @@ impl WorkspaceManager {
     /// ignore file or an attributes file declared deleted no longer hides or
     /// unsets anything.
     /// `name` is what holds the manifest's name, which the filter question
-    /// leaves out exactly when the `add -A` does. When neither ran it asks only
+    /// leaves out exactly when the `add -A` does. When none ran it asks only
     /// whether the index records a repository of its own
     /// (`Workspace::recorded_repository_problem`), because the capture has just
     /// asked the rest of the same index. None of these reads starts Git inside
