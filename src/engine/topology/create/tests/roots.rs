@@ -264,7 +264,8 @@ fn a_kill_after_the_first_line_is_synced_leaves_a_committed_run_whose_next_censu
 }
 
 #[test]
-fn a_kill_while_the_first_line_is_written_leaves_a_retained_husk_whose_next_open_truncates_it() {
+fn a_kill_while_the_first_line_is_written_leaves_a_retained_husk_whose_next_open_refuses_and_keeps_the_torn_line_byte_identical()
+ {
     use crate::engine::topology::startup::RunDirOutcome;
 
     // Bound before the fixture, so it is reclaimed after everything built in it:
@@ -317,23 +318,18 @@ fn a_kill_while_the_first_line_is_written_leaves_a_retained_husk_whose_next_open
     .map(|_| ())
     .expect_err("the commit record names a first line the proven prefix does not hold");
     assert_eq!(refused.step, BarrierStep::ProvePrefixStable, "{refused}");
-    assert!(
-        refused.detail.contains("has no committed first line"),
-        "{refused}"
-    );
     assert_eq!(
-        warnings.len(),
-        1,
-        "the next open truncated the torn line and said so: {warnings:?}"
+        refused.detail,
+        format!(
+            "the commit record says the first line digests {}, and the proven prefix has no \
+             committed first line",
+            commit.run_started_sha256
+        )
     );
-    let truncated = std::fs::read(&path).expect("the log");
-    assert!(truncated.is_empty(), "nothing committed is left in the log");
-    assert!(
-        TopologyFold::parse_log(&truncated)
-            .expect("an empty log parses")
-            .is_empty(),
-        "and it holds no event to replay"
-    );
+    assert!(warnings.is_empty(), "nothing was cut: {warnings:?}");
+    let kept = std::fs::read(&path).expect("the log");
+    assert_eq!(kept, torn, "the refused open keeps the torn line");
+    assert_eq!(crate::events::log::first_line_digest(&kept), None);
 
     let report = census_of(&fixture, &mut hooks);
     assert!(

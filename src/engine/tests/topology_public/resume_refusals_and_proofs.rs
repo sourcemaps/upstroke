@@ -777,7 +777,7 @@ pub(super) fn run_a_schema_4_resume_proves_its_owner_and_commit_records_before_i
 /// resume compared. The steps here are those of `engine::resume::resume_from`,
 /// with the exchange between the reading and the first of them. The recovery
 /// opens the log only with the first line that the commit record names, so it
-/// refuses the other one before it appends to it.
+/// refuses the other one as it stands: it appends nothing and cuts no torn tail.
 pub(super) fn run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading() {
     use crate::engine::topology::entry::{prepare_resume, route_resume};
 
@@ -803,11 +803,12 @@ pub(super) fn run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_read
     let theirs = private_snapshot(&foreign);
     let log = rundir::public_dir(&repo, &parked.run_id).join(rundir::EVENT_LOG);
     let committed = fs::read(&log).expect("the parked run's log");
-    let exchanged = retargeted_log(
+    let mut exchanged = retargeted_log(
         &committed,
         &private_dir_of(&repo, &parked.run_id),
         &foreign_half,
     );
+    exchanged.extend_from_slice(b"one line without its newline");
     fs_write(&log, &exchanged).expect("the log, exchanged");
 
     let harness = Harness::new(&source);

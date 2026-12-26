@@ -538,6 +538,86 @@ fn a_torn_tail_is_truncated_on_open_with_a_warning_at_both_open_sites() {
     }
 }
 
+/// The log lies in the checkout, so what stands there is the run's only when its first line is
+/// the one the commit record names. Any other file is refused as it was found.
+#[test]
+fn a_committed_opening_is_proved_before_a_torn_replacement_is_cut() {
+    let (path, run) = replayable_prefix("committed-opening");
+    let recorded = first_line_digest(&run);
+    let open = |found: &[u8]| {
+        fs::write(&path, found).expect("seed");
+        let mut warnings = Vec::new();
+        let opened = establish_stable_prefix(
+            &path,
+            inputs(),
+            recorded.as_deref(),
+            &mut warnings,
+            &mut NoEventHooks,
+        );
+        let left = fs::read(&path).expect("the log");
+        (opened.map(|_| ()), warnings, left)
+    };
+    let tail = b"{\"b\":2 unfinished".as_slice();
+    let foreign = [b"{\"a\":1}\n".as_slice(), tail].concat();
+    let unfinished = run.strip_suffix(b"\n").expect("one committed line");
+    for (found, says) in [
+        (foreign.as_slice(), "the committed first line digests"),
+        (tail, "has no committed first line"),
+        (unfinished, "has no committed first line"),
+    ] {
+        let (opened, warnings, left) = open(found);
+        let error = opened.expect_err("a log the commit record does not name is refused");
+        assert!(left == found, "the refused open changed the log: {error}");
+        assert_eq!(error.step, BarrierStep::ProvePrefixStable);
+        assert!(error.detail.contains(says), "{error}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let (opened, warnings, left) = open(&[run.as_slice(), tail].concat());
+    opened.expect("the control: the run's own log opens");
+    assert!(
+        left == run && warnings.len() == 1,
+        "the control: its torn tail is cut and reported: {warnings:?}"
+    );
+}
+
+/// Once the log is open for appending, puts a copy in its place and changes the opened file.
+struct Exchange(Option<(PathBuf, PathBuf)>);
+
+impl EventHooks for Exchange {
+    fn synced(&mut self, _record: &SyncRecord) {
+        if let Some((path, opened)) = self.0.take() {
+            let mut bytes = fs::read(&path).expect("the log");
+            fs::rename(&path, &opened).expect("move the opened log aside");
+            fs::write(&path, &bytes).expect("a copy in its place");
+            bytes[0] = b'[';
+            fs::write(&opened, bytes).expect("change the opened log");
+        }
+    }
+}
+
+/// The next event goes into the opened file, so that one is proved, whatever its path names by
+/// then.
+#[test]
+fn the_stable_prefix_is_proved_through_the_append_handle() {
+    let (path, run) = replayable_prefix("append-handle");
+    let mut exchange = Exchange(Some((path.to_path_buf(), path.with_extension("opened"))));
+    let error = establish_stable_prefix(
+        &path,
+        inputs(),
+        first_line_digest(&run).as_deref(),
+        &mut Vec::new(),
+        &mut exchange,
+    )
+    .expect_err("the opened log is not the one that was synced");
+    assert!(
+        exchange.0.is_none() && fs::read(&path).expect("the path") == run,
+        "the premise: the path names the bytes that were synced"
+    );
+    assert_eq!(error.step, BarrierStep::ProvePrefixStable);
+    assert!(error.detail.contains("at byte 0"), "{error}");
+}
+
 #[test]
 fn an_injected_sync_failure_at_open_names_syncprefix_and_hands_out_no_handle() {
     let path = log_path("sync-fails");

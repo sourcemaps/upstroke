@@ -251,8 +251,8 @@ impl EventLog {
         match site {
             EventSite::OpenLog => {
                 hooks.phase(site, HookPhase::Before);
-                let opened =
-                    Self::open_funnel(site, path, warnings, hooks).map_err(|(_, error)| error);
+                let opened = Self::open_funnel(site, path, None, warnings, hooks)
+                    .map_err(|(_, error)| error);
                 if opened.is_ok() {
                     hooks.phase(site, HookPhase::After);
                 }
@@ -318,6 +318,7 @@ impl EventLog {
     fn open_funnel(
         site: EventSite,
         path: &Path,
+        committed_first_line_sha256: Option<&str>,
         warnings: &mut Vec<String>,
         hooks: &mut dyn EventHooks,
     ) -> Result<(Self, Vec<u8>), (BarrierStep, UpstrokeError)> {
@@ -330,27 +331,34 @@ impl EventLog {
                 },
             )
         };
-        let existing = match crate::util::read_file_bounded(path) {
-            Ok(bytes) => Some(bytes),
+        let existing = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(mut file) => Some((read_opened_bounded(&mut file).map_err(io)?, file)),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
             Err(source) => return Err(io(source)),
         };
+        if let Some(expected) = committed_first_line_sha256 {
+            // A committed opening authorizes repair only of the file carrying it.
+            // Prove it through this handle before set_len can remove a byte.
+            let found = existing.as_ref().map_or(&[][..], |(bytes, _)| bytes);
+            committed_opening_detail(found, expected).map_err(|message| {
+                (
+                    BarrierStep::ProvePrefixStable,
+                    UpstrokeError::Refused { message },
+                )
+            })?;
+        }
         let created = existing.is_none();
         let mut truncated = false;
         let mut prefix = Vec::new();
 
-        if let Some(existing) = existing {
+        if let Some((existing, file)) = existing {
             if !existing.is_empty() && existing.last() != Some(&b'\n') {
                 let keep = existing
                     .iter()
                     .rposition(|byte| *byte == b'\n')
                     .map_or(0, |index| index + 1);
-                OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map_err(io)?
-                    .set_len(keep as u64)
-                    .map_err(io)?;
+                file.set_len(keep as u64).map_err(io)?;
+                drop(file);
                 hooks
                     .durability_ledger()
                     .record(DurableStep::Truncated, path, keep as u64);
@@ -371,11 +379,11 @@ impl EventLog {
             }
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(io)?;
+        let mut options = OpenOptions::new();
+        if committed_first_line_sha256.is_none() {
+            options.create(true);
+        }
+        let file = options.read(true).append(true).open(path).map_err(io)?;
 
         if created {
             sync_directory(path, hooks, site, SubEffectPoint::Create)
@@ -1023,6 +1031,28 @@ pub fn first_line_digest(bytes: &[u8]) -> Option<String> {
     Some(crate::rundir::run_started_sha256(bytes.get(..end)?))
 }
 
+/// Reads the opened file from its start, up to the length it has now.
+fn read_opened_bounded(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let bound = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(file).take(bound).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn committed_opening_detail(bytes: &[u8], expected: &str) -> Result<(), String> {
+    match first_line_digest(bytes) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "the committed first line digests {actual}, and the commit record says {expected}"
+        )),
+        None => Err(format!(
+            "the commit record says the first line digests {expected}, and the proven prefix has \
+             no committed first line"
+        )),
+    }
+}
+
 pub fn establish_stable_prefix(
     path: &Path,
     inputs: FrozenInputs,
@@ -1031,7 +1061,9 @@ pub fn establish_stable_prefix(
     hooks: &mut dyn EventHooks,
 ) -> Result<StablePrefix, BarrierError> {
     hooks.phase(EventSite::OpenLog, HookPhase::Before);
-    let (log, normalized) = EventLog::open_funnel(EventSite::OpenLog, path, warnings, hooks)
+    let site = EventSite::OpenLog;
+    let recorded = committed_first_line_sha256;
+    let (mut log, normalized) = EventLog::open_funnel(site, path, recorded, warnings, hooks)
         .map_err(|(step, error)| BarrierError {
             step,
             path: path.to_path_buf(),
@@ -1040,10 +1072,11 @@ pub fn establish_stable_prefix(
     hooks.phase(EventSite::OpenLog, HookPhase::After);
 
     hooks.phase(EventSite::ProvePrefixStable, HookPhase::Before);
-    let reread = crate::util::read_file_bounded(path).map_err(|source| BarrierError {
+    // Prove the bytes through the exact append handle being handed out.
+    let reread = read_opened_bounded(&mut log.file).map_err(|source| BarrierError {
         step: BarrierStep::ProvePrefixStable,
         path: path.to_path_buf(),
-        detail: format!("the log could not be reread ({source})"),
+        detail: format!("the opened log could not be reread ({source})"),
     })?;
 
     if !reread.is_empty() && reread.last() != Some(&b'\n') {
@@ -1079,29 +1112,11 @@ pub fn establish_stable_prefix(
         });
     }
     if let Some(expected) = committed_first_line_sha256 {
-        match first_line_digest(&reread) {
-            Some(actual) if actual == expected => {}
-            Some(actual) => {
-                return Err(BarrierError {
-                    step: BarrierStep::ProvePrefixStable,
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "the committed first line digests {actual}, and the commit record says \
-                         {expected}"
-                    ),
-                });
-            }
-            None => {
-                return Err(BarrierError {
-                    step: BarrierStep::ProvePrefixStable,
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "the commit record says the first line digests {expected}, and the proven \
-                         prefix has no committed first line"
-                    ),
-                });
-            }
-        }
+        committed_opening_detail(&reread, expected).map_err(|detail| BarrierError {
+            step: BarrierStep::ProvePrefixStable,
+            path: path.to_path_buf(),
+            detail,
+        })?;
     }
     hooks.phase(EventSite::ProvePrefixStable, HookPhase::After);
 
