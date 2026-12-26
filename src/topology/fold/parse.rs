@@ -1,4 +1,5 @@
 use super::*;
+use crate::topology::events::strict;
 
 impl TopologyFold {
     pub fn parse_log(bytes: &[u8]) -> Result<Vec<TopologyEvent>, FoldError> {
@@ -12,11 +13,9 @@ impl TopologyFold {
                 line,
                 detail: error.to_string(),
             })?;
-            let event = serde_json::from_str::<TopologyEvent>(text).map_err(|error| {
-                FoldError::RewrittenLog {
-                    line,
-                    detail: error.to_string(),
-                }
+            let event = strict::line(text).map_err(|error| FoldError::RewrittenLog {
+                line,
+                detail: error.to_string(),
             })?;
             events.push(event);
         }
@@ -125,6 +124,64 @@ mod tests {
             refused(&third),
             3,
             "the line a refusal names is the line the bytes are on"
+        );
+    }
+
+    #[test]
+    fn the_refusal_of_a_rewritten_value_names_its_line_and_place_and_never_the_value() {
+        const MARKER: &str = "UNIQUE_ZEBRA_VALUE_460";
+        let review = |review: &str| {
+            format!(
+                concat!(
+                    r#"{{"ts":"2026-09-06T00:00:00Z","event":"attempt_finished","data":{{"#,
+                    r#""key":0,"generation":0,"attempt":1,"record":{{"attempt":1,"tier":"mid","#,
+                    r#""model":"m","pool":null,"resumed":false,"duration_ms":1,"cost_usd":null,"#,
+                    r#""reviews":[{}],"session_id":null,"usage":null,"failure":null}},"#,
+                    r#""settlement":{{"settlement":"closed","transition":{{"transition":"retry"}},"#,
+                    r#""lease":"predicted_released"}}}}}}"#,
+                ),
+                review
+            )
+        };
+        let as_written = review(&format!(
+            concat!(
+                r#"{{"pass":"{}","agent":"a","model":"m","adapter":null,"#,
+                r#""preflight_cli_version":null,"effort":null,"pool":null,"#,
+                r#""cost_usd":null,"outcome":"passed"}}"#,
+            ),
+            MARKER
+        ));
+        let as_a_list = review(&format!(
+            r#"["{MARKER}","a","m",null,null,null,null,null,"passed"]"#
+        ));
+        assert_eq!(
+            serde_json::from_str::<TopologyEvent>(&as_a_list).expect("serde reads the list"),
+            serde_json::from_str::<TopologyEvent>(&as_written).expect("serde reads the object"),
+            "both texts are the same event to serde"
+        );
+
+        let mut log = committed(1);
+        log.extend_from_slice(&committed(2));
+        let prefix = log.clone();
+        log.extend_from_slice(as_written.as_bytes());
+        log.push(b'\n');
+        assert_eq!(
+            TopologyFold::parse_log(&log).map(|events| events.len()),
+            Ok(3),
+            "the line as the writer gives it reads"
+        );
+
+        let mut log = prefix;
+        log.extend_from_slice(as_a_list.as_bytes());
+        log.push(b'\n');
+        assert_eq!(
+            TopologyFold::parse_log(&log),
+            Err(FoldError::RewrittenLog {
+                line: 3,
+                detail: "`data.record.reviews[0]` is not in the form this program writes"
+                    .to_owned(),
+            }),
+            "the refusal gives the line and the place, and not {MARKER}"
         );
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::topology::fold::{FoldError, TopologyFold};
 
 #[test]
 fn every_kind_is_represented_exactly_once_and_the_list_agrees() {
@@ -714,4 +715,325 @@ fn an_image_id_is_compared_byte_for_byte_in_both_directions() {
             Some(RunnerField::ImageId)
         );
     }
+}
+
+/// The members of a JSON object or list as this program writes it, each as its own text.
+fn members(text: &str) -> Vec<String> {
+    let inside = text
+        .strip_prefix(['{', '['])
+        .and_then(|rest| rest.strip_suffix(['}', ']']))
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    let mut member = String::new();
+    let (mut depth, mut quoted, mut escaped) = (0_u32, false, false);
+    for character in inside.chars() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            '{' | '[' if !quoted => depth += 1,
+            '}' | ']' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                found.push(std::mem::take(&mut member));
+                continue;
+            }
+            _ => {}
+        }
+        member.push(character);
+    }
+    if !member.is_empty() {
+        found.push(member);
+    }
+    found
+}
+
+fn key_and_value(member: &str) -> (&str, &str) {
+    let (key, value) = member.split_once("\":").expect("a member of an object");
+    (key.trim_start_matches('"'), value)
+}
+
+fn object_of(members: &[String]) -> String {
+    format!("{{{}}}", members.join(","))
+}
+
+/// Every text that differs from `text` by one `change` at one place, with that place's path.
+fn changed(text: &str, at: &str, change: fn(&str) -> Vec<String>) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = change(text)
+        .into_iter()
+        .map(|new| (at.to_owned(), new))
+        .collect();
+    let object = text.starts_with('{');
+    if !object && !text.starts_with('[') {
+        return found;
+    }
+    let all = members(text);
+    for (index, member) in all.iter().enumerate() {
+        let (lead, value, path) = if object {
+            let (key, value) = key_and_value(member);
+            let dot = if at.is_empty() { "" } else { "." };
+            (format!("\"{key}\":"), value, format!("{at}{dot}{key}"))
+        } else {
+            (String::new(), member.as_str(), format!("{at}[{index}]"))
+        };
+        for (path, new) in changed(value, &path, change) {
+            let mut all = all.clone();
+            all.splice(index..=index, [format!("{lead}{new}")]);
+            found.push((
+                path,
+                if object {
+                    object_of(&all)
+                } else {
+                    format!("[{}]", all.join(","))
+                },
+            ));
+        }
+    }
+    found
+}
+
+fn an_array_for_an_object(text: &str) -> Vec<String> {
+    let all = members(text);
+    if !text.starts_with('{') || all.is_empty() {
+        return Vec::new();
+    }
+    let values: Vec<&str> = all.iter().map(|member| key_and_value(member).1).collect();
+    vec![format!("[{}]", values.join(","))]
+}
+
+fn a_number_for_a_word(text: &str) -> Vec<String> {
+    if !text.starts_with('"') {
+        return Vec::new();
+    }
+    (0..TOPOLOGY_EVENT_KINDS.len())
+        .map(|number| number.to_string())
+        .collect()
+}
+
+fn an_object_for_a_word(text: &str) -> Vec<String> {
+    if !text.starts_with('"') {
+        return Vec::new();
+    }
+    vec![format!("{{{text}:null}}")]
+}
+
+fn a_key_left_out(text: &str) -> Vec<String> {
+    if !text.starts_with('{') {
+        return Vec::new();
+    }
+    let all = members(text);
+    (0..all.len())
+        .map(|index| {
+            let mut all = all.clone();
+            all.remove(index);
+            object_of(&all)
+        })
+        .collect()
+}
+
+fn a_key_written_twice(text: &str) -> Vec<String> {
+    if !text.starts_with('{') {
+        return Vec::new();
+    }
+    let all = members(text);
+    all.iter()
+        .map(|member| object_of(&[all.as_slice(), std::slice::from_ref(member)].concat()))
+        .collect()
+}
+
+fn a_key_added(text: &str) -> Vec<String> {
+    if !text.starts_with('{') {
+        return Vec::new();
+    }
+    let mut all = members(text);
+    all.push(r#""added_by_hand":1"#.to_owned());
+    vec![object_of(&all)]
+}
+
+fn from_a_log(text: &str) -> Result<TopologyEvent, FoldError> {
+    TopologyFold::parse_log(format!("{text}\n").as_bytes())
+        .map(|events| events.into_iter().next().expect("one line, one event"))
+}
+
+fn as_written(body: TopologyEventBody) -> String {
+    serde_json::to_string(&TopologyEvent {
+        ts: "2026-08-17T03:04:05.678Z".to_owned(),
+        body,
+    })
+    .expect("serialize")
+}
+
+/// One change at every place of every line. The counts are the texts tried, those serde alone
+/// reads, and those a log may hold; a new kind of event or a new field moves them.
+#[test]
+fn a_line_changed_at_one_place_is_refused_where_the_writer_would_not_write_that() {
+    type Row = (fn(&str) -> Vec<String>, [usize; 3], &'static str);
+    const FORM: &str = "`{}` is not in the form this program writes";
+    let table: [Row; 6] = [
+        (an_array_for_an_object, [286, 150, 0], FORM),
+        (a_number_for_a_word, [20736, 80, 0], FORM),
+        (an_object_for_a_word, [768, 162, 0], FORM),
+        (
+            a_key_written_twice,
+            [1204, 394, 0],
+            "a key is written twice in one object",
+        ),
+        (a_key_left_out, [1204, 132, 132], ""),
+        (a_key_added, [286, 8, 8], ""),
+    ];
+    let mut lines: Vec<String> = every_kind().into_iter().map(as_written).collect();
+    lines.extend(canonical_events().iter().map(ToString::to_string));
+    for line in &lines {
+        assert_eq!(
+            from_a_log(line).expect("an unchanged line reads"),
+            serde_json::from_str(line).expect("serde reads it"),
+        );
+    }
+    let mut counted = Vec::new();
+    for (change, _, why) in &table {
+        let (mut tried, mut by_serde, mut by_the_log) = (0, 0, 0);
+        for line in &lines {
+            for (path, text) in changed(line, "", *change) {
+                tried += 1;
+                match (
+                    serde_json::from_str::<TopologyEvent>(&text),
+                    from_a_log(&text),
+                ) {
+                    (Ok(event), Ok(read)) => {
+                        by_serde += 1;
+                        by_the_log += 1;
+                        assert_eq!(read, event, "{text}");
+                    }
+                    (Ok(_), Err(FoldError::RewrittenLog { line: 1, detail })) => {
+                        by_serde += 1;
+                        assert_eq!(detail, why.replace("{}", &path), "{text}");
+                    }
+                    (Err(_), Err(FoldError::RewrittenLog { line: 1, .. })) => {}
+                    (alone, read) => panic!("serde {alone:?}, the log {read:?}: {text}"),
+                }
+            }
+        }
+        counted.push([tried, by_serde, by_the_log]);
+    }
+    assert_eq!(
+        counted,
+        table.map(|(_, counts, _)| counts),
+        "tried, read by serde alone, read from a log"
+    );
+}
+
+/// With its `raw_value` feature serde_json takes the text under this key for the value itself, so a
+/// record could stand behind it in a form this program never writes.
+#[test]
+fn a_private_key_of_the_json_reader_is_refused() {
+    const PRIVATE: &str = "$serde_json::private::RawValue";
+    let line = |kind: &str| {
+        canonical_events()
+            .into_iter()
+            .find(|event| event["event"] == kind)
+            .expect("the kind")
+    };
+    let mut review = line("merge_verification_charged");
+    review["data"]["reviews"][0] =
+        serde_json::json!({PRIVATE: r#"["p","a","m",null,null,null,null,5,"unavailable"]"#});
+    let mut column = line("capacity_snapshot");
+    column["data"][PRIVATE] = "1".into();
+    for text in [review.to_string(), column.to_string()] {
+        assert!(
+            matches!(
+                from_a_log(&text),
+                Err(FoldError::RewrittenLog { line: 1, .. })
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_line_that_says_the_same_in_another_spelling_is_read() {
+    let spent = |spent_usd: f64| {
+        as_written(TopologyEventBody::BudgetExceeded {
+            data: BudgetExceeded4 {
+                epoch: Epoch(2),
+                budget: BudgetKind::Run,
+                limit_usd: 5.0,
+                spent_usd,
+                key: None,
+            },
+        })
+    };
+    let limit = spent(5.25);
+    assert_eq!(limit.matches("5.0").count(), 1, "{limit}");
+    let defect = |citation: &str| {
+        format!(
+            concat!(
+                r#"{{"ts":"2026-08-17T03:04:05.678Z","event":"design_defect","data":{{"#,
+                r#""question":"q-1","context":"c","answer":"a","#,
+                r#""attribution":"design_defect"{}}}}}"#,
+            ),
+            citation
+        )
+    };
+    let snapshot = canonical_events()
+        .into_iter()
+        .find(|event| event["event"] == "capacity_snapshot")
+        .expect("an informational kind")
+        .to_string();
+    let every_value = r#""data":{"zz":[null,false,-1,18446744073709551616,[[2],{"a":"b"}]],"#;
+    let unknown = snapshot.replacen(r#""data":{"#, every_value, 1);
+    assert_ne!(unknown, snapshot);
+    let mut reads = vec![
+        ("an unknown column with every kind of value", unknown),
+        (
+            "a dollar amount of 17 digits",
+            spent(23.220_184_556_389_782),
+        ),
+        ("another one", spent(1.016_139_299_999_999_9)),
+        ("one far below a cent", spent(5.924_227_831_275_747e-10)),
+        ("a limit of 5.00", limit.replace("5.0", "5.00")),
+        ("a limit of 5e0", limit.replace("5.0", "5e0")),
+        ("spaces around the colons", limit.replace("\":", "\" : ")),
+        ("a conviction without a citation", defect("")),
+        (
+            "a conviction with a blank one",
+            defect(r#","citation":"  ""#),
+        ),
+        (
+            "text that looks like keys",
+            as_written(TopologyEventBody::DesignDefect {
+                data: DesignDefect {
+                    question: QuestionId::from("q-1"),
+                    context: r#"":" \\":" {"a":1,"a":2} \"#.to_owned(),
+                    answer: r#"\"#.to_owned(),
+                    attribution: None,
+                    citation: None,
+                },
+            }),
+        ),
+    ];
+    for body in every_kind() {
+        let line = as_written(body);
+        let mut value: serde_json::Value = serde_json::from_str(&line).expect("json");
+        if let Some(runner) = value.pointer_mut("/data/runner") {
+            assert!(runner.get("mounts").is_none(), "{line}");
+            runner["mounts"] = serde_json::json!([]);
+            reads.push(("an empty list of mounts", value.to_string()));
+        }
+    }
+    assert_eq!(reads.len(), 12, "both run records name a runner");
+    for (name, text) in &reads {
+        assert_eq!(
+            from_a_log(text).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}")),
+            serde_json::from_str(text).expect("serde reads it"),
+            "{name}"
+        );
+    }
+    let whole = limit.replace("5.0", "5");
+    serde_json::from_str::<TopologyEvent>(&whole).expect("serde alone reads a limit of 5");
+    assert_eq!(
+        from_a_log(&whole),
+        Err(FoldError::RewrittenLog {
+            line: 1,
+            detail: "`data.limit_usd` is not in the form this program writes".to_owned(),
+        })
+    );
 }

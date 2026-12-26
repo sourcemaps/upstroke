@@ -752,7 +752,8 @@ pub struct FoundQuestion {
 /// runs it walks come from the same census its refusals are written from, so a
 /// directory that did not classify cannot be walked past here and dropped from
 /// the sentence there. A full question id still answers: it names one file, and
-/// no unread directory makes an exact name mean something else.
+/// no unread directory makes an exact name mean something else. Where two runs
+/// hold it, it names two, and is refused.
 pub fn find_question(repo_root: &Path, wanted: &str) -> Result<FoundQuestion, UpstrokeError> {
     find_question_observed(repo_root, wanted, &mut classify_run_dir)
 }
@@ -774,7 +775,7 @@ fn find_question_observed(
 ) -> Result<FoundQuestion, UpstrokeError> {
     let census = census_observed(repo_root, observe);
     let wanted_upper = wanted.to_ascii_uppercase();
-    let mut exact: Option<FoundQuestion> = None;
+    let mut exact: Vec<FoundQuestion> = Vec::new();
     let mut matches: Vec<FoundQuestion> = Vec::new();
     for run_id in names_classified(&census, listed_as_run) {
         let public = public_dir(repo_root, &run_id);
@@ -792,13 +793,27 @@ fn find_question_observed(
                 question_id: question_id.to_owned(),
             };
             if question_id.eq_ignore_ascii_case(wanted) {
-                exact = Some(found);
+                exact.push(found);
             } else if question_id.to_ascii_uppercase().starts_with(&wanted_upper) {
                 matches.push(found);
             }
         }
     }
-    if let Some(found) = exact {
+    if exact.len() > 1 {
+        let holders: Vec<String> = exact
+            .iter()
+            .map(|found| format!("{} in run {}", found.question_id, found.run_id))
+            .collect();
+        return Err(refused(format!(
+            "`{wanted}` is the id of {} questions ({}); an answer to one id cannot say which run it \
+             is for, so nothing was written. If one of these run folders is a copy, move it out \
+             of {} first",
+            holders.len(),
+            holders.join(", "),
+            runs_root(repo_root).display()
+        )));
+    }
+    if let Some(found) = exact.pop() {
         return Ok(found);
     }
     // The rule the module doc states, on the reader beside resolution: every

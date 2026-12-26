@@ -57,6 +57,21 @@ fn answer_and_show(repo: &Path, wanted: &str) -> [Result<String, UpstrokeError>;
     ]
 }
 
+thread_local! {
+    /// What happens to the runs while a person is still thinking.
+    static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Types `1` for the question it is shown, once what the test put in `MEANWHILE` has happened.
+fn the_first_option(shown: &str) -> Result<String, UpstrokeError> {
+    assert!(shown.contains("widget formats"), "{shown}");
+    if let Some(change) = MEANWHILE.take() {
+        change();
+    }
+    Ok("1\n".to_owned())
+}
+
 /// PR12-ANSWER-CROSS-SCHEMA-PREFIX (root, 7021b42d). A prefix two legacy
 /// questions share with a parked schema-4 question selects none of them:
 /// `answer` and `show` refuse it, naming all three, and write nothing; so does a
@@ -302,6 +317,81 @@ pub(super) fn a_schema_4_run_that_cannot_be_read_keeps_a_lone_legacy_prefix_from
     fs_write(&plan, &frozen).expect("the frozen plan restored");
     let shown = crate::answer::show(&repo, &id[..id.len() - 6])
         .expect("read again, the schema-4 question answers to its prefix");
+    assert!(shown.contains("widget formats"), "{shown}");
+}
+
+/// A schema-4 run keeps its questions in its log and writes no question file, so a file under its
+/// `questions/` answers for nothing: a readable log's question is the one shown, and once the log
+/// is refused the id is not found. One file here offers the log's two options in the other order,
+/// the other names a question the log never raised.
+#[test]
+fn a_question_file_beside_a_schema_4_log_answers_for_nothing() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-own-file");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let mut turned = asked.question.clone();
+    turned.context = "the question of the file".to_owned();
+    turned.options.reverse();
+    let questions = public.join("questions");
+    fs_create_dir_all(&questions).expect("a questions directory this run never wrote");
+    let mut laid = turned.clone();
+    laid.id = QuestionId::from("q-LAID-BY-HAND");
+    for file in [turned, laid] {
+        write_question_file(&questions, &QuestionRecord::open(file)).expect("a question file");
+    }
+
+    for wanted in [id.as_str(), &id[..id.len() - 1]] {
+        let shown = crate::answer::show(&repo, wanted).expect("the question of the log");
+        assert!(shown.contains("widget formats"), "{shown}");
+        assert!(!shown.contains("the question of the file"), "{shown}");
+    }
+    for refused in answer_and_show(&repo, "q-LAID-BY-HAND") {
+        let message = refused
+            .expect_err("a question the log never raised")
+            .to_string();
+        assert!(message.contains("no question with that id"), "{message}");
+    }
+
+    let log = public.join("events.jsonl");
+    let committed = fs::read_to_string(&log).expect("the committed log");
+    let kind = format!(
+        "\"kind\":{}",
+        serde_json::to_string(&asked.question.kind).expect("the kind")
+    );
+    let as_an_object = kind.replacen(':', ":{", 1) + ":null}";
+    assert_eq!(committed.matches(&kind).count(), 1, "{committed}");
+    fs_write(&log, committed.replacen(&kind, &as_an_object, 1)).expect("one value rewritten");
+    assert!(
+        crate::engine::topology::observe::observe(&repo, &parked.run_id).is_err(),
+        "the premise: the schema-4 log cannot be observed"
+    );
+    for wanted in [id.as_str(), &id[..id.len() - 1], "q-LAID-BY-HAND"] {
+        for refused in answer_and_show(&repo, wanted) {
+            let message = refused
+                .expect_err("a question file of a run whose log is refused")
+                .to_string();
+            assert!(message.contains("no question with that id"), "{message}");
+            assert!(message.contains(&parked.run_id), "{message}");
+        }
+    }
+    assert_eq!(
+        answer_files(&repo),
+        Vec::<PathBuf>::new(),
+        "a refused id wrote an answer"
+    );
+
+    fs_write(&log, &committed).expect("the log as it was");
+    let shown = crate::answer::show(&repo, &id).expect("read again, the question of the log");
     assert!(shown.contains("widget formats"), "{shown}");
 }
 
@@ -573,4 +663,173 @@ pub(super) fn a_settled_schema_4_question_still_counts_against_a_prefix_and_take
         shown.contains(&format!("the legacy question {legacy}")),
         "{shown}"
     );
+}
+
+/// A copied schema-4 run folder reads once the copy's name stands in its log, and then two runs hold
+/// each open question. Nobody takes the answer.
+#[test]
+fn an_id_two_schema_4_runs_hold_is_refused() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-copied");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    let copy = rundir::public_dir(&repo, "00COPY");
+    fs_create_dir_all(&copy).expect("the copy's folder");
+    let plan = "plan.normalized.json";
+    fs_copy(public.join(plan), copy.join(plan)).expect("the frozen plan");
+    let log = fs::read_to_string(public.join("events.jsonl")).expect("the log");
+    let renamed = log.replacen(
+        &format!("\"run_id\":\"{}\"", parked.run_id),
+        "\"run_id\":\"00COPY\"",
+        1,
+    );
+    assert_ne!(renamed, log);
+    fs_write(copy.join("events.jsonl"), renamed).expect("the copy's log");
+    assert!(
+        crate::engine::topology::observe::observe(&repo, "00COPY").is_ok_and(|read| read.is_some()),
+        "the premise: the copy reads"
+    );
+    for refused in answer_and_show(&repo, &id) {
+        let message = refused.expect_err("one id in two runs").to_string();
+        assert!(
+            message.contains("cannot say which run it is for"),
+            "{message}"
+        );
+        for run in ["00COPY", parked.run_id.as_str()] {
+            assert!(message.contains(run), "{run}: {message}");
+        }
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+}
+
+/// A schema-4 question takes the reply typed for it only while it stands as shown.
+#[test]
+fn a_schema_4_question_takes_a_typed_reply_only_as_it_was_shown() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-shown");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    let prefix = &id[..id.len() - 1];
+    let log = rundir::public_dir(&repo, &parked.run_id).join("events.jsonl");
+    let committed = fs::read(&log).expect("the committed log");
+    let (gone, other, near) = (log.clone(), repo.clone(), format!("{prefix}LEGACY"));
+    MEANWHILE.set(Some(Box::new(move || {
+        fs_remove_file(&gone).expect("the log is gone");
+        legacy_question_run(&other, "00LEGACY", &near);
+    })));
+    let ask = || crate::answer::Reply::Ask(the_first_option);
+    let refused = submit_answer(&repo, prefix, ask())
+        .expect_err("another run's question stands there now")
+        .to_string();
+    assert!(
+        refused.contains(&format!(
+            "the question you were shown, {id} of run {},",
+            parked.run_id
+        )),
+        "{refused}"
+    );
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+
+    fs_write(&log, &committed).expect("the log as it was");
+    let recorded = submit_answer(&repo, &id, ask()).expect("it stands as shown");
+    assert_eq!(recorded.run_id, parked.run_id);
+    assert_eq!(
+        recorded.answer,
+        interaction::interpret(&asked.question, "1")
+    );
+}
+
+/// A run of schema 3 records a question before it writes the question's file. One that stopped in
+/// between is named, and a prefix beside it refused, until a resume has written the file.
+#[test]
+fn a_question_whose_file_was_never_written_keeps_a_prefix_from_answering() {
+    let (_tree, repo) = temp_engine_repo("answer-no-file");
+    seed(
+        &repo,
+        "## Generate the large fixture\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some(
+            "[interaction]\nmode = \"never\"\n\n\
+             [routing]\nimplement = { chain = [\"small\"], attempts_per = 3 }\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    run_with(&opts, &fake(Effect::LargeEditQuestionWriteFailure))
+        .expect_err("the question's file cannot be written");
+    let stopped = rundir::latest_run(&repo).expect("the stopped run");
+    let questions = rundir::public_dir(&repo, &stopped).join("questions");
+    fs_remove_file(&questions).expect("what stood in the folder's place");
+    fs_create_dir(&questions).expect("the folder as the run made it");
+    legacy_question_run(&repo, "00LEGACY", "q-LEGACY-ONLY");
+    for refused in answer_and_show(&repo, "q-LEGACY") {
+        let message = refused
+            .expect_err("a question without its file")
+            .to_string();
+        assert!(
+            message.contains("matches one question (q-LEGACY-ONLY)"),
+            "{message}"
+        );
+        assert!(message.contains(&stopped), "{message}");
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+    crate::answer::show(&repo, "q-LEGACY-ONLY").expect("by its full id");
+
+    let resume = || resume_with(&resume_options(&repo, &stopped), &fake(Effect::EditFile));
+    let parked = resume().expect("the resume writes the file");
+    crate::answer::show(&repo, "q-LEGACY").expect("every open question has its file");
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question: {parked:#?}");
+    };
+    let id = asked.question.id.to_string();
+    submit_answer(&repo, &id, crate::answer::Reply::Decline).expect("an answer");
+    resume().expect("the resume takes the answer");
+    fs_remove_file(questions.join(format!("{id}.json"))).expect("an answered question's file");
+    crate::answer::show(&repo, "q-LEGACY").expect("an answered question needs no file");
+}
+
+/// A schema-4 run keeps its questions only in its log. Without it, the folder still shows that the
+/// run had started, so it is named. A folder with the marker is one still being made.
+#[test]
+fn a_schema_4_run_without_its_log_keeps_a_prefix_from_answering() {
+    let (_tree, repo) = temp_engine_repo("topology-answer-lost-log");
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        1,
+    )));
+    let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+    until_released(&repo, &parked.run_id);
+    legacy_question_run(&repo, "00LEGACY", "q-LEGACY-ONLY");
+    let public = rundir::public_dir(&repo, &parked.run_id);
+    fs_remove_file(public.join("events.jsonl")).expect("the log is gone");
+    for refused in answer_and_show(&repo, "q-LEGACY") {
+        let message = refused
+            .expect_err("a started run without its log")
+            .to_string();
+        assert!(
+            message.contains(&format!(
+                "the log of run `{}` could not be read",
+                parked.run_id
+            )),
+            "{message}"
+        );
+    }
+    assert_eq!(answer_files(&repo), Vec::<PathBuf>::new());
+    crate::answer::show(&repo, "q-LEGACY-ONLY").expect("by its full id");
+    fs_write(public.join(rundir::MARKER), "").expect("a marker");
+    crate::answer::show(&repo, "q-LEGACY").expect("beside a run that is still being made");
 }

@@ -1168,7 +1168,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 (_, _, true) => Reply::Decline,
                 (Some(choice), _, _) => Reply::Option(choice),
                 (_, Some(text), _) => Reply::Text(text),
-                (None, None, false) => Reply::Text(prompt_for_answer(&repo_root, &question_id)?),
+                (None, None, false) => Reply::Ask(prompt_for_answer),
             };
             let recorded = answer::answer(&repo_root, &question_id, reply)?;
             println!("{}", format_answer_output(&recorded));
@@ -1240,23 +1240,21 @@ fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn prompt_for_answer(repo_root: &std::path::Path, question_id: &str) -> anyhow::Result<String> {
-    eprint!("{}", answer::show(repo_root, question_id)?);
+fn prompt_for_answer(shown: &str) -> Result<String, UpstrokeError> {
+    eprint!("{shown}");
     let stdin = std::io::stdin();
     let mut line = String::new();
-    if stdin.is_terminal() {
+    let read = if stdin.is_terminal() {
         eprint!("answer (a number picks an option, empty aborts): ");
-        stdin
-            .lock()
-            .read_line(&mut line)
-            .context("reading an answer from stdin")?;
+        stdin.lock().read_line(&mut line)
     } else {
-        stdin
-            .lock()
-            .take(64 * 1024)
-            .read_to_string(&mut line)
-            .context("reading an answer from stdin")?;
-    }
+        stdin.lock().take(64 * 1024).read_to_string(&mut line)
+    };
+    read.map_err(|source| UpstrokeError::Filesystem {
+        operation: "read",
+        path: "standard input".into(),
+        source,
+    })?;
     Ok(line)
 }
 
