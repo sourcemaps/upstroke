@@ -97,7 +97,8 @@ const LINKS_LISTED: usize = 10;
 /// How many bytes of a name or a target the worker is shown.
 const NAME_BYTES: usize = 200;
 
-/// The failure of `gate`, the first one, when the change leads a link out of `checkout`.
+/// The failure of `gate`, the first one, when a link in `checkout` counts: the change leads it out,
+/// or it is not sure to stay ("The link check" in design 11).
 ///
 /// `changed` is every path the change names. `edited` are those of them that Git marks as modified
 /// and names in no other way: they were there before the change, and so were the folders they are
@@ -148,9 +149,9 @@ fn too_long_to_look_at(gate: &str, checkout: &Path, path: &Path) -> GateFailure 
     }
 }
 
-/// The failure of `gate` when the change leads a link out of `checkout`, as [`failure`] gives it.
-/// A path that cannot be looked at is an error here, one that is too long too. `on_windows` is
-/// whether names and ways count that some programs read in another way on Windows.
+/// The failure of `gate` when a link in `checkout` counts, as [`failure`] gives it. A path that
+/// cannot be looked at is an error here, one that is too long too. `on_windows` is whether names
+/// and ways count that some programs read in another way on Windows.
 fn links_out(
     gate: &str,
     checkout: &Path,
@@ -226,8 +227,8 @@ fn links_out(
         .iter()
         .any(|(_, way_out)| way_out.way == Some(Way::Text))
     {
-        " A link also leads out when it does so once each name and the `..` after it are taken out \
-         of its target: some programs read a target like that."
+        " Some programs first take each name and the `..` after it out of a target, so a link is \
+         followed that way too."
     } else {
         ""
     };
@@ -670,8 +671,8 @@ impl<F: Fn(&OsStr) -> Result<bool, UpstrokeError>> Names<F> {
         self.changed.contains(name) || self.folders.contains(name)
     }
 
-    /// Whether `name`, on the way of a link that leads out, makes that link the change's. Asked of a
-    /// link's own name, whether the change added or altered that link.
+    /// Whether `name`, on the way of a link, counts as altered by the change. Asked of a link's own
+    /// name, whether the change added or altered that link.
     fn counts(&self, name: &OsStr) -> Result<bool, UpstrokeError> {
         if self.untold.is_some() {
             return Ok(true);
@@ -809,7 +810,8 @@ enum Way {
 /// name on the way as the system goes counts, a `..` after a name in any target on that way is
 /// enough, wherever the way leads.
 ///
-/// None of this is asked after the way has left the checkout.
+/// None of this is asked after the way has left the checkout. But a target is read whole where its
+/// link is met, so its length counts there, and on Windows a `..` in it behind another link.
 struct WayOut {
     /// The first name on the way that counts. On Windows, when there is none and the way leaves the
     /// checkout, the first one where nothing is. When there is none and the way does not leave the
@@ -829,11 +831,11 @@ enum Reason {
     TooManyLinks,
     /// The walk met a link again while it was still in that link's own target.
     Loop,
-    /// Programs can go wrong on the way: the walk met a link under a name that is not listed, or
-    /// one twice in the same text, or the targets on it have more than [`TARGET_BYTES`] bytes in
-    /// all. Or, on Windows, it came to a name that programs of Cygwin and MSYS can take for
-    /// another, or went past a link with more of the way after it and later came to a link whose
-    /// target, as the walk reads it, has a `..`.
+    /// Programs can go wrong on the way: the walk met a link under a name that is not listed, or,
+    /// as the system goes, one twice in the same text, or the targets on it have more than
+    /// [`TARGET_BYTES`] bytes in all. Or, on Windows, it came to a name that programs of Cygwin and
+    /// MSYS can take for another, or went past a link with more of the way after it and later came
+    /// to a link whose target, as the walk reads it, has a `..`.
     Misread,
     /// The change added or altered the link, and its own target has a `..` after a name. Or a name
     /// on the way as the system goes counts, and a target on that way has one.
@@ -911,15 +913,15 @@ fn end_of_step(text: &[u8], from: usize) -> usize {
 /// Follows `link`, reading each target on the way as `way` says. When the walk leaves `checkout`,
 /// the first name it passed until then that counts, the link's own included. When it would follow
 /// more than [`LINKS_FOLLOWED`] links, comes to a loop, meets a link under a name that is not
-/// listed or twice in the same text, comes on Windows to a name that programs of Cygwin and MSYS
-/// can take for another, goes there past a link with more of the way after it and later comes to a
-/// link whose target, as the walk reads it, has a `..`, or has followed targets of more than
-/// [`TARGET_BYTES`] bytes in all, that name too, or the link's own where none counts. When the walk
-/// as the system goes stays inside, a name on it counts and a target on it has a `..` after a name,
-/// that name too. Nothing when it stays inside otherwise, and nothing when it leaves with none of
-/// those names counting. On Windows the first name on the way where nothing is counts when it
-/// leaves and no other name does. It is an error when a listed entry is found as a link and is
-/// listed as none, or the other way round.
+/// listed or, as the system goes, twice in the same text, comes on Windows to a name that programs
+/// of Cygwin and MSYS can take for another, goes there past a link with more of the way after it
+/// and later comes to a link whose target, as the walk reads it, has a `..`, or has followed
+/// targets of more than [`TARGET_BYTES`] bytes in all, that name too, or the link's own where none
+/// counts. When the walk as the system goes stays inside, a name on it counts and a target on it
+/// has a `..` after a name, that name too. Nothing when it stays inside otherwise, and nothing when
+/// it leaves with none of those names counting. On Windows the first name on the way where nothing
+/// is counts when it leaves and no other name does. It is an error when a listed entry is found as
+/// a link and is listed as none, or the other way round.
 ///
 /// Only a link changes where the walk stands. It goes on past an entry that is neither a folder nor
 /// a link, past a missing name and past a name the system refuses, as some programs do. The name of
@@ -1100,10 +1102,10 @@ mod tests {
     use crate::rundir::scratch_tree::ScratchTree;
     use crate::workspace_manager::fixture::{create_dir, link_directory, scratch, write_file};
 
-    /// What the worker reads when a link leads out only by the text of a target.
+    /// What the worker reads when a link counts on the way by the text of its targets.
     #[cfg(unix)]
-    const BY_TEXT: &str = "A link also leads out when it does so once each name and the `..` after \
-                           it are taken out of its target: some programs read a target like that.";
+    const BY_TEXT: &str = "Some programs first take each name and the `..` after it out of a \
+                           target, so a link is followed that way too.";
 
     /// What the worker reads when a link counts for a `..` after a name in a target.
     #[cfg(unix)]
@@ -3522,6 +3524,35 @@ mod tests {
             let row = format!("switch on: {on_windows}");
             let failed = found_with_switch(&checkout, "file.txt", &["file.txt"], on_windows, &row);
             assert!(failed.is_none(), "{row}: {failed:?}");
+        }
+    }
+
+    // The way leaves at the first character of `c/z` and of `long`. No link here is the change's.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_is_read_whole_where_its_link_is_met() {
+        let (_tree, checkout, _outside) = checkout_beside_a_folder("links-read-whole");
+        let long = format!("/{}x", "x/".repeat((TARGET_BYTES - 7) / 2));
+        make_each(
+            &checkout,
+            &[
+                ("c/keep.txt", None),
+                ("a", Some("c")),
+                ("c/z", Some("/gone/../also-gone")),
+                ("long", Some(long.as_str())),
+                ("over", Some("./long")),
+                ("start", Some("a/z")),
+            ],
+        );
+        for (on_windows, counting) in [(true, &["over", "start"][..]), (false, &["over"])] {
+            let row = format!("switch on: {on_windows}");
+            let failed = found_with_switch(&checkout, "file.txt", &["file.txt"], on_windows, &row);
+            let listed = failed.as_ref().map(list_in).unwrap_or_default();
+            let expected: Vec<String> = counting
+                .iter()
+                .map(|link| line_of(&checkout, link))
+                .collect();
+            assert_eq!(listed, expected, "{row}: {failed:?}");
         }
     }
 

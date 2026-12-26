@@ -493,8 +493,9 @@ impl Judge<'_> {
         })
     }
 
-    /// The failure of the first gate, which then does not run, when the change leads a link out
-    /// of the checkout at `snapshot`: a gate that followed it would leave the change.
+    /// The failure of the first gate, which then does not run, when a link in the checkout at
+    /// `snapshot` leads out by the change or is not sure to stay: a gate that followed it could
+    /// leave the change.
     fn link_failure(
         &mut self,
         subject: &Subject<'_>,
