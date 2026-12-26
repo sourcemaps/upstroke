@@ -387,7 +387,11 @@ closed generation's worktree, manifest included, is reclaimed like any closed
 generation's. A capture also refuses a worktree whose index records a
 repository, one that holds a repository Git does not ignore, one with a path to
 stage under a clean or smudge filter the configuration names, and one in which
-it cannot look at a path the index records (§15). A `.git` in a directory in
+it cannot look at a path the index records (§15). Git's listing of the untracked
+files shows a repository that Git does not ignore. A failure of that listing is
+itself a refusal: Upstroke cannot decide whether a repository stands there,
+stages nothing further, and asks the operator to check Git, memory and the disk
+before directing the next worker. A `.git` in a directory in
 which the index still records a file is no such repository. The capture asks
 about repositories, and about paths it cannot look at, before it reads the
 conflict. It asks about filters once it has read the manifest, leaving out the

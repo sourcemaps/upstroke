@@ -185,7 +185,10 @@
 - A capture refuses a worktree that holds another Git repository (a submodule, or one the worker
   left where Git does not ignore it), a file to stage under a clean or smudge filter that your Git
   configuration names, also by a rule the task has just deleted, or a file you track that Upstroke
-  cannot look at. A completed worker's task parks with a question, and its cost is counted. To drop
+  cannot look at. A completed worker's task parks with a question, and its cost is counted. If
+  Git cannot finish the untracked-file listing that decides whether a repository stands there,
+  the task parks too; the question says to check Git, memory and the disk before directing the
+  next worker. To drop
   such a rule, let the task empty the attributes file instead of deleting it. Without this, Git can
   look inside such a repository under that repository's own configuration, outside the worker's
   container, and one without a commit ends the run. The capture asks before it stages anything, and

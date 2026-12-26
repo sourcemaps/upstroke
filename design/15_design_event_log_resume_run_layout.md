@@ -448,8 +448,11 @@ whose target starts with a name, `.` or `..`, where the index records a link, is
 In a tracked file's place, any entry named `.git` counts as a repository. It also refuses a worktree
 in which it cannot look at a path the index records, because a folder is closed to it, the absolute
 path is too long for the system, or the look fails in another way. On Linux and macOS a name of more
-than 255 bytes that the system refuses as too long is no such path: nothing can stand there. A
-repository
+than 255 bytes that the system refuses as too long is no such path: nothing can stand there. Git's
+listing of the untracked files shows a repository that Git does not ignore. A failure of that
+listing is itself a refusal: Upstroke cannot decide whether a repository stands there, stages
+nothing further, and asks the operator to check Git, memory and the disk before directing the next
+worker. A repository
 that Git ignores is neither recorded nor entered. A `.git` in a directory in which the index still
 records a file is no repository to Git, and the capture completes. The review-input read looks for a
 submodule in the captured tree and in the index before it runs `git status`.

@@ -118,7 +118,8 @@ impl Workspace {
     ///    160000, at any stage), from `ls-files --stage`;
     /// 2. whether an untracked repository Git does not ignore stands in the
     ///    worktree, which `ls-files --others --exclude-standard` lists as one
-    ///    path ending in a slash, with or without a commit in it;
+    ///    path ending in a slash, with or without a commit in it. A listing Git
+    ///    does not finish is refused as well, with the last line Git wrote;
     /// 3. whether a directory holding an entry named `.git` stands where the
     ///    index records a path (a repository put in a tracked file's place,
     ///    which neither listing shows), read from the filesystem alone, one
@@ -154,12 +155,27 @@ impl Workspace {
             return Ok(RepositoryAnswer::Problem(problem));
         }
 
-        let others = self.git_output_with_private_hooks(&[
+        let listing = self.git_output_with_private_hooks(&[
             "ls-files",
             "--others",
             "--exclude-standard",
             "-z",
-        ])?;
+        ]);
+        if let Err(UpstrokeError::Git { message }) = &listing {
+            let said = message
+                .split_once(" failed: ")
+                .map_or(&**message, |(_, said)| said);
+            let last = said.lines().rfind(|line| !line.trim().is_empty());
+            return Ok(RepositoryAnswer::Problem(format!(
+                "Git cannot list the files the worktree holds ({}), so Upstroke cannot tell \
+                 whether a Git repository stands there and stages nothing further. Check Git, \
+                 memory and the disk first. If those are sound, say in your answer that the \
+                 worker must leave a worktree Git can list, with no repository there unless Git \
+                 ignores it. The next attempt starts in a fresh worktree.",
+                shown(last.unwrap_or("no message").trim().as_bytes())
+            )));
+        }
+        let others = listing?;
         if let Some(directory) = others
             .split(|byte| *byte == 0)
             .find_map(|path| path.strip_suffix(b"/"))

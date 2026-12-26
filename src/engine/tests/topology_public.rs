@@ -627,6 +627,52 @@ fn a_schema_4_run_parks_a_worker_that_leaves_a_repository_and_starts_nothing_in_
     assert!(!run.gated, "no gate ran for the refused attempt");
 }
 
+/// A worker that leaves a repository Git cannot open parks its task: the
+/// listing that would name the repository fails, and that failure is a
+/// refusal, never an error that ends the run. Because the cause can be the
+/// machine's, the question speaks of Git, memory and the disk before it says
+/// what to tell the next worker.
+#[cfg(unix)]
+#[test]
+fn a_schema_4_run_parks_a_worker_that_leaves_a_repository_git_cannot_open() {
+    let run = run_one_task(
+        "capture-leaves-shut-repo",
+        1,
+        |_| {},
+        &format!("{}: > sub/.git/commondir\n", a_repository_in("sub")),
+        0,
+        false,
+    );
+    let report = run.report.as_ref().expect("the run ended Ok");
+    assert_eq!(report.outcome(), RunOutcome::Parked, "{report:#?}");
+    let [asked] = report.questions.as_slice() else {
+        panic!("one question was raised: {report:#?}");
+    };
+    let context = &asked.question.context;
+    let (_, reason) = context
+        .split_once("Git cannot list the files the worktree holds (")
+        .unwrap_or_else(|| panic!("the question says what failed: {context}"));
+    let (said, advice) = reason
+        .split_once("), so ")
+        .unwrap_or_else(|| panic!("the question gives Git's own words: {context}"));
+    assert!(said.contains("sub/.git/commondir"), "{context}");
+    assert!(
+        advice.starts_with(
+            "Upstroke cannot tell whether a Git repository stands there and stages nothing \
+             further. Check Git, memory and the disk first. If those are sound, say in your \
+             answer that the worker must leave a worktree Git can list",
+        ),
+        "{context}"
+    );
+    let finished = events_named(&run.events, "attempt_finished");
+    let [finished] = finished.as_slice() else {
+        panic!("one attempt finished: {:#?}", run.events);
+    };
+    let record = &finished["data"]["record"];
+    assert_eq!(record["failure"]["kind"], "review_input_opaque", "{record}");
+    assert!(!run.gated, "no gate ran for the refused attempt");
+}
+
 /// After a capture refused a worktree, the retry starts in a fresh worktree,
 /// even under an adapter that resumes sessions and answered one: the second
 /// worker does not find the repository the first one left. Each attempt keeps

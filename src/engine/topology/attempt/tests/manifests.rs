@@ -1375,19 +1375,17 @@ fn a_repository_in_a_conflicted_files_place_is_refused_before_the_conflict() {
         } else {
             "repository-in-a-conflicted-place"
         });
-        let head = run.fixture.head.clone();
-        let base = if name_taken {
+        let tracks_a_directory = name_taken.then(|| {
             run.commit_with(
-                &head,
+                &run.fixture.head,
                 &data,
                 "project data\n",
                 "repository-in-a-conflicted-place-tracks-a-directory",
             )
-        } else {
-            head
-        };
+        });
+        let base = tracks_a_directory.as_deref().unwrap_or(&run.fixture.head);
         let conflicting = run.commit_with(
-            &base,
+            base,
             "c.txt",
             "published\n",
             "repository-in-a-conflicted-place-published",
@@ -1676,6 +1674,27 @@ fn a_declared_deletion_of_an_ignore_file_is_asked_about_again() {
 }
 
 #[test]
+fn a_repository_uncovered_by_a_declared_deletion_is_refused_when_git_cannot_open_it() {
+    // The same repair, but Git cannot open the repository the worker leaves in
+    // `hidden/`. While the ignore file stands Git does not look there, so the
+    // first asking passes; the asking after the declared deletion gets no
+    // listing, and that is the refusal.
+    let mut run = Run::started("declared-ignore-deletion-shut");
+    let mut process = Process::new();
+    let repair = a_repair_conflicted_at(&mut run, &mut process, ".gitignore", "hidden/\n", "shut");
+    let hidden = repair.0.worktree.join("hidden");
+    leave_a_repository_with_one_commit(&hidden);
+    write_file(&hidden.join(".git/commondir"), b"");
+    let refusal =
+        refused_after_the_declared_deletion(&mut run, &mut process, &repair, ".gitignore");
+    assert!(
+        refusal.starts_with("Git cannot list the files the worktree holds (")
+            && refusal.contains("hidden/.git/commondir"),
+        "{refusal}"
+    );
+}
+
+#[test]
 fn a_repository_uncovered_between_two_declared_resolutions_is_refused() {
     // A repair that conflicts at the `.gitignore` that hides `sub/nested/` and
     // at the file `sub`. The worker puts a folder in the place of `sub` with a
@@ -1690,7 +1709,6 @@ fn a_repository_uncovered_between_two_declared_resolutions_is_refused() {
         let name = format!("uncovered-between-{left}");
         let mut run = Run::started(&name);
         let mut process = Process::new();
-        let head = run.fixture.head.clone();
         let side = |parent: &str, side: &str| {
             run.commit_changing(
                 parent,
@@ -1701,7 +1719,7 @@ fn a_repository_uncovered_between_two_declared_resolutions_is_refused() {
                 &format!("{name}-{side}"),
             )
         };
-        let ancestor = side(&head, "ancestor");
+        let ancestor = side(&run.fixture.head, "ancestor");
         let base = side(&ancestor, "base");
         let candidate = side(&ancestor, "candidate");
         let (dispatched, plan) = repair_from(&mut run, &base, &candidate);
@@ -1795,9 +1813,8 @@ fn a_declared_deletion_of_an_override_is_asked_about_again() {
     // second asking names the filter before its `add -A` could run it.
     let mut run = Run::started("declared-override-deletion");
     let mut process = Process::new();
-    let head = run.fixture.head.clone();
     let filtered = run.commit_with(
-        &head,
+        &run.fixture.head,
         ".gitattributes",
         "overridden/* filter=planted\n",
         "override-filtered",
@@ -1856,8 +1873,8 @@ fn a_manifest_or_a_deleted_path_under_a_filter_completes_its_capture() {
     // manifest, which the staging leaves out: the capture's question and the
     // staging's second asking pass, and the capture completes.
     let mut run = Run::started("filtered-manifest");
-    let head = run.fixture.head.clone();
-    let conflicting = run.commit_with(&head, "c.txt", "published\n", "filtered-manifest-pub");
+    let head = &run.fixture.head;
+    let conflicting = run.commit_with(head, "c.txt", "published\n", "filtered-manifest-pub");
     let (dispatched, plan) = repair_at(&mut run, &conflicting);
     assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
     let mut process = Process::new();
@@ -1895,8 +1912,8 @@ fn a_manifest_or_a_deleted_path_under_a_filter_completes_its_capture() {
     // attributes file that would put it under the filter: the staging only
     // takes the file out of the index, and the capture completes.
     let mut run = Run::started("filtered-deletion");
-    let head = run.fixture.head.clone();
-    let tracking = run.commit_with(&head, "doomed.txt", "doomed\n", "filtered-deletion-tracks");
+    let head = &run.fixture.head;
+    let tracking = run.commit_with(head, "doomed.txt", "doomed\n", "filtered-deletion-tracks");
     run.fixture.head = tracking;
     let dispatched = run.dispatch(ALPHA, 0);
     let plan = run.attempt_plan(ALPHA, 1);
@@ -1937,8 +1954,8 @@ fn a_worktree_with_an_unreadable_directory_is_refused() {
     use crate::ladder::FailureKind;
 
     let mut run = Run::started("unreadable-directory");
-    let head = run.fixture.head.clone();
-    let tracking = run.commit_with(&head, "locked/inside.txt", "inside\n", "unreadable-tracks");
+    let head = &run.fixture.head;
+    let tracking = run.commit_with(head, "locked/inside.txt", "inside\n", "unreadable-tracks");
     run.fixture.head = tracking;
     let dispatched = run.dispatch(ALPHA, 0);
     let plan = run.attempt_plan(ALPHA, 1);
@@ -2277,9 +2294,9 @@ fn a_filtered_path_the_candidate_deletes(
     beside: bool,
     name: &str,
 ) -> (Dispatched, std::path::PathBuf) {
-    let head = run.fixture.head.clone();
+    let head = &run.fixture.head;
     let both = |content| [("d.txt", Some(content)), ("e.txt", Some(content))];
-    let ancestor = run.commit_changing(&head, &both("shared\n"), &format!("{name}-ancestor"));
+    let ancestor = run.commit_changing(head, &both("shared\n"), &format!("{name}-ancestor"));
     let changed = if beside { 2 } else { 1 };
     let base = run.commit_changing(
         &ancestor,
@@ -2321,8 +2338,8 @@ fn an_untracked_file_at_the_manifests_name_beside_a_tracked_one_in_another_case_
 
     const UPPER: &str = ".UPSTROKE-RESOLVED";
     let mut run = Run::started("filtered-name-beside-a-tracked");
-    let head = run.fixture.head.clone();
-    run.fixture.head = run.commit_with(&head, UPPER, "application data\n", "filtered-name-tracks");
+    let head = &run.fixture.head;
+    run.fixture.head = run.commit_with(head, UPPER, "application data\n", "filtered-name-tracks");
     let dispatched = run.dispatch(ALPHA, 0);
     let plan = run.attempt_plan(ALPHA, 1);
     let mut process = Process::new();
@@ -2368,8 +2385,8 @@ fn a_filtered_file_of_the_manifests_name_in_another_case_is_left_out_only_when_i
         } else {
             "filtered-variant"
         });
-        let head = run.fixture.head.clone();
-        let conflicting = run.commit_with(&head, "c.txt", "published\n", "filtered-variant-pub");
+        let head = &run.fixture.head;
+        let conflicting = run.commit_with(head, "c.txt", "published\n", "filtered-variant-pub");
         let (dispatched, plan) = repair_at(&mut run, &conflicting);
         let mut process = Process::new();
         context!(run, process)
@@ -2563,8 +2580,8 @@ fn a_repository_at_a_path_declared_deleted_is_refused_before_the_declaration_is_
 #[test]
 fn a_resolved_path_put_under_a_filter_and_then_declared_deleted_runs_no_filter() {
     let mut run = Run::started("filtered-revision");
-    let head = run.fixture.head.clone();
-    let conflicting = run.commit_with(&head, "c.txt", "other side\n", "filtered-revision-other");
+    let head = &run.fixture.head;
+    let conflicting = run.commit_with(head, "c.txt", "other side\n", "filtered-revision-other");
     let (dispatched, plan) = repair_at(&mut run, &conflicting);
     let mut process = Process::new();
     context!(run, process)
@@ -2604,9 +2621,8 @@ fn a_path_under_a_filter_is_refused_before_a_manifest_that_cannot_be_read() {
 
     let mut run = Run::started("filter-before-the-manifest");
     let mut process = Process::new();
-    let head = run.fixture.head.clone();
     run.fixture.head = run.commit_with(
-        &head,
+        &run.fixture.head,
         RESOLUTION_MANIFEST,
         "application data\n",
         "unreadable-tracks",
@@ -3006,9 +3022,8 @@ fn a_repository_in_a_directory_the_manifest_displaces_is_refused() {
         ("displaced-pointer-repair", true, true, true),
     ] {
         let mut run = Run::started(case);
-        let head = run.fixture.head.clone();
         let mut base = run.commit_with(
-            &head,
+            &run.fixture.head,
             &format!("{DIRECTORY}/a.txt"),
             "application data\n",
             &format!("{case}-tracks"),
@@ -3026,16 +3041,13 @@ fn a_repository_in_a_directory_the_manifest_displaces_is_refused() {
             .expect("the attempt starts");
         let place = dispatched.worktree.join(DIRECTORY);
         remove_file(&place.join("a.txt"));
-        let repository = if outside {
-            run.fixture.root.join("outside")
-        } else {
-            place.clone()
-        };
+        let beside_the_run = outside.then(|| run.fixture.root.join("outside"));
+        let repository = beside_the_run.as_deref().unwrap_or(&place);
         if committed {
-            leave_a_repository_with_one_commit(&repository);
+            leave_a_repository_with_one_commit(repository);
         } else {
             write_file(&repository.join("inner.txt"), b"in no commit\n");
-            git(&repository, &["init", "-q"]);
+            git(repository, &["init", "-q"]);
         }
         if outside {
             let pointer = format!("gitdir: {}\n", repository.join(".git").display());
@@ -3101,12 +3113,11 @@ fn a_filter_a_declared_deletion_uncovers_never_starts_in_the_staging() {
     ] {
         let mut run = Run::started(case);
         let mut process = Process::new();
-        let head = run.fixture.head.clone();
         let inner = format!("{directory}/.gitattributes");
         let file = format!("{directory}/a.txt");
         let rooted = format!("{file} filter=planted\n");
         let ancestor = run.commit_changing(
-            &head,
+            &run.fixture.head,
             &[
                 (".gitattributes", Some(rooted.as_str())),
                 (inner.as_str(), Some("a.txt -filter\n")),
