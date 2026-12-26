@@ -4,8 +4,9 @@
 )]
 #![forbid(clippy::disallowed_macros)]
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 
@@ -138,8 +139,54 @@ pub enum MountExclusion {
     RepositoryRoot,
     AuthoritativeGit,
     PrivateRoot,
+    PrivateEntry(&'static str),
     CredentialLocation,
+    /// A link's own place on the way to a withheld path, or a folder that this way leaves again
+    /// through `..`, with the words of that path's exclusion. It refuses a source that is this
+    /// place or contains it, and none that lies inside it.
+    LinkTo(&'static str),
 }
+
+/// The names the program keeps directly in the private root, each with the words that refuse a
+/// mount reaching it. Where the program follows a link at such a name, what it leads to lies
+/// outside the private root's own entry. At `workspaces` it refuses a link; the name is here so
+/// that the rule has no exception. A new name the program keeps there belongs in this list.
+const PRIVATE_ENTRIES: &[(&str, &str)] = &[
+    (
+        "runs",
+        "the directory the private root's `runs` names, which holds every run's private half",
+    ),
+    (
+        "workspaces",
+        "the directory the private root's `workspaces` names, which holds every run's worktrees",
+    ),
+    (
+        "containers",
+        "the directory the private root's `containers` names, which holds every container's intent",
+    ),
+    (
+        super::census::VIEWS_DIR,
+        "the directory the private root's `views` names, which holds every container's Git view",
+    ),
+    (
+        "git",
+        "the directory the private root's `git` names, which holds the settings the engine gives \
+         to Git",
+    ),
+    (
+        crate::config::MACHINE_SETTINGS,
+        "the file the private root's `upstroke.toml` names, which holds the operator's settings \
+         for every repository",
+    ),
+    (
+        "pools.toml",
+        "the file the private root's `pools.toml` names, which holds the operator's pools",
+    ),
+    (
+        "capacity",
+        "the directory the private root's `capacity` names, which holds the capacity state",
+    ),
+];
 
 impl MountExclusion {
     #[must_use]
@@ -153,6 +200,7 @@ impl MountExclusion {
                 "the private root, which holds every run's private artifacts, worktrees and \
                  container intents (DESIGN.md:400)"
             }
+            Self::PrivateEntry(text) | Self::LinkTo(text) => text,
             Self::CredentialLocation => {
                 "a host credential location; a per-agent credential volume is the only \
                  credential channel into a container"
@@ -209,30 +257,90 @@ impl MountContext {
                 ),
             });
         }
-        let mut excluded = vec![
-            (MountExclusion::RepositoryRoot, root),
-            (
-                MountExclusion::AuthoritativeGit,
-                canonical_spelling(git.git_dir),
-            ),
-            (
-                MountExclusion::AuthoritativeGit,
-                canonical_spelling(git.common_dir),
-            ),
-            (
-                MountExclusion::PrivateRoot,
-                canonical_spelling(private_root),
-            ),
-        ];
-        for location in credential_locations {
-            excluded.push((
-                MountExclusion::CredentialLocation,
-                canonical_spelling(location),
-            ));
+        Self {
+            excluded: Some(vec![(MountExclusion::RepositoryRoot, root)]),
         }
-        Ok(Self {
-            excluded: Some(excluded),
-        })
+        // As it was given, because the resolved root names no link on the way to it.
+        .withholding(MountExclusion::RepositoryRoot, &[repo_root])?
+        // The program follows a link at each of these two names, so what it leads to lies outside
+        // the repository's own entry.
+        .withholding(
+            MountExclusion::PrivateEntry(
+                "the file the checkout's `upstroke.toml` names, which holds the settings and gate \
+                 commands of its runs",
+            ),
+            &[repo_root.join("upstroke.toml")],
+        )?
+        .withholding(
+            MountExclusion::PrivateEntry(
+                "the directory the checkout's `.upstroke/runs` names, which holds every run's \
+                 event log",
+            ),
+            &[crate::rundir::runs_root(repo_root)],
+        )?
+        .withholding(
+            MountExclusion::AuthoritativeGit,
+            &[git.git_dir, git.common_dir],
+        )?
+        .withholding_private_root(private_root)?
+        .withholding(MountExclusion::CredentialLocation, credential_locations)
+    }
+
+    /// Adds the entries of `private_root` and then those of each name the program keeps in it
+    /// ([`PRIVATE_ENTRIES`]), as [`Self::withholding`] does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::withholding`], for `private_root` or for one of these names.
+    pub(crate) fn withholding_private_root(
+        self,
+        private_root: &Path,
+    ) -> Result<Self, UpstrokeError> {
+        PRIVATE_ENTRIES.iter().try_fold(
+            self.withholding(MountExclusion::PrivateRoot, &[private_root])?,
+            |context, &(name, text)| {
+                context.withholding(
+                    MountExclusion::PrivateEntry(text),
+                    &[private_root.join(name)],
+                )
+            },
+        )
+    }
+
+    /// Adds an entry for each place of each of `paths` ([`places_of`]) to a bound context, after
+    /// the entries it has: of `exclusion` for a place the path resolves to, and of
+    /// [`MountExclusion::LinkTo`] with the words of `exclusion` for a link's own place or a folder
+    /// that is left again through `..`. A context that is not bound stays so and looks at nothing:
+    /// it accepts no mount at all.
+    ///
+    /// # Errors
+    ///
+    /// [`UpstrokeError::Refused`] when the way to one of `paths` cannot be followed to its end, so
+    /// that a way that is known only in part never reads as a whole one.
+    pub(crate) fn withholding(
+        mut self,
+        exclusion: MountExclusion,
+        paths: &[impl AsRef<Path>],
+    ) -> Result<Self, UpstrokeError> {
+        if let Some(excluded) = &mut self.excluded {
+            for path in paths {
+                let path = path.as_ref();
+                let places = places_of(path).map_err(|(place, reason)| UpstrokeError::Refused {
+                    message: format!(
+                        "[runner] mounts are configured, and `{}` {reason}. It lies on the way to \
+                         `{}`, {}. So whether a mount reaches that path cannot be decided",
+                        place.display(),
+                        path.display(),
+                        exclusion.describe()
+                    ),
+                })?;
+                excluded.extend(places.into_iter().map(|place| match place {
+                    Place::Resolved(path) => (exclusion, path),
+                    Place::Link(path) => (MountExclusion::LinkTo(exclusion.describe()), path),
+                }));
+            }
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -268,6 +376,170 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
     locations
 }
 
+/// How many links [`places_of`] follows for one path, which also ends a loop. The next link is an
+/// error. It is more than Linux, macOS or Windows follows at once, but a program that opens a path
+/// in two steps gets through more, so the walk doesn't pass over what lies behind that link.
+const FOLLOWED_LINKS: usize = 64;
+
+/// One place of a withheld path ([`places_of`]).
+#[derive(PartialEq, Eq)]
+enum Place {
+    /// Where the path resolves to, or where the way there ends.
+    Resolved(PathBuf),
+    /// The own place of a link on the way there, or a folder that the way leaves again through
+    /// `..`.
+    Link(PathBuf),
+}
+
+/// One part of the way that [`places_of`] still has to go. It is owned, because the text of a link
+/// is gone before the way through it ends.
+enum Part {
+    /// A prefix or the root, where an absolute path starts.
+    Start(OsString),
+    /// `..`
+    Up,
+    Name(OsString),
+}
+
+impl Part {
+    fn spelled(&self) -> &OsStr {
+        match self {
+            Self::Start(text) | Self::Name(text) => text,
+            Self::Up => OsStr::new(".."),
+        }
+    }
+}
+
+/// The parts of `path` from the last to the first, without `.`, which leads nowhere.
+fn parts_from_the_last(path: &Path) -> impl Iterator<Item = Part> {
+    path.components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Prefix(_) | Component::RootDir => {
+                Some(Part::Start(component.as_os_str().to_os_string()))
+            }
+            Component::CurDir => None,
+            Component::ParentDir => Some(Part::Up),
+            Component::Normal(name) => Some(Part::Name(name.to_os_string())),
+        })
+}
+
+/// Every place of one withheld path, each once of its kind: where the path resolves to today, then
+/// in the order of the way there the own place of each link and each folder that the way leaves
+/// again through `..`, then where the way ends, whether or not anything is there.
+///
+/// Whoever can write what the path resolves to, or create the file at a missing end, chooses what
+/// the host reads at `path`. So does whoever can replace one of those links or folders, which takes
+/// write access to the folder that holds it: a source inside what the link leads to, or inside the
+/// folder that is left, doesn't give that.
+///
+/// The walk goes one name at a time and asks only about the folder it has reached and the next
+/// name. The system limits the length of one path it is asked about, and not of a way that it goes
+/// itself, so it still opens a path whose links would make one that is too long to ask about.
+///
+/// At each name the walk records a place at or below the folder it stands in, or returns an error.
+///
+/// # Errors
+///
+/// The place where the walk can't go on and the reason, because what lies behind that place is not
+/// known: it can't be looked at, it is one link more than [`FOLLOWED_LINKS`], the way goes back
+/// through `..` from a name that isn't there or is no directory, or, on Windows, from a link's text.
+/// That nothing is at a place is no error by itself: when only names are to come, the way ends
+/// there.
+fn places_of(path: &Path) -> Result<Vec<Place>, (PathBuf, String)> {
+    let mut places = vec![Place::Resolved(canonical_spelling(path))];
+    let mut give = |place: Place| {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    };
+    let unseen = |error: io::Error| format!("cannot be looked at ({error})");
+    let start = std::path::absolute(path).map_err(|error| (path.to_path_buf(), unseen(error)))?;
+    // The next part is the last of these.
+    let mut to_come: Vec<Part> = parts_from_the_last(&start).collect();
+    let mut reached = PathBuf::new();
+    let mut followed = 0;
+    while let Some(part) = to_come.pop() {
+        let name = match part {
+            Part::Start(text) => {
+                reached.push(text);
+                continue;
+            }
+            Part::Up => {
+                // The root has no folder above it, and `..` stays there.
+                if reached.parent().is_some() {
+                    give(Place::Link(canonical_spelling(&reached)));
+                    reached.pop();
+                }
+                continue;
+            }
+            Part::Name(name) => name,
+        };
+        let next = reached.join(&name);
+        let place = || canonical_spelling(&reached).join(&name);
+        let kind = match std::fs::symlink_metadata(&next) {
+            Ok(metadata) => Some(metadata.file_type()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err((place(), unseen(error))),
+        };
+        match kind {
+            Some(kind) if kind.is_symlink() => {
+                if followed == FOLLOWED_LINKS {
+                    return Err((
+                        place(),
+                        format!(
+                            "is one link more than the {FOLLOWED_LINKS} this check follows on one \
+                             way"
+                        ),
+                    ));
+                }
+                followed += 1;
+                give(Place::Link(place()));
+                let text = next.read_link().map_err(|error| (place(), unseen(error)))?;
+                // Windows may take `..` off the text before it follows anything.
+                if cfg!(windows) && text.components().any(|part| part == Component::ParentDir) {
+                    return Err((
+                        place(),
+                        "is a link whose text goes back through `..`, which this check does not \
+                         follow on Windows; give the link a full path"
+                            .to_owned(),
+                    ));
+                }
+                to_come.extend(parts_from_the_last(&text));
+            }
+            Some(kind) if kind.is_dir() || to_come.is_empty() => reached = next,
+            // Names alone stay below this place. `..` leaves it for one that isn't known yet.
+            _ if to_come.iter().any(|part| matches!(part, Part::Up)) => {
+                let what = if kind.is_some() {
+                    "is no directory"
+                } else {
+                    "is not there"
+                };
+                return Err((
+                    place(),
+                    format!("{what}, and the way goes back from it through `..`"),
+                ));
+            }
+            // Nothing is there, or nothing that the rest of the way could go through.
+            _ => {
+                let mut end = place();
+                end.extend(to_come.iter().rev().map(Part::spelled));
+                give(Place::Resolved(end));
+                return Ok(places);
+            }
+        }
+    }
+    give(Place::Resolved(canonical_spelling(&reached)));
+    Ok(places)
+}
+
 #[must_use]
 pub fn canonical_spelling(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -292,13 +564,29 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path).map(without_verbatim_disk_prefix)
 }
 
+/// Takes `\\?\` off a path on a drive letter and leaves any other path as it is. It reads the
+/// path's own UTF-16 units, because a name on Windows need not be valid Unicode, and a withheld
+/// path that kept its prefix would match no mount of a directory above it.
 #[cfg(windows)]
 fn without_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
-    let plain = path
-        .to_str()
-        .and_then(|spelled| spelled.strip_prefix(r"\\?\"))
-        .filter(|rest| is_drive_absolute(rest))
-        .map(PathBuf::from);
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    const BACKSLASH: u16 = 0x5C;
+    const QUESTION_MARK: u16 = 0x3F;
+    const COLON: u16 = 0x3A;
+
+    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let plain = units
+        .strip_prefix(&[BACKSLASH, BACKSLASH, QUESTION_MARK, BACKSLASH])
+        .filter(|rest| {
+            matches!(
+                rest,
+                [letter, COLON, BACKSLASH, ..]
+                    if u8::try_from(*letter).is_ok_and(|letter| letter.is_ascii_alphabetic())
+            )
+        })
+        .map(|rest| PathBuf::from(OsString::from_wide(rest)));
     plain.unwrap_or(path)
 }
 
@@ -337,6 +625,10 @@ pub fn refuse_excluded(
     excluded: &[(MountExclusion, PathBuf)],
 ) -> Result<(), String> {
     for (category, path) in excluded {
+        // A source inside a link's own place can't replace the link.
+        if matches!(category, MountExclusion::LinkTo(_)) && !path.starts_with(source) {
+            continue;
+        }
         if let Some(relation) = overlap(source, path) {
             return Err(format!(
                 "its source {relation} `{}`, {}",

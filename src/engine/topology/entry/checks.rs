@@ -8,9 +8,10 @@ use crate::error::UpstrokeError;
 use crate::events::{self, GateSummary, RunOutcome};
 use crate::gates::{self, ShellGate, ShellKind};
 use crate::ir::Plan;
-use crate::rundir::RunPaths;
+use crate::rundir::{self, RunPaths};
 use crate::runner::container::resolve::{
-    MountContext, RepositoryGit, mount_label, refuse_excluded, refuse_recorded_targets,
+    MountContext, MountExclusion, RepositoryGit, canonical, mount_label, refuse_excluded,
+    refuse_recorded_targets,
 };
 use crate::topology::events::RunStarted4;
 use crate::topology::fold::FrozenInputs;
@@ -268,7 +269,7 @@ pub(super) fn refuse_withheld_recorded_mounts(
     Ok(())
 }
 
-fn checkout_mount_context(
+pub(super) fn checkout_mount_context(
     repo_root: &Path,
     private_root: &Path,
 ) -> Result<MountContext, UpstrokeError> {
@@ -279,14 +280,84 @@ fn checkout_mount_context(
         &git_dir,
         std::env::var_os(crate::workspace_manager::COMMON_DIR).as_deref(),
     )?;
-    MountContext::bind(
+    // From the folder Git gave its answer for.
+    let spelled_git = spelled_git_paths(
+        workspace.root(),
+        &git_dir,
+        std::env::var_os("GIT_DIR").as_deref(),
+    )?;
+    // The program follows a link in `runs`, so what it leads to is a run's private half that lies
+    // outside every entry the context has.
+    let linked_runs = linked_entries(&private_root.join("runs"))?;
+    let mut context = MountContext::bind(
         repo_root,
         RepositoryGit {
             git_dir: &git_dir,
             common_dir: &common_dir,
         },
         private_root,
-    )
+    )?
+    // Git's answer has every link resolved, so it names none of those on the way to it.
+    .withholding(MountExclusion::AuthoritativeGit, &spelled_git)?
+    .withholding(LINKED_RUN, &linked_runs)?;
+    // A resumed run gives its private root resolved, as its record holds it, while the program
+    // reads the operator's settings by today's spelling, which may go through links.
+    let todays_root = rundir::default_private_root();
+    if todays_root != private_root {
+        let linked_runs = linked_entries(&todays_root.join("runs"))?;
+        context = context
+            .withholding_private_root(&todays_root)?
+            .withholding(LINKED_RUN, &linked_runs)?;
+    }
+    // The program reads a run's event log through a link in the checkout's own `runs` too.
+    let linked_logs = linked_entries(&rundir::runs_root(repo_root))?;
+    context.withholding(LINKED_EVENT_LOG, &linked_logs)
+}
+
+const LINKED_RUN: MountExclusion = MountExclusion::PrivateEntry(
+    "a run's private half, which a link in the private root's `runs` names",
+);
+
+const LINKED_EVENT_LOG: MountExclusion = MountExclusion::PrivateEntry(
+    "a run's event log, which a link in the checkout's `.upstroke/runs` names",
+);
+
+/// The paths of the direct entries of `directory` that are links, by the listing's own file type,
+/// which follows nothing and counts a Windows junction as a link.
+///
+/// A directory that does not exist has no entries, and an entry that vanishes during the listing
+/// counts as none.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Io`] for `directory` when it cannot be listed to its end, or for an entry
+/// whose type cannot be read, so that a partial listing never reads as a complete one.
+fn linked_entries(directory: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
+    let unlisted = |source| UpstrokeError::Io {
+        path: directory.to_path_buf(),
+        source,
+    };
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(unlisted(error)),
+    };
+    let mut links = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(unlisted)?;
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => links.push(entry.path()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(UpstrokeError::Io {
+                    path: entry.path(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(links)
 }
 
 pub(super) fn effective_common_dir(
@@ -306,6 +377,119 @@ pub(super) fn effective_common_dir(
             source,
         }),
     }
+}
+
+/// The way from `start` to Git's directory as the checkout spells it: the pointer Git follows and
+/// the path that pointer gives. `git_dir` is Git's own answer, which names no link on the way, and
+/// `inherited` is the value of `GIT_DIR`, which Git takes instead of looking for a `.git`.
+///
+/// # Errors
+///
+/// [`UpstrokeError::Io`] for a path that cannot be resolved, examined or read.
+/// [`UpstrokeError::Refused`] for a pointer whose text gives no path, and when no pointer leads to
+/// Git's answer, so that a way that was not found never reads as one without links.
+pub(super) fn spelled_git_paths(
+    start: &Path,
+    git_dir: &Path,
+    inherited: Option<&std::ffi::OsStr>,
+) -> Result<[PathBuf; 2], UpstrokeError> {
+    let resolve = |path: &Path| {
+        canonical(path).map_err(|source| UpstrokeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let start = resolve(start)?;
+    let answer = resolve(git_dir)?;
+    let pointers: Vec<PathBuf> = match inherited {
+        Some(value) => vec![start.join(value)],
+        None => start
+            .ancestors()
+            .map(|folder| folder.join(".git"))
+            .collect(),
+    };
+    for pointer in pointers {
+        let Some(path) = pointed_path(&pointer)? else {
+            continue;
+        };
+        // A path that does not resolve is not Git's answer, which does.
+        if canonical(&path).is_ok_and(|resolved| resolved == answer) {
+            return Ok([pointer, path]);
+        }
+    }
+    let missed = if inherited.is_some() {
+        "the inherited `GIT_DIR` does not lead to it"
+    } else {
+        "no `.git` in that folder or one above it leads to it"
+    };
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "from {} Git answers with the directory {}, and {missed}, so the links on the way \
+             there are not known and whether a mount holds one cannot be decided",
+            start.display(),
+            answer.display()
+        ),
+    })
+}
+
+/// The path that `pointer` gives for Git's directory, as it is spelled: the pointer itself where it
+/// is a folder, and what its text names where it is a file. `None` where nothing is there, or
+/// something that is neither, which Git passes over as well.
+fn pointed_path(pointer: &Path) -> Result<Option<PathBuf>, UpstrokeError> {
+    let unread = |source| UpstrokeError::Io {
+        path: pointer.to_path_buf(),
+        source,
+    };
+    let kind = match std::fs::metadata(pointer) {
+        Ok(metadata) => metadata.file_type(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unread(error)),
+    };
+    if kind.is_dir() {
+        return Ok(Some(pointer.to_path_buf()));
+    }
+    if !kind.is_file() {
+        return Ok(None);
+    }
+    let bytes = crate::util::read_file_bounded(pointer).map_err(unread)?;
+    let Some(mut text) = bytes.strip_prefix(b"gitdir: ") else {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "{} is to name Git's directory, and it does not begin with `gitdir: `",
+                pointer.display()
+            ),
+        });
+    };
+    while let [rest @ .., b'\n' | b'\r'] = text {
+        text = rest;
+    }
+    let named = path_of_bytes(text).map_err(|error| UpstrokeError::Refused {
+        message: format!(
+            "{} is to name Git's directory, and its text is not valid UTF-8: {error}",
+            pointer.display()
+        ),
+    })?;
+    // Git reads a relative text from the folder the pointer stands in, also where the pointer is a
+    // link to a file elsewhere.
+    Ok(Some(match pointer.parent() {
+        Some(folder) => folder.join(named),
+        None => named,
+    }))
+}
+
+/// The path these bytes spell. On Unix that is any bytes. Elsewhere it has to be UTF-8, because a
+/// lossy reading would name another path.
+#[cfg(unix)]
+fn path_of_bytes(bytes: &[u8]) -> Result<PathBuf, std::str::Utf8Error> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// See the Unix half.
+#[cfg(not(unix))]
+fn path_of_bytes(bytes: &[u8]) -> Result<PathBuf, std::str::Utf8Error> {
+    std::str::from_utf8(bytes).map(PathBuf::from)
 }
 
 pub(super) fn refuse_unshareable_width(

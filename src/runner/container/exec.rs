@@ -296,6 +296,9 @@ impl Reached {
     };
 }
 
+/// Makes the list a configured mount is checked against, as the host is at that moment.
+pub(crate) type MountCheck = Box<dyn Fn() -> Result<MountContext, UpstrokeError> + Send + Sync>;
+
 // `hooks` is the one lock this runner owns, and it exists only when a
 // runner-level observer was installed: a caller then holds it for the whole
 // invocation (launch, supervision, release), so callers on one runner wait their
@@ -312,6 +315,7 @@ pub struct ContainerRunner {
     layout: BoundaryLayout,
     confinement: Confinement,
     mount_exclusions: Vec<(MountExclusion, PathBuf)>,
+    mount_check: Option<MountCheck>,
     settings_directory: PathBuf,
     user: Option<ContainerUser>,
     runtime: Box<dyn ContainerRuntime>,
@@ -499,6 +503,7 @@ impl ContainerRunner {
             layout,
             confinement,
             mount_exclusions,
+            mount_check: None,
             settings_directory,
             user,
             runtime,
@@ -522,6 +527,14 @@ impl ContainerRunner {
     #[must_use]
     pub fn also_withholding(mut self, category: Withheld, path: impl Into<PathBuf>) -> Self {
         self.confinement = self.confinement.withholding(category, path);
+        self
+    }
+
+    /// Has each container's configured mounts checked against what `check` finds just before that
+    /// container is planned. A runner without it accepts no configured mount.
+    #[must_use]
+    pub(crate) fn with_mount_check(mut self, check: MountCheck) -> Self {
+        self.mount_check = Some(check);
         self
     }
 
@@ -716,11 +729,26 @@ impl ContainerRunner {
         };
         refuse_recorded_targets(&self.policy.mounts)
             .map_err(|(mount, reason)| refused(mount, reason))?;
+        // Made anew for each container, because the host may have changed since the last one.
+        let fresh = match &self.mount_check {
+            Some(check) if !self.policy.mounts.is_empty() => Some(check()?),
+            _ => None,
+        };
         let forced = forces_configured_mounts_read_only(role);
         let mut configured = Vec::with_capacity(self.policy.mounts.len());
         for mount in &self.policy.mounts {
             recheck_recorded_source(mount).map_err(|reason| refused(mount, reason))?;
             refuse_excluded(Path::new(&mount.source), &self.mount_exclusions)
+                .map_err(|reason| refused(mount, reason))?;
+            let Some(context) = fresh.as_ref().filter(|context| context.is_bound()) else {
+                return Err(refused(
+                    mount,
+                    "no check of the checkout was given to this runner, so no configured mount is \
+                     accepted"
+                        .to_owned(),
+                ));
+            };
+            refuse_excluded(Path::new(&mount.source), context.excluded())
                 .map_err(|reason| refused(mount, reason))?;
             if let Some(clash) = own
                 .iter()
