@@ -401,21 +401,23 @@ fn look_at(
     // Systems refuse a name with different errors, and give the same ones for other reasons. A path
     // that is too long is refused though each name in it is a good one: an entry can be there, and
     // a program finds it from a folder on the way. So the last name has to be refused in the same
-    // way at the top of the checkout too, where the path to it is short. That tells nothing when
-    // the checkout itself cannot be looked up. A listed entry is neither missing nor a name that no
+    // way at the top of the checkout too, and a path to the checkout that is as long has to work.
+    // If not, its length can be the reason. A listed entry is neither missing nor a name that no
     // system takes, whatever its lookup says. That, and every other error, such as one of the disk
     // or a refused access, stays an error.
     let number = error
         .raw_os_error()
         .filter(|number| NAME_REFUSED.contains(number));
-    let refused_at_the_top = |last: &OsStr| {
+    let refused_for_itself = |last: &OsStr| {
+        let mut as_long = checkout.join("").into_os_string();
+        as_long.push("./".repeat(last.len() / 2));
+        if last.len() % 2 != 0 {
+            as_long.push(".");
+        }
         lookup(&checkout.join(last)).is_err_and(|refusal| refusal.raw_os_error() == number)
+            && lookup(Path::new(&as_long)).is_ok()
     };
-    if !listed
-        && number.is_some()
-        && name.file_name().is_some_and(refused_at_the_top)
-        && lookup(checkout).is_ok()
-    {
+    if !listed && number.is_some() && name.file_name().is_some_and(refused_for_itself) {
         return Ok(LookedAt::NoSuchName);
     }
     Err(UpstrokeError::Io {
@@ -2930,6 +2932,63 @@ mod tests {
                 "{case}: {asked:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_good_name_that_is_too_long_behind_the_checkout_fails_the_change() {
+        let tree = scratch("links-long-checkout");
+        let short = fs::canonicalize(tree.path()).expect("a path without a link");
+        let most = TARGET_BYTES + 1; // `PATH_MAX`, with the zero at its end
+        let mut long = short.clone();
+        while long.as_os_str().len() < most - 302 {
+            long.push("c".repeat(100));
+        }
+        long.push("c".repeat(most - 101 - long.as_os_str().len()));
+        write_file(&long.join("file.txt"), b"in the change\n");
+
+        let (missing, no_such_name) = (Some(LookedAt::Nothing), Some(LookedAt::NoSuchName));
+        for (checkout, way, length, expected) in [
+            (&short, "", 255, missing),
+            (&short, "", 256, no_such_name),
+            (&short, "", 257, no_such_name),
+            (&short, "d/".repeat(most).as_str(), 255, None),
+            (&short, "d/".repeat(most).as_str(), 256, no_such_name),
+            (&long, "", 98, missing),
+            (&long, "", 99, None),
+            (&long, "", 255, None),
+            (&long, "", 256, None),
+            (&long, "d/", 96, missing),
+            (&long, "d/", 97, None),
+            (&long, "d/", 99, None),
+            (&long, "d/", 256, None),
+        ] {
+            let case = format!("{} and {length} bytes, {expected:?}", way.len());
+            let name = way.to_owned() + &"n".repeat(length);
+            let asked = RefCell::new(PathBuf::new());
+            let found = look_at(checkout, Path::new(&name), false, |path: &Path| {
+                asked.replace(path.to_path_buf());
+                kind_at(path)
+            });
+            let Some(expected) = expected else {
+                assert_refused_at(found, &checkout.join(&name), &case);
+                continue;
+            };
+            assert_eq!(found.expect(&case), expected, "{case}");
+            if expected == LookedAt::NoSuchName {
+                let dots = "./".repeat(128) + if length == 257 { "." } else { "" };
+                assert_eq!(asked.take().as_os_str(), short.join(dots).as_os_str());
+            }
+        }
+
+        let name = "n".repeat(150);
+        let expected =
+            format!("not run, because a path in its checkout is too long to look at: \"{name}\"");
+        let failed = found(&long, &paths(&[&name])).expect("whether it is gone is not known");
+        assert_eq!(failed.summary, expected);
+        link_directory(Path::new(&name), &long.join("older"));
+        let failed = found(&long, &paths(&["file.txt"])).expect("the way is not known");
+        assert_eq!(failed.summary, expected);
     }
 
     // The names of this file system can be longer than a path the system takes.
