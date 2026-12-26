@@ -413,6 +413,11 @@ fn the_default_root_check_judges_the_path_the_root_will_resolve_to() {
     private_roots::run_the_default_root_check_judges_the_path_the_root_will_resolve_to();
 }
 
+#[test]
+fn an_amended_resume_never_goes_on_with_another_run() {
+    private_roots::run_an_amended_resume_never_goes_on_with_another_run();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_schema_4_report_counts_every_integration_review_once() {

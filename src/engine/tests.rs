@@ -131,7 +131,9 @@ fn resume_with(
 /// A test of the public function calls [`public_resume_harness`].
 fn resume_harness(opts: &ResumeOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
     let mut looked_up = opts.clone();
-    looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    if opts.composed_from.is_none() {
+        looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    }
     super::resume::resume_harness_where_recorded(&looked_up, harness)
 }
 

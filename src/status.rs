@@ -64,7 +64,7 @@ fn husk_answer(repo_root: &Path, wanted: &str) -> Option<UpstrokeError> {
             message: format!(
                 "run `{husk_id}` never recorded a committed run_started. No home folder is set as \
                  an absolute path, so upstroke has no private folder to compare it with. Set HOME \
-                 and ask again."
+                 (on Windows USERPROFILE) and ask again."
             ),
         });
     };

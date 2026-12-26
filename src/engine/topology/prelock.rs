@@ -214,7 +214,8 @@ pub fn home_private_root() -> Result<PathBuf, UpstrokeError> {
 /// refused in words of its own there. After those,
 /// [`UpstrokeError::Refused`] when the run recorded another folder than today's
 /// home gives, and [`UpstrokeError::Io`] when the links of today's folder cannot
-/// be resolved for another reason than that it does not exist.
+/// be resolved for another reason than that it does not exist, or when its drive
+/// or network share is away.
 pub fn under_todays_home(
     opts: &ResumeOptions,
 ) -> Result<(ResumeOptions, Option<RootDerived>), UpstrokeError> {
@@ -274,7 +275,8 @@ fn under_home_root(
 /// First what the log of an older run is refused for. After that,
 /// [`UpstrokeError::Refused`] when the run recorded another folder than `given`,
 /// and [`UpstrokeError::Io`] when the links of `given` cannot be resolved for
-/// another reason than that it does not exist.
+/// another reason than that it does not exist, or when its drive or network share
+/// is away.
 pub fn older_run_under_given_root(
     opts: &ResumeOptions,
     given: &Path,
@@ -327,7 +329,7 @@ fn older_opening_record(opts: &ResumeOptions) -> Result<(String, RunStarted), Up
 ///
 /// [`UpstrokeError::Refused`] for every other recorded path, and
 /// [`UpstrokeError::Io`] when resolving `home_root` fails for another reason
-/// than that it does not exist.
+/// than that it does not exist, or when its drive or network share is away.
 fn recorded_root_in_home(
     run_id: &str,
     private_dir: &Path,
@@ -363,7 +365,8 @@ fn recorded_root_in_home(
 /// What `refusal` answers for every other recorded path. It is given the
 /// recorded root, or the whole `private_dir` when that does not end in `runs`
 /// and the run's id. [`UpstrokeError::Io`] when resolving `other` fails for
-/// another reason than that it does not exist.
+/// another reason than that it does not exist, or when its drive or network share
+/// is away.
 fn accepted_root(
     run_id: &str,
     private_dir: &Path,
@@ -418,7 +421,7 @@ pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool,
 
 /// For a `path` that was not found: the path with the links above it resolved, when nothing stands
 /// there. A link that leads nowhere, at `path` or above it, answers "not found" as well, and its
-/// target may be away for the moment only.
+/// target may be away for the moment only. So may the drive or network share that `path` lies on.
 ///
 /// An ending such as `/` or `/.` is dropped first. With it the look would follow a link at `path`,
 /// and the walk upwards would pass that link by. A path with neither a root nor a drive starts at
@@ -426,7 +429,8 @@ pub(super) fn is_resolved_form_of(recorded: &Path, other: &Path) -> Result<bool,
 ///
 /// # Errors
 ///
-/// [`UpstrokeError::Io`] with the path of such a link, or of a place that cannot be looked at.
+/// [`UpstrokeError::Io`] with the path of such a link, drive or share, or of a place that cannot be
+/// looked at.
 pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
     let failed = |at: &Path, source| UpstrokeError::Io {
         path: at.to_path_buf(),
@@ -435,6 +439,8 @@ pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
     let start = if path.as_os_str().is_empty() { "" } else { "." };
     let path: PathBuf = Path::new(start).join(path).components().collect();
     for place in path.ancestors() {
+        // The root, drive or share of the path. When it isn't found either, it is away.
+        let top = place.parent().is_none() && !place.as_os_str().is_empty();
         match std::fs::symlink_metadata(place) {
             Ok(_) => {
                 let standing =
@@ -442,7 +448,7 @@ pub(super) fn nothing_stands_at(path: &Path) -> Result<PathBuf, UpstrokeError> {
                 let missing: PathBuf = path.components().skip(place.components().count()).collect();
                 return Ok(standing.join(missing));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !top => {}
             Err(source) => return Err(failed(place, source)),
         }
     }

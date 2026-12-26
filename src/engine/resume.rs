@@ -67,11 +67,14 @@ pub fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
 ) -> Result<RunReport, UpstrokeError> {
-    // The typed id is looked up once, here. The beginning of an id can lead to another run when the
-    // checkout changes between two lookups, and a refusal would then speak of that run.
+    // An id is looked up once: for an amendment when the offer was read, otherwise here. The
+    // beginning of an id can lead to another run when the checkout changes between two lookups, and
+    // the resume or its refusal would then be about that run.
     // The caller's options stay as they are: this resume uses a copy that holds the full id.
     let mut looked_up = opts.clone();
-    looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    if opts.composed_from.is_none() {
+        looked_up.run_id = rundir::resolve_run_id(&opts.repo_root, &opts.run_id)?;
+    }
     let opts = &looked_up;
     let Some(given) = &opts.private_root else {
         let (opts, root) = super::topology::prelock::under_todays_home(opts)?;

@@ -115,8 +115,8 @@ pub struct ServeOptions {
 /// from the environment.
 pub fn default_serve_dir() -> Result<PathBuf, UpstrokeError> {
     let base = util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
-        message: "cannot determine default capacity serve directory: neither HOME nor \
-                  USERPROFILE is set; pass --dir explicitly. Nothing was started"
+        message: "cannot determine default capacity serve directory: HOME (on Windows \
+                  USERPROFILE) holds no absolute path; pass --dir explicitly. Nothing was started"
             .to_owned(),
     })?;
     Ok(base.join("capacity").join("serve"))
@@ -1970,6 +1970,36 @@ mod tests {
             }
             (dir, socket) => panic!("unexpected default path mismatch: {dir:?} vs {socket:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_home_is_not_called_unset() {
+        let empty = std::ffi::OsStr::new("");
+        let child = crate::agent::proc::test_support::run_test_isolated(
+            "capacity_serve::tests::empty_home_child",
+            &[("HOME", empty), ("USERPROFILE", empty)],
+            std::time::Duration::from_secs(60),
+        );
+        assert!(
+            child.status.is_some_and(|status| status.success())
+                && child.stdout.contains("1 passed"),
+            "{child}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn empty_home_child() {
+        if std::env::var_os("HOME").is_none_or(|home| !home.is_empty()) {
+            return;
+        }
+        let refused = default_serve_dir().expect_err("an empty home gives no folder");
+        assert_refused_contains(
+            &refused,
+            "HOME (on Windows USERPROFILE) holds no absolute path;",
+        );
     }
 
     #[cfg(unix)]

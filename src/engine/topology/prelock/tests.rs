@@ -1156,7 +1156,7 @@ fn status_says_that_no_home_folder_is_set(tree: &HomeFolderTree) {
             format!(
                 "run `{STOPPED_RUN}` never recorded a committed run_started. No home folder is \
                  set as an absolute path, so upstroke has no private folder to compare it with. \
-                 Set HOME and ask again."
+                 Set HOME (on Windows USERPROFILE) and ask again."
             ),
             "the answer says why there is no more to say and what to do"
         ),
@@ -1768,6 +1768,39 @@ fn a_private_root_behind_a_link_that_leads_nowhere_is_an_io_error_and_not_anothe
             );
         }
     }
+}
+
+/// A drive that is away may be back soon, like the target of a link that leads nowhere.
+#[cfg(windows)]
+#[test]
+fn a_private_root_on_a_drive_that_is_away_is_an_io_error_and_not_another_folder() {
+    let missing = |place: &Path| {
+        std::fs::symlink_metadata(place)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let drive = ('A'..='Z')
+        .rev()
+        .map(|letter| format!("{letter}:\\"))
+        .find(|drive| missing(Path::new(drive)))
+        .expect("the premise: nothing stands behind some drive letter");
+    let given = PathBuf::from(format!("{drive}home\\.upstroke"));
+    let recorded = PathBuf::from(format!("\\\\?\\{drive}home\\.upstroke"));
+    assert!(
+        given.ancestors().all(missing) && given != recorded,
+        "the premise: nothing stands on the way up, and only the prefix differs"
+    );
+    let private_dir = recorded.join("runs").join(RECORDED_RUN);
+    match recorded_root_in_home(RECORDED_RUN, &private_dir, &given) {
+        Err(UpstrokeError::Io { path, .. }) => assert_eq!(path, Path::new(&drive)),
+        other => panic!("it was taken for another folder: {other:?}"),
+    }
+    assert!(
+        matches!(
+            nothing_stands_at(&private_dir),
+            Err(UpstrokeError::Io { .. })
+        ),
+        "the later looks name the drive too"
+    );
 }
 
 /// A root that does not exist cannot be resolved, but the links above it can, and a run of schema 4

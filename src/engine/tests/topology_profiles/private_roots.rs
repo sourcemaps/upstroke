@@ -645,3 +645,56 @@ pub(super) fn run_the_default_root_check_judges_the_path_the_root_will_resolve_t
         "the checks created nothing"
     );
 }
+
+/// The folder of the amended run is gone since the offer read it, and its id is the beginning of
+/// another run's.
+pub(super) fn run_an_amended_resume_never_goes_on_with_another_run() {
+    let (tree, repo) = temp_engine_repo("topology-amend-gone");
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let other = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(other.outcome(), RunOutcome::Parked, "{other:#?}");
+    until_released(&repo, &other.run_id);
+    let edit = tree.path().join("edit.md");
+    fs_write(
+        &edit,
+        "## Implement the widget\n<!-- upstroke: id=t1 depends= -->\nMake it of oak.\n",
+    )
+    .expect("the edit file");
+    let mut amended = resume_options(&repo, &other.run_id);
+    let applied = crate::amend::offer(&repo, &other.run_id, &edit)
+        .expect("the offer composes")
+        .apply_to("The widget is made of oak.".to_owned(), &mut amended);
+    assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+    // As an offer on a run that is gone by now left the options.
+    let gone = other
+        .run_id
+        .get(..other.run_id.len() - 1)
+        .expect("a run id is ASCII");
+    amended.run_id = gone.to_owned();
+    amended
+        .composed_from
+        .as_mut()
+        .expect("the offer hands on its run's record")
+        .run_id = gone.to_owned();
+    assert_eq!(
+        rundir::resolve_run_id(&repo, gone).expect("the premise: one run begins like this"),
+        other.run_id,
+        "the premise: a lookup leads to the other run"
+    );
+    let log = |run_id: &str| rundir::public_dir(&repo, run_id).join(rundir::EVENT_LOG);
+    let before = fs::read(log(&other.run_id)).expect("the other run's log");
+
+    let answer = public_resume_harness(&amended, &Harness::new(&source));
+
+    assert!(
+        fs::read(log(&other.run_id)).expect("the other run's log") == before,
+        "the amended resume of `{gone}` wrote in the log of `{}`",
+        other.run_id
+    );
+    match answer {
+        Err(UpstrokeError::Io { path, .. }) => assert_eq!(path, log(gone)),
+        answer => panic!("the missing log of `{gone}` was not named: {answer:?}"),
+    }
+}
