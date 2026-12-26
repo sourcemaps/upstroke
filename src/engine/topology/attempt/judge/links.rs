@@ -810,8 +810,9 @@ enum Way {
 /// name on the way as the system goes counts, a `..` after a name in any target on that way is
 /// enough, wherever the way leads.
 ///
-/// None of this is asked after the way has left the checkout. But a target is read whole where its
-/// link is met, so its length counts there, and on Windows a `..` in it behind another link.
+/// None of this is asked after the way has left the checkout. A target is still read whole where
+/// its link is met, by rules 2, 7 and 11 of "The link check", including the part that the way does
+/// not reach; under rule 11, a `..` behind another link counts only as that way reads the target.
 struct WayOut {
     /// The first name on the way that counts. On Windows, when there is none and the way leaves the
     /// checkout, the first one where nothing is. When there is none and the way does not leave the
