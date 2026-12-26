@@ -535,6 +535,25 @@ fn remove_file_if_present(path: &Path) -> Result<(), UpstrokeError> {
     }
 }
 
+/// `component` itself, when [`util::filename_component`] would return it
+/// unchanged. A name accepted here is a single path component, so joining it
+/// to a directory cannot leave that directory. A name `filename_component`
+/// would change is refused rather than rewritten, because two different names
+/// could otherwise become one file.
+fn checked_component(component: &str) -> Result<&str, UpstrokeError> {
+    if util::filename_component(component) == component {
+        Ok(component)
+    } else {
+        Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing the file name {component:?}: a name is 1 to 64 characters, each an \
+                 ASCII letter, a digit, a dot, a hyphen or an underscore, and not only dots \
+                 and hyphens"
+            ),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The run-directory, report, husk, and answer funnels
 // ---------------------------------------------------------------------------
