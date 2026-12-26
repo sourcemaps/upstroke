@@ -270,8 +270,8 @@ fn a_shell_probe_that_did_not_exit_zero_is_a_preflight_error_however_it_failed()
 #[cfg(windows)]
 pub(super) fn windows_program_search_dirs() -> Vec<PathBuf> {
     let windows_dir = PathBuf::from(
-        std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("windir"))
+        crate::util::test_ambient::env_var_os("SystemRoot")
+            .or_else(|| crate::util::test_ambient::env_var_os("windir"))
             .expect("a Windows host names its own directory"),
     );
     vec![
@@ -370,7 +370,8 @@ pub(super) fn shim_file_name(name: &str) -> String {
 
 pub(super) fn environment_on_path(dirs: &[&Path], pathext: Option<&str>) -> HostEnvironment {
     let case = KeyCase::current();
-    let mut base: Vec<(OsString, OsString)> = std::env::vars_os()
+    let mut base: Vec<(OsString, OsString)> = crate::util::test_ambient::env_vars_os()
+        .into_iter()
         .filter(|(name, _)| {
             !case.same_key(name, OsStr::new("PATH")) && !case.same_key(name, OsStr::new("PATHEXT"))
         })

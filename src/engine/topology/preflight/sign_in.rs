@@ -81,7 +81,7 @@ impl Account {
 }
 
 pub(in crate::engine) fn coordinator_environment(key: &str) -> Option<OsString> {
-    std::env::var_os(key)
+    crate::util::claude_oauth_token_env(key)
 }
 
 pub(in crate::engine::topology) fn refuse_unusable_profiles(

@@ -9,7 +9,7 @@ use super::*;
 /// Whether `program` is a file in one of the directories of this process's `PATH`.
 #[cfg(unix)]
 fn on_this_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| {
+    crate::util::test_ambient::env_var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
     })
 }
@@ -28,18 +28,19 @@ fn a_fake_cmd(tree: &ScratchTree) -> PathBuf {
 
 #[cfg(unix)]
 pub(super) fn run_recorded_shell_helper() {
-    let Some(repo) = std::env::var_os("UPSTROKE_RECORDED_SHELL_REPO") else {
+    let Some(repo) = crate::util::test_ambient::env_var_os("UPSTROKE_RECORDED_SHELL_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
     let config = PathBuf::from(
-        std::env::var_os("UPSTROKE_RECORDED_SHELL_CONFIG").expect("the helper's config"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_RECORDED_SHELL_CONFIG")
+            .expect("the helper's config"),
     );
     let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
         TOPOLOGY_STUB_EDIT,
         1,
     )));
-    match std::env::var("UPSTROKE_RECORDED_SHELL_MODE").as_deref() {
+    match crate::util::test_ambient::env_var("UPSTROKE_RECORDED_SHELL_MODE").as_deref() {
         Ok("create") => {
             let mut opts = topology_options(&repo);
             opts.config_path = Some(config);

@@ -304,9 +304,9 @@ fn sample_once(
         let argv = sampled_argv(site);
         let after = budget.mul_f64(f64::from(run + 1) / f64::from(SAMPLING_N + 1));
         let mut child = KillableGitChild::spawn(&path, &argv);
-        let deadline = std::time::Instant::now() + after;
+        let deadline = crate::util::test_ambient::instant_now() + after;
         let mut ran = None;
-        while std::time::Instant::now() < deadline {
+        while crate::util::test_ambient::instant_now() < deadline {
             if ran.is_none() {
                 ran = child.exited();
             }

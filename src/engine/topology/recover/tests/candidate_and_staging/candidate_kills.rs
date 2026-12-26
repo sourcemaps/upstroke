@@ -12,9 +12,10 @@ const CANDIDATE_SEQUENCE_KILL_CHILD: &str =
 
 pub(in super::super) fn run_candidate_sequence_kill_child() {
     let root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_ROOT").expect("the parent names the fixture root"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_ROOT")
+            .expect("the parent names the fixture root"),
     );
-    let at = match std::env::var("UPSTROKE_TEST_KILL_COORDINATE")
+    let at = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_COORDINATE")
         .expect("the parent names the coordinate")
         .as_str()
     {

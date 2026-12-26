@@ -359,8 +359,8 @@ impl OnceContended {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = std::sync::Arc::clone(&done);
         let writer = std::thread::spawn(move || {
-            let watchdog = std::time::Instant::now() + Duration::from_secs(60);
-            while std::time::Instant::now() < watchdog
+            let watchdog = crate::util::test_ambient::instant_now() + Duration::from_secs(60);
+            while crate::util::test_ambient::instant_now() < watchdog
                 && !stop.load(std::sync::atomic::Ordering::SeqCst)
             {
                 let now = crate::workspace_manager::contended_attempts(&common);

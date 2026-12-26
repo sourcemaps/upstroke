@@ -168,7 +168,7 @@ fn an_empty_commondir_of_the_snapshots_own_registration_is_attempted_again_until
     test_fixture::write_file(&commondir, "").expect("its own commondir, emptied");
     let common = common_git_dir_of(&fixture.repo);
     let before = crate::workspace_manager::contended_attempts(&common);
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let cleaned = cleanup_gate_workspace(
         &snapshot.source_root,
         &snapshot.path,
@@ -220,7 +220,7 @@ fn another_registrations_commondir_git_cannot_read_is_attempted_again_until_the_
     test_fixture::create_dir(entry.join("commondir")).expect("a commondir Git cannot read");
     let common = common_git_dir_of(&fixture.repo);
     let before = crate::workspace_manager::contended_attempts(&common);
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let added = fixture.snapshot().map(drop);
     let elapsed = started.elapsed();
     let message = registry_refusal(added, "an add over an unreadable commondir");
@@ -278,7 +278,7 @@ fn another_registrations_empty_commondir_that_outlasts_the_deadline_refuses_nami
     let (sender, receiver) = std::sync::mpsc::channel();
     let ended = std::thread::scope(|scope| {
         scope.spawn(|| {
-            let started = std::time::Instant::now();
+            let started = crate::util::test_ambient::instant_now();
             let added = fixture
                 .ws
                 .add_gate_worktree(&destination, &hooks, commit.trim());
@@ -532,8 +532,8 @@ impl<T: Send + 'static> OnceContended<T> {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = std::sync::Arc::clone(&done);
         let writer = std::thread::spawn(move || {
-            let watchdog = std::time::Instant::now() + Duration::from_secs(60);
-            while std::time::Instant::now() < watchdog
+            let watchdog = crate::util::test_ambient::instant_now() + Duration::from_secs(60);
+            while crate::util::test_ambient::instant_now() < watchdog
                 && !stop.load(std::sync::atomic::Ordering::SeqCst)
             {
                 let now = crate::workspace_manager::contended_attempts(&common);

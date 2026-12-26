@@ -1034,8 +1034,12 @@ fn launch_the_kill_child_and_adopt(
 
 pub(in crate::engine::topology) fn kill_child_environment() -> (PathBuf, String) {
     (
-        PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("UPSTROKE_TEST_KILL_DIR")),
-        std::env::var("UPSTROKE_TEST_KILL_SITE").expect("UPSTROKE_TEST_KILL_SITE"),
+        PathBuf::from(
+            crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR")
+                .expect("UPSTROKE_TEST_KILL_DIR"),
+        ),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SITE")
+            .expect("UPSTROKE_TEST_KILL_SITE"),
     )
 }
 

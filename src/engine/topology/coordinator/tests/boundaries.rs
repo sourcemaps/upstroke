@@ -1302,7 +1302,7 @@ fn the_run_end_closure_still_removes_a_promoting_generations_pruned_populated_sl
 #[test]
 fn a_clean_run_resumed_under_a_linked_registry_is_refused_until_the_link_is_gone() {
     assert!(
-        std::env::var_os(crate::workspace_manager::COMMON_DIR).is_none(),
+        crate::util::test_ambient::env_var_os(crate::workspace_manager::COMMON_DIR).is_none(),
         "the condition under test is that no `GIT_COMMON_DIR` is inherited, and this process \
          inherits one"
     );

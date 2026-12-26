@@ -180,7 +180,7 @@ pub(super) fn poll_for_an_ended_helper(
     rest: EndingRest,
     mut ask: impl FnMut() -> (libc::pid_t, libc::c_int, libc::c_int),
 ) -> (libc::pid_t, libc::c_int, libc::c_int) {
-    let deadline = std::time::Instant::now() + budget;
+    let deadline = crate::agent::proc::monotonic_now() + budget;
     let attempts = retry.attempts();
     let mut interruptions = 0_u32;
     loop {
@@ -191,7 +191,7 @@ pub(super) fn poll_for_an_ended_helper(
         if waited == STILL_THERE_AT_THE_BUDGET {
             // Not collectable yet. Never read as the pid: see
             // `STILL_THERE_AT_THE_BUDGET`.
-            if std::time::Instant::now() >= deadline {
+            if crate::agent::proc::monotonic_now() >= deadline {
                 return (STILL_THERE_AT_THE_BUDGET, 0, 0);
             }
             rest_between_polls(rest);
@@ -201,7 +201,7 @@ pub(super) fn poll_for_an_ended_helper(
             return (waited, wait_errno, 0);
         }
         interruptions = interruptions.saturating_add(1);
-        if interruptions >= attempts || std::time::Instant::now() >= deadline {
+        if interruptions >= attempts || crate::agent::proc::monotonic_now() >= deadline {
             return (waited, wait_errno, 0);
         }
     }

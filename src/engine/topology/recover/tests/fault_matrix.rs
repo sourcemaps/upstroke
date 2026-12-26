@@ -886,10 +886,10 @@ fn a_kill_in_the_workers_spawn_converges_on_the_next_resume(coordinate: &str, ta
             .next()
             .and_then(|field| field.parse().ok())
             .expect("the recorded creation time");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = crate::util::test_ambient::instant_now() + Duration::from_secs(20);
         while crate::agent::proc::process_alive(pid, created) {
             assert!(
-                std::time::Instant::now() < deadline,
+                crate::util::test_ambient::instant_now() < deadline,
                 "{tag}: the worker the dead coordinator spawned is still alive (pid {pid})"
             );
             std::thread::sleep(Duration::from_millis(50));

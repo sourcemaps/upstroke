@@ -79,11 +79,19 @@ mod env;
 )]
 pub(crate) use self::env::{ALTERNATE_OBJECT_DIRECTORIES, REPOSITORY_WIDE_PATHS};
 pub(crate) use self::env::{
-    COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, keeps_common_dir,
+    COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, inherited_common_dir, keeps_common_dir,
     refuse_relative_repository_wide_names,
 };
 pub use self::env::{ComposedCommonDir, NO_REPLACEMENT_OBJECTS, RUN_REF_ROOT};
 use self::env::{ENGINE_GIT_ENVIRONMENT, ENGINE_GIT_SWITCHES, refuse_linked_registry};
+
+pub(in crate::workspace_manager) fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+pub(in crate::workspace_manager) fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key)
+}
 
 // ---------------------------------------------------------------------------
 // Hooks

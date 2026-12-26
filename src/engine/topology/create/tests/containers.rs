@@ -306,7 +306,8 @@ impl Probes for ContainerProbes {
 #[test]
 #[ignore = "spawned as a subprocess by the containerized-probe tests"]
 fn container_probe_kill_child() {
-    let root = PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
+    let root =
+        PathBuf::from(crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
     let fixture = Fixture::at(&root);
     let selection = container_selection();
     let runtime = container_runtime();

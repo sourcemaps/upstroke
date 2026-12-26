@@ -22,7 +22,7 @@ const STEPS: usize = 256;
 const G6_EXPORT: &str = "UPSTROKE_G6_EXPORT";
 
 fn export(kind: &str, value: &serde_json::Value) {
-    let Ok(dir) = std::env::var(G6_EXPORT) else {
+    let Ok(dir) = crate::util::test_ambient::env_var(G6_EXPORT) else {
         return;
     };
     let thread = std::thread::current();

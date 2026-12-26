@@ -643,7 +643,7 @@ fn an_attached_start_held_at_created_ends_at_its_deadline_or_its_cancellation() 
     let alive = || false;
 
     let declared = Duration::from_millis(200);
-    let began = Instant::now();
+    let began = crate::util::test_ambient::instant_now();
     let waited = await_started(began + declared, &Cancellation::new(), poll, created, alive);
     let took = began.elapsed();
     assert!(
@@ -664,7 +664,7 @@ fn an_attached_start_held_at_created_ends_at_its_deadline_or_its_cancellation() 
         }
         Ok(Some("created".to_owned()))
     };
-    let began = Instant::now();
+    let began = crate::util::test_ambient::instant_now();
     let waited = await_started(
         began + Duration::from_secs(600),
         &cancellation,
@@ -683,7 +683,7 @@ fn an_attached_start_held_at_created_ends_at_its_deadline_or_its_cancellation() 
         began.elapsed()
     );
 
-    let far = Instant::now() + Duration::from_secs(600);
+    let far = crate::util::test_ambient::instant_now() + Duration::from_secs(600);
     let never = Cancellation::new();
     assert!(
         matches!(
@@ -948,7 +948,7 @@ fn an_unresolved_observation_is_reported_as_itself_at_a_deadline_or_a_cancellati
     let never = Cancellation::new();
     let cancelled = Cancellation::new();
     cancelled.cancel();
-    let far = Instant::now() + Duration::from_secs(600);
+    let far = crate::util::test_ambient::instant_now() + Duration::from_secs(600);
     let waited = await_started(far, &cancelled, poll, unresolved, || false);
     assert!(
         matches!(
@@ -957,7 +957,13 @@ fn an_unresolved_observation_is_reported_as_itself_at_a_deadline_or_a_cancellati
         ),
         "with a cancellation: {waited:?}"
     );
-    let waited = await_started(Instant::now(), &never, poll, unresolved, || false);
+    let waited = await_started(
+        crate::util::test_ambient::instant_now(),
+        &never,
+        poll,
+        unresolved,
+        || false,
+    );
     assert!(
         matches!(
             waited,
@@ -971,7 +977,13 @@ fn an_unresolved_observation_is_reported_as_itself_at_a_deadline_or_a_cancellati
             detail: "ended before it answered".to_owned(),
         })
     };
-    let waited = await_started(Instant::now(), &never, poll, failed, || false);
+    let waited = await_started(
+        crate::util::test_ambient::instant_now(),
+        &never,
+        poll,
+        failed,
+        || false,
+    );
     assert!(
         matches!(waited, Err(NotStarted::DeadlinePassed)),
         "an ordinary failed observation at the deadline is the deadline: {waited:?}"

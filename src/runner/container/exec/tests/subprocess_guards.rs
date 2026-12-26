@@ -41,8 +41,6 @@ use crate::topology::events::RunnerKind;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
 
 #[cfg(unix)]
 pub(super) const UNRESOLVED_REMOVAL_PATH: &str = "UPSTROKE_TEST_UNRESOLVED_REMOVAL_PATH";
@@ -94,14 +92,15 @@ pub(super) fn unresolved_removal_child() {
     };
 
     let job_control = IsolatedJobControl::new();
-    let path = std::env::var(UNRESOLVED_REMOVAL_PATH).expect("the parent names the removal path");
+    let path = crate::util::test_ambient::env_var(UNRESOLVED_REMOVAL_PATH)
+        .expect("the parent names the removal path");
     let cancelled = match path.as_str() {
         "cancelled" => true,
         "completed" => false,
         _ => panic!("an unknown removal path: {path}"),
     };
-    let ending =
-        std::env::var(UNRESOLVED_REMOVAL_ENDING).expect("the parent names the helper ending");
+    let ending = crate::util::test_ambient::env_var(UNRESOLVED_REMOVAL_ENDING)
+        .expect("the parent names the helper ending");
     assert!(matches!(ending.as_str(), "return" | "unwind"), "{ending}");
     let fixture = Fixture::new(&format!("unresolved-removal-{path}-{ending}"), !cancelled);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -180,10 +179,10 @@ pub(super) fn unresolved_process_child() {
     };
 
     let job_control = IsolatedJobControl::new();
-    let case =
-        std::env::var(UNRESOLVED_PROCESS_CASE).expect("the parent names the unresolved case");
-    let ending =
-        std::env::var(UNRESOLVED_PROCESS_ENDING).expect("the parent names the helper ending");
+    let case = crate::util::test_ambient::env_var(UNRESOLVED_PROCESS_CASE)
+        .expect("the parent names the unresolved case");
+    let ending = crate::util::test_ambient::env_var(UNRESOLVED_PROCESS_ENDING)
+        .expect("the parent names the helper ending");
     assert!(
         matches!(
             case.as_str(),
@@ -599,7 +598,6 @@ pub(super) fn assert_review_deadline_cases(timeout: Duration) {
     use crate::runner::{InvocationId, review_request};
     use crate::topology::events::{AttemptNumber, GenerationId};
     use crate::topology::registry::TaskKey;
-    use std::time::Instant;
 
     assert_eq!(
         timeout,
@@ -611,13 +609,17 @@ pub(super) fn assert_review_deadline_cases(timeout: Duration) {
         (
             "configured",
             timeout,
-            Instant::now().checked_add(timeout).is_some(),
+            crate::util::test_ambient::instant_now()
+                .checked_add(timeout)
+                .is_some(),
         ),
         ("representable", Duration::from_secs(60), true),
         ("unrepresentable", Duration::MAX, false),
     ] {
         assert_eq!(
-            Instant::now().checked_add(timeout).is_some(),
+            crate::util::test_ambient::instant_now()
+                .checked_add(timeout)
+                .is_some(),
             representable,
             "{case}: the platform holds the intended deadline premise"
         );
@@ -758,9 +760,12 @@ pub(super) fn lease_kill_harness_child() {
     use crate::agent::proc::test_support::RunningTestChild;
     use std::ffi::OsStr;
 
-    let case = std::env::var(LEASE_KILL_CASE).expect("the parent names the case");
-    let root =
-        PathBuf::from(std::env::var_os(LEASE_KILL_ROOT).expect("the parent names the fixture"));
+    let case =
+        crate::util::test_ambient::env_var(LEASE_KILL_CASE).expect("the parent names the case");
+    let root = PathBuf::from(
+        crate::util::test_ambient::env_var_os(LEASE_KILL_ROOT)
+            .expect("the parent names the fixture"),
+    );
     let Layout {
         repo, paths: run, ..
     } = Layout::of(&root);
@@ -769,7 +774,7 @@ pub(super) fn lease_kill_harness_child() {
     let bin = root.join("bin");
     let ack = root.join("paused-helper.pid");
     let backstops = root.join("backstops.pid");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let inherited = crate::util::test_ambient::env_var_os("PATH").unwrap_or_default();
     let path =
         std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&inherited)))
             .expect("a PATH with the stub first");
@@ -808,7 +813,7 @@ pub(super) fn lease_kill_harness_child() {
             std::fs::read_to_string(&err).unwrap_or_default()
         )
     };
-    let paused_by = Instant::now() + Duration::from_secs(60);
+    let paused_by = crate::util::test_ambient::instant_now() + Duration::from_secs(60);
     let (helper, backstop_pids) = loop {
         if let (Some(helper), Some(armed)) = (pids_at(&ack), pids_at(&backstops)) {
             if let Some(helper) = helper.first() {
@@ -822,7 +827,7 @@ pub(super) fn lease_kill_harness_child() {
             );
         }
         assert!(
-            Instant::now() < paused_by,
+            crate::util::test_ambient::instant_now() < paused_by,
             "{case}: the helper never acknowledged its pause, or the backstops were not reported: \
              {}",
             told()
@@ -911,7 +916,7 @@ pub(super) fn lease_kill_harness_child() {
          refusals {refused:?} and {refused_worktree:?})"
     );
 
-    let admitted_by = Instant::now() + Duration::from_secs(60);
+    let admitted_by = crate::util::test_ambient::instant_now() + Duration::from_secs(60);
     let admitted = loop {
         let _ = owned.owned.collect_ended();
         let admitted =
@@ -922,7 +927,7 @@ pub(super) fn lease_kill_harness_child() {
             Ok(locks) => break locks,
             Err(error) => {
                 assert!(
-                    Instant::now() < admitted_by,
+                    crate::util::test_ambient::instant_now() < admitted_by,
                     "{case}: admission never came once the settlement ended: {error}"
                 );
                 crate::workspace_manager::fixture::rest(Duration::from_millis(20));

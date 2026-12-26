@@ -538,7 +538,7 @@ pub(in crate::engine::topology) const DURABLE_INCARNATION: &str = "inc-1";
 const PREVIOUS_PROCESS_RELEASE_BOUND: Duration = Duration::from_secs(20);
 
 fn await_release_of_the_previous_process(public: &Path) {
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while crate::rundir::observe_cleanup_hold(public, &mut crate::rundir::NoHooks)
         && started.elapsed() < PREVIOUS_PROCESS_RELEASE_BOUND
     {

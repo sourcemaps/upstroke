@@ -646,12 +646,16 @@ fn unexpected_materialization_residue_is_rejected_and_cleaned() {
 #[test]
 #[ignore = "subprocess helper"]
 fn gate_snapshot_owner_helper() {
-    if env::var_os("UPSTROKE_SNAPSHOT_OWNER").is_none() {
+    if crate::util::test_ambient::env_var_os("UPSTROKE_SNAPSHOT_OWNER").is_none() {
         return;
     }
-    let repo = PathBuf::from(env::var_os("UPSTROKE_REPO").expect("repo path"));
-    let store = PathBuf::from(env::var_os("UPSTROKE_SNAPSHOT_STORE").expect("store path"));
-    let ready = PathBuf::from(env::var_os("UPSTROKE_READY").expect("ready path"));
+    let repo =
+        PathBuf::from(crate::util::test_ambient::env_var_os("UPSTROKE_REPO").expect("repo path"));
+    let store = PathBuf::from(
+        crate::util::test_ambient::env_var_os("UPSTROKE_SNAPSHOT_STORE").expect("store path"),
+    );
+    let ready =
+        PathBuf::from(crate::util::test_ambient::env_var_os("UPSTROKE_READY").expect("ready path"));
     let workspace = Workspace::open(&repo).expect("open helper workspace");
     let parent = workspace.head_sha_full().expect("snapshot parent");
     let tree = workspace.staged_tree_oid().expect("snapshot tree");
@@ -694,7 +698,7 @@ fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
         &stderr,
     );
     let published = {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let deadline = crate::util::test_ambient::instant_now() + Duration::from_secs(15);
         loop {
             if ready.exists() {
                 break readiness::read_published(&ready)
@@ -713,7 +717,7 @@ fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
                 );
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                crate::util::test_ambient::instant_now() < deadline,
                 "the snapshot owner never published readiness within 15s (stderr: {})",
                 fs::read_to_string(&stderr).unwrap_or_default()
             );

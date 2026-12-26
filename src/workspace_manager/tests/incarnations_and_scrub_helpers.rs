@@ -542,10 +542,10 @@ pub(super) const WITNESS_BOUND: std::time::Duration = std::time::Duration::from_
 /// Wait, within [`WITNESS_BOUND`], for `marker` to exist.
 #[cfg(unix)]
 pub(super) fn await_marker(marker: &Path, what: &str) {
-    let deadline = std::time::Instant::now() + WITNESS_BOUND;
+    let deadline = crate::util::test_ambient::instant_now() + WITNESS_BOUND;
     while !marker.exists() {
         assert!(
-            std::time::Instant::now() < deadline,
+            crate::util::test_ambient::instant_now() < deadline,
             "{what} did not happen within {WITNESS_BOUND:?}"
         );
         super::fixture::rest(std::time::Duration::from_millis(10));
@@ -746,7 +746,7 @@ pub(super) const INSTANCE_KILL_SLOT: &str = "UPSTROKE_PR330_INSTANCE_KILL_SLOT";
 /// The real `git` on this process's `PATH`, which P-3's stub hands on to.
 #[cfg(unix)]
 pub(super) fn real_git() -> PathBuf {
-    std::env::var_os("PATH")
+    crate::util::test_ambient::env_var_os("PATH")
         .into_iter()
         .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .map(|directory| directory.join("git"))

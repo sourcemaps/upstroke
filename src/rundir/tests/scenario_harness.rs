@@ -240,7 +240,9 @@ pub(super) fn group_observed_empty_within(
     pgid: libc::pid_t,
     bound: Duration,
 ) -> Result<(), String> {
-    group_observed_empty_within_by(pgid, bound, &mut || Instant::now())
+    group_observed_empty_within_by(pgid, bound, &mut || {
+        crate::util::test_ambient::instant_now()
+    })
 }
 /// [`group_observed_empty_within`] with `now` as the clock: [`group_seen_by`],
 /// one pass at a time, each answering to the same absolute deadline, and one
@@ -369,18 +371,18 @@ pub(super) fn run_parked_fork_scenario_within(
 ) -> (Option<std::process::ExitStatus>, String) {
     let mut owned = ScenarioChild::spawn(scenario, lifeline);
     once_owned(owned.pid());
-    let deadline = Instant::now() + bound;
+    let deadline = crate::util::test_ambient::instant_now() + bound;
     let ended = loop {
         owned.drain();
         if owned.has_ended() {
             break true;
         }
-        if Instant::now() >= deadline {
+        if crate::util::test_ambient::instant_now() >= deadline {
             break false;
         }
         rest_within(
             Duration::from_millis(10),
-            deadline.saturating_duration_since(Instant::now()),
+            deadline.saturating_duration_since(crate::util::test_ambient::instant_now()),
         );
     };
     if !ended {
@@ -421,17 +423,17 @@ impl ScenarioChild {
 
     /// Drain until the pipe answers EOF or `bound` runs out: whether it did.
     fn drain_until_eof(&mut self, bound: Duration) -> bool {
-        let deadline = Instant::now() + bound;
+        let deadline = crate::util::test_ambient::instant_now() + bound;
         loop {
             if self.drain() {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if crate::util::test_ambient::instant_now() >= deadline {
                 return false;
             }
             rest_within(
                 Duration::from_millis(10),
-                deadline.saturating_duration_since(Instant::now()),
+                deadline.saturating_duration_since(crate::util::test_ambient::instant_now()),
             );
         }
     }
@@ -479,7 +481,7 @@ impl ScenarioChild {
         if let Some(status) = self.collected {
             return Some(status);
         }
-        let deadline = Instant::now() + bound;
+        let deadline = crate::util::test_ambient::instant_now() + bound;
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
@@ -495,7 +497,7 @@ impl ScenarioChild {
                     return None;
                 }
             }
-            if Instant::now() >= deadline {
+            if crate::util::test_ambient::instant_now() >= deadline {
                 self.note(&format!(
                     "the scenario process {} was not collected within {bound:?}",
                     self.pid()
@@ -504,7 +506,7 @@ impl ScenarioChild {
             }
             rest_within(
                 Duration::from_millis(5),
-                deadline.saturating_duration_since(Instant::now()),
+                deadline.saturating_duration_since(crate::util::test_ambient::instant_now()),
             );
         }
     }
@@ -553,7 +555,7 @@ impl ScenarioChild {
     /// not accounted for, never as empty. [`Self::await_group_end_or_note_by`]
     /// with the wall clock.
     pub(super) fn await_group_end_or_note(&mut self, bound: Duration) -> bool {
-        self.await_group_end_or_note_by(bound, &mut || Instant::now())
+        self.await_group_end_or_note_by(bound, &mut || crate::util::test_ambient::instant_now())
     }
 
     /// [`Self::await_group_end_or_note`] with `now` as the clock: one
@@ -904,7 +906,7 @@ fn a_scenario_that_never_ends_is_killed_at_the_bound_with_the_fork_it_left_stopp
     let (mut held, given) = lifeline();
     let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
     let (answered, running) = on_a_thread_within(Duration::from_secs(60), move || {
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let answer = run_parked_fork_scenario_within(
             "park-a-stopped-fork-and-never-end",
             Duration::from_secs(1),
@@ -968,7 +970,7 @@ fn a_scenario_that_exits_leaving_a_child_holding_its_stderr_returns_its_status_a
     let (mut held, given) = lifeline();
     let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
     let (answered, running) = on_a_thread_within(Duration::from_secs(60), move || {
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let answer = run_parked_fork_scenario_within(
             "exit-23-leaving-a-child-holding-stderr",
             SCENARIO_BOUND,
@@ -1090,7 +1092,7 @@ fn a_scenario_that_exits_leaving_a_silent_member_in_its_group_has_the_group_ende
     let (mut held, given) = lifeline();
     let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
     let (answered, running) = on_a_thread_within(Duration::from_secs(60), move || {
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let answer = run_parked_fork_scenario_within(
             "exit-23-leaving-a-silent-member-in-the-group",
             SCENARIO_BOUND,
@@ -1403,7 +1405,7 @@ fn a_stat_outside_the_group(pid: &std::ffi::OsStr) -> Vec<u8> {
 #[test]
 fn a_group_pass_whose_steps_outlast_its_deadline_stops_there_and_is_unfinished() {
     const STEP: Duration = Duration::from_millis(10);
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let deadline = origin + Duration::from_millis(100);
     let clock = std::cell::Cell::new(origin);
     let mut listing = (1..=50).map(|pid| Ok(std::ffi::OsString::from(pid.to_string())));
@@ -1443,7 +1445,7 @@ fn a_group_pass_whose_steps_outlast_its_deadline_stops_there_and_is_unfinished()
 #[cfg(target_os = "linux")]
 #[test]
 fn a_group_pass_that_completes_after_its_deadline_is_unfinished_not_empty() {
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let deadline = origin + Duration::from_millis(100);
     let clock = std::cell::Cell::new(origin);
     let names = ["11", "12", "13"];

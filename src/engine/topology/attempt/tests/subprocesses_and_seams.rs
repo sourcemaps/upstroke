@@ -401,10 +401,10 @@ pub(super) fn run_the_review_input_seams_methods_read_a_slot_as_a_slot_and_the_c
 
 #[cfg(unix)]
 pub(super) fn run_review_seam_rows_helper() {
-    let Some(root) = std::env::var_os(SEAM_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SEAM_ROOT).map(PathBuf::from) else {
         return;
     };
-    let row = std::env::var(SEAM_ROW).expect("the row");
+    let row = crate::util::test_ambient::env_var(SEAM_ROW).expect("the row");
     if row == "driver" {
         let mut run = Run::adopt(root);
         let dispatched = run.dispatch(ALPHA, 0);

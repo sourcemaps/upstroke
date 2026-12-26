@@ -253,13 +253,14 @@ impl crate::events::log::EventHooks for KillOnceTheParkingSettlementIsDurable {
 fn kill_once_the_parking_settlement_is_durable() -> Box<dyn crate::events::log::EventHooks> {
     Box::new(KillOnceTheParkingSettlementIsDurable {
         repo: PathBuf::from(
-            std::env::var("UPSTROKE_CRASH_REPO").expect("the parent names the repository"),
+            crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO")
+                .expect("the parent names the repository"),
         ),
     })
 }
 
 pub(in super::super) fn run_parking_settlement_kill_child() {
-    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
@@ -310,12 +311,13 @@ fn payload_phase_named(name: &str) -> crate::topology::effects::HookPhase {
 }
 
 pub(in super::super) fn run_question_payload_kill_child() {
-    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
     let at = payload_phase_named(
-        &std::env::var("UPSTROKE_TEST_KILL_COORDINATE").expect("the parent names the phase"),
+        &crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_COORDINATE")
+            .expect("the parent names the phase"),
     );
     let run_id = rundir::latest_run(&repo).expect("the parent's run");
     let replayed = replay_of(&repo, &run_id);
@@ -827,7 +829,7 @@ impl AnswerSource for AbortOnceTheQuestionIsDurable {
 }
 
 pub(super) fn run_schema_4_parking_settlement_kill_child() {
-    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
@@ -958,7 +960,7 @@ fn refusal_beside(repo: &Path) -> PathBuf {
 
 #[cfg(windows)]
 pub(super) fn run_schema_4_poisoned_ambient_resume_child() {
-    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
@@ -1261,7 +1263,7 @@ fn a_parked_schema_4_run_killed_at_its_payload_write(
         expected.iter().collect::<Vec<_>>(),
         "{tag}: the child reached `{site}` up to the {phase} phase, once each"
     );
-    if let Ok(suite) = std::env::var(OBSERVATIONS_ENV) {
+    if let Ok(suite) = crate::util::test_ambient::env_var(OBSERVATIONS_ENV) {
         fs_copy(
             export,
             Path::new(&suite).join(export.file_name().expect("the export's file name")),

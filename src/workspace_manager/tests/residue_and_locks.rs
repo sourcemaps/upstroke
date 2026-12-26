@@ -1179,7 +1179,7 @@ fn the_one_update_ref_spawn_gives_its_child_the_cleanup_lease() {
 fn a_registry_clock_reaches_only_its_own_repository_and_goes_with_its_last_guard() {
     let (_tree, held) = contract_key("registry-clock-held");
     let (_other_tree, other) = contract_key("registry-clock-other");
-    let before = std::time::Instant::now();
+    let before = crate::util::test_ambient::instant_now();
     let clock = super::RegistryClock::hold(&held);
     let reading = clock.now();
     assert!(
@@ -1215,7 +1215,7 @@ fn a_registry_clock_reaches_only_its_own_repository_and_goes_with_its_last_guard
         !clock_entry_stands(&held),
         "with its last guard gone, its repository's clock entry is gone"
     );
-    let after = std::time::Instant::now();
+    let after = crate::util::test_ambient::instant_now();
     assert!(
         super::registry_now(&held) >= after,
         "with its last guard gone, its repository's accesses read the monotonic clock again"
@@ -1229,7 +1229,7 @@ fn a_registry_clock_reaches_only_its_own_repository_and_goes_with_its_last_guard
         !clock_entry_stands(&held),
         "a guard dropped by an unwinding takes its clock's entry with it"
     );
-    let later = std::time::Instant::now();
+    let later = crate::util::test_ambient::instant_now();
     assert!(
         super::registry_now(&held) >= later,
         "a guard dropped by an unwinding takes its clock with it"
@@ -1286,7 +1286,7 @@ fn a_registry_access_that_always_fails_refuses_at_its_deadline_naming_the_count_
  {
     let (_tree, key) = contract_key("registry-access-deadline");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut made = 0_u32;
     let started = clock.now();
     let result: Result<(), _> = tolerant_registry_access(

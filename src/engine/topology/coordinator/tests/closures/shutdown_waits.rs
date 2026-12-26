@@ -267,10 +267,10 @@ pub(super) fn run_a_shutdown_answered_inside_a_slow_dispatchs_intent_starts_no_a
             let release = crate::workspace_manager::hold_next_contended(&common);
             let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
             let worker = std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + BOUND;
+                let deadline = crate::util::test_ambient::instant_now() + BOUND;
                 while crate::workspace_manager::contended_attempts(&common) == before
                     && cancelled.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty)
-                    && std::time::Instant::now() < deadline
+                    && crate::util::test_ambient::instant_now() < deadline
                 {
                     std::thread::sleep(Duration::from_millis(1));
                 }

@@ -193,7 +193,7 @@ pub(in super::super) fn spawn_and_wait(
         ),
         ("UPSTROKE_TEST_KILL_SITE".to_owned(), site.to_owned()),
     ];
-    if let Ok(dir) = std::env::var(crate::observations::OBSERVATIONS_ENV) {
+    if let Ok(dir) = crate::util::test_ambient::env_var(crate::observations::OBSERVATIONS_ENV) {
         command
             .env
             .push((crate::observations::OBSERVATIONS_ENV.to_owned(), dir));

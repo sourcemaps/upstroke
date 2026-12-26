@@ -128,7 +128,7 @@ pub(super) fn run_a_mount_inside_an_inherited_common_directory_is_refused_by_run
             asked.display()
         ),
     );
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let inherited = crate::util::test_ambient::env_var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
         .expect("a PATH with the stub runtime first");
 
@@ -186,10 +186,11 @@ pub(super) fn run_a_mount_inside_an_inherited_common_directory_is_refused_by_run
 
 #[cfg(unix)]
 pub(super) fn run_inherited_common_dir_mount_child() {
-    let Some(repo) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+    let Some(repo) = crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let run_id = std::env::var_os(INHERITED_RUN_ID)
+    let run_id = crate::util::test_ambient::env_var_os(INHERITED_RUN_ID)
         .and_then(|id| id.into_string().ok())
         .expect("the recorded run's id");
     let common =
@@ -225,8 +226,8 @@ pub(super) fn run_inherited_common_dir_mount_child() {
             && resumed.contains("nothing was published, locked or written"),
         "the resume: {resumed}"
     );
-    let refusals =
-        std::env::var_os(INHERITED_COMMON_REFUSALS).expect("the parent names the refusals' file");
+    let refusals = crate::util::test_ambient::env_var_os(INHERITED_COMMON_REFUSALS)
+        .expect("the parent names the refusals' file");
     fs_write(refusals, format!("{said}\n{resumed}\n")).expect("the refusals recorded");
 }
 
@@ -260,7 +261,7 @@ pub(super) fn run_a_recorded_mount_whose_target_a_fresh_run_refuses_is_refused_b
             asked.display()
         ),
     );
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let inherited = crate::util::test_ambient::env_var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
         .expect("a PATH with the stub runtime first");
 
@@ -321,9 +322,11 @@ pub(super) fn run_a_recorded_mount_whose_target_a_fresh_run_refuses_is_refused_b
 #[cfg(unix)]
 pub(super) fn run_recorded_target_resume_child() {
     let repo = PathBuf::from(
-        std::env::var_os(INHERITED_RUN_ROOT).expect("the parent names the recorded repository"),
+        crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT)
+            .expect("the parent names the recorded repository"),
     );
-    let run_id = std::env::var(INHERITED_RUN_ID).expect("the recorded run's UTF-8 id");
+    let run_id =
+        crate::util::test_ambient::env_var(INHERITED_RUN_ID).expect("the recorded run's UTF-8 id");
     let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
         TOPOLOGY_STUB_EDIT,
         0,
@@ -334,8 +337,8 @@ pub(super) fn run_recorded_target_resume_child() {
     );
     let refused = resume_with(&resume_options(&repo, &run_id), &source)
         .expect_err("a resume refuses the recorded target");
-    let refusal =
-        std::env::var_os(RECORDED_TARGET_REFUSAL).expect("the parent names the refusal's file");
+    let refusal = crate::util::test_ambient::env_var_os(RECORDED_TARGET_REFUSAL)
+        .expect("the parent names the refusal's file");
     fs_write(refusal, refused.to_string()).expect("the refusal recorded");
 }
 

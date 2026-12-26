@@ -358,7 +358,11 @@ fn the_clock_is_read_when_the_call_returns_so_slow_parsing_cannot_make_a_reply_l
     let budget = Duration::from_secs(3);
     let accept = Acceptance::CompletedWithinBudget;
     let start = std::cell::OnceCell::new();
-    let clock = || start.get_or_init(Instant::now).elapsed();
+    let clock = || {
+        start
+            .get_or_init(crate::util::test_ambient::instant_now)
+            .elapsed()
+    };
     let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
     let outcome = asked.expect("a slowly parsed reply is not an error");
     match outcome.result {

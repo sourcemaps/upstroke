@@ -30,7 +30,7 @@ fn assert_fixture_succeeded(fixture: &str, output: &std::process::Output) {
 }
 
 pub(in crate::agent::proc) fn fixture_variable(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|value| {
+    crate::util::test_ambient::env_var_os(name).map(|value| {
         value
             .into_string()
             .unwrap_or_else(|value| panic!("{name} is not text: {value:?}"))

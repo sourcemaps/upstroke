@@ -279,7 +279,7 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
 fn host_credential_locations_under(upstroke_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut locations: Vec<PathBuf> = crate::runner::host::CREDENTIAL_LOCATIONS
         .iter()
-        .filter_map(|(_, key)| std::env::var_os(key))
+        .filter_map(|(_, key)| crate::runner::container::env_var_os(key))
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .collect();

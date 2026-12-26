@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Scratch, readiness, readiness_producer};
 
@@ -19,7 +19,7 @@ fn a_live_but_silent_producer_ends_the_wait_at_the_bound() {
     let signal = scratch.join("signal");
 
     let mut producer = readiness_producer("silent", Some(&signal), Stdio::null());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = readiness::await_signal(&signal, producer.child(), BOUND);
     let elapsed = started.elapsed();
     match waited {
@@ -38,7 +38,7 @@ fn a_live_but_silent_producer_ends_the_wait_at_the_bound() {
     drop(producer);
 
     let mut producer = readiness_producer("silent", None, Stdio::piped());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = producer.await_line("held", BOUND);
     let elapsed = started.elapsed();
     match waited {
@@ -60,7 +60,7 @@ fn a_live_but_silent_producer_ends_the_wait_at_the_bound() {
 fn a_flooding_producer_is_stopped_by_the_output_allowance() {
     const GENEROUS: Duration = Duration::from_secs(30);
     let mut producer = readiness_producer("noise", None, Stdio::piped());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = producer.await_line("held", GENEROUS);
     let elapsed = started.elapsed();
     match waited {
@@ -85,7 +85,7 @@ fn a_dead_producer_ends_the_wait_without_spending_the_bound() {
     let signal = scratch.join("signal");
 
     let mut producer = readiness_producer("dead", Some(&signal), Stdio::null());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = readiness::await_signal(&signal, producer.child(), BOUND);
     let elapsed = started.elapsed();
     match waited {
@@ -102,7 +102,7 @@ fn a_dead_producer_ends_the_wait_without_spending_the_bound() {
     drop(producer);
 
     let mut producer = readiness_producer("dead", None, Stdio::piped());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = producer.await_line("held", BOUND);
     let elapsed = started.elapsed();
     match waited {
@@ -125,7 +125,7 @@ fn the_bound_is_the_callers_and_it_does_not_time_a_healthy_producer() {
     let silent = scratch.join("never");
     let mut producer = readiness_producer("silent", Some(&silent), Stdio::null());
     const BOUND: Duration = Duration::from_millis(120);
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     match readiness::await_signal(&silent, producer.child(), BOUND) {
         readiness::Waited::TimedOut(reported) => assert_eq!(reported, BOUND),
         other => panic!("a silent producer must time the wait out, not give {other:?}"),
@@ -139,7 +139,7 @@ fn the_bound_is_the_callers_and_it_does_not_time_a_healthy_producer() {
     const STEP: Duration = Duration::from_millis(60);
     let mut readings_per_bound = Vec::new();
     for bound in [Duration::from_millis(120), Duration::from_millis(480)] {
-        let origin = Instant::now();
+        let origin = crate::util::test_ambient::instant_now();
         let readings = std::cell::Cell::new(0_u32);
         let mut clock = || {
             let reading = origin + STEP * readings.get();
@@ -165,7 +165,7 @@ fn the_bound_is_the_callers_and_it_does_not_time_a_healthy_producer() {
     const GENEROUS: Duration = Duration::from_secs(30);
     let signal = scratch.join("eventually");
     let mut producer = readiness_producer("signal-after", Some(&signal), Stdio::null());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = readiness::await_signal(&signal, producer.child(), GENEROUS);
     let elapsed = started.elapsed();
     assert_eq!(
@@ -179,7 +179,7 @@ fn the_bound_is_the_callers_and_it_does_not_time_a_healthy_producer() {
     drop(producer);
 
     let mut producer = readiness_producer("line-after", None, Stdio::piped());
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let waited = producer.await_line("held", GENEROUS);
     let elapsed = started.elapsed();
     assert_eq!(

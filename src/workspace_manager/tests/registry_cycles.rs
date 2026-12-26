@@ -195,7 +195,7 @@ fn an_add_into_a_store_nothing_can_write_refuses_at_its_deadline_and_leaves_noth
     let common = fixture.manager.common_git_dir().to_path_buf();
     let before = contended_attempts(&common);
     let restore = unwritable(&store);
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let result = fixture
         .manager
         .add_worktree(&mut NoHooks, &beta, &fixture.head);
@@ -274,7 +274,7 @@ fn adds_whose_checkouts_outlast_the_deadline_do_not_wait_for_each_other() {
                     let mut failures = Vec::new();
                     for round in 1..=ROUNDS {
                         let name = SnapshotName::gates(thread, 0, round);
-                        let started = std::time::Instant::now();
+                        let started = crate::util::test_ambient::instant_now();
                         match manager.add_snapshot(
                             &mut NoHooks,
                             &name,
@@ -363,7 +363,7 @@ fn a_childs_result_is_read_through_cycles_whose_sum_outlasts_the_bound() {
         }
         let _ = say.send("B329_RESULT 0 cycles=8 failures=0".to_owned());
     });
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     go.send(())
         .expect("the speaker is told to start once the clock is read");
     let result = result_through_cycles(
@@ -990,7 +990,7 @@ fn an_engine_command_syncs_the_object_and_the_ref_it_writes() {
     for (written, args) in writes {
         let trace = root.join(format!("{written}.trace"));
         let mut command = fixture.manager.command(&fixture.base, &args);
-        for (name, _) in std::env::vars_os() {
+        for (name, _) in crate::util::test_ambient::env_vars_os() {
             if name
                 .to_string_lossy()
                 .to_ascii_uppercase()

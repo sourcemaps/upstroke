@@ -578,7 +578,9 @@ pub(super) fn run_a_schema_4_run_refuses_an_unspellable_default_private_root_bef
 
 #[cfg(unix)]
 pub(super) fn run_unspellable_default_root_child() {
-    let Some(repo) = std::env::var_os(UNSPELLABLE_HOME_REPO).map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os(UNSPELLABLE_HOME_REPO).map(PathBuf::from)
+    else {
         return;
     };
     let mut opts = options(&repo);

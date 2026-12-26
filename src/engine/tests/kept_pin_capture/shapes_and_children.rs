@@ -58,12 +58,12 @@ pub(in super::super) fn bounded_child(
         .stderr(err)
         .spawn()
         .expect("spawn the child");
-    let deadline = std::time::Instant::now() + ENGINE_CALL_BOUND;
+    let deadline = crate::util::test_ambient::instant_now() + ENGINE_CALL_BOUND;
     loop {
         if let Some(status) = child.try_wait().expect("poll the child") {
             return (status, fs::read_to_string(log).unwrap_or_default());
         }
-        if std::time::Instant::now() >= deadline {
+        if crate::util::test_ambient::instant_now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
@@ -230,8 +230,8 @@ pub(in super::super) fn die_inside_an_attempt(repo: &Path, shape: &str) {
 
 pub(super) fn run_kept_shape_child_dies_inside_an_attempt() {
     let (Ok(repo), Ok(shape)) = (
-        std::env::var("UPSTROKE_KEPT_CHILD_REPO"),
-        std::env::var("UPSTROKE_KEPT_CHILD_SHAPE"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_CHILD_REPO"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_CHILD_SHAPE"),
     ) else {
         return;
     };
@@ -265,7 +265,7 @@ pub(in super::super) fn resume_and_die_inside_the_attempt(repo: &Path) {
 }
 
 pub(super) fn run_kept_resume_child_dies_inside_the_attempt() {
-    let Ok(repo) = std::env::var("UPSTROKE_KEPT_RESUME_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_KEPT_RESUME_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
@@ -321,8 +321,8 @@ fn report_of(result: &Result<RunReport, UpstrokeError>) -> String {
 
 pub(super) fn run_kept_engine_child_resumes() {
     let (Ok(repo), Ok(report)) = (
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPO"),
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPORT"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPO"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPORT"),
     ) else {
         return;
     };
@@ -334,8 +334,8 @@ pub(super) fn run_kept_engine_child_resumes() {
 
 pub(super) fn run_kept_engine_child_runs_and_fails_after_capture() {
     let (Ok(repo), Ok(report)) = (
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPO"),
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPORT"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPO"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPORT"),
     ) else {
         return;
     };
@@ -349,8 +349,8 @@ pub(super) fn run_kept_engine_child_runs_and_fails_after_capture() {
 
 pub(super) fn run_kept_engine_child_runs() {
     let (Ok(repo), Ok(report)) = (
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPO"),
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPORT"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPO"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPORT"),
     ) else {
         return;
     };
@@ -363,8 +363,8 @@ pub(super) fn run_kept_engine_child_runs() {
 
 pub(super) fn run_kept_engine_child_runs_and_tears_after_capture() {
     let (Ok(repo), Ok(report)) = (
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPO"),
-        std::env::var("UPSTROKE_KEPT_ENGINE_REPORT"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPO"),
+        crate::util::test_ambient::env_var("UPSTROKE_KEPT_ENGINE_REPORT"),
     ) else {
         return;
     };
@@ -496,7 +496,7 @@ pub(in super::super) fn move_the_branch_then_write(root: &Path) -> std::io::Resu
 }
 
 pub(super) fn run_kept_capture_child_dies_after_its_capture() {
-    let Ok(repo) = std::env::var("UPSTROKE_KEPT_CHILD_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_KEPT_CHILD_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);

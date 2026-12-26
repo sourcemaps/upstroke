@@ -608,7 +608,7 @@ fn every_ended_outcome_balances_with_late_instances_crossing_the_final_sweep() {
         );
         let taken = sweep.taken();
         let command = start.ledgers(&fixture, &successor, &run, &[], taken);
-        if let Ok(directory) = std::env::var("UPSTROKE_LEDGER_EXPORT") {
+        if let Ok(directory) = crate::util::test_ambient::env_var("UPSTROKE_LEDGER_EXPORT") {
             write_file(
                 &PathBuf::from(directory).join(format!("ledger-late-{tag}.md")),
                 record(&command.before, &command.after, outcome)

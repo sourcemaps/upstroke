@@ -696,7 +696,7 @@ fn each_relative_repository_wide_name_refuses_the_pre_lock_checks_before_any_ins
 #[test]
 #[ignore = "subprocess helper"]
 fn relative_name_pre_lock_child() {
-    let Some(name) = std::env::var_os(RELATIVE_NAME) else {
+    let Some(name) = crate::util::test_ambient::env_var_os(RELATIVE_NAME) else {
         return;
     };
     let name = name.to_string_lossy().into_owned();

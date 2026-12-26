@@ -18,14 +18,14 @@ pub(super) fn try_collect_within(
     child: &mut std::process::Child,
     bound: Duration,
 ) -> Option<std::process::ExitStatus> {
-    let deadline = Instant::now() + bound;
+    let deadline = crate::util::test_ambient::instant_now() + bound;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) => {}
             Err(_) => return None,
         }
-        let reading = Instant::now();
+        let reading = crate::util::test_ambient::instant_now();
         if reading >= deadline {
             return None;
         }
@@ -208,7 +208,7 @@ pub(super) fn release_a_parked_fork_whose_every_observation_is_interrupted() {
             .send(parked.pid())
             .expect("the test waits for the pid");
         refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parked.release()));
         (
             unwound.map_err(|payload| {
@@ -284,7 +284,7 @@ pub(super) fn drop_a_stopped_parked_fork_whose_every_observation_is_interrupted(
             .send(parked.pid())
             .expect("the test waits for the pid");
         refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         drop(parked);
         started.elapsed()
     });
@@ -339,7 +339,7 @@ pub(super) fn observe_a_parked_fork_whose_every_observation_is_interrupted() {
             .send(parked.pid())
             .expect("the test waits for the pid");
         refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parked.is_alive()));
         let took = started.elapsed();
         drop(parked);
@@ -685,7 +685,7 @@ fn a_scenario_owners_group_observation_whose_steps_all_succeed_but_outlast_its_d
         "the leader is collected with its own status: {}",
         owned.text()
     );
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let readings = std::cell::Cell::new(0_u32);
     let ended = owned.await_group_end_or_note_by(Duration::from_millis(50), &mut || {
         let reading = origin + STEP * readings.get();
@@ -734,7 +734,7 @@ fn a_scenario_owners_group_observation_that_found_a_member_running_says_so_when_
  {
     const STEP: Duration = Duration::from_micros(100);
     let (mut owned, leader) = an_owner_whose_leader_exited(false);
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let readings = std::cell::Cell::new(0_u32);
     let ended = owned.await_group_end_or_note_by(Duration::from_secs(1), &mut || {
         let reading = origin + STEP * readings.get();
@@ -789,7 +789,7 @@ fn a_scenario_owners_group_observation_that_found_a_member_running_says_so_when_
 fn a_group_observation_that_found_a_process_running_says_so_when_a_later_pass_meets_its_deadline() {
     const STEP: Duration = Duration::from_micros(100);
     let (mut owned, leader) = an_owner_whose_leader_exited(false);
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let readings = std::cell::Cell::new(0_u32);
     let seen = group_observed_empty_within_by(leader, Duration::from_secs(1), &mut || {
         let reading = origin + STEP * readings.get();
@@ -1251,7 +1251,7 @@ pub(super) fn drop_under<T: Send + 'static>(
 ) -> Duration {
     let (answered, dropping) = on_a_thread_within(bound, move || {
         refuse_on_this_thread(refusals)?;
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         drop(owner);
         Ok::<Duration, String>(started.elapsed())
     });

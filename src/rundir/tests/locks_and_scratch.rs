@@ -309,9 +309,9 @@ fn the_lock_answers_at_once_rather_than_waiting_to_be_sure() {
     let _held = RunLock::acquire(&paths.public).expect("acquire");
 
     let mut probe_durations = [Duration::ZERO; 20];
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     for duration in &mut probe_durations {
-        let probe_started = Instant::now();
+        let probe_started = crate::util::test_ambient::instant_now();
         let running = is_running(&paths.public);
         *duration = probe_started.elapsed();
         assert!(running);
@@ -472,7 +472,7 @@ pub(super) fn lease_released_within(
     bound: Duration,
     on_held: &mut dyn FnMut(u32),
 ) -> Result<(Duration, u32), LeaseHeldPastBound> {
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let mut observations = 0_u32;
     loop {
         observations += 1;
@@ -721,7 +721,7 @@ pub(super) fn sentinel_closed_within(
     bound: Duration,
     on_held: &mut dyn FnMut(u32),
 ) -> Result<(Duration, u32), SentinelHeldPastBound> {
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let mut observations = 0_u32;
     let mut byte = [0_u8; 1];
     loop {
@@ -903,7 +903,7 @@ pub(super) fn read_the_wardens_word_within(
             .filter(|line| line.ends_with('\n'))
             .find(|line| line.starts_with("warden "))
             .map(|word| word.trim_end().to_owned());
-        if Instant::now() >= deadline {
+        if crate::util::test_ambient::instant_now() >= deadline {
             return Err(match word {
                 Some(word) => {
                     format!("the warden's word was complete only after its deadline: {word}")
@@ -973,7 +973,7 @@ pub(super) fn a_report_read_keeps_one_deadline_across_interruptions() {
         Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
     });
     let bound = Duration::from_millis(100);
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let error = read_report_within(&mut interrupted, started + bound)
         .expect_err("a report that never arrives is a timeout, not a wait");
     let took = started.elapsed();
@@ -1015,8 +1015,11 @@ pub(super) fn a_report_read_assembles_short_answers_and_reports_an_early_close()
         next += 1;
         Ok(1)
     });
-    let read = read_report_within(&mut byte_at_a_time, Instant::now() + Duration::from_secs(5))
-        .expect("the report assembles from short reads");
+    let read = read_report_within(
+        &mut byte_at_a_time,
+        crate::util::test_ambient::instant_now() + Duration::from_secs(5),
+    )
+    .expect("the report assembles from short reads");
     assert_eq!(read.to_vec(), report);
     assert_eq!(next, REPORT_LEN);
     let mut remaining = 3_usize;
@@ -1028,8 +1031,11 @@ pub(super) fn a_report_read_assembles_short_answers_and_reports_an_early_close()
         *buffer.first_mut().expect("a buffer with room") = 7;
         Ok(1)
     });
-    let error = read_report_within(&mut early_close, Instant::now() + Duration::from_secs(5))
-        .expect_err("a reader that closes before the report is an error");
+    let error = read_report_within(
+        &mut early_close,
+        crate::util::test_ambient::instant_now() + Duration::from_secs(5),
+    )
+    .expect_err("a reader that closes before the report is an error");
     assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(
         error.to_string().contains("after 3 of 9 report bytes"),
@@ -1048,7 +1054,7 @@ pub(super) fn a_report_read_looks_at_its_deadline_before_every_turn_a_successful
  {
     use crate::workspace_manager::fixture::read_report_within_by;
 
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let mut readings = 0_u32;
     let mut reads = 0_u32;
     let mut one_byte = Answering(|buffer: &mut [u8]| {
@@ -1088,7 +1094,7 @@ pub(super) fn a_report_read_looks_at_its_deadline_before_every_turn_a_successful
 pub(super) fn a_report_complete_only_after_its_deadline_is_not_accepted() {
     use crate::workspace_manager::fixture::{REPORT_LEN, read_report_within_by};
 
-    let origin = Instant::now();
+    let origin = crate::util::test_ambient::instant_now();
     let deadline = origin + Duration::from_millis(50);
     let whole = |buffer: &mut [u8]| {
         assert_eq!(
@@ -1133,7 +1139,7 @@ pub(super) fn an_interrupted_sentinel_read_is_made_again_within_the_same_bound()
     });
     let bound = Duration::from_millis(100);
     let mut acknowledged = Vec::new();
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let held = sentinel_closed_within(&mut interrupted, bound, &mut |read| acknowledged.push(read))
         .expect_err("a sentinel that is never read as closed is reported at the bound");
     let took = started.elapsed();
@@ -1203,8 +1209,10 @@ fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
             let late = deadline
                 .recv_timeout(Duration::from_secs(60))
                 .expect("the reader starts its first read");
-            while Instant::now() < late {
-                std::thread::sleep(late.saturating_duration_since(Instant::now()));
+            while crate::util::test_ambient::instant_now() < late {
+                std::thread::sleep(
+                    late.saturating_duration_since(crate::util::test_ambient::instant_now()),
+                );
             }
             drop(sentinel);
         });
@@ -1214,7 +1222,7 @@ fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
         let mut arm = Some(arm);
         let mut reader = Answering(move |buffer: &mut [u8]| {
             if let Some(arm) = arm.take() {
-                arm.try_send(Instant::now() + Duration::from_millis(40))
+                arm.try_send(crate::util::test_ambient::instant_now() + Duration::from_millis(40))
                     .expect("the closer waits for the first read");
             }
             observer.read(buffer)
@@ -1255,8 +1263,10 @@ fn assert_late_eof_after_synchronous_close() {
     let mut sender = Some(sentinel);
     let mut reader = Answering(move |buffer: &mut [u8]| {
         if let Some(sender) = sender.take() {
-            let deadline = Instant::now() + bound;
-            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let deadline = crate::util::test_ambient::instant_now() + bound;
+            while let Some(remaining) =
+                deadline.checked_duration_since(crate::util::test_ambient::instant_now())
+            {
                 std::thread::sleep(remaining);
             }
             // A sibling fork may still hold a copy when we drop the sender.

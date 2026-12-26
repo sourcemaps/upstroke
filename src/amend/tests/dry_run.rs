@@ -279,7 +279,7 @@ fn a_dry_run_changes_nothing_on_disk() {
 #[test]
 fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
     use std::sync::mpsc::RecvTimeoutError;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // `REACCEPTED_LEXER` with its marker comment moved to the end, and no line feed after
     // it. The marker alone names the task and its last byte closes it, so the edit cut
@@ -316,7 +316,7 @@ fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
     // One deadline bounds everything from here on: the three controls, the fifo's dry run
     // and its writer. It catches a wedged end, and a healthy run ends long before it.
     let bound = Duration::from_secs(60);
-    let deadline = Instant::now() + bound;
+    let deadline = crate::util::test_ambient::instant_now() + bound;
     let piped = fifo.clone();
     let piped_bytes = bytes.clone();
     let (wrote, writes) = std::sync::mpsc::channel();
@@ -380,7 +380,10 @@ fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
             (false, true) => "the dry run did not answer",
             (false, false) => "the dry run did not answer, and the writer did not finish",
         };
-        assert!(Instant::now() < deadline, "{missing} within {bound:?}");
+        assert!(
+            crate::util::test_ambient::instant_now() < deadline,
+            "{missing} within {bound:?}"
+        );
     }
     #[deny(clippy::unreachable)]
     let Some(([full, short, parser_only], answer)) = reply else {

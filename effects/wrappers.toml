@@ -121,9 +121,11 @@ effect_free = [
     "common_git_dir",
     "composed_common_dir",
     "derive",
+    "env_var_os",
     "execution_root",
     "instance_tag",
     "intent_path",
+    "monotonic_now",
     "private_root",
     "refuse_unexpected_refs",
     "repo_key",
@@ -280,6 +282,7 @@ effectful = []
 effectful_unnameable = []
 effect_free = [
     "alternate_entries",
+    "inherited_common_dir",
     "keeps_common_dir",
     "not_absolute_alternates",
     "refuse_linked_registry",
@@ -1069,6 +1072,7 @@ effect_free = [
     # Calendar arithmetic on integers: a day count to a civil date and back,
     # for the event timestamps and for reading a rate limit's reset time.
     "civil_from_days",
+    "claude_oauth_token_env",
     "clear",
     # Arms and disarms a process-wide, path-keyed barrier fault (a test's, the
     # guard's `drop` disarms it); reaches no filesystem effect of its own.
@@ -1084,6 +1088,7 @@ effect_free = [
     "filename_component",
     "find_program",
     "head",
+    "host_process_environment",
     "is_recording",
     "off",
     "probe_extensions",
@@ -1355,9 +1360,11 @@ effect_free = [
     "closed_by_a_reaper",
     "collect",
     "containers_with_label",
+    "env_var_os",
     "image_by_id",
     "image_by_reference",
     "image_environment",
+    "monotonic_now",
     "new",
     "observe",
     "orphan_window",
@@ -2036,6 +2043,7 @@ effect_free = [
     # A pure decision over a memoised `Result`: it clones a message or returns
     # `Ok`, and touches nothing.
     "memoised_outcome",
+    "monotonic_now",
     # See `ambient_contains`.
     "process_alive",
     "process_creation_time",
@@ -2354,6 +2362,7 @@ effectful_unnameable = [
 effect_free = [
     "default_serve_dir",
     "default_socket_path",
+    "monotonic_now",
 ]
 
 [[module]]

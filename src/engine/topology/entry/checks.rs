@@ -277,7 +277,7 @@ fn checkout_mount_context(
     let common_dir = effective_common_dir(
         workspace.root(),
         &git_dir,
-        std::env::var_os(crate::workspace_manager::COMMON_DIR).as_deref(),
+        crate::workspace_manager::inherited_common_dir().as_deref(),
     )?;
     MountContext::bind(
         repo_root,

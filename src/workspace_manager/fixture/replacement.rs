@@ -122,7 +122,8 @@ pub(crate) fn is_ambient_replacement_control(key: &OsStr) -> bool {
 /// This process's environment as [`super::without_ambient_replacement_controls`]
 /// would leave it, for a boundary that takes a base rather than a `Command`.
 pub(crate) fn environment_without_ambient_replacement_controls() -> Vec<(OsString, OsString)> {
-    let mut base: Vec<(OsString, OsString)> = std::env::vars_os()
+    let mut base: Vec<(OsString, OsString)> = crate::util::test_ambient::env_vars_os()
+        .into_iter()
         .filter(|(key, _)| !is_ambient_replacement_control(key))
         .collect();
     for (key, value) in pinned_replacement_controls() {
@@ -155,7 +156,8 @@ pub(crate) fn environment_without_ambient_replacement_controls() -> Vec<(OsStrin
 /// pairs, keys and values both. The length is kept, because "set and empty" and
 /// "set to something" are different diagnoses.
 pub(crate) fn ambient_replacement_controls() -> Vec<String> {
-    let mut seen: Vec<String> = std::env::vars_os()
+    let mut seen: Vec<String> = crate::util::test_ambient::env_vars_os()
+        .into_iter()
         .filter(|(key, _)| is_ambient_replacement_control(key))
         .map(|(key, value)| {
             let name = key.to_string_lossy().into_owned();
@@ -196,7 +198,7 @@ fn carries_a_credential(key: &OsStr) -> bool {
 pub(crate) fn assert_replacement_controls_pinned(tag: &str) {
     for key in REPLACEMENT_CONTROLS_REMOVED {
         assert!(
-            std::env::var_os(key).is_none(),
+            crate::util::test_ambient::env_var_os(key).is_none(),
             "`{tag}`: `{key}` reached this process, and the reads it governs \
              would answer about the environment rather than about the code \
              under test: {:?}",
@@ -204,19 +206,19 @@ pub(crate) fn assert_replacement_controls_pinned(tag: &str) {
         );
     }
     assert_eq!(
-        std::env::var_os("GIT_CONFIG_COUNT").as_deref(),
+        crate::util::test_ambient::env_var_os("GIT_CONFIG_COUNT").as_deref(),
         Some(OsStr::new("0")),
         "`{tag}`: `GIT_CONFIG_COUNT` must be pinned at `0`; absent, a lone \
          `GIT_CONFIG_KEY_0` still takes effect (measured on git 2.43.0): {:?}",
         ambient_replacement_controls()
     );
     assert!(
-        std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some(),
+        crate::util::test_ambient::env_var_os("GIT_CONFIG_NOSYSTEM").is_some(),
         "`{tag}`: `GIT_CONFIG_NOSYSTEM` must be pinned: {:?}",
         ambient_replacement_controls()
     );
     for key in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
-        let Some(path) = std::env::var_os(key) else {
+        let Some(path) = crate::util::test_ambient::env_var_os(key) else {
             panic!(
                 "`{tag}`: `{key}` must be pinned at an empty file, or the level \
                  it names -- and every `include.path` reaching one -- decides \

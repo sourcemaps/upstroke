@@ -20,10 +20,12 @@ pub(super) use super::verification::{
 
 pub(super) fn run_recovery_kill_child() {
     let repo_root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_REPO")
+            .expect("the parent names the repository"),
     );
     let git_dir = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_GITDIR")
+            .expect("the parent names the git dir"),
     );
     let repo_key = RepoKey::v1(&std::fs::canonicalize(&git_dir).expect("the git dir exists"));
 
@@ -418,13 +420,16 @@ impl TopologyHooks for ReportingHooks {
 
 pub(super) fn run_two_crash_kill_child() {
     let repo_root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_REPO")
+            .expect("the parent names the repository"),
     );
     let git_dir = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_GITDIR")
+            .expect("the parent names the git dir"),
     );
     let report_path = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_REPORT").expect("the parent names the report"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_REPORT")
+            .expect("the parent names the report"),
     );
     let repo_key = RepoKey::v1(&std::fs::canonicalize(&git_dir).expect("the git dir exists"));
 

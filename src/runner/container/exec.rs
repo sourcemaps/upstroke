@@ -1093,14 +1093,16 @@ impl ContainerRunner {
             let state = match observed {
                 Ok(state) => state,
                 Err(error @ RuntimeError::Unresolved { .. }) => return Err(super::refused(error)),
-                Err(_) if Instant::now() >= deadline => return Ok(Watched::TimedOut),
+                Err(_) if crate::runner::container::monotonic_now() >= deadline => {
+                    return Ok(Watched::TimedOut);
+                }
                 Err(_) if cancellation.is_cancelled() => return Ok(Watched::Cancelled),
                 Err(error) => return Err(super::refused(error)),
             };
             if state.is_terminated() {
                 return Ok(Watched::Exited);
             }
-            if Instant::now() >= deadline {
+            if crate::runner::container::monotonic_now() >= deadline {
                 return Ok(Watched::TimedOut);
             }
             if cancellation.is_cancelled() {
@@ -1108,7 +1110,7 @@ impl ContainerRunner {
             }
             let rest = self
                 .poll
-                .min(deadline.saturating_duration_since(Instant::now()));
+                .min(deadline.saturating_duration_since(crate::runner::container::monotonic_now()));
             if !rest.is_zero() {
                 std::thread::sleep(rest);
             }
@@ -1227,7 +1229,7 @@ impl ContainerRunner {
         }
         let never_started = |error| RunnerError::never_started(&request.invocation, error);
         let plan = self.plan(request).map_err(never_started)?;
-        let started = Instant::now();
+        let started = crate::runner::container::monotonic_now();
         let deadline = started
             .checked_add(request.timeout)
             .ok_or_else(|| never_started(unrepresentable_deadline(request)))?;
@@ -1524,7 +1526,7 @@ pub(super) mod cover {
             pub(crate) fn without_a_reaper(name: &'a str) -> Self {
                 Self::without_a_reaper_until(
                     name,
-                    Instant::now() + Duration::from_secs(24 * 60 * 60),
+                    crate::runner::container::monotonic_now() + Duration::from_secs(24 * 60 * 60),
                 )
             }
 

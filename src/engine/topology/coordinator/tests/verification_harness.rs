@@ -909,7 +909,8 @@ impl TopologyHooks for ArmingOnTheFault {
 
 pub(in super::super) fn run_cancelled_verification_kill_child() {
     let dir = std::path::PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_DIR").expect("the parent names the handoff"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_DIR")
+            .expect("the parent names the handoff"),
     );
     let tasks = three();
     let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -946,9 +947,10 @@ pub(in super::super) fn run_cancelled_verification_kill_child() {
 
 pub(in super::super) fn run_charged_record_kill_child() {
     let dir = std::path::PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_DIR").expect("the parent names the handoff"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR")
+            .expect("the parent names the handoff"),
     );
-    let torn = match std::env::var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
+    let torn = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
         Ok("before") => false,
         Ok("torn") => true,
         other => panic!("the parent names the kill shape: {other:?}"),

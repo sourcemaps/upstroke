@@ -209,12 +209,13 @@ fn container_acceptance_frame(record: &[u8]) -> String {
 /// the verdict, which needs this test's pass line, the command's zero exit and a
 /// complete reconstruction whose digests all agree.
 pub(super) fn run_container_acceptance_record() {
-    let image = std::env::var(CONTAINER_ACCEPTANCE_IMAGE).unwrap_or_else(|_| {
-        panic!(
-            "{CONTAINER_ACCEPTANCE_IMAGE} must name the image reference this record runs from; \
+    let image =
+        crate::util::test_ambient::env_var(CONTAINER_ACCEPTANCE_IMAGE).unwrap_or_else(|_| {
+            panic!(
+                "{CONTAINER_ACCEPTANCE_IMAGE} must name the image reference this record runs from; \
              it is never defaulted, pulled or skipped"
-        )
-    });
+            )
+        });
     crate::runner::container::observed::reachable().unwrap_or_else(|reason| {
         panic!("a reachable container runtime is required and was not available: {reason}")
     });

@@ -99,7 +99,7 @@ impl std::fmt::Display for LeaseCopyWait {
 pub(super) fn await_own_lease_copies_release(fixture: &Fixture) -> Result<(), LeaseCopyWait> {
     let public = fixture.public();
     let bound = fixture.release_bound.get();
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let mut observations = 0_u32;
     loop {
         observations += 1;
@@ -133,8 +133,8 @@ pub(super) fn await_own_lease_copies_release(fixture: &Fixture) -> Result<(), Le
 pub(super) fn run_a_later_resume_whose_every_rest_is_refused_child() {
     use crate::workspace_manager::fixture::{ParkedFork, refuse_rests_on_this_thread};
 
-    let trunk =
-        std::env::var("UPSTROKE_TEST_REST_REFUSED_TRUNK").expect("the parent names the trunk");
+    let trunk = crate::util::test_ambient::env_var("UPSTROKE_TEST_REST_REFUSED_TRUNK")
+        .expect("the parent names the trunk");
     let fixture = Fixture::healthy(&format!("rest-refused-{trunk}"));
     fixture.release_bound.set(Duration::from_millis(100));
     let parked = ParkedFork::holding_the_lease_of(&fixture.public());
@@ -161,7 +161,7 @@ pub(super) fn run_a_later_resume_whose_every_rest_is_refused_child() {
         "a first resume waits for nothing"
     );
     refuse_rests_on_this_thread().expect("every rest of this thread is refused");
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let later = resume_through(&fixture, &trunk).expect_err(
         "a later resume whose wait ran out still reaches production, which refuses the held lease",
     );
@@ -480,10 +480,11 @@ pub(super) fn run_process_spawn_kill_child() {
     use crate::engine::topology::select::Ceiling;
 
     let root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_ROOT").expect("the parent names the fixture root"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_ROOT")
+            .expect("the parent names the fixture root"),
     );
-    let coordinate =
-        std::env::var("UPSTROKE_TEST_KILL_COORDINATE").expect("the parent names the coordinate");
+    let coordinate = crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_COORDINATE")
+        .expect("the parent names the coordinate");
     let fixture = Fixture::adopted_by_a_kill_child(root, plan());
     let harness = harness();
     let at = if coordinate == "After" {
@@ -776,10 +777,12 @@ pub(super) fn run_container_mount_kill_child() {
     use crate::topology::effects::ContainerSite;
 
     let root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_ROOT").expect("the parent names the fixture root"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_ROOT")
+            .expect("the parent names the fixture root"),
     );
     let phase = mount_phase_named(
-        &std::env::var("UPSTROKE_TEST_KILL_COORDINATE").expect("the parent names the phase"),
+        &crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_COORDINATE")
+            .expect("the parent names the phase"),
     );
     let fixture = Fixture::adopted_by_a_kill_child(root, plan_with(true));
     let fake = runtime_holding_the_record();
@@ -837,7 +840,7 @@ fn wait_for_cleanup_hold_release_observing(
     bound: Duration,
     on_held: &mut dyn FnMut(u32),
 ) -> Result<(), CleanupHoldPastBound> {
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let mut observations = 0_u32;
     loop {
         observations += 1;
@@ -1113,7 +1116,7 @@ pub(super) fn run_a_lease_holder_that_outlives_the_bound_still_refuses_the_next_
         rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
         "the parked forks' copies hold the run's cleanup lease"
     );
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let error = resume_as(
         &fixture,
         "resumer-past-the-bound",

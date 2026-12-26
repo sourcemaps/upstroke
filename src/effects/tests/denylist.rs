@@ -733,6 +733,122 @@ pub(super) fn socket_denials_refuse_types_and_constructors() {
     win32_pipe_denials_refuse_their_paths(scratch);
 }
 
+struct AmbientRefusal {
+    tag: &'static str,
+    source: &'static str,
+    denied_path: &'static str,
+}
+
+const AMBIENT_FIXTURE_HEADER: &str = "#![forbid(clippy::disallowed_methods)]\n";
+
+const AMBIENT_AUTHORITY_REFUSALS: &[AmbientRefusal] = &[
+    AmbientRefusal {
+        tag: "system_time_now",
+        source: "pub fn go() { let _ = std::time::SystemTime::now(); }\n",
+        denied_path: "std::time::SystemTime::now",
+    },
+    AmbientRefusal {
+        tag: "instant_now",
+        source: "pub fn go() { let _ = std::time::Instant::now(); }\n",
+        denied_path: "std::time::Instant::now",
+    },
+    AmbientRefusal {
+        tag: "env_var",
+        source: "pub fn go() { let _ = std::env::var(\"PATH\"); }\n",
+        denied_path: "std::env::var",
+    },
+    AmbientRefusal {
+        tag: "env_var_os",
+        source: "pub fn go() { let _ = std::env::var_os(\"PATH\"); }\n",
+        denied_path: "std::env::var_os",
+    },
+    AmbientRefusal {
+        tag: "env_vars",
+        source: "pub fn go() { let _ = std::env::vars(); }\n",
+        denied_path: "std::env::vars",
+    },
+    AmbientRefusal {
+        tag: "env_vars_os",
+        source: "pub fn go() { let _ = std::env::vars_os(); }\n",
+        denied_path: "std::env::vars_os",
+    },
+    AmbientRefusal {
+        tag: "random_state_new",
+        source: "pub fn go() { let _ = std::hash::RandomState::new(); }\n",
+        denied_path: "std::hash::RandomState::new",
+    },
+];
+
+pub(super) fn ambient_authority_denials_refuse_clock_env_and_randomness() {
+    let tree = scratch_dir("ambient_denials");
+    let scratch = tree.path();
+
+    let control = format!(
+        "{AMBIENT_FIXTURE_HEADER}\
+         pub fn go(d: std::time::Duration) -> u64 {{ d.as_secs() }}\n"
+    );
+    let (ok, diagnostics) = lint_fixture(scratch, "control", &control);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the permitted Duration control did not compile clean, so no refusal below is \
+         evidence of anything:\n{diagnostics:#?}"
+    );
+
+    assert_eq!(AMBIENT_AUTHORITY_REFUSALS.len(), 7);
+    for case in AMBIENT_AUTHORITY_REFUSALS {
+        let source = format!("{AMBIENT_FIXTURE_HEADER}{}", case.source);
+        let (ok, diagnostics) = lint_fixture(scratch, case.tag, &source);
+        assert!(
+            !ok,
+            "the `{}` fixture compiled instead of failing under forbid: {diagnostics:#?}",
+            case.tag
+        );
+        let emitted: BTreeSet<&str> = diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+        assert_eq!(
+            emitted,
+            BTreeSet::from(["clippy::disallowed_methods"]),
+            "the `{}` fixture emitted {emitted:?}, not exactly \
+             {{\"clippy::disallowed_methods\"}}: {diagnostics:#?}",
+            case.tag
+        );
+        let expected = format!("`{}`", case.denied_path);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|(_, message)| message.contains(&expected)),
+            "the `{}` fixture was denied, but no diagnostic message named {expected}: \
+             {diagnostics:#?}",
+            case.tag
+        );
+    }
+
+    // Narrow production ambient-env helpers in `src/util.rs` are reachable only
+    // from their single declared boundary callers, never as general env backdoors.
+    for (helper, allowed_caller) in [
+        ("host_process_environment", "src/runner/host/environment.rs"),
+        (
+            "claude_oauth_token_env",
+            "src/engine/topology/preflight/sign_in.rs",
+        ),
+    ] {
+        let mut callers = BTreeSet::new();
+        for (path, source) in scanned_sources() {
+            if path == "src/effects/tests/denylist.rs" {
+                continue;
+            }
+            let prod = blank_comments_and_strings(&production_region(&source));
+            if prod.contains(helper) {
+                callers.insert(path);
+            }
+        }
+        assert_eq!(
+            callers,
+            BTreeSet::from(["src/util.rs".to_owned(), allowed_caller.to_owned()]),
+            "production callers of `{helper}` drifted outside `{allowed_caller}`"
+        );
+    }
+}
+
 /// The named-pipe transport's raw Win32 calls, each refused by its path. Run
 /// from `socket_denials_refuse_types_and_constructors`, whose `#[test]` is in
 /// `src/effects/tests.rs`.

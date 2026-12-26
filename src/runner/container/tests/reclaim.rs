@@ -262,7 +262,7 @@ fn a_container_that_exits_after_a_delay_is_waited_for_by_the_clock_and_not_by_a_
     let (observed_running, running_was_observed) = std::sync::mpsc::sync_channel::<Instant>(1);
     let first_observation = std::sync::OnceLock::new();
     let container = Scripted(&runtime, |state| {
-        let now = Instant::now();
+        let now = crate::util::test_ambient::instant_now();
         if first_observation.set((now, state)).is_ok() {
             observed_running
                 .send(now)
@@ -281,7 +281,7 @@ fn a_container_that_exits_after_a_delay_is_waited_for_by_the_clock_and_not_by_a_
         });
         let state = wait_until_terminated_within(&container, NAME, bound, Duration::from_millis(5))
             .unwrap_or_else(|past_budget| panic!("{past_budget}"));
-        let returned = Instant::now();
+        let returned = crate::util::test_ambient::instant_now();
         exiting.join().expect("the exit publisher panicked");
         (state, returned)
     });
@@ -317,13 +317,13 @@ fn a_container_that_never_exits_fails_the_wait_at_its_budget_and_the_message_say
     let (answered, answers) = std::sync::mpsc::channel::<Instant>();
     let never = Scripted(&runtime, |_| {
         answered
-            .send(Instant::now())
+            .send(crate::util::test_ambient::instant_now())
             .expect("the test holds the receiving end until the wait has returned");
         Liveness::Running
     });
     let budget = Duration::from_millis(500);
     let pause = Duration::from_millis(20);
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let past_budget = wait_until_terminated_within(&never, NAME, budget, pause)
         .expect_err("a container that never exits cannot be observed terminated");
     let waited = started.elapsed();
@@ -382,7 +382,7 @@ fn a_terminal_first_observation_is_returned_at_once_without_a_pause_or_a_budget(
         let runtime = a_running_container(NAME);
         let terminated = Scripted(&runtime, |_| terminal);
         let pause = Duration::from_secs(60);
-        let started = Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let state = wait_until_terminated_within(&terminated, NAME, Duration::ZERO, pause)
             .unwrap_or_else(|past_budget| {
                 panic!("a terminal observation is the answer whatever the budget: {past_budget}")
@@ -415,7 +415,7 @@ fn a_first_observation_that_outlasts_the_budget_is_the_only_one_and_is_reported_
         state
     });
     let budget = Duration::from_millis(20);
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let past_budget = wait_until_terminated_within(&slow, NAME, budget, Duration::from_millis(5))
         .expect_err(
             "the container is running once the observation completes, and the budget is spent",
@@ -446,7 +446,7 @@ fn a_terminal_observation_that_completes_past_the_budget_is_still_accepted() {
         Liveness::Exited
     });
     let budget = Duration::from_millis(20);
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let state = wait_until_terminated_within(&slow_exit, NAME, budget, Duration::from_millis(5))
         .unwrap_or_else(|past_budget| {
             panic!(
@@ -671,7 +671,7 @@ fn windows_a_view_held_delete_pending_past_the_budget_refuses_and_keeps_the_inte
     let pending = windows_posix_delete_pending(&view_path);
 
     let observation = observe_racing_attempts(Box::new(|_, _| {}));
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let error = reclaim(
         &mut hooks,
         &fixture.runtime,

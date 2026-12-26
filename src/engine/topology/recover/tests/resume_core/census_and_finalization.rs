@@ -506,7 +506,7 @@ pub(super) fn resume_refused_while_reaper_hold_observed_then_succeeds() {
         let runtime = runtime_holding_the_record();
         let certifies = AlwaysCertifies;
         let given = Given::healthy(&fixture, &runtime, &certifies);
-        let started = std::time::Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let (result, _) = resume(&fixture, &harness, &given);
         let refused_after = started.elapsed();
         let text = message(&result.expect_err("a surviving reaper hold refuses"));

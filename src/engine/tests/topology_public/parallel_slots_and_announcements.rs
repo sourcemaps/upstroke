@@ -303,7 +303,7 @@ pub(super) fn run_a_schema_4_question_is_announced_before_its_sibling_is_release
                 line.starts_with("question ") && line.ends_with("— parking asks; the run continues")
             })
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let deadline = crate::util::test_ambient::instant_now() + Duration::from_secs(90);
         loop {
             let said = fs::read_to_string(&stderr).unwrap_or_default();
             if announced(&said) && gate.join("waits-started").exists() {
@@ -316,7 +316,7 @@ pub(super) fn run_a_schema_4_question_is_announced_before_its_sibling_is_release
                 );
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                crate::util::test_ambient::instant_now() < deadline,
                 "{cell}: no announcement of the question while the sibling was held, within \
                  90 s:\n{said}"
             );
@@ -336,14 +336,17 @@ pub(super) fn run_a_schema_4_question_is_announced_before_its_sibling_is_release
 
 #[cfg(unix)]
 pub(super) fn run_topology_announcing_child() {
-    let Some(repo) = std::env::var_os("UPSTROKE_ANNOUNCE_REPO").map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os("UPSTROKE_ANNOUNCE_REPO").map(PathBuf::from)
+    else {
         return;
     };
-    let gate = std::env::var_os("UPSTROKE_ANNOUNCE_GATE")
+    let gate = crate::util::test_ambient::env_var_os("UPSTROKE_ANNOUNCE_GATE")
         .map(PathBuf::from)
         .expect("the parent names the gate");
-    let step = std::env::var("UPSTROKE_ANNOUNCE_DRIVER").is_ok_and(|driver| driver == "step");
-    let run_id = std::env::var("UPSTROKE_ANNOUNCE_RUN").unwrap_or_default();
+    let step = crate::util::test_ambient::env_var("UPSTROKE_ANNOUNCE_DRIVER")
+        .is_ok_and(|driver| driver == "step");
+    let run_id = crate::util::test_ambient::env_var("UPSTROKE_ANNOUNCE_RUN").unwrap_or_default();
     let stub = TopologyStub::new(&announcing_worker(&gate), 0);
     let shared = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
         &announcing_worker(&gate),

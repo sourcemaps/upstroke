@@ -297,7 +297,8 @@ pub(super) fn skipped(reason: &str) {
 pub(super) fn no_image(reason: &str) {
     assert!(reason.contains("never pull"), "{reason}");
     assert!(
-        std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
+        crate::util::test_ambient::env_var_os(crate::runner::container::fake::REQUIRE_DOCKER)
+            .is_none(),
         "{} is set and a gated test found no usable image: {reason}",
         crate::runner::container::fake::REQUIRE_DOCKER
     );

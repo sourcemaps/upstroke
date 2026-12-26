@@ -257,7 +257,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn composed(pairs: &[(&str, &OsStr)]) -> Vec<(OsString, OsString)> {
         pairs
@@ -289,7 +289,7 @@ mod tests {
     fn never_created_directory(tag: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
+        let nanos = crate::util::test_ambient::system_time_now()
             .duration_since(UNIX_EPOCH)
             .expect("the clock is after the epoch")
             .as_nanos();

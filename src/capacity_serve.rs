@@ -23,6 +23,11 @@ mod validation;
 #[cfg(unix)]
 mod workers;
 
+#[cfg(unix)]
+pub(in crate::capacity_serve) fn monotonic_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 pub mod client;
 // The Windows test build uses all of this module, and an unmet expectation is an error.
 #[cfg_attr(

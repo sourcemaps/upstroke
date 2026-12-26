@@ -78,8 +78,8 @@ pub(super) fn run_a_shutdown_answered_during_a_registry_pause_dispatches_nothing
         let pipelines = wide.env.pipelines();
         let admin = plant_commondir_empty(&wide, "shutdown-held");
         let repair = std::thread::spawn(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(5);
-            while !watched.is_cancelled() && std::time::Instant::now() < until {
+            let until = crate::util::test_ambient::instant_now() + Duration::from_secs(5);
+            while !watched.is_cancelled() && crate::util::test_ambient::instant_now() < until {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let seen = watched.is_cancelled();

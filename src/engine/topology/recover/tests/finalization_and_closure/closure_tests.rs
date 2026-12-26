@@ -296,12 +296,14 @@ pub(in super::super) fn run_closure_kill_child() {
     use crate::engine::topology::select::Ceiling;
 
     let repo_root = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_REPO")
+            .expect("the parent names the repository"),
     );
     let git_dir = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_GITDIR")
+            .expect("the parent names the git dir"),
     );
-    let shape = match std::env::var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
+    let shape = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
         Ok("torn") => crate::events::log::WrittenShape::Torn,
         Ok("complete") => crate::events::log::WrittenShape::Complete,
         other => panic!("the parent names the kill shape: {other:?}"),

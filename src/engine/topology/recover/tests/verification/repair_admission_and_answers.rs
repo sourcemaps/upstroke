@@ -510,10 +510,12 @@ impl crate::interaction::AnswerSource for FunnelAnswers {
 
 fn answer_ingest_kill_paths() -> (PathBuf, PathBuf) {
     let repo_root = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_REPO")
+            .expect("the parent names the repository"),
     );
     let git_dir = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_GITDIR")
+            .expect("the parent names the git dir"),
     );
     (repo_root, git_dir)
 }
@@ -523,7 +525,7 @@ pub(in super::super) fn run_answer_ingest_kill_child() {
     use crate::engine::topology::select::Ceiling;
 
     let (repo_root, git_dir) = answer_ingest_kill_paths();
-    let at = match std::env::var("UPSTROKE_TEST_KILL_PHASE")
+    let at = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_PHASE")
         .expect("the parent names the phase")
         .as_str()
     {

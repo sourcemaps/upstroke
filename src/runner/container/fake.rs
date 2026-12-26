@@ -166,13 +166,13 @@ impl FakeRuntime {
         within: Duration,
         done: impl Fn(&[Journaled]) -> bool,
     ) -> bool {
-        let deadline = std::time::Instant::now() + within;
+        let deadline = crate::util::test_ambient::instant_now() + within;
         let mut state = self.state();
         loop {
             if done(&state.journal) {
                 return true;
             }
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if now >= deadline {
                 return false;
             }
@@ -195,7 +195,7 @@ impl FakeRuntime {
     }
 
     fn paced(&self, op: RuntimeOp, target: &str) -> Result<(), RuntimeError> {
-        let deadline = std::time::Instant::now() + PACE_BOUND;
+        let deadline = crate::util::test_ambient::instant_now() + PACE_BOUND;
         let mut state = self.state();
         let parties = match state.pace.as_mut() {
             Some(pace) if pace.target == target && pace.ops.contains(&op) => {
@@ -217,7 +217,7 @@ impl FakeRuntime {
             if arrived >= parties {
                 return Ok(());
             }
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if now >= deadline {
                 return Err(RuntimeError::Failed {
                     operation: op,
@@ -907,8 +907,10 @@ impl FakeRuntime {
 #[test]
 #[ignore = "isolated writer of FakeRuntime::install_reaper_relay"]
 fn reaper_relay_install_child() {
-    let relay =
-        PathBuf::from(std::env::var_os(REAPER_RELAY_DIR).expect("the parent names the relay"));
+    let relay = PathBuf::from(
+        crate::util::test_ambient::env_var_os(REAPER_RELAY_DIR)
+            .expect("the parent names the relay"),
+    );
     crate::workspace_manager::fixture::create_dir(&relay);
     crate::workspace_manager::fixture::write_file(&relay.join("listing"), b"");
     super::write_program_in_its_own_process(&relay.join("docker"), &reaper_stub());
@@ -918,11 +920,15 @@ fn reaper_relay_install_child() {
 #[test]
 #[ignore = "isolated runner of FakeRuntime::run_reaper_relay"]
 fn reaper_relay_run_child() {
-    let relay =
-        PathBuf::from(std::env::var_os(REAPER_RELAY_DIR).expect("the parent names the relay"));
-    let joined = std::env::var(REAPER_RELAY_ARGS).expect("the parent names the relay's arguments");
+    let relay = PathBuf::from(
+        crate::util::test_ambient::env_var_os(REAPER_RELAY_DIR)
+            .expect("the parent names the relay"),
+    );
+    let joined = crate::util::test_ambient::env_var(REAPER_RELAY_ARGS)
+        .expect("the parent names the relay's arguments");
     let exited = PathBuf::from(
-        std::env::var_os(REAPER_RELAY_EXITED).expect("the parent names where the exit goes"),
+        crate::util::test_ambient::env_var_os(REAPER_RELAY_EXITED)
+            .expect("the parent names where the exit goes"),
     );
     let args: Vec<&str> = joined.split('\n').filter(|arg| !arg.is_empty()).collect();
     let code = super::run_program_in_its_own_process(&relay.join("docker"), &args);
@@ -1534,7 +1540,7 @@ pub(crate) fn docker_gate(test: &str, trace: ContainerTrace) -> Result<Box<Docke
     }
     let reason = absent_reason();
     assert!(
-        std::env::var_os(REQUIRE_DOCKER).is_none(),
+        crate::util::test_ambient::env_var_os(REQUIRE_DOCKER).is_none(),
         "{REQUIRE_DOCKER} is set and `{test}` would have skipped: {reason}"
     );
     Err(reason)
@@ -1552,7 +1558,7 @@ pub(crate) fn processes_out_of_sight_reason() -> String {
 
 pub(crate) fn slot_repo_key() -> &'static str {
     static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        scoped_repo_key(&std::env::var("CARGO_TARGET_DIR").unwrap_or_default())
+        scoped_repo_key(&crate::util::test_ambient::env_var("CARGO_TARGET_DIR").unwrap_or_default())
     });
     &KEY
 }

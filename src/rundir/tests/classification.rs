@@ -454,7 +454,7 @@ const INTERRUPT_DEADLINE: Duration = Duration::from_secs(20);
 /// inside the fixture is for. This is the second signal, and it is the one the
 /// finding asks for in seconds.
 fn probe_under_interruption(source: &mut Interrupting, bound: u64) -> Observed<Vec<u8>> {
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let answer = first_line_within(source, bound);
     let elapsed = started.elapsed();
     assert!(

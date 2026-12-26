@@ -290,7 +290,7 @@ pub(super) fn ask_scripted(
     timeout: Duration,
     accept: Acceptance,
 ) -> (Result<AskOutcome<()>, AskError>, u32) {
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     ask_scripted_on(helper, root, timeout, accept, &|| started.elapsed())
 }
 

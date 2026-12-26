@@ -29,7 +29,7 @@ fn reaper_finished(relay: &std::path::Path, reclaimed: usize) -> Vec<Vec<String>
                 .map(String::as_str)
                 == Some("ps")
     };
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while !done(&FakeRuntime::reaper_calls(relay)) && started.elapsed() < REAPER_BOUND {
         crate::workspace_manager::fixture::rest_within(
             Duration::from_millis(20),
@@ -221,7 +221,7 @@ impl KeptForItsBackstop {
                 .map_err(|_| format!("the backstop's gate at {shown} could not be released"))?;
             self.gate_state.set(GateState::LetGo);
             let passed = self.gate_point("decided.arrived");
-            let started = std::time::Instant::now();
+            let started = crate::util::test_ambient::instant_now();
             while !the_backstop_reached(&passed) {
                 if started.elapsed() >= REAPER_BOUND {
                     return Err(format!(
@@ -262,7 +262,7 @@ impl Drop for KeptForItsBackstop {
 
 #[cfg(unix)]
 fn no_cleanup_hold_is_left(public: &std::path::Path) -> Result<(), String> {
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while crate::rundir::observe_cleanup_hold(public, &mut crate::rundir::NoHooks) {
         if started.elapsed() >= REAPER_BOUND {
             return Err(format!(
@@ -532,7 +532,7 @@ pub(super) fn stranded_child(parent: &crate::engine::topology::scaffold::ParentS
     drop(pipelines);
     drop(runner);
     parent.event(&serde_json::json!({"dropped": true}));
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while !word.exists() && started.elapsed() < BOUND {
         crate::workspace_manager::fixture::rest_within(
             Duration::from_millis(20),

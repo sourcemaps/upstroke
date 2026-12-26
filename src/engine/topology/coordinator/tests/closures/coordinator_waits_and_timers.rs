@@ -364,7 +364,7 @@ pub(super) fn run_a_wait_that_begins_after_a_shutdown_does_not_wait() {
         coordinator
             .handle(Origin::Pipeline, ToCoordinator::Shutdown)
             .expect("the shutdown is applied");
-        let started = std::time::Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let stopped = crate::workspace_manager::EffectHooks::registry_pause(
             &mut coordinator,
             Duration::from_secs(60),
@@ -401,7 +401,7 @@ pub(super) fn run_a_wait_after_its_timer_has_stopped_refuses_at_once_and_never_s
         );
         assert_eq!(coordinator.timer.stop(), None);
         let slept = crate::workspace_manager::fixture::slept_pauses();
-        let started = std::time::Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let stopped = crate::workspace_manager::EffectHooks::registry_pause(
             &mut coordinator,
             Duration::from_secs(60),

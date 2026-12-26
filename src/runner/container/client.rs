@@ -324,7 +324,9 @@ pub(super) fn await_started(
             // A bounded observation ends at the deadline or on cancellation, and what ended
             // it is reported as itself rather than as a state the runtime could not give.
             Err(_) if cancellation.is_cancelled() => return Err(NotStarted::Cancelled),
-            Err(_) if Instant::now() >= deadline => return Err(NotStarted::DeadlinePassed),
+            Err(_) if crate::runner::container::monotonic_now() >= deadline => {
+                return Err(NotStarted::DeadlinePassed);
+            }
             Err(error) => return Err(NotStarted::Unobserved(error)),
         };
         match observed.as_deref() {
@@ -338,7 +340,7 @@ pub(super) fn await_started(
         if cancellation.is_cancelled() {
             return Err(NotStarted::Cancelled);
         }
-        if Instant::now() >= deadline {
+        if crate::runner::container::monotonic_now() >= deadline {
             return Err(NotStarted::DeadlinePassed);
         }
         std::thread::sleep(poll);
@@ -352,8 +354,8 @@ pub(super) fn settle_client(
     poll: Duration,
 ) -> bool {
     let ended_within = |limit: Duration| {
-        let until = Instant::now() + limit;
-        while !has_ended() && Instant::now() < until {
+        let until = crate::runner::container::monotonic_now() + limit;
+        while !has_ended() && crate::runner::container::monotonic_now() < until {
             std::thread::sleep(poll);
         }
         has_ended()

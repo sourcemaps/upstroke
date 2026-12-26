@@ -83,14 +83,14 @@ pub(super) fn clock_entry_stands(common_git_dir: &Path) -> bool {
 /// `Attempt` more times than `before`: the handshake a test uses to change the
 /// store only after an access has failed on it at least once.
 pub(super) fn await_contended(common_git_dir: &Path, before: usize) -> usize {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = crate::util::test_ambient::instant_now() + std::time::Duration::from_secs(60);
     loop {
         let now = contended_attempts(common_git_dir);
         if now > before {
             return now;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            crate::util::test_ambient::instant_now() < deadline,
             "no access over {} answered `Attempt` within 60 s",
             common_git_dir.display()
         );
@@ -305,7 +305,7 @@ fn an_add_whose_checkout_cannot_be_made_refuses_after_one_attempt_and_leaves_not
         );
         let before = contended_attempts(&common);
         let slept = super::fixture::slept_pauses();
-        let started = std::time::Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         let result = fixture.manager.add_worktree(&mut NoHooks, &beta, &commit);
         let took = started.elapsed();
         let message = registry_refusal(result, label);
@@ -405,12 +405,12 @@ fn an_add_refuses_within_its_deadline_while_r_x_is_held_alone_and_a_list_does_no
         let _ = released.recv_timeout(bound);
     });
     holding.recv_timeout(bound).expect("R-X held alone");
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let added = fixture
         .manager
         .add_worktree(&mut NoHooks, &beta, &fixture.head);
     let add_took = started.elapsed();
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let listed = fixture.manager.worktree_records();
     let list_took = started.elapsed();
     let _ = release.send(());
@@ -464,9 +464,9 @@ pub(super) fn line_from(
     prefix: &str,
     stderr: &Path,
 ) -> String {
-    let deadline = std::time::Instant::now() + super::fixture::LINK_BOUND;
+    let deadline = crate::util::test_ambient::instant_now() + super::fixture::LINK_BOUND;
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
         match lines.recv_timeout(left) {
             Ok(line) => {
                 if let Some(at) = line.find(prefix) {
@@ -505,9 +505,9 @@ pub(super) fn result_through_cycles(
     bound: std::time::Duration,
 ) -> String {
     let mut reported = 0_u32;
-    let mut deadline = std::time::Instant::now() + bound;
+    let mut deadline = crate::util::test_ambient::instant_now() + bound;
     loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
         let line = match lines.recv_timeout(left) {
             Ok(line) => line,
             Err(error) => panic!(
@@ -530,7 +530,7 @@ pub(super) fn result_through_cycles(
                 reported <= cycles && cycle == format!("B329_CYCLE {number} {reported}"),
                 "process {number} said `{cycle}` where cycle {reported} of {cycles} was due"
             );
-            deadline = std::time::Instant::now() + bound;
+            deadline = crate::util::test_ambient::instant_now() + bound;
         }
     }
 }
@@ -670,7 +670,7 @@ pub(super) const PRODUCTION_REGISTRY_DEADLINE: std::time::Duration =
 pub(super) fn run_a_registry_access_passes_two_failures_and_returns_the_success_after_them() {
     let (_tree, key) = contract_key("registry-access-success");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut made = 0_u32;
     let result = tolerant_registry_access(
         &key,
@@ -700,7 +700,7 @@ pub(super) fn run_a_registry_access_passes_two_failures_and_returns_the_success_
 pub(super) fn run_an_undecidable_veto_refuses_at_once_naming_why() {
     let (_tree, key) = contract_key("registry-access-undecidable");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut made = 0_u32;
     let started = clock.now();
     let result: Result<(), _> = tolerant_registry_access(
@@ -741,7 +741,7 @@ pub(super) fn run_an_undecidable_veto_refuses_at_once_naming_why() {
 pub(super) fn run_the_final_attempt_passes_a_failure_repaired_by_the_deadline() {
     let (_tree, key) = contract_key("registry-access-final");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut made = 0_u32;
     let repaired = clock.now() + REGISTRY_ACCESS_DEADLINE;
     let result = tolerant_registry_access(
@@ -775,7 +775,7 @@ pub(super) fn run_the_final_attempt_passes_a_failure_repaired_by_the_deadline() 
 pub(super) fn run_the_final_attempt_follows_an_attempt_the_deadline_passed_during() {
     let (_tree, key) = contract_key("registry-access-straddle");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut made = 0_u32;
     let repaired = clock.now() + REGISTRY_ACCESS_DEADLINE;
     let result = tolerant_registry_access(
@@ -813,7 +813,7 @@ pub(super) fn run_the_final_attempt_follows_an_attempt_the_deadline_passed_durin
 pub(super) fn run_contended_attempts_counts_exactly_the_attempt_answers() {
     let (_tree, key) = contract_key("registry-access-counted");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let mut answers = [Again::Attempt, Again::Attempt, Again::Return].into_iter();
     let mut made = 0_u32;
     let result: Result<(), _> = tolerant_registry_access(
@@ -838,7 +838,7 @@ pub(super) fn run_contended_attempts_counts_exactly_the_attempt_answers() {
 pub(super) fn run_a_veto_that_blocks_past_the_deadline_is_followed_by_the_final_attempt_alone() {
     let (_tree, key) = contract_key("registry-access-slow-veto");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let blocked = REGISTRY_ACCESS_DEADLINE + std::time::Duration::from_millis(100);
     let mut made = 0_u32;
     let mut began: Vec<std::time::Instant> = Vec::new();
@@ -883,7 +883,7 @@ pub(super) fn run_r_x_held_alone_refuses_a_shared_access_with_no_attempt_and_pas
 {
     let (_tree, key) = contract_key("registry-access-rx");
     let clock = super::RegistryClock::hold(&key);
-    let wall = std::time::Instant::now();
+    let wall = crate::util::test_ambient::instant_now();
     let bound = std::time::Duration::from_secs(60);
     for (holder_alone, hold) in [
         (true, RegistryHold::Shared),

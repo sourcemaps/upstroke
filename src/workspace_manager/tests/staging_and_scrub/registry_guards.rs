@@ -249,7 +249,7 @@ pub(super) fn run_a_registration_rebound_under_a_pinned_store_keeps_its_admin_st
 
 pub(super) fn run_derive_refuses_a_linked_worktrees_registry_while_no_common_dir_is_inherited() {
     assert!(
-        std::env::var_os(COMMON_DIR).is_none(),
+        crate::util::test_ambient::env_var_os(COMMON_DIR).is_none(),
         "the condition under test is that no `GIT_COMMON_DIR` is inherited, and this process \
          inherits one"
     );

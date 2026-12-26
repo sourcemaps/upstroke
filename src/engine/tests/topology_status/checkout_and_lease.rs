@@ -425,10 +425,14 @@ pub(super) fn a_fresh_schema_4_run_over_the_default_root_that_loses_the_worktree
 
 #[cfg(unix)]
 pub(super) fn default_root_lease_child() {
-    let Some(repo) = std::env::var_os(DEFAULT_ROOT_LEASE_REPO).map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os(DEFAULT_ROOT_LEASE_REPO).map(PathBuf::from)
+    else {
         return;
     };
-    let home = PathBuf::from(std::env::var_os("HOME").expect("the parent names the home"));
+    let home = PathBuf::from(
+        crate::util::test_ambient::env_var_os("HOME").expect("the parent names the home"),
+    );
     let root = rundir::default_private_root();
     assert_eq!(
         root,

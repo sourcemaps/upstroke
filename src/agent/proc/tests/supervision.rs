@@ -124,7 +124,7 @@ fn a_child_that_exits_without_answering_is_collected_with_its_own_exit_code() {
 
         fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
             if site == ProcessSite::Spawn && phase == HookPhase::Before {
-                self.asked = Some(Instant::now());
+                self.asked = Some(crate::util::test_ambient::instant_now());
             }
             Injection::Proceed
         }
@@ -389,7 +389,7 @@ fn timeout_kills_the_process_tree_quickly() {
     } else {
         "sleep 30"
     };
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let out = run_with_timeout(shell(script), "", Duration::from_millis(300)).expect("spawn shell");
     assert!(out.timed_out);
     assert!(out.code.is_none());

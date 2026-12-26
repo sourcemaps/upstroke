@@ -293,7 +293,9 @@ pub(super) fn event_kill_child() {
     let EffectSiteId::Event(event_site) = site else {
         panic!("`{site}` is not an event site");
     };
-    let dir = PathBuf::from(std::env::var(KILL_DIR_ENV).expect("the parent named the directory"));
+    let dir = PathBuf::from(
+        crate::util::test_ambient::env_var(KILL_DIR_ENV).expect("the parent named the directory"),
+    );
     let harness = shared_harness();
     harness
         .lock()

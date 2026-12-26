@@ -51,7 +51,9 @@ pub(super) fn a_container_name_is_scoped_to_its_build_slot() {
     }
     assert_eq!(
         repo_key(),
-        scoped_repo_key(&std::env::var("CARGO_TARGET_DIR").unwrap_or_default()),
+        scoped_repo_key(
+            &crate::util::test_ambient::env_var("CARGO_TARGET_DIR").unwrap_or_default()
+        ),
         "the cached key is not this process's own scope's"
     );
 }
