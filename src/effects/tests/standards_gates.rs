@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -37,8 +37,9 @@ const BANNED_HTTP_TLS_CRATES: [&str; 12] = [
     "attohttpc",
     "tungstenite",
 ];
-const FROZEN_PRODUCTION_RC_FILES: [&str; 1] = ["src/rundir/cleanup.rs"];
-const FROZEN_PRODUCTION_RWLOCK_FILES: [&str; 1] = ["src/workspace_manager/registry.rs"];
+const FROZEN_PRODUCTION_RC_SITES: [(&str, usize); 1] = [("src/rundir/cleanup.rs", 3)];
+const FROZEN_PRODUCTION_RWLOCK_SITES: [(&str, usize); 1] =
+    [("src/workspace_manager/registry.rs", 2)];
 
 fn cargo_toml_complaints(manifest: &toml::Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -188,6 +189,29 @@ pub(super) fn cargo_lock_links_no_http_or_tls_client_crate() {
     assert_eq!(lockfile_http_tls_packages(&mutated), vec!["reqwest"]);
 }
 
+fn is_pinned_workflow_uses(uses: &str) -> bool {
+    if uses.starts_with("./") {
+        return true;
+    }
+    if let Some(image) = uses.strip_prefix("docker://") {
+        return image.split_once("@sha256:").is_some_and(|(repo, digest)| {
+            !repo.is_empty()
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    }
+    if uses.contains("://") {
+        return false;
+    }
+    uses.split_once('@').is_some_and(|(target, rev)| {
+        !target.is_empty()
+            && rev.len() == 40
+            && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 fn unpinned_workflow_actions(name: &str, text: &str) -> Vec<String> {
     let doc = parse_workflow(text).unwrap_or_else(|err| panic!("{name} parses as YAML: {err}"));
     let Some(jobs) = field(&doc, "jobs").and_then(yaml_rust2::Yaml::as_hash) else {
@@ -196,17 +220,14 @@ fn unpinned_workflow_actions(name: &str, text: &str) -> Vec<String> {
     let mut bad = Vec::new();
     for (job_key, job) in jobs {
         let job_name = job_key.as_str().unwrap_or("?");
+        if let Some(job_uses) = scalar(job, "uses").filter(|uses| !is_pinned_workflow_uses(uses)) {
+            bad.push(format!("{name}::{job_name} uses unpinned `{job_uses}`"));
+        }
         for (idx, step) in steps_of(job).iter().enumerate() {
             let Some(uses) = scalar(step, "uses") else {
                 continue;
             };
-            if uses.starts_with("./") || uses.contains("://") {
-                continue;
-            }
-            let pinned = uses.split_once('@').is_some_and(|(_, rev)| {
-                rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            });
-            if !pinned {
+            if !is_pinned_workflow_uses(uses) {
                 bad.push(format!("{name}::{job_name}[{idx}] uses unpinned `{uses}`"));
             }
         }
@@ -242,12 +263,34 @@ pub(super) fn every_workflow_pins_every_external_action_to_a_full_commit_sha() {
     assert_eq!(
         violations,
         Vec::<String>::new(),
-        "every external GitHub Action in every workflow must pin a 40-hex commit SHA (§15)"
+        "every external GitHub Action or reusable workflow must pin a 40-hex commit SHA (§15)"
     );
 
-    // Negative control.
-    let bad_wf = "name: Bad\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n";
-    assert_eq!(unpinned_workflow_actions("bad.yml", bad_wf).len(), 1);
+    // Negative controls: step-level action tag, job-level external reusable workflow tag,
+    // and mutable external Docker image tag.
+    let bad_step_wf = "name: Bad\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n";
+    assert_eq!(
+        unpinned_workflow_actions("bad-step.yml", bad_step_wf).len(),
+        1
+    );
+
+    let bad_job_wf = "name: BadJob\non: push\njobs:\n  publish:\n    uses: organization/repository/.github/workflows/publish.yml@main\n";
+    assert_eq!(
+        unpinned_workflow_actions("bad-job.yml", bad_job_wf).len(),
+        1
+    );
+
+    let bad_docker_wf = "name: BadDocker\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker://alpine:latest\n";
+    assert_eq!(
+        unpinned_workflow_actions("bad-docker.yml", bad_docker_wf).len(),
+        1
+    );
+
+    let ok_job_wf = "name: OkJob\non: push\njobs:\n  local:\n    uses: ./.github/workflows/local.yml\n  pinned:\n    uses: organization/repository/.github/workflows/publish.yml@0123456789abcdef0123456789abcdef01234567\n  docker:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: docker://alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    assert_eq!(
+        unpinned_workflow_actions("ok-job.yml", ok_job_wf),
+        Vec::<String>::new()
+    );
 }
 
 fn contains_ident(code: &str, needle: &str) -> bool {
@@ -448,34 +491,88 @@ pub(super) fn no_production_code_builds_paths_from_format() {
     ));
 }
 
-fn production_uses_shared_type(source: &str, type_name: &str) -> bool {
-    let prod = production_code(source);
-    contains_ident(&prod, type_name)
+fn count_ident(code: &str, needle: &str) -> usize {
+    let bytes = code.as_bytes();
+    let n = needle.len();
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(pos) = code[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+        let after_ok = abs + n == bytes.len() || !is_ident_byte(bytes[abs + n]);
+        if before_ok && after_ok {
+            count += 1;
+        }
+        start = abs + n;
+    }
+    count
+}
+
+fn production_shared_type_counts(
+    sources: &[(String, String)],
+    type_name: &str,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for (path, source) in sources {
+        if !path.starts_with("src/") || is_whole_file_test_module(path) {
+            continue;
+        }
+        let prod = blank_comments_and_strings(&production_code(source));
+        let n = count_ident(&prod, type_name);
+        if n > 0 {
+            counts.insert(path.clone(), n);
+        }
+    }
+    counts
 }
 
 pub(super) fn production_rc_and_rwlock_are_frozen_to_reviewed_sites() {
     let sources = scanned_sources();
-    let mut rc_files = BTreeSet::new();
-    let mut rwlock_files = BTreeSet::new();
-    for (path, source) in &sources {
-        if !path.starts_with("src/") || is_whole_file_test_module(path) {
-            continue;
-        }
-        if production_uses_shared_type(source, "Rc") {
-            rc_files.insert(path.as_str());
-        }
-        if production_uses_shared_type(source, "RwLock") {
-            rwlock_files.insert(path.as_str());
-        }
-    }
-    let expected_rc: BTreeSet<&str> = FROZEN_PRODUCTION_RC_FILES.into_iter().collect();
-    let expected_rwlock: BTreeSet<&str> = FROZEN_PRODUCTION_RWLOCK_FILES.into_iter().collect();
+    let expected_rc: BTreeMap<String, usize> = FROZEN_PRODUCTION_RC_SITES
+        .into_iter()
+        .map(|(p, n)| (p.to_owned(), n))
+        .collect();
+    let expected_rwlock: BTreeMap<String, usize> = FROZEN_PRODUCTION_RWLOCK_SITES
+        .into_iter()
+        .map(|(p, n)| (p.to_owned(), n))
+        .collect();
+
     assert_eq!(
-        rc_files, expected_rc,
-        "CODING_STANDARDS.md §6: production Rc usage is frozen to reviewed sites"
+        production_shared_type_counts(&sources, "Rc"),
+        expected_rc,
+        "CODING_STANDARDS.md §6: production Rc usage is frozen to reviewed sites and counts"
     );
     assert_eq!(
-        rwlock_files, expected_rwlock,
-        "CODING_STANDARDS.md §6: production RwLock usage is frozen to reviewed sites"
+        production_shared_type_counts(&sources, "RwLock"),
+        expected_rwlock,
+        "CODING_STANDARDS.md §6: production RwLock usage is frozen to reviewed sites and counts"
+    );
+
+    // Negative controls (standards/12): an additional use inside an already-approved file
+    // must be caught by the per-file occurrence count.
+    let mut extra_rwlock = sources.clone();
+    let reg = extra_rwlock
+        .iter_mut()
+        .find(|(path, _)| path == "src/workspace_manager/registry.rs")
+        .expect("registry.rs present");
+    reg.1
+        .push_str("\nfn extra_lock() -> std::sync::RwLock<()> { std::sync::RwLock::new(()) }\n");
+    assert_ne!(
+        production_shared_type_counts(&extra_rwlock, "RwLock"),
+        expected_rwlock,
+        "mutation control: an extra RwLock in an approved file must break the frozen count"
+    );
+
+    let mut extra_rc = sources;
+    let cln = extra_rc
+        .iter_mut()
+        .find(|(path, _)| path == "src/rundir/cleanup.rs")
+        .expect("cleanup.rs present");
+    cln.1
+        .push_str("\nfn extra_rc() -> Rc<()> { Rc::new(()) }\n");
+    assert_ne!(
+        production_shared_type_counts(&extra_rc, "Rc"),
+        expected_rc,
+        "mutation control: an extra Rc in an approved file must break the frozen count"
     );
 }

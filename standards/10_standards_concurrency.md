@@ -12,8 +12,9 @@ cleanup after failure or cancellation.
   across `.await`, and never run blocking filesystem or process work on an async executor thread
   without an explicit blocking boundary.
 - Queues, fan-out, retries and spawned work are bounded; backpressure is part of the API.
-- Every spawned thread or blocking task's `JoinHandle` is joined and a worker panic becomes a
-  defined outcome; a detached handle nobody observes is the worker that dies without a report.
+- Every spawned thread's `JoinHandle` is joined and a worker panic becomes a defined outcome; a
+  detached thread nobody observes is the worker that dies without a report. The same applies to
+  task handles (including blocking tasks) when the async scheduler lands.
 - Cancellation leaves no published partial result, orphaned child process, leaked worktree or
   permanently claimed capacity; an operation that is not cancellation-safe says so in its API and
   shields the critical region.

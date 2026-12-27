@@ -1126,7 +1126,7 @@ PY
 
   # --- C10. PR template, 8-category/13-prefix parity, and findings/ schema ---
   python3 - <<'PY' || error "C10: PR template, vocabulary parity, or findings schema failed"
-import pathlib, re, subprocess, sys
+import ast, pathlib, re, subprocess, sys, tempfile
 
 errors = []
 canonical_cats = {
@@ -1138,6 +1138,21 @@ canonical_cats = {
     "performance",
     "portability",
     "docs-contract",
+}
+canonical_prefixes = {
+    "feature",
+    "refactor",
+    "docs",
+    "standards",
+    "ci",
+    "gate",
+    "findings",
+    "fix-P0",
+    "fix-P1",
+    "fix-P2",
+    "bulk-fix-P2",
+    "fix-P3",
+    "bulk-fix-P3",
 }
 
 # 1. Live PR template passes the live validate-pr-body.sh validator.
@@ -1151,20 +1166,141 @@ tpl_check = subprocess.run(
 if tpl_check.returncode != 0:
     errors.append(f".github/pull_request_template.md failed validate-pr-body.sh: {tpl_check.stderr.strip()}")
 
-# 2. 8-category token parity across policy & review scripts.
-for script_path in [
-    ".github/scripts/validate-pr-body.sh",
-    ".github/scripts/validate-pr-branch.sh",
-    ".github/scripts/classify-ci-paths.sh",
-    "scripts/lane.sh",
-    "scripts/pr-review-parse.py",
-]:
-    content = pathlib.Path(script_path).read_text()
-    missing = [c for c in sorted(canonical_cats) if c not in content]
-    if missing:
-        errors.append(f"{script_path} missing canonical categories: {missing}")
+# 2. Executable + structural 8-category parity across all five policy & review scripts.
+body_prefix = (
+    "## Summary\n\nSummary.\n\n"
+    "## Scope\n\nScope.\n\n"
+    "## Validation\n\nValidation.\n\n"
+    "## Review evidence\n\nEvidence.\n\n"
+    "## Risk and rollback\n\nRisk.\n\n"
+    "## Review finding ledger\n\n"
+    "| ID | Severity | Reviewed SHA / location | Failure sequence | Provenance | Category | First bad / prior ID | Regression or documented guard | Disposition |\n"
+    "|---|---|---|---|---|---|---|---|---|\n"
+)
+for cat in sorted(canonical_cats):
+    body = (
+        body_prefix
+        + f"| C10-CAT-CHECK | P2 | 0123456789abcdef0123456789abcdef01234567 / src/lib.rs:1 | input -> output fails | pre_existing | {cat} | — | unit test | fixed |\n"
+    )
+    r = subprocess.run(
+        ["bash", ".github/scripts/validate-pr-body.sh", "fix: check category"],
+        input=body,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        errors.append(f"validate-pr-body.sh rejected canonical category {cat!r}: {r.stderr.strip()}")
+bad_body = (
+    body_prefix
+    + "| C10-CAT-CHECK | P2 | 0123456789abcdef0123456789abcdef01234567 / src/lib.rs:1 | input -> output fails | pre_existing | bogus-category | — | unit test | fixed |\n"
+)
+r_bad_body = subprocess.run(
+    ["bash", ".github/scripts/validate-pr-body.sh", "fix: check category"],
+    input=bad_body,
+    capture_output=True,
+    text=True,
+)
+if r_bad_body.returncode == 0:
+    errors.append("validate-pr-body.sh accepted bogus category 'bogus-category'")
 
-# 3. Every branch prefix accepted by validate-pr-branch.sh resolves through scripts/lane.sh.
+for cat in sorted(canonical_cats):
+    r = subprocess.run(
+        ["bash", ".github/scripts/validate-pr-branch.sh", f"fix-P2/{cat}_example-check"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        errors.append(f"validate-pr-branch.sh rejected canonical category {cat!r}: {r.stderr.strip()}")
+r_bad_branch_cat = subprocess.run(
+    ["bash", ".github/scripts/validate-pr-branch.sh", "fix-P2/bogus-category_example-check"],
+    capture_output=True,
+    text=True,
+)
+if r_bad_branch_cat.returncode == 0:
+    errors.append("validate-pr-branch.sh accepted bogus category 'bogus-category'")
+
+non_sec_cats = sorted(canonical_cats - {"security-trust"})
+r_lane_cats = subprocess.run(
+    [
+        "bash",
+        "-c",
+        'source scripts/lane.sh; for c in "$@"; do is_non_security_category "$c" || exit 1; done; '
+        'if is_non_security_category security-trust; then exit 2; fi; '
+        'if is_non_security_category bogus-category; then exit 3; fi',
+        "_",
+        *non_sec_cats,
+    ],
+    capture_output=True,
+    text=True,
+)
+if r_lane_cats.returncode != 0:
+    errors.append(f"scripts/lane.sh is_non_security_category parity failed (rc={r_lane_cats.returncode})")
+
+parse_src = pathlib.Path("scripts/pr-review-parse.py").read_text()
+parse_tree = ast.parse(parse_src)
+parser_cats = None
+for node in parse_tree.body:
+    if isinstance(node, ast.Assign):
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and tgt.id == "CATEGORIES":
+                if isinstance(node.value, ast.Call) and node.value.args:
+                    parser_cats = set(ast.literal_eval(node.value.args[0]))
+if parser_cats != canonical_cats:
+    errors.append(f"scripts/pr-review-parse.py CATEGORIES={parser_cats!r} != {canonical_cats!r}")
+
+classify_src = pathlib.Path(".github/scripts/classify-ci-paths.sh").read_text()
+m_ci = re.search(r"finding_path_re='\^findings/P\[0-3\]_\(([^)]+)\)_", classify_src)
+if not m_ci:
+    errors.append(".github/scripts/classify-ci-paths.sh missing finding_path_re category group")
+else:
+    ci_cats = set(m_ci.group(1).split("|"))
+    if ci_cats != canonical_cats:
+        errors.append(f".github/scripts/classify-ci-paths.sh categories={ci_cats!r} != {canonical_cats!r}")
+
+# 3. Structural + behavioral 13-prefix parity between validate-pr-branch.sh and scripts/lane.sh.
+def expand_prefix_pattern(pat: str) -> set[str]:
+    pat = pat.strip().rstrip("/*")
+    if pat == "fix-P[0-3]":
+        return {"fix-P0", "fix-P1", "fix-P2", "fix-P3"}
+    if pat == "bulk-fix-P[23]":
+        return {"bulk-fix-P2", "bulk-fix-P3"}
+    return {pat}
+
+lane_src = pathlib.Path("scripts/lane.sh").read_text()
+m_lane_fn = re.search(r"lane_for\(\)\s*\{.*?esac", lane_src, re.S)
+if not m_lane_fn:
+    errors.append("scripts/lane.sh: could not locate lane_for() case block")
+else:
+    lane_prefixes = set()
+    for ln in m_lane_fn.group(0).splitlines():
+        m_arm = re.match(r"^\s*([A-Za-z0-9_/*|-]+)\)\s+echo\s+", ln)
+        if m_arm:
+            for alt in m_arm.group(1).split("|"):
+                lane_prefixes |= expand_prefix_pattern(alt)
+    if lane_prefixes != canonical_prefixes:
+        errors.append(f"scripts/lane.sh lane_for prefixes={sorted(lane_prefixes)} != {sorted(canonical_prefixes)}")
+
+branch_src = pathlib.Path(".github/scripts/validate-pr-branch.sh").read_text()
+m_br_case = re.search(r'case "\$branch" in\n(.*?)\nesac', branch_src, re.S)
+if not m_br_case:
+    errors.append(".github/scripts/validate-pr-branch.sh: could not locate branch prefix case block")
+else:
+    val_prefixes = set()
+    block_lines = m_br_case.group(1).splitlines()
+    for idx, ln in enumerate(block_lines):
+        m_arm = re.match(r"^\s*([A-Za-z0-9_\[\]/*|-]+)\)\s*$", ln)
+        if not m_arm:
+            continue
+        # Skip arms whose body immediately calls fail (retired/disallowed prefixes).
+        body_peek = "\n".join(block_lines[idx + 1 : idx + 6])
+        if re.match(r"^\s*(?:#.*\n\s*)*fail\b", body_peek):
+            continue
+        for alt in m_arm.group(1).split("|"):
+            if alt != "*":
+                val_prefixes |= expand_prefix_pattern(alt)
+    if val_prefixes != canonical_prefixes:
+        errors.append(f"validate-pr-branch.sh accepted prefixes={sorted(val_prefixes)} != {sorted(canonical_prefixes)}")
+
 sample_branches = [
     "feature/example-lane",
     "refactor/example-lane",
@@ -1180,66 +1316,120 @@ sample_branches = [
     "fix-P3/docs-contract_example",
     "bulk-fix-P3/docs-contract-batch",
 ]
-lane_check = subprocess.run(
-    ["bash", "-c", 'source scripts/lane.sh; for b in "$@"; do lane_for "$b" >/dev/null || exit 1; done', "_", *sample_branches],
-    capture_output=True,
-    text=True,
-)
-if lane_check.returncode != 0:
-    errors.append(f"scripts/lane.sh failed to map sample branches: {lane_check.stderr.strip()}")
+for br in sample_branches:
+    rv = subprocess.run(["bash", ".github/scripts/validate-pr-branch.sh", br], capture_output=True, text=True)
+    if rv.returncode != 0:
+        errors.append(f"validate-pr-branch.sh rejected canonical branch {br!r}: {rv.stderr.strip()}")
+    rl = subprocess.run(["bash", "-c", 'source scripts/lane.sh; lane_for "$1" >/dev/null', "_", br], capture_output=True, text=True)
+    if rl.returncode != 0:
+        errors.append(f"scripts/lane.sh lane_for rejected canonical branch {br!r}: {rl.stderr.strip()}")
+for bad_br in ["fix/retired", "bulk-fix-P0/nope", "bulk-fix-P1/nope", "unknown/nope"]:
+    rv = subprocess.run(["bash", ".github/scripts/validate-pr-branch.sh", bad_br], capture_output=True, text=True)
+    if rv.returncode == 0:
+        errors.append(f"validate-pr-branch.sh accepted disallowed branch {bad_br!r}")
+    rl = subprocess.run(["bash", "-c", 'source scripts/lane.sh; lane_for "$1" >/dev/null 2>&1', "_", bad_br], capture_output=True, text=True)
+    if rl.returncode == 0:
+        errors.append(f"scripts/lane.sh lane_for accepted disallowed branch {bad_br!r}")
 
-# 4. Every findings/ file (except README.md and PROCESS.md) obeys canonical grammar, frontmatter parity, and unique id.
-finding_files = sorted(
-    fp for fp in pathlib.Path("findings").glob("*.md")
-    if fp.name not in ("README.md", "PROCESS.md")
-)
-if len(finding_files) < 50:
-    errors.append(f"findings domain check failed: expected >= 50 findings, found {len(finding_files)}")
+# 4. Every findings/ file (except README.md and PROCESS.md) obeys canonical grammar,
+#    frontmatter parity, and non-empty unique id — independent of backlog size.
 fname_re = re.compile(
     r"^(P[0-3])_(correctness|crash-consistency|liveness|security-trust|compatibility|performance|portability|docs-contract)_(\d{12})_([a-z0-9-]+)\.md$"
 )
 required_keys = {"id", "severity", "disposition", "category", "pr", "reviewed_sha", "location", "provenance", "first_bad", "guard"}
-seen_ids = {}
-for fp in finding_files:
-    m = fname_re.match(fp.name)
-    if not m:
-        errors.append(f"findings/{fp.name}: filename does not match canonical grammar")
-        continue
-    file_sev, file_cat = m.group(1), m.group(2)
-    lines = fp.read_text().splitlines()
-    if not lines or lines[0].strip() != "---":
-        errors.append(f"findings/{fp.name}: missing opening YAML frontmatter ---")
-        continue
-    try:
-        end = lines.index("---", 1)
-    except ValueError:
-        errors.append(f"findings/{fp.name}: missing closing YAML frontmatter ---")
-        continue
-    fm = {}
-    id_count = 0
-    for ln in lines[1:end]:
-        if not ln.strip() or ln.lstrip().startswith("#"):
+
+def validate_findings_dir(findings_dir: pathlib.Path) -> list[str]:
+    errs = []
+    if not findings_dir.is_dir():
+        return [f"{findings_dir}: missing findings directory"]
+    finding_files = sorted(
+        fp for fp in findings_dir.glob("*.md")
+        if fp.name not in ("README.md", "PROCESS.md")
+    )
+    seen_ids = {}
+    for fp in finding_files:
+        m = fname_re.match(fp.name)
+        if not m:
+            errs.append(f"findings/{fp.name}: filename does not match canonical grammar")
             continue
-        km = re.match(r"^([a-z_]+):\s*(.*)$", ln)
-        if km:
-            k, v = km.group(1), km.group(2).strip()
-            if k == "id":
+        file_sev, file_cat = m.group(1), m.group(2)
+        lines = [ln.rstrip("\r") for ln in fp.read_text().splitlines()]
+        if not lines or lines[0] != "---":
+            errs.append(f"findings/{fp.name}: missing opening YAML frontmatter ---")
+            continue
+        try:
+            end = lines.index("---", 1)
+        except ValueError:
+            errs.append(f"findings/{fp.name}: missing closing YAML frontmatter ---")
+            continue
+        fm = {}
+        id_count = 0
+        for ln in lines[1:end]:
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            if re.match(r"^id[ \t]*:", ln):
                 id_count += 1
-            fm[k] = v
-    if id_count != 1:
-        errors.append(f"findings/{fp.name}: expected 1 id: field, found {id_count}")
-    missing_k = sorted(required_keys - set(fm))
-    if missing_k:
-        errors.append(f"findings/{fp.name}: missing frontmatter keys {missing_k}")
-    if fm.get("severity") != file_sev:
-        errors.append(f"findings/{fp.name}: severity {fm.get('severity')!r} != filename {file_sev!r}")
-    if fm.get("category") != file_cat:
-        errors.append(f"findings/{fp.name}: category {fm.get('category')!r} != filename {file_cat!r}")
-    fid = fm.get("id", "")
-    if fid:
-        if fid in seen_ids:
-            errors.append(f"findings/{fp.name}: duplicate id {fid!r} (also in {seen_ids[fid]})")
-        seen_ids[fid] = fp.name
+            km = re.match(r"^([a-z_]+)[ \t]*:\s*(.*)$", ln)
+            if km:
+                k, v = km.group(1), km.group(2).strip()
+                fm[k] = v
+        if id_count != 1:
+            errs.append(f"findings/{fp.name}: expected 1 id: field, found {id_count}")
+        missing_k = sorted(required_keys - set(fm))
+        if missing_k:
+            errs.append(f"findings/{fp.name}: missing frontmatter keys {missing_k}")
+        if fm.get("severity") != file_sev:
+            errs.append(f"findings/{fp.name}: severity {fm.get('severity')!r} != filename {file_sev!r}")
+        if fm.get("category") != file_cat:
+            errs.append(f"findings/{fp.name}: category {fm.get('category')!r} != filename {file_cat!r}")
+        fid = fm.get("id", "").strip()
+        if not fid:
+            errs.append(f"findings/{fp.name}: empty id: field")
+        else:
+            if fid in seen_ids:
+                errs.append(f"findings/{fp.name}: duplicate id {fid!r} (also in {seen_ids[fid]})")
+            seen_ids[fid] = fp.name
+    return errs
+
+errors.extend(validate_findings_dir(pathlib.Path("findings")))
+
+# Self-test validate_findings_dir independently of live backlog size (proves <50 and 0 work,
+# and proves empty/duplicate IDs fail closed).
+with tempfile.TemporaryDirectory() as td:
+    tdir = pathlib.Path(td)
+    if validate_findings_dir(tdir):
+        errors.append("validate_findings_dir self-test: empty backlog must pass")
+    good_fm = (
+        "---\n"
+        "id: TEST-ONE\n"
+        "severity: P2\n"
+        "disposition: deferred\n"
+        "category: correctness\n"
+        "pr: 1\n"
+        "reviewed_sha: 0123456789abcdef0123456789abcdef01234567\n"
+        "location: src/lib.rs:1\n"
+        "provenance: pre_existing\n"
+        "first_bad: —\n"
+        "guard: unit test\n"
+        "---\n"
+    )
+    f1 = tdir / "P2_correctness_202612270001_first-case.md"
+    f1.write_text(good_fm)
+    if validate_findings_dir(tdir):
+        errors.append("validate_findings_dir self-test: single valid finding must pass")
+    f2 = tdir / "P2_correctness_202612270002_dup-case.md"
+    f2.write_text(good_fm)
+    dup_errs = validate_findings_dir(tdir)
+    if not any("duplicate id" in e for e in dup_errs):
+        errors.append(f"validate_findings_dir self-test: duplicate id not caught ({dup_errs})")
+    f2.write_text(good_fm.replace("id: TEST-ONE", "id:"))
+    empty_errs = validate_findings_dir(tdir)
+    if not any("empty id:" in e for e in empty_errs):
+        errors.append(f"validate_findings_dir self-test: empty id not caught ({empty_errs})")
+    f2.write_text(good_fm.replace("id: TEST-ONE", "id: TEST-TWO\nid : SECOND"))
+    spaced_id_errs = validate_findings_dir(tdir)
+    if not any("expected 1 id: field, found 2" in e for e in spaced_id_errs):
+        errors.append(f"validate_findings_dir self-test: spaced second id not caught ({spaced_id_errs})")
 
 if errors:
     for e in errors[:25]:
@@ -1273,6 +1463,8 @@ PY
     printf '# CLAUDE\n' > "$del_repo/CLAUDE.md"
     printf '# MAINTAINING\n' > "$del_repo/MAINTAINING.md"
     printf 'allow = true\n' > "$del_repo/clippy.toml"
+    printf 'edition = "2024"\n' > "$del_repo/rustfmt.toml"
+    printf 'edition = "2024"\n' > "$del_repo/.rustfmt.toml"
     del_git add .
     del_git commit -q -m "seed"
     del_base="$(del_git rev-parse HEAD)"
@@ -1297,6 +1489,8 @@ PY
       "first-limb-scripts|scripts/lane.sh|first-limb:instrument" \
       "first-limb-effects|src/effects/tests.rs|first-limb:instrument" \
       "first-limb-clippy|clippy.toml|first-limb:instrument" \
+      "first-limb-rustfmt|rustfmt.toml|first-limb:instrument" \
+      "first-limb-dot-rustfmt|.rustfmt.toml|first-limb:instrument" \
       "second-limb-claude|CLAUDE.md|second-limb:policy-rule" \
       "second-limb-maintaining|MAINTAINING.md|second-limb:policy-rule"
     do
@@ -1308,6 +1502,27 @@ PY
     done
 
     del_expect "bad-sha-fail-closed" 1 "cannot resolve head commit" "0000000000000000000000000000000000000000"
+
+    # --paths-file framing tests: NUL-delimited input must fail closed without -z
+    # and classify instruments cleanly with -z.
+    nul_rc=0
+    nul_out="$(printf 'Cargo.toml\0scripts/lane.sh\0' | "$BASH" "$del_script" --paths-file /dev/stdin 2>&1)" || nul_rc=$?
+    if (( nul_rc != 1 )) || [[ "$nul_out" != *"NUL byte"* ]]; then
+      error "C11 [paths-file-nul-rejected]: exit $nul_rc, want 1 with 'NUL byte' (out: $nul_out)"
+    fi
+
+    nul_ok_rc=0
+    nul_ok_out="$(printf 'Cargo.toml\0scripts/lane.sh\0' | "$BASH" "$del_script" --paths-file /dev/stdin -z 2>&1)" || nul_ok_rc=$?
+    if (( nul_ok_rc != 2 )) || [[ "$nul_ok_out" != *"first-limb:instrument"* ]]; then
+      error "C11 [paths-file-nul-accepted]: exit $nul_ok_rc, want 2 with 'first-limb:instrument' (out: $nul_ok_out)"
+    fi
+
+    nul_mismatch_rc=0
+    nul_mismatch_out="$(printf 'src/lib.rs\nCargo.toml\n' | "$BASH" "$del_script" --paths-file /dev/stdin -z 2>&1)" || nul_mismatch_rc=$?
+    if (( nul_mismatch_rc != 1 )) || [[ "$nul_mismatch_out" != *"unterminated record"* ]]; then
+      error "C11 [paths-file-nul-unterminated-rejected]: exit $nul_mismatch_rc, want 1 with 'unterminated record' (out: $nul_mismatch_out)"
+    fi
+
     rm -rf "$del_tmp"
   fi
 fi
