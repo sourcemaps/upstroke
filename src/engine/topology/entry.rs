@@ -144,6 +144,7 @@ pub fn prepare_fresh(
         config_root: opts.repo_root.clone(),
         pools_path: opts.pools_path.clone(),
         engine_limits: EngineLimits::Topology,
+        budget_usd: None,
     };
     let captured = CapturedInputs::capture(&validate_opts);
     let mut analysis = validate::analyze_captured(&captured, &validate_opts)?;

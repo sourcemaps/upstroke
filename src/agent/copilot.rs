@@ -111,11 +111,17 @@ impl AgentAdapter for CopilotAdapter {
                 "allow-all-tools",
                 "allow-all-paths",
                 "allow-all-urls",
+                "allow-url",
                 "allow-tool",
                 "deny-tool",
                 "model",
                 "effort",
                 "resume",
+                "p",
+                "prompt",
+                "s",
+                "silent",
+                "no-ask-user",
             ],
         )?;
         cli().spec(&build_args(run))

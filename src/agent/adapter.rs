@@ -436,16 +436,22 @@ pub(super) fn reject_reserved_extra_args(
 ) -> Result<(), UpstrokeError> {
     if let Some(flag) = extra_args.iter().find_map(|arg| {
         let token = arg.split('=').next()?;
-        let name = token
-            .strip_prefix("--")
-            .or_else(|| token.strip_prefix('-'))?;
-        reserved.contains(&name).then_some(token)
+        if let Some(long) = token.strip_prefix("--") {
+            return reserved.contains(&long).then_some(token);
+        }
+        let short = token.strip_prefix('-')?;
+        if reserved.contains(&short) {
+            return Some(token);
+        }
+        // Catch glued single-dash short options such as `-pfoo` or `-sread-only`.
+        let lead = short.get(..1)?;
+        (short.len() > 1 && reserved.contains(&lead)).then_some(token)
     }) {
         return Err(UpstrokeError::Refused {
             message: format!(
                 "profile `{profile_name}` passes `{flag}` in `extra_args`, which the \
                  `{adapter_id}` adapter reserves for its own permission, sandbox, model, \
-                 effort, format, or session controls. Remove that argument."
+                 effort, format, prompt, or session controls. Remove that argument."
             ),
         });
     }

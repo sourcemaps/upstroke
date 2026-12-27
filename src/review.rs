@@ -1977,6 +1977,7 @@ mod effectful_tests {
             config_root: root,
             pools_path: Some(no_pools()),
             engine_limits: crate::config::EngineLimits::Topology,
+            budget_usd: None,
         };
 
         for (tier_name, claude_model) in [

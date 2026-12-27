@@ -336,11 +336,15 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
             "ask-for-approval",
             "model",
             "json",
+            "profile",
+            "config-file",
             "s",
             "a",
             "m",
+            "p",
         ],
     )?;
+    reject_reserved_codex_config(&run.profile.name, &run.profile.extra_args)?;
     let mut args = vec!["exec".to_owned()];
     // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
     // session takes its sandbox from Codex's own configuration.
@@ -368,6 +372,126 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.extend(run.profile.extra_args.iter().cloned());
     args.push("-".to_owned());
     Ok(args)
+}
+
+/// Rejects `-c` / `--config` overrides in `extra_args` that target adapter-owned
+/// confinement, approval, sandbox, skills, model, or effort settings, as well as
+/// dangling or malformed `-c` / `--config` arguments.
+fn reject_reserved_codex_config(
+    profile_name: &str,
+    extra_args: &[String],
+) -> Result<(), UpstrokeError> {
+    const RESERVED_ROOT_KEYS: &[&str] = &[
+        "projects",
+        "approval_policy",
+        "ask_for_approval",
+        "sandbox_mode",
+        "sandbox_workspace_write",
+        "skills",
+        "model",
+        "model_reasoning_effort",
+    ];
+
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        let assignment = if arg == "-c" || arg == "--config" {
+            let Some(val) = extra_args.get(i + 1) else {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "profile `{profile_name}` passes dangling `{arg}` without a value in \
+                         `extra_args`. Remove or complete that argument."
+                    ),
+                });
+            };
+            i += 2;
+            val.as_str()
+        } else if let Some(val) = arg
+            .strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("-c="))
+        {
+            i += 1;
+            val
+        } else if !arg.starts_with("--") && arg.starts_with("-c") && arg.len() > 2 {
+            i += 1;
+            &arg[2..]
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let keys = codex_config_root_keys(assignment).ok_or_else(|| UpstrokeError::Refused {
+            message: format!(
+                "profile `{profile_name}` passes malformed Codex config override \
+                 `{assignment}` in `extra_args` (expected `key=value`)."
+            ),
+        })?;
+        if let Some(reserved) = keys
+            .iter()
+            .find(|key| RESERVED_ROOT_KEYS.contains(&key.as_str()))
+        {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "profile `{profile_name}` passes Codex config override for `{reserved}` in \
+                     `extra_args`, which the `{ADAPTER_ID}` adapter reserves for its own \
+                     sandbox, approval, project-trust, skills, model, or effort controls. \
+                     Remove that argument."
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Extracts top-level TOML keys from a Codex `-c key=value` override.
+///
+/// Parses the full assignment as TOML first (handling quoted keys, escapes,
+/// dotted paths, and inline tables); if the RHS is a Codex bare string value
+/// such as `key=low`, re-parses the key side with a dummy scalar value.
+fn codex_config_root_keys(assignment: &str) -> Option<Vec<String>> {
+    if let Some(table) = toml::from_str::<toml::Table>(assignment)
+        .ok()
+        .filter(|table| !table.is_empty())
+    {
+        return Some(table.into_iter().map(|(key, _)| key).collect());
+    }
+    let eq_pos = find_unquoted_equals(assignment)?;
+    let lhs = assignment.get(..eq_pos)?.trim();
+    if lhs.is_empty() {
+        return None;
+    }
+    let synthetic = format!("{lhs} = 1");
+    let table = toml::from_str::<toml::Table>(&synthetic).ok()?;
+    (!table.is_empty()).then(|| table.into_iter().map(|(key, _)| key).collect())
+}
+
+fn find_unquoted_equals(s: &str) -> Option<usize> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return Some(idx),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Codex loads a trusted repository's own settings folder, which can start programs outside the
