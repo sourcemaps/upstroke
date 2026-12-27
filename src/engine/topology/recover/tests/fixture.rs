@@ -97,6 +97,9 @@ pub(super) struct Damage {
     /// Every task's chain is the one Small rung: a merge repair's Mid floor
     /// then intersects it empty, and the repair is admitted `HumanBinding`.
     pub(super) small_only: bool,
+    /// The first rung of every task and the reviewers are Codex models: [`CODEX_RUNG`],
+    /// [`CODEX_PRIMARY`], [`CODEX_ALTERNATIVE`], and [`CODEX_SECOND_OPINION`] for alpha alone.
+    pub(super) codex_bindings: bool,
     /// The mounts the container runner records, in both records.
     pub(super) recorded_mounts: Vec<crate::topology::events::RecordedMount>,
 }

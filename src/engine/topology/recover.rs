@@ -217,7 +217,7 @@ pub fn recover_verified(
     let rebuilt = RunnerRebuilt::rebuild(censused, seams.today, Some(seams.runtime))?;
     let drift: Vec<String> = rebuilt.warnings().to_vec();
     warnings.extend(drift.iter().cloned());
-    let mut certified = PreflightCertified::certify(rebuilt, seams.preflight)?;
+    let mut certified = PreflightCertified::certify(rebuilt, seams.preflight, seams.clock)?;
     steps.push(RecoveryStep::C);
 
     let publication_pending = matches!(

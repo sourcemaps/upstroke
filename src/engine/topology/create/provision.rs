@@ -11,6 +11,7 @@ use crate::topology::effects::EventSite;
 use crate::workspace_manager::FreshRootFailure;
 
 use super::super::identity::PreflightIdentities;
+use super::super::preflight::{BindingRole, first_unsupported, record_bindings};
 use super::super::prelock::PreLockChecked;
 use super::super::seams::TopologyHooks;
 use super::steps::{
@@ -209,8 +210,33 @@ fn used_the_grant(before: usize, after: usize, what: &str) -> Result<(), Upstrok
     })
 }
 
+/// `Ok` when the agents just probed can run everything the record binds.
+fn refuse_unsupported_bindings(request: &Request<'_>) -> Result<(), UpstrokeError> {
+    let bindings = record_bindings(&request.record, &request.inputs.plan);
+    let caps = request.probes.reported_caps();
+    let Some((bound, reason)) = first_unsupported(&bindings, &caps, request.clock) else {
+        return Ok(());
+    };
+    // The message has no full stop of its own: `Refused::into_error` puts one after it.
+    let without_the_alternative = match bound.role {
+        BindingRole::AlternativeReviewer => {
+            ". To run without a reviewer from another model family, set `[routing] review = { \
+             cross_family = false }`; a model can then review its own work"
+        }
+        _ => "",
+    };
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "cannot start this run: {bound}, and {reason}. No new work started. Pin a model that \
+             `codex debug models` lists with this effort level, or upgrade the Codex \
+             CLI{without_the_alternative}"
+        ),
+    })
+}
+
 /// P4 — the `RunnerPreflight`: **the shell probe, then one probe per recorded
-/// agent**, each a registered invocation.
+/// agent**, each a registered invocation, and last the check that the probed
+/// agents can run what the record binds.
 ///
 /// The order is INV-23's and is not incidental: the shell is what every gate and
 /// every agent process is executed *through*, so a machine whose shell does not
@@ -306,6 +332,9 @@ pub(super) fn p4_run_preflight(
             return Err(p3c.abort(Prefix::P3c, error));
         }
         probed.push(agent.clone());
+    }
+    if let Err(error) = refuse_unsupported_bindings(request) {
+        return Err(p3c.abort(Prefix::P3c, error));
     }
     Ok(ProbesCertified::new(p3c, probed))
 }

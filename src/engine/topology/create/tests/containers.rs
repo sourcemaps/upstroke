@@ -301,6 +301,10 @@ impl Probes for ContainerProbes {
             .map(|_output| ())
             .map_err(UpstrokeError::from)
     }
+
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        bound_caps()
+    }
 }
 
 #[test]

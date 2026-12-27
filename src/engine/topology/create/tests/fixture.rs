@@ -7,6 +7,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use super::*;
+use crate::agent::{Caps, ListedModel};
 use crate::engine::topology::seams::{IdSource, TimeSource};
 use crate::events::{BindingSummary, ChainSummary};
 use crate::ir::{
@@ -30,23 +31,28 @@ pub(in super::super) const INTEGRATION_REF: &str =
     "refs/heads/upstroke/run-01KZTPR7BCREATE00000000001";
 pub(in super::super) const AGENT: &str = "codex";
 pub(in super::super) const SECOND_AGENT: &str = "claude-code";
+/// The model of the one rung that [`record`] binds, at tier `small`.
+pub(in super::super) const RUNG_MODEL: &str = "gpt-5-codex";
 
 #[derive(Debug, Clone)]
 pub(in super::super) struct Fixed {
     pub(in super::super) run_id: String,
+    /// The time that the clock shows.
+    pub(in super::super) now: String,
 }
 
 impl Default for Fixed {
     fn default() -> Self {
         Self {
             run_id: RUN_ID.to_owned(),
+            now: "2026-08-23T09:41:02Z".to_owned(),
         }
     }
 }
 
 impl TimeSource for Fixed {
     fn now_rfc3339(&self) -> String {
-        "2026-08-23T09:41:02Z".to_owned()
+        self.now.clone()
     }
 }
 
@@ -68,10 +74,45 @@ impl IdSource for Fixed {
     }
 }
 
+/// A model as the Codex CLI lists it, with no retirement date.
+pub(in super::super) fn listed(model: &str, efforts: &[Effort]) -> ListedModel {
+    ListedModel {
+        name: model.to_owned(),
+        efforts: efforts.to_vec(),
+        retirement_at: None,
+    }
+}
+
+/// The list that supports exactly what [`record`] binds: its one rung, at the effort of its tier.
+pub(in super::super) fn bound_models() -> Vec<ListedModel> {
+    vec![listed(RUNG_MODEL, &[Effort::Low])]
+}
+
+/// What a probe of a Codex CLI that lists `models` reports.
+pub(in super::super) fn codex_caps(models: Vec<ListedModel>) -> Caps {
+    Caps {
+        version: "1.0".to_owned(),
+        json_output: true,
+        session_resume: false,
+        cost_reporting: false,
+        read_only_mode: false,
+        acp: false,
+        model_list: false,
+        models: Some(models),
+    }
+}
+
+/// What a stand-in for [`Probes`] reports so that [`record`] passes the check of its bindings.
+pub(in super::super) fn bound_caps() -> Vec<(String, Caps)> {
+    vec![(AGENT.to_owned(), codex_caps(bound_models()))]
+}
+
 #[derive(Debug)]
 pub(in super::super) struct RecordingProbes {
     digest: String,
     calls: Mutex<Vec<String>>,
+    /// What [`Probes::reported_caps`] answers: [`bound_caps`] unless a test sets something else.
+    pub(in super::super) reported: Vec<(String, Caps)>,
     pub(in super::super) refuse_shell: bool,
     pub(in super::super) refuse_agent: Option<String>,
     pub(in super::super) kill_shell: bool,
@@ -83,6 +124,7 @@ impl RecordingProbes {
         Self {
             digest: digest.to_owned(),
             calls: Mutex::new(Vec::new()),
+            reported: bound_caps(),
             refuse_shell: false,
             refuse_agent: None,
             kill_shell: false,
@@ -148,6 +190,10 @@ impl Probes for RecordingProbes {
             ))
             .map(|_output| ())
             .map_err(UpstrokeError::from)
+    }
+
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        self.reported.clone()
     }
 }
 
@@ -375,7 +421,7 @@ pub(in super::super) fn normalized_plan() -> Vec<u8> {
 
 pub(in super::super) fn record(agents: &[String], runner: RunnerPolicy) -> RunStarted4 {
     let plan = plan();
-    let unauthenticated = RunStarted4 {
+    with_its_registry(RunStarted4 {
         schema: TOPOLOGY_SCHEMA,
         upstroke_version: "0.2.0".to_owned(),
         run_id: RUN_ID.to_owned(),
@@ -414,7 +460,7 @@ pub(in super::super) fn record(agents: &[String], runner: RunnerPolicy) -> RunSt
             bindings: Some(vec![BindingSummary {
                 tier: Tier::Small,
                 agent: AGENT.to_owned(),
-                model: "gpt-5-codex".to_owned(),
+                model: RUNG_MODEL.to_owned(),
                 pinned: false,
             }]),
         }],
@@ -425,17 +471,21 @@ pub(in super::super) fn record(agents: &[String], runner: RunnerPolicy) -> RunSt
             review: Effort::High,
         },
         reviews: ReviewPlan::default(),
-    };
+    })
+}
+
+/// `record` with the digest of the registry that it and [`plan`] derive, as a run must record it.
+pub(in super::super) fn with_its_registry(record: RunStarted4) -> RunStarted4 {
     let registry_digest = TaskRegistry::originals_with_agents(
-        &plan,
-        &unauthenticated.registry_record(),
-        &unauthenticated.probed_agents,
+        &plan(),
+        &record.registry_record(),
+        &record.probed_agents,
     )
     .expect("the fixture record derives a registry")
     .digest();
     RunStarted4 {
         registry_digest,
-        ..unauthenticated
+        ..record
     }
 }
 
@@ -450,6 +500,9 @@ pub(in super::super) struct Driver<'a> {
     pub(in super::super) root: Option<&'a dyn RootCreation>,
     pub(in super::super) agents: Vec<String>,
     pub(in super::super) runner: RunnerPolicy,
+    /// The record to create from, or `None` for [`record`] over `agents` and `runner`.
+    pub(in super::super) record: Option<RunStarted4>,
+    pub(in super::super) clock: Fixed,
     pub(in super::super) execution: RecordingRunner,
     pub(in super::super) ledger: std::sync::Mutex<InvocationLedger>,
     pub(in super::super) warnings: Vec<String>,
@@ -468,6 +521,8 @@ impl<'a> Driver<'a> {
             root: None,
             agents: agents(),
             runner: crate::runner::policy::host_policy(),
+            record: None,
+            clock: Fixed::default(),
             execution: RecordingRunner::default(),
             ledger: std::sync::Mutex::new(InvocationLedger::new()),
             warnings: Vec::new(),
@@ -485,19 +540,22 @@ impl<'a> Driver<'a> {
 
     pub(in super::super) fn run(&mut self, hooks: &mut TestHooks) -> Result<Started, Refused> {
         let plan_bytes = normalized_plan();
-        let clock = Fixed::default();
         let no_root = self.fixture.no_root();
+        let record = self
+            .record
+            .clone()
+            .unwrap_or_else(|| record(&self.agents, self.runner.clone()));
         let request = Request {
             repo_root: &self.fixture.repo,
             repo_key: self.fixture.repo_key.clone(),
             normalized_plan: &plan_bytes,
             inputs: inputs(),
-            record: record(&self.agents, self.runner.clone()),
+            record,
             root: self.root.unwrap_or(&no_root),
             agents: &self.agents,
             probes: self.probes,
             refs: self.refs,
-            clock: &clock,
+            clock: &self.clock,
             runner: &self.execution,
             pair: ProbePair::grant(&self.ledger),
         };

@@ -94,16 +94,7 @@ impl crate::agent::AgentAdapter for TwoRequestAdapter {
             )?;
             runner.run_blocking(&request)?;
         }
-        Ok(crate::agent::Caps {
-            version: "1.0".to_owned(),
-            json_output: true,
-            session_resume: false,
-            cost_reporting: false,
-            read_only_mode: false,
-            acp: false,
-            model_list: false,
-            models: None,
-        })
+        Ok(codex_caps(bound_models()))
     }
 
     fn build(
@@ -156,16 +147,7 @@ impl crate::agent::AgentAdapter for OneAdapter {
             std::time::Duration::from_secs(5),
         )?;
         runner.run_blocking(&request)?;
-        Ok(crate::agent::Caps {
-            version: "1.0".to_owned(),
-            json_output: true,
-            session_resume: false,
-            cost_reporting: false,
-            read_only_mode: false,
-            acp: false,
-            model_list: false,
-            models: None,
-        })
+        Ok(codex_caps(bound_models()))
     }
 
     fn build(
@@ -302,6 +284,10 @@ impl Probes for RunsThroughWhatItIsHanded {
             .unwrap_or_else(PoisonError::into_inner) = Some(outcome.clone());
         outcome.map_err(|message| UpstrokeError::Refused { message })
     }
+
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        bound_caps()
+    }
 }
 
 pub(in super::super) struct IgnoresTheCapability {
@@ -390,6 +376,10 @@ impl Probes for IgnoresTheCapability {
                 .map(|_| ())
                 .map_err(UpstrokeError::from)
         }
+    }
+
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        bound_caps()
     }
 }
 
