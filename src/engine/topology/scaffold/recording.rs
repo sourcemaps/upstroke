@@ -864,6 +864,7 @@ impl crate::agent::AgentAdapter for AnsweringAdapter {
             read_only_mode: false,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 

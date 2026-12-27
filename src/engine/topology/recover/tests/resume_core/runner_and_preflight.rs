@@ -36,6 +36,7 @@ impl AgentAdapter for StubAdapter {
             read_only_mode: true,
             acp: false,
             model_list: true,
+            models: None,
         })
     }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::capacity::PoolKind;
+use crate::capacity::usage::unix_from_rfc3339;
 use crate::error::UpstrokeError;
 use crate::ir::{Effort, Outcome, WorkerProfile};
 use crate::runner::invocation::InvocationId;
@@ -71,6 +72,65 @@ pub struct Caps {
     pub read_only_mode: bool,
     pub acp: bool,
     pub model_list: bool,
+    /// Every model the CLI lists, or `None` for an agent whose CLI gives no such list. It is
+    /// evidence of the moment it was probed, so it is never written out or read back.
+    #[serde(skip)]
+    pub models: Option<Vec<ListedModel>>,
+}
+
+/// One entry of the model list an agent's CLI prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedModel {
+    /// The exact name, as `--model` takes it.
+    pub name: String,
+    /// The levels the model supports, each once, without those Upstroke does not know.
+    pub efforts: Vec<Effort>,
+    /// The retirement time as the CLI printed it, which need not be a readable time.
+    pub retirement_at: Option<String>,
+}
+
+/// Checks that `agent` can run `model` at `effort`, by what its probe reported in `caps`.
+///
+/// Only Codex gives a list to check, so every other agent passes. A list may name a model twice,
+/// and one entry that is retired or lacks the effort is enough to refuse.
+///
+/// # Errors
+///
+/// Returns the reason as one sentence without a full stop when the probe reported no list, or when
+/// the list lacks the exact name, gives a retirement time at or before `now_unix`, or lacks the
+/// effort. A retirement time that is missing or cannot be read is no evidence of a retirement.
+pub fn check_binding(
+    agent: &str,
+    caps: Option<&Caps>,
+    model: &str,
+    effort: Effort,
+    now_unix: u64,
+) -> Result<(), String> {
+    if agent != codex::ADAPTER_ID {
+        return Ok(());
+    }
+    let Some((version, models)) =
+        caps.and_then(|caps| Some((&caps.version, caps.models.as_ref()?)))
+    else {
+        return Err("the Codex CLI reported no model list".to_owned());
+    };
+    let entries: Vec<&ListedModel> = models.iter().filter(|entry| entry.name == model).collect();
+    if entries.is_empty() {
+        return Err(format!("codex {version} does not list model `{model}`"));
+    }
+    let retired_on = entries
+        .iter()
+        .filter_map(|entry| entry.retirement_at.as_deref())
+        .find(|printed| unix_from_rfc3339(printed).is_some_and(|at| at <= now_unix));
+    if let Some(printed) = retired_on {
+        return Err(format!("model `{model}` was retired on {printed}"));
+    }
+    if entries.iter().any(|entry| !entry.efforts.contains(&effort)) {
+        return Err(format!(
+            "codex {version} lists model `{model}` without the effort level `{effort}`"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

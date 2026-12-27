@@ -102,6 +102,7 @@ impl crate::agent::AgentAdapter for TwoRequestAdapter {
             read_only_mode: false,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 
@@ -163,6 +164,7 @@ impl crate::agent::AgentAdapter for OneAdapter {
             read_only_mode: false,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 

@@ -782,6 +782,7 @@ fn a_repairs_same_session_retry_records_retained_and_is_not_materialized_again()
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         },
     )];
     let harness = harness();

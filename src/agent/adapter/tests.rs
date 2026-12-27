@@ -254,5 +254,166 @@ fn short_flags_are_not_inferred_from_longer_names() {
     assert!(!advertises_flag("--configuration <path>", "--config"));
 }
 
+fn codex_listing(models: Option<Vec<ListedModel>>) -> Caps {
+    Caps {
+        version: "0.147.0".to_owned(),
+        json_output: true,
+        session_resume: true,
+        cost_reporting: false,
+        read_only_mode: true,
+        acp: false,
+        model_list: true,
+        models,
+    }
+}
+
+fn listed(name: &str, efforts: &[Effort], retirement_at: Option<&str>) -> ListedModel {
+    ListedModel {
+        name: name.to_owned(),
+        efforts: efforts.to_vec(),
+        retirement_at: retirement_at.map(str::to_owned),
+    }
+}
+
+/// `2026-12-01T00:00:00Z`.
+const NOW: u64 = 1_796_083_200;
+
+#[test]
+fn a_binding_is_checked_by_its_exact_model_name() {
+    let caps = codex_listing(Some(vec![
+        listed("gpt-5.4", &Effort::ALL, None),
+        listed("gpt-6.2-sol", &Effort::ALL, None),
+    ]));
+    let check = |model: &str| check_binding("codex", Some(&caps), model, Effort::High, NOW);
+
+    for model in ["gpt-5.4", "gpt-6.2-sol"] {
+        assert_eq!(check(model), Ok(()), "{model}");
+    }
+    for model in [
+        "gpt-6.2",
+        "gpt-6.2-sol-preview",
+        "gpt-5.4-mini",
+        "GPT-5.4",
+        "",
+    ] {
+        assert_eq!(
+            check(model),
+            Err(format!("codex 0.147.0 does not list model `{model}`"))
+        );
+    }
+}
+
+#[test]
+fn a_binding_is_checked_at_its_own_effort() {
+    for (missing, level) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::XHigh, "xhigh"),
+        (Effort::Max, "max"),
+    ] {
+        let others: Vec<Effort> = Effort::ALL
+            .into_iter()
+            .filter(|effort| *effort != missing)
+            .collect();
+        let whole = listed("gpt-5.4", &Effort::ALL, None);
+        let narrower = listed("gpt-5.4", &others, None);
+        for models in [
+            vec![narrower.clone()],
+            vec![whole.clone(), narrower.clone()],
+            vec![narrower, whole],
+        ] {
+            let caps = codex_listing(Some(models));
+            let check = |effort| check_binding("codex", Some(&caps), "gpt-5.4", effort, NOW);
+            assert_eq!(
+                check(missing),
+                Err(format!(
+                    "codex 0.147.0 lists model `gpt-5.4` without the effort level `{level}`"
+                ))
+            );
+            for effort in &others {
+                assert_eq!(check(*effort), Ok(()), "{effort} without {level}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_model_counts_as_retired_from_its_time_on() {
+    let check = |models: Vec<ListedModel>, now_unix: u64| {
+        let caps = codex_listing(Some(models));
+        check_binding("codex", Some(&caps), "gpt-5.4", Effort::High, now_unix)
+    };
+    let retired = |printed: &str| Err::<(), _>(format!("model `gpt-5.4` was retired on {printed}"));
+
+    for printed in [
+        "2026-12-01T00:00:00Z",
+        "2026-12-01T02:00:00+02:00",
+        "2026-11-30T19:00:00-05:00",
+    ] {
+        let model = || listed("gpt-5.4", &Effort::ALL, Some(printed));
+        let current = || listed("gpt-5.4", &Effort::ALL, None);
+        let without_the_effort = || listed("gpt-5.4", &[], Some(printed));
+        assert_eq!(check(vec![model()], NOW - 1), Ok(()), "{printed}");
+        assert_eq!(check(vec![model()], NOW), retired(printed));
+        assert_eq!(check(vec![model()], NOW + 1), retired(printed));
+
+        assert_eq!(check(vec![current(), model()], NOW - 1), Ok(()));
+        assert_eq!(check(vec![current(), model()], NOW), retired(printed));
+        assert_eq!(check(vec![model(), current()], NOW), retired(printed));
+        assert_eq!(
+            check(vec![without_the_effort()], NOW),
+            retired(printed),
+            "the retirement is named before the missing effort"
+        );
+    }
+
+    for no_evidence in [
+        None,
+        Some(""),
+        Some("soon"),
+        Some("2026-12-01"),
+        Some("2026-13-01T00:00:00Z"),
+    ] {
+        assert_eq!(
+            check(vec![listed("gpt-5.4", &Effort::ALL, no_evidence)], u64::MAX),
+            Ok(()),
+            "{no_evidence:?}"
+        );
+    }
+}
+
+#[test]
+fn missing_evidence_refuses_a_codex_binding_and_no_other_agents() {
+    let with_a_list = codex_listing(Some(vec![listed("gpt-5.4", &Effort::ALL, None)]));
+    let written = serde_json::to_string(&with_a_list).expect("caps serialize");
+    assert!(!written.contains("gpt-5.4"), "{written}");
+    let read_back: Caps = serde_json::from_str(&written).expect("caps without a list read back");
+    assert_eq!(read_back, codex_listing(None));
+
+    let check =
+        |agent: &str, caps: Option<&Caps>| check_binding(agent, caps, "gpt-5.4", Effort::Low, NOW);
+    assert_eq!(check("codex", Some(&with_a_list)), Ok(()));
+    for caps in [None, Some(&read_back)] {
+        assert_eq!(
+            check("codex", caps),
+            Err("the Codex CLI reported no model list".to_owned()),
+            "{caps:?}"
+        );
+    }
+
+    let lists_nothing = codex_listing(Some(Vec::new()));
+    assert_eq!(
+        check("codex", Some(&lists_nothing)),
+        Err("codex 0.147.0 does not list model `gpt-5.4`".to_owned()),
+        "an empty list is a list"
+    );
+    for agent in ["claude-code", "copilot", "antigravity"] {
+        for caps in [None, Some(&read_back), Some(&lists_nothing)] {
+            assert_eq!(check(agent, caps), Ok(()), "{agent}: {caps:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod rate_limits;

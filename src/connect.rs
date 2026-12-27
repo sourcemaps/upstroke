@@ -198,6 +198,7 @@ mod tests {
                 read_only_mode: true,
                 acp: false,
                 model_list: false,
+                models: None,
             })
         }
 
@@ -1826,6 +1827,7 @@ mod tests {
                 read_only_mode: true,
                 acp: false,
                 model_list: false,
+                models: None,
             })
         }
 

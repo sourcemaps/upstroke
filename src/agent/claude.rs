@@ -93,6 +93,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             read_only_mode: true,
             acp: has("--acp"),
             model_list: has("--list-models"),
+            models: None,
         })
     }
 
@@ -624,6 +625,7 @@ mod tests {
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         };
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             let mut run = task_run();

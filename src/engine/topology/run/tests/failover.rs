@@ -1363,6 +1363,7 @@ fn stepped_on_frozen_plans(
             read_only_mode: false,
             acp: false,
             model_list: false,
+            models: None,
         },
     )];
     let plans = crate::engine::assembly::FrozenPlans {

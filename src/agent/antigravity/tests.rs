@@ -86,6 +86,7 @@ mod suite {
             read_only_mode: true,
             acp: true,
             model_list: true,
+            models: None,
         }
     }
 

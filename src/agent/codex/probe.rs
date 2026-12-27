@@ -7,10 +7,11 @@
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{ADAPTER_ID, effort_flag};
-use crate::agent::advertises_flag;
 use crate::agent::proc::ProcessOutput;
+use crate::agent::{ListedModel, advertises_flag};
 use crate::catalog;
 use crate::error::UpstrokeError;
 use crate::ir::Effort;
@@ -33,6 +34,41 @@ pub(super) struct DebugModel {
     pub(super) slug: String,
     #[serde(default)]
     supported_reasoning_levels: Vec<DebugReasoningLevel>,
+    /// Kept as it came, so that no form of this optional object makes the whole list unreadable.
+    #[serde(default)]
+    upgrade: Value,
+}
+
+impl DebugModels {
+    pub(super) fn into_listed(self) -> Vec<ListedModel> {
+        self.models
+            .into_iter()
+            .map(|model| ListedModel {
+                efforts: model.efforts(),
+                retirement_at: model
+                    .upgrade
+                    .get("retirement_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                name: model.slug,
+            })
+            .collect()
+    }
+}
+
+impl DebugModel {
+    /// The listed levels Upstroke knows, each once.
+    fn efforts(&self) -> Vec<Effort> {
+        let listed: Vec<Effort> = self
+            .supported_reasoning_levels
+            .iter()
+            .filter_map(|level| Effort::parse(&level.effort))
+            .collect();
+        Effort::ALL
+            .into_iter()
+            .filter(|effort| listed.contains(effort))
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +269,14 @@ pub(super) fn checked_model_catalog(
     program: &str,
     output: &ProcessOutput,
 ) -> Result<String, UpstrokeError> {
+    if output.output_limited {
+        return Err(UpstrokeError::Agent {
+            message: format!(
+                "`{program} debug models` exceeded the output limit; a list that is not whole \
+                 proves nothing about a model that is missing from it"
+            ),
+        });
+    }
     if output.timed_out {
         return Err(UpstrokeError::Agent {
             message: format!(
@@ -302,11 +346,7 @@ fn validate_model_effort(
                  refusing before a configured `--model` fails at runtime"
             ),
         })?;
-    let supported: Vec<Effort> = model
-        .supported_reasoning_levels
-        .iter()
-        .filter_map(|level| Effort::parse(&level.effort))
-        .collect();
+    let supported = model.efforts();
     let missing: Vec<Effort> = Effort::ALL
         .into_iter()
         .filter(|effort| !supported.contains(effort))

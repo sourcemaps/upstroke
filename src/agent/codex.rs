@@ -133,6 +133,7 @@ impl AgentAdapter for CodexAdapter {
             read_only_mode: true,
             acp: false,
             model_list: true,
+            models: Some(parsed.into_listed()),
         })
     }
 
@@ -398,7 +399,7 @@ pub(crate) use tests::fixture;
 #[cfg(test)]
 use self::probe::CONFIG_PROBE_RESUME_ID;
 #[cfg(test)]
-use super::AuthState;
+use super::{AuthState, ListedModel};
 #[cfg(test)]
 use crate::capacity::PoolKind;
 #[cfg(test)]
@@ -1706,6 +1707,125 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     impl AdapterSource for ApiKeyCodex {
         fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
             (id == ADAPTER_ID).then_some(self)
+        }
+    }
+
+    struct ListingRunner {
+        list: String,
+        cut_off: bool,
+    }
+
+    impl crate::runner::contract::tests::InlineRunner for ListingRunner {
+        fn run_inline(
+            &self,
+            request: &crate::runner::RunnerRequest,
+        ) -> Result<ProcessOutput, crate::runner::RunnerError> {
+            if request.command.args == ["debug", "models"] {
+                let mut listed = output(0, &self.list, "");
+                listed.output_limited = self.cut_off;
+                return Ok(listed);
+            }
+            crate::runner::contract::tests::InlineRunner::run_inline(
+                &RecordingRunner::new(),
+                request,
+            )
+        }
+    }
+
+    const EVERY_LEVEL: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+    #[test]
+    fn the_probe_reports_every_listed_model_with_its_efforts_and_retirement() {
+        let upgraded = |slug: &str, upgrade: Value| {
+            let mut model = model_json(slug, &["high"]);
+            model["upgrade"] = upgrade;
+            model
+        };
+        let mut hidden = model_json("gpt-5.4-hidden", &["medium"]);
+        hidden["visibility"] = json!("hide");
+
+        let mut models: Vec<Value> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| model_json(slug, &EVERY_LEVEL))
+            .collect();
+        models.extend([
+            hidden,
+            model_json("GPT-5.4.Levels", &["low", "ultra", "high", "low"]),
+            upgraded(
+                "gpt-5.4-retired",
+                json!({
+                    "model": "gpt-6-astra",
+                    "retirement_at": "2026-12-01T02:00:00+02:00",
+                }),
+            ),
+            upgraded("gpt-5.4-no-time", json!({ "model": "gpt-6-astra" })),
+            upgraded("gpt-5.4-null", Value::Null),
+            upgraded("gpt-5.4-other-form", json!("gpt-6-astra")),
+            model_json("gpt-5.4-hidden", &[]),
+        ]);
+        let list = json!({ "models": models, "fetched_by": "an unknown field" }).to_string();
+
+        let entry = |name: &str, efforts: &[Effort], retirement_at: Option<&str>| ListedModel {
+            name: name.to_owned(),
+            efforts: efforts.to_vec(),
+            retirement_at: retirement_at.map(str::to_owned),
+        };
+        let mut expected: Vec<ListedModel> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| entry(slug, &Effort::ALL, None))
+            .collect();
+        expected.extend([
+            entry("gpt-5.4-hidden", &[Effort::Medium], None),
+            entry("GPT-5.4.Levels", &[Effort::Low, Effort::High], None),
+            entry(
+                "gpt-5.4-retired",
+                &[Effort::High],
+                Some("2026-12-01T02:00:00+02:00"),
+            ),
+            entry("gpt-5.4-no-time", &[Effort::High], None),
+            entry("gpt-5.4-null", &[Effort::High], None),
+            entry("gpt-5.4-other-form", &[Effort::High], None),
+            entry("gpt-5.4-hidden", &[], None),
+        ]);
+
+        let caps = CodexAdapter
+            .probe(&ListingRunner {
+                list,
+                cut_off: false,
+            })
+            .expect("a list that holds every catalogued model passes the probe");
+        assert_eq!(caps.models, Some(expected));
+    }
+
+    #[test]
+    fn a_cut_off_or_malformed_model_list_is_no_evidence() {
+        let probe =
+            |list: String, cut_off: bool| CodexAdapter.probe(&ListingRunner { list, cut_off });
+        let whole = debug_models_json(&EVERY_LEVEL);
+        probe(whole.clone(), false).expect("the whole list passes the probe");
+
+        let error = probe(whole.clone(), true)
+            .expect_err("a list cut off at the size limit proves nothing about a missing model")
+            .to_string();
+        assert!(error.contains("debug models"), "{error}");
+        assert!(error.contains("output limit"), "{error}");
+
+        let half = whole
+            .get(..whole.len() / 2)
+            .expect("the list is ASCII")
+            .to_owned();
+        let mut nameless: Vec<Value> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| model_json(slug, &EVERY_LEVEL))
+            .collect();
+        nameless.push(json!({ "supported_reasoning_levels": [] }));
+        for (defect, list) in [
+            ("cut in the middle", half),
+            ("no `models`", json!({ "data": [] }).to_string()),
+            ("an entry without a name", catalog_json(nameless)),
+        ] {
+            let error = probe(list, false).expect_err(defect).to_string();
+            assert!(error.contains("unreadable catalog"), "{defect}: {error}");
         }
     }
 
