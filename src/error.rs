@@ -129,7 +129,7 @@ pub enum UpstrokeError {
     Agent { message: String },
 
     #[error(
-        "codex roster upgrade: {message}. Restore a compatible Codex CLI whose `codex debug models` advertises all catalogued models and all five required efforts, then retry the original command"
+        "codex roster upgrade: {message}. Run `upstroke connect --pools <new-path>` to write the discovery to another file, and copy what you need by hand"
     )]
     CodexRosterUpgrade { message: String },
 

@@ -10,7 +10,9 @@ mod render;
 use std::fs;
 use std::path::PathBuf;
 
-use self::pools::{has_codex_pool, operator_keys, pool_for_agent, settings_match, stable_content};
+use self::pools::{
+    codex_tables_kept, operator_keys, pool_for_agent, settings_match, stable_content,
+};
 use crate::agent::{AdapterSource, BuiltinAdapters, Discovery};
 use crate::capacity::Pool;
 use crate::error::UpstrokeError;
@@ -90,18 +92,27 @@ pub fn run_with<'a>(
             })
         })
         .transpose()?;
-    let (agents, warnings) = discovery::agent_reports(adapters, ids, &path, existing_text)?;
+    let discovery::Discovered {
+        agents,
+        warnings,
+        short_codex_list,
+    } = discovery::agent_reports(adapters, ids, existing_text);
 
     let content = render::pools_file(&agents);
-    let existing = existing_text;
+    // The reason the list is short, where the new content would change a saved Codex table.
+    let codex_change = short_codex_list
+        .filter(|_| existing_text.is_some_and(|existing| !codex_tables_kept(existing, &content)));
 
-    let outcome = match &existing {
-        Some(existing) if !settings_match(existing, &content) && !opts.force => Wrote::Refused,
-        Some(existing)
+    let outcome = match (existing_text, codex_change) {
+        (Some(existing), _)
             if toml::from_str::<toml::Table>(existing).is_ok()
                 && stable_content(existing) == stable_content(&content) =>
         {
             Wrote::Unchanged
+        }
+        (_, Some(reason)) => return Err(codex_table_refusal(&path, reason)),
+        (Some(existing), None) if !settings_match(existing, &content) && !opts.force => {
+            Wrote::Refused
         }
         _ => {
             if read_pools(&path)? != existing_bytes {
@@ -125,6 +136,17 @@ pub fn run_with<'a>(
         agents,
         warnings,
     })
+}
+
+fn codex_table_refusal(path: &std::path::Path, reason: String) -> UpstrokeError {
+    let error = UpstrokeError::CodexRosterUpgrade { message: reason };
+    UpstrokeError::Refused {
+        message: format!(
+            "cannot rediscover the saved Codex pool: {error}. {} was left unchanged, including \
+             its operator settings; --force does not override this roster upgrade refusal",
+            path.display()
+        ),
+    }
 }
 
 fn read_pools(path: &std::path::Path) -> Result<Option<Vec<u8>>, UpstrokeError> {
@@ -165,9 +187,13 @@ impl ConnectReport {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::pools::has_codex_pool;
     use super::pools::{OperatorKeys, default_pool_name};
     use super::*;
-    use crate::agent::{AgentAdapter, AuthState, Caps, ProcessOutput, TaskRun};
+    #[cfg(unix)]
+    use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
+    use crate::agent::{AgentAdapter, AuthState, Caps, ListedModel, ProcessOutput, TaskRun};
     use crate::capacity::{PoolKind, Source};
     use crate::ir::Outcome;
     use crate::rundir::scratch_tree::ScratchTree;
@@ -1740,39 +1766,66 @@ mod tests {
         endpoint = \"http://localhost:11434/v1\"\r\n\
         usage_provider = \"openai-cost\"\r\nusage_token_env = \"FIXTURE_COST_KEY\"\r\n";
 
+    /// Runs `connect` where the saved file must be kept: the refusal gives the way on, and the file
+    /// has the bytes it had.
+    #[cfg(unix)]
+    fn assert_refused_and_kept(
+        path: &Path,
+        force: bool,
+        adapters: &dyn AdapterSource,
+        ids: &[&str],
+        case: &str,
+    ) {
+        let saved = fs::read(path).expect("the saved file");
+        let error = run_with(
+            &ConnectOptions {
+                pools_path: Some(path.to_path_buf()),
+                force,
+            },
+            adapters,
+            ids.iter().copied(),
+        )
+        .map(|report| report.outcome)
+        .expect_err(case);
+        assert!(
+            matches!(&error, UpstrokeError::Refused { .. }),
+            "{case}: {error:?}"
+        );
+        let message = error.to_string();
+        for part in [
+            "codex roster upgrade: ",
+            "Run `upstroke connect --pools <new-path>` to write the discovery to another file, \
+             and copy what you need by hand",
+            "was left unchanged, including its operator settings",
+            "--force does not override",
+        ] {
+            assert!(message.contains(part), "{case}: {part:?} in {message}");
+        }
+        assert_eq!(
+            fs::read(path).expect("the kept file"),
+            saved,
+            "{case}, force {force}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_named_codex_pool_with_only_settings_survives_roster_upgrades() {
-        use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
-
         let tree = scratch("codex-partial-pool");
         let path = tree.path().join("pools.toml");
         let codex = ConfiguredCodex::new(&tree.path().join("cli"));
         let operator_keys = "[pools.codex]\r\nmonthly_allowance = 275\r\n\
                              endpoint = \"http://localhost:11434/v1\"\r\n";
-        for mismatch in Roster::UPGRADES {
+        for mismatch in Roster::WITH_THE_REVIEWER
+            .into_iter()
+            .chain([Roster::ReviewerRetired])
+        {
             codex.roster(mismatch);
             for saved in [operator_keys, "[pools.codex]\nreserve = 0.47\n"] {
                 fs::write(&path, saved).expect("save partial Codex settings without an agent");
                 for force in [false, true] {
-                    let error = run_with(
-                        &ConnectOptions {
-                            pools_path: Some(path.clone()),
-                            force,
-                        },
-                        &codex,
-                        ["codex"],
-                    )
-                    .expect_err("a named Codex pool is protected even without an agent key");
-                    assert!(matches!(&error, UpstrokeError::Refused { .. }));
-                    let message = error.to_string();
-                    assert!(message.contains("codex roster upgrade"), "{message}");
-                    assert!(
-                        message.contains("Restore a compatible Codex CLI"),
-                        "{message}"
-                    );
-                    assert!(message.contains("--force does not override"), "{message}");
-                    assert_eq!(fs::read(&path).expect("preserved bytes"), saved.as_bytes());
+                    let case = format!("{mismatch:?}, a named pool without an agent: {saved:?}");
+                    assert_refused_and_kept(&path, force, &codex, &["codex"], &case);
                 }
             }
         }
@@ -1798,10 +1851,18 @@ mod tests {
         assert_eq!(pool.endpoint.as_deref(), Some("http://localhost:11434/v1"));
     }
 
+    /// How the CLI behind a [`SavingAdapter`] answers its probe.
+    #[derive(Clone, Copy)]
+    enum SavingCli {
+        FullList,
+        ShortList,
+        Absent,
+    }
+
     struct SavingAdapter<'a> {
         path: &'a Path,
         saved: Option<&'a [u8]>,
-        roster_upgrade: bool,
+        cli: SavingCli,
     }
 
     impl AgentAdapter for SavingAdapter<'_> {
@@ -1814,10 +1875,22 @@ mod tests {
                 Some(bytes) => fs::write(self.path, bytes).expect("save pools during the probe"),
                 None => fs::remove_file(self.path).expect("remove pools during the probe"),
             }
-            if self.roster_upgrade {
-                return Err(UpstrokeError::CodexRosterUpgrade {
-                    message: "the earlier roster passes but an added model is missing".to_owned(),
-                });
+            let mut models: Vec<ListedModel> = crate::catalog::known_models("codex")
+                .into_iter()
+                .map(|slug| ListedModel {
+                    name: slug.to_owned(),
+                    efforts: crate::ir::Effort::ALL.to_vec(),
+                    retirement_at: None,
+                })
+                .collect();
+            match self.cli {
+                SavingCli::FullList => {}
+                SavingCli::ShortList => models.truncate(1),
+                SavingCli::Absent => {
+                    return Err(UpstrokeError::Agent {
+                        message: "binary not found on PATH".to_owned(),
+                    });
+                }
             }
             Ok(Caps {
                 version: "0.0.0-saving-fixture".to_owned(),
@@ -1826,8 +1899,8 @@ mod tests {
                 cost_reporting: true,
                 read_only_mode: true,
                 acp: false,
-                model_list: false,
-                models: None,
+                model_list: true,
+                models: Some(models),
             })
         }
 
@@ -1849,43 +1922,62 @@ mod tests {
     #[test]
     fn saves_during_discovery_are_preserved_even_with_force() {
         let saved = b"[pools.codex]\nmonthly_allowance = 275\nreserve = 0.47\n".as_slice();
-        for (tag, initial, replacement, force, roster_upgrade) in [
+        for (tag, initial, replacement, force, cli) in [
             (
-                "comment-only-roster-upgrade",
+                "comment-only-absent-cli",
                 Some("# no pools yet\n"),
                 Some(saved),
                 false,
-                true,
+                SavingCli::Absent,
             ),
-            ("missing-pools", None, Some(saved), false, false),
+            (
+                "missing-pools",
+                None,
+                Some(saved),
+                false,
+                SavingCli::FullList,
+            ),
             (
                 "forced-rewrite",
                 Some("[pools.codex]\nreserve = 0.35\n"),
                 Some(saved),
                 true,
-                false,
+                SavingCli::FullList,
+            ),
+            (
+                "forced-short-list",
+                Some("# no pools yet\n"),
+                Some(saved),
+                true,
+                SavingCli::ShortList,
             ),
             (
                 "comment-only-edit",
                 Some("# before\n"),
                 Some(b"# after\n".as_slice()),
                 false,
-                true,
+                SavingCli::Absent,
             ),
             (
                 "empty-file-created",
                 None,
                 Some(b"".as_slice()),
                 true,
-                false,
+                SavingCli::FullList,
             ),
-            ("empty-file-removed", Some(""), None, true, false),
+            (
+                "empty-file-removed",
+                Some(""),
+                None,
+                true,
+                SavingCli::FullList,
+            ),
             (
                 "non-utf8-save",
                 Some("# before\n"),
                 Some([0xff, 0xfe].as_slice()),
                 true,
-                false,
+                SavingCli::FullList,
             ),
         ] {
             let tree = scratch(tag);
@@ -1901,7 +1993,7 @@ mod tests {
                 &SavingAdapter {
                     path: &path,
                     saved: replacement,
-                    roster_upgrade,
+                    cli,
                 },
                 ["codex"],
             )
@@ -1938,9 +2030,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn force_preserves_saved_codex_pool_bytes_on_roster_upgrade_and_allows_restored_retry() {
-        use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
-
-        for mismatch in Roster::UPGRADES {
+        for mismatch in Roster::WITH_THE_REVIEWER
+            .into_iter()
+            .chain([Roster::ReviewerRetired])
+        {
             let tree = scratch("codex-roster-pool");
             let path = tree.path().join("pools.toml");
             let codex = ConfiguredCodex::new(&tree.path().join("cli"));
@@ -1949,21 +2042,8 @@ mod tests {
                 let saved = SAVED_CODEX_POOL.replace("pools.codex", &format!("pools.{name}"));
                 fs::write(&path, &saved).expect("saved operator configuration");
                 for force in [false, true] {
-                    let error = run_with(
-                        &ConnectOptions {
-                            pools_path: Some(path.clone()),
-                            force,
-                        },
-                        &codex,
-                        ["codex"],
-                    )
-                    .expect_err("even force cannot discard a pool on this new mismatch")
-                    .to_string();
-                    assert!(error.contains("codex roster upgrade"), "{error}");
-                    assert!(error.contains("Restore a compatible Codex CLI"), "{error}");
-                    assert!(error.contains("retry the original command"), "{error}");
-                    assert!(error.contains("left unchanged"), "{error}");
-                    assert_eq!(fs::read(&path).expect("preserved bytes"), saved.as_bytes());
+                    let case = format!("{mismatch:?}, the pool `{name}`");
+                    assert_refused_and_kept(&path, force, &codex, &["codex"], &case);
                 }
             }
 
@@ -2019,23 +2099,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fresh_discovery_and_unrelated_provider_failures_keep_ordinary_force_behavior() {
-        use crate::agent::codex::fixture::{ConfiguredCodex, Roster};
-
         let tree = scratch("codex-roster-controls");
         let codex = ConfiguredCodex::new(&tree.path().join("cli"));
-        for (index, roster) in [
-            Roster::Full,
-            Roster::Earlier,
-            Roster::AddedEffortMissing,
-            Roster::EarlierModelMissing,
-            Roster::EarlierEffortMissing,
-            Roster::UnrelatedFailure,
-            Roster::Malformed,
-            Roster::Absent,
+        let short = Roster::WITH_THE_REVIEWER
+            .into_iter()
+            .chain(Roster::WITHOUT_THE_REVIEWER);
+        // Whether the CLI gives a list that can be read, and whether that list is short.
+        let rosters = [
+            (Roster::Full, true, false),
+            (Roster::UnrelatedFailure, false, false),
+            (Roster::Malformed, false, false),
+            (Roster::Absent, false, false),
         ]
         .into_iter()
-        .enumerate()
-        {
+        .chain(short.map(|roster| (roster, true, true)));
+        for (index, (roster, readable, short)) in rosters.enumerate() {
             codex.roster(roster);
             let path = tree.path().join(format!("fresh-{index}.toml"));
             let opts = ConnectOptions {
@@ -2044,25 +2122,22 @@ mod tests {
             };
             let report = run_with(&opts, &codex, ["codex"]).expect("fresh discovery");
             assert_eq!(report.outcome, Wrote::Written);
-            assert_eq!(
-                has_codex_pool(&report.content),
-                matches!(roster, Roster::Full)
-            );
+            assert_eq!(has_codex_pool(&report.content), readable, "{roster:?}");
 
             fs::write(&path, OTHER_POOL).expect("an unrelated saved pool");
             let report = run_with(&opts, &codex, ["codex"])
                 .expect("a Codex mismatch does not protect an unrelated provider");
             assert_eq!(report.outcome, Wrote::Written);
 
-            if !matches!(roster, Roster::Earlier | Roster::AddedEffortMissing) {
-                fs::write(&path, SAVED_CODEX_POOL).expect("saved Codex configuration");
+            fs::write(&path, SAVED_CODEX_POOL).expect("saved Codex configuration");
+            if short {
+                let case = format!("{roster:?}, a pool that would change");
+                assert_refused_and_kept(&path, true, &codex, &["codex"], &case);
+            } else {
                 let report = run_with(&opts, &codex, ["codex"])
-                    .expect("only the added roster requirement changes force behavior");
+                    .expect("only a short list changes force behavior");
                 assert_eq!(report.outcome, Wrote::Written);
-                assert_eq!(
-                    has_codex_pool(&report.content),
-                    matches!(roster, Roster::Full)
-                );
+                assert_eq!(has_codex_pool(&report.content), readable, "{roster:?}");
             }
         }
 
@@ -2083,5 +2158,369 @@ mod tests {
         )
         .expect("an unrelated provider's failure is not the Codex upgrade refusal");
         assert_eq!(report.outcome, Wrote::Written);
+    }
+
+    /// Codex from the stand-in CLI, and every other agent from a [`Machine`].
+    #[cfg(unix)]
+    struct CodexAndOthers<'a> {
+        codex: &'a ConfiguredCodex,
+        others: Machine,
+    }
+
+    #[cfg(unix)]
+    impl AdapterSource for CodexAndOthers<'_> {
+        fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+            self.codex.get(id).or_else(|| self.others.get(id))
+        }
+    }
+
+    /// The Codex table of a file that `connect` wrote, which ends at an empty line or with the file.
+    #[cfg(unix)]
+    fn generated_codex_table(text: &str) -> &str {
+        let start = text.find("[pools.codex]\n").expect("a Codex table");
+        let table = &text[start..];
+        table
+            .find("\n\n")
+            .map_or(table, |last_line| &table[..=last_line])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_generated_codex_table_is_kept_while_the_list_is_short() {
+        let tree = scratch("codex-table-kept");
+        let path = tree.path().join("pools.toml");
+        let codex = ConfiguredCodex::new(&tree.path().join("cli"));
+        let machine = CodexAndOthers {
+            codex: &codex,
+            others: both_agents_signed_in(),
+        };
+        let connect = |ids: &[&str], force: bool| {
+            run_with(
+                &ConnectOptions {
+                    pools_path: Some(path.clone()),
+                    force,
+                },
+                &machine,
+                ids.iter().copied(),
+            )
+            .expect("nothing would change the Codex table")
+            .outcome
+        };
+        for first in [Roster::Full, Roster::EarlierModelMissing] {
+            for short in [Roster::EarlierModelMissing, Roster::ReviewerRetired] {
+                let case = format!("{first:?}, then {short:?}");
+                if path.exists() {
+                    fs::remove_file(&path).expect("no saved file");
+                }
+                codex.roster(first);
+                assert_eq!(connect(&["codex"], false), Wrote::Written, "{case}");
+                let text = fs::read_to_string(&path).expect("the first file");
+                let table = generated_codex_table(&text);
+                assert!(table.contains("reserve = 0.20 "), "{case}: {table}");
+                assert!(!text.contains("confirmed against this CLI"), "{text}");
+                let holds_the_table = |ids: &[&str]| {
+                    let renewed = fs::read_to_string(&path).expect("the renewed file");
+                    assert_eq!(generated_codex_table(&renewed), table, "{case}, {ids:?}");
+                    let parsed: toml::Table = toml::from_str(&renewed).expect("it parses");
+                    let pools = parsed["pools"].as_table().expect("its pools");
+                    assert!(ids.iter().all(|id| pools.contains_key(*id)), "{pools:?}");
+                    assert_eq!(pools.len(), ids.len(), "{case}: {pools:?}");
+                };
+
+                codex.roster(short);
+                for force in [false, true] {
+                    fs::write(&path, &text).expect("the first file again");
+                    assert_eq!(connect(&["codex"], force), Wrote::Unchanged, "{case}");
+                    assert_eq!(fs::read_to_string(&path).expect("the file"), text);
+
+                    let commented = text.replace("[pools.codex]", "# an old note\n[pools.codex]");
+                    fs::write(&path, &commented).expect("a changed comment above the table");
+                    assert_eq!(connect(&["codex"], force), Wrote::Written, "{case}");
+                    holds_the_table(&["codex"]);
+                    let renewed = fs::read_to_string(&path).expect("the renewed file");
+                    assert!(!renewed.contains("an old note"), "{renewed}");
+                }
+                for ids in [["claude-code", "codex"], ["codex", "copilot"]] {
+                    fs::write(&path, &text).expect("the first file again");
+                    assert_eq!(connect(&ids, false), Wrote::Refused, "{case}, {ids:?}");
+                    assert_eq!(fs::read_to_string(&path).expect("the file"), text);
+                    assert_eq!(connect(&ids, true), Wrote::Written, "{case}, {ids:?}");
+                    holds_the_table(&ids);
+                }
+
+                // Pools of others that have no place of their own say nothing about Codex.
+                for others in [
+                    "pools.copilot.kind = \"credits\"\n",
+                    "[pools.copilot.extra]\nnote = 1\n",
+                ] {
+                    fs::write(&path, format!("{others}{text}")).expect("another pool");
+                    assert_eq!(connect(&["codex"], true), Wrote::Written, "{others}");
+                    holds_the_table(&["codex"]);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_table_that_would_change_is_refused_while_the_list_is_short() {
+        let tree = scratch("codex-table-changed");
+        let path = tree.path().join("pools.toml");
+        let codex = ConfiguredCodex::new(&tree.path().join("cli"));
+        run_with(
+            &ConnectOptions {
+                pools_path: Some(path.clone()),
+                force: false,
+            },
+            &codex,
+            ["codex"],
+        )
+        .expect("the first file");
+        let text = fs::read_to_string(&path).expect("the first file");
+        let table = generated_codex_table(&text);
+        let above = text.strip_suffix(table).expect("the table ends the file");
+        let edited = |from: &str, to: &str| {
+            let edited = text.replacen(from, to, 1);
+            assert_ne!(edited, text, "the edit applies: {to:?}");
+            edited
+        };
+        let parsed: toml::Table = toml::from_str(&text).expect("the first file parses");
+        let settings = &parsed["pools"]["codex"];
+        let dotted: String = settings
+            .as_table()
+            .expect("the Codex settings")
+            .iter()
+            .map(|(key, value)| format!("pools.codex.{key} = {value}\n"))
+            .collect();
+        let crlf = text.replace('\n', "\r\n");
+        let same_settings = [
+            (
+                "a comment inside the table",
+                edited("weekly = true\n", "# my note\nweekly = true\n"),
+            ),
+            (
+                "a comment directly below the table",
+                format!("{text}# my note\n"),
+            ),
+            (
+                "an indented comment directly below the table",
+                format!("{text} \t# my note"),
+            ),
+            (
+                "an inline table",
+                format!("{above}[pools]\ncodex = {settings}\n"),
+            ),
+            (
+                "an inline table in one line",
+                format!("{above}pools.codex = {settings}\n"),
+            ),
+            ("dotted keys", format!("{above}{dotted}")),
+        ];
+        for (case, saved) in &same_settings {
+            let saved: toml::Table = toml::from_str(saved).expect(case);
+            assert_eq!(saved, parsed, "{case}: only the spelling differs");
+        }
+        let others = [
+            (
+                "CRLF and one changed setting",
+                crlf.replace("reserve = 0.20", "reserve = 0.47"),
+            ),
+            ("another name", edited("[pools.codex]", "[pools.work]")),
+            (
+                "a second Codex pool",
+                format!("{text}\n[pools.work]\nagent = \"codex\"\n"),
+            ),
+            (
+                "a further table inside the pool",
+                format!("{text}\n[pools.codex.extra]\nnote = 1\n"),
+            ),
+            (
+                "a further table inside the pool, above it",
+                edited(
+                    "[pools.codex]",
+                    "[pools.codex.extra]\nnote = 1\n\n[pools.codex]",
+                ),
+            ),
+            (
+                "a control character in the first comment line",
+                edited("\n", "\u{1}\n"),
+            ),
+            (
+                "an array of tables",
+                edited("[pools.codex]", "[[pools.codex]]"),
+            ),
+            ("pools as a string", "pools = \"codex\"\n".to_owned()),
+        ];
+        for short in [Roster::EarlierModelMissing, Roster::ReviewerRetired] {
+            codex.roster(short);
+            for (case, saved) in same_settings.iter().chain(&others) {
+                fs::write(&path, saved).expect("the saved file");
+                for force in [false, true] {
+                    let case = format!("{short:?}, {case}");
+                    assert_refused_and_kept(&path, force, &codex, &["codex"], &case);
+                }
+            }
+            fs::write(&path, &crlf).expect("only the line ends differ");
+            for force in [false, true] {
+                let report = run_with(
+                    &ConnectOptions {
+                        pools_path: Some(path.clone()),
+                        force,
+                    },
+                    &codex,
+                    ["codex"],
+                )
+                .expect("the lines are the same");
+                assert_eq!(report.outcome, Wrote::Unchanged, "{short:?}");
+                assert_eq!(fs::read_to_string(&path).expect("the file"), crlf);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_short_codex_list_is_never_silent() {
+        let tree = scratch("codex-short-list");
+        let cli = tree.path().join("cli");
+        let codex = ConfiguredCodex::new(&cli);
+        let path = tree.path().join("pools.toml");
+        let warnings = || {
+            run_with(
+                &ConnectOptions {
+                    pools_path: Some(path.clone()),
+                    force: true,
+                },
+                &codex,
+                ["codex"],
+            )
+            .expect("no saved Codex pool")
+            .warnings
+        };
+        let assert_warns = |case: &str, expected: &[&str]| {
+            let warnings = warnings();
+            assert_eq!(warnings.len(), expected.len(), "{case}: {warnings:?}");
+            for (warning, part) in warnings.iter().zip(expected) {
+                assert!(warning.contains(part), "{case}: {part:?} in {warning}");
+            }
+            fs::remove_file(&path).expect("no saved file for the next case");
+        };
+
+        let not_listed = "short: codex 0.147.0 does not list model `gpt-6-astra`";
+        for (roster, expected) in [
+            (Roster::Full, None),
+            (
+                Roster::Earlier,
+                Some("does not advertise catalogued model(s): gpt-6.2-sol, gpt-6.2-astra"),
+            ),
+            (
+                Roster::AddedEffortMissing,
+                Some("lists model `gpt-6.2-astra` without the effort level `max`"),
+            ),
+            (
+                Roster::Astra63Missing,
+                Some("does not advertise catalogued model(s): gpt-6.3-astra."),
+            ),
+            (
+                Roster::Astra63EffortMissing,
+                Some("lists model `gpt-6.3-astra` without the effort level `max`"),
+            ),
+            (
+                Roster::EarlierModelMissing,
+                Some("does not advertise catalogued model(s): gpt-5.6-sol."),
+            ),
+            (
+                Roster::EarlierEffortMissing,
+                Some("lists model `gpt-5.6-sol` without the effort level `max`"),
+            ),
+            (
+                Roster::ReviewerMissing,
+                Some("does not advertise catalogued model(s): gpt-6-astra."),
+            ),
+            (
+                Roster::ReviewerEffortMissing,
+                Some("lists model `gpt-6-astra` without the effort level `high`"),
+            ),
+            (
+                Roster::ReviewerRetired,
+                Some("model `gpt-6-astra` was retired on 2020-01-01T00:00:00Z"),
+            ),
+        ] {
+            codex.roster(roster);
+            assert_warns(&format!("{roster:?}"), expected.as_slice());
+        }
+
+        codex.roster(Roster::ReviewerRetired);
+        let list = fs::read_to_string(cli.join("models.json")).expect("the list");
+        let without_sol = list.replace("\"gpt-5.6-sol\"", "\"gpt-5.4\"");
+        let renamed = |name: &str| {
+            codex.roster(Roster::Full);
+            let list = fs::read_to_string(cli.join("models.json")).expect("the list");
+            list.replace("\"gpt-6-astra\"", name)
+        };
+        for (case, list, expected) in [
+            (
+                "one model retired and another missing",
+                without_sol,
+                [
+                    "does not advertise catalogued model(s): gpt-5.6-sol.",
+                    "model `gpt-6-astra` was retired on",
+                ]
+                .as_slice(),
+            ),
+            (
+                "a name that matches only once it is normalized",
+                renamed("\"GPT-6-Astra\""),
+                &[not_listed],
+            ),
+            (
+                "an empty list",
+                r#"{"models":[]}"#.to_owned(),
+                &[not_listed],
+            ),
+            (
+                "no catalogued model",
+                r#"{"models":[{"slug":"gpt-5.4"}]}"#.to_owned(),
+                &[not_listed],
+            ),
+        ] {
+            assert_ne!(list, renamed("\"gpt-6-astra\""), "{case}");
+            fs::write(cli.join("models.json"), list).expect("the list of this case");
+            assert_warns(case, expected);
+        }
+    }
+
+    /// The probe reads the short list, and then the second reading of the list fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_short_list_protects_the_codex_table_when_a_later_question_fails() {
+        let tree = scratch("codex-later-failure");
+        let cli = tree.path().join("cli");
+        let codex = ConfiguredCodex::new(&cli);
+        let script = fs::read_to_string(cli.join("cli.sh")).expect("the stand-in CLI");
+        let failing = script.replace(
+            "'login status') ",
+            "'login status') echo 'no list' > \"$CODEX_FIXTURE/failure\"; ",
+        );
+        assert_ne!(failing, script);
+        fs::write(cli.join("cli.sh"), failing).expect("a CLI that fails after its probe");
+        let path = tree.path().join("pools.toml");
+        fs::write(&path, SAVED_CODEX_POOL).expect("saved Codex configuration");
+
+        for force in [false, true] {
+            codex.roster(Roster::EarlierModelMissing);
+            assert_refused_and_kept(&path, force, &codex, &["codex"], "a short list");
+        }
+        codex.roster(Roster::Full);
+        let report = run_with(
+            &ConnectOptions {
+                pools_path: Some(path),
+                force: true,
+            },
+            &codex,
+            ["codex"],
+        )
+        .expect("a full list protects nothing");
+        assert_eq!(report.outcome, Wrote::Written);
+        assert!(!has_codex_pool(&report.content), "{}", report.content);
     }
 }

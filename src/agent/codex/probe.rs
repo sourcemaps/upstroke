@@ -9,10 +9,9 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{ADAPTER_ID, effort_flag};
+use super::effort_flag;
 use crate::agent::proc::ProcessOutput;
 use crate::agent::{ListedModel, advertises_flag};
-use crate::catalog;
 use crate::error::UpstrokeError;
 use crate::ir::Effort;
 use crate::util;
@@ -308,61 +307,4 @@ pub(super) fn parse_debug_models(text: &str) -> Result<DebugModels, UpstrokeErro
     serde_json::from_str(text).map_err(|error| UpstrokeError::Agent {
         message: format!("`codex debug models` returned an unreadable catalog: {error}"),
     })
-}
-
-pub(super) fn validate_model_efforts(
-    version: &str,
-    models: &DebugModels,
-) -> Result<(), UpstrokeError> {
-    const EARLIER_ROSTER: [&str; 2] = ["gpt-6-astra", "gpt-5.6-sol"];
-    for slug in EARLIER_ROSTER {
-        validate_model_effort(version, models, slug)?;
-    }
-    for slug in catalog::known_models(ADAPTER_ID)
-        .into_iter()
-        .filter(|slug| !EARLIER_ROSTER.contains(slug))
-    {
-        validate_model_effort(version, models, slug).map_err(|error| {
-            UpstrokeError::CodexRosterUpgrade {
-                message: error.to_string(),
-            }
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_model_effort(
-    version: &str,
-    models: &DebugModels,
-    slug: &str,
-) -> Result<(), UpstrokeError> {
-    let model = models
-        .models
-        .iter()
-        .find(|model| model.slug == slug)
-        .ok_or_else(|| UpstrokeError::Agent {
-            message: format!(
-                "codex {version}'s local model catalog does not contain known model `{slug}`; \
-                 refusing before a configured `--model` fails at runtime"
-            ),
-        })?;
-    let supported = model.efforts();
-    let missing: Vec<Effort> = Effort::ALL
-        .into_iter()
-        .filter(|effort| !supported.contains(effort))
-        .collect();
-    if !missing.is_empty() {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "codex {version} model `{slug}` does not advertise required reasoning \
-                 level(s): {}. Refusing before `model_reasoning_effort` can fail an attempt.",
-                missing
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        });
-    }
-    Ok(())
 }
