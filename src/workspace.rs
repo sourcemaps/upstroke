@@ -169,12 +169,21 @@ impl Workspace {
         Ok(git_dir)
     }
 
+    /// `None` stands for the home folder's `.upstroke`, and is refused before anything is written
+    /// when no home folder is set as an absolute path.
     pub fn recorded_objects_scope(
         &self,
         private_root: Option<&Path>,
     ) -> Result<ManagedRepository, UpstrokeError> {
-        let private_root =
-            private_root.map_or_else(crate::rundir::default_private_root, Path::to_path_buf);
+        let private_root = match private_root {
+            Some(root) => root.to_path_buf(),
+            None => crate::util::user_upstroke_dir().ok_or_else(|| UpstrokeError::Refused {
+                message: "recorded_objects_scope(None) needs HOME (on Windows USERPROFILE) to \
+                          hold an absolute path; pass Some(private_root) explicitly. Nothing was \
+                          written"
+                    .to_owned(),
+            })?,
+        };
         let common = self.git_path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         // Spelled as `WorkspaceManager::common_git_dir` spells it: canonical,
         // and without Windows' verbatim prefix. Every slot's `.git` file is

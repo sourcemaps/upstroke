@@ -192,6 +192,14 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
+  new run. A repository can commit such a run, and its resume wrote and deleted files where the
+  run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that
+  `status` may name for it is refused. Other entries of this section that speak of resuming such a
+  run are about builds before this change.
+- A clean committed log opens for append without overwrite access. Resume proves the cutting handle
+  before trimming a torn tail and compares the synced bytes through the append handle and the public
+  name.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
@@ -355,6 +363,27 @@
   requires `upstroke-ci` and `upstroke-pr-policy` only; the review obligation stands (2026-08-23).
 - Renamed project from `tactus` to `upstroke`. Binary, crate, env-var prefix (`UPSTROKE_*`), user
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
+- `upstroke run` and `upstroke resume` now need a home folder: `HOME`, on Windows `USERPROFILE`,
+  must hold an absolute path. With neither set, they kept a run's worktrees and logs in `upstroke`
+  under the system's temporary folder, which on a shared machine another local user can create
+  first. `upstroke resume` also goes on only when the folder the run recorded is the one today's
+  home folder gives, so a run started under another home folder needs that one set. A run started
+  without a home folder cannot be resumed; start it again.
+- An empty or relative home folder no longer counts. `HOME`, on Windows `USERPROFILE`, still
+  decides whenever it is set, and the other of the two only when it isn't. Upstroke used to look
+  for `.upstroke` in the current directory then, and could take a repository's files for your own
+  pools file and machine settings. A command that needs the home folder, such as `upstroke connect`
+  without `--pools` or `upstroke capacity serve` without `--dir`, now refuses without a home
+  folder.
+- For users of the library: given no private root, `engine::resume_with` and
+  `engine::resume_harness` now also go on only in the folder today's home folder gives. They used
+  to go on wherever the run's log says. An explicit private root must match the recorded root as
+  supplied or after resolving the supplied path. Library callers now receive an error from
+  `RunPaths::new` and `Workspace::recorded_objects_scope(None)` when no absolute home exists; use
+  the explicit-root forms. Configured container mounts also refuse when the default host credential
+  exclusions cannot be established.
+- `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
+  home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
 - `upstroke skill install --agent <agent>` writes the skill that ships with Upstroke into the skill

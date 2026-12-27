@@ -624,8 +624,8 @@ mod tests {
     fn readme_does_not_promise_unconditional_anti_self_review() {
         let readme = include_str!("../README.md");
         assert!(!readme.contains("Nothing reviews its own work"));
-        assert!(readme.contains("falls back to the"));
-        assert!(readme.contains("frozen same-model reviewer"));
+        assert!(readme.contains("cross_family = false"));
+        assert!(readme.contains("review its own work"));
         assert!(readme.contains("A configured blast-radius"));
         assert!(readme.contains("second opinion is stricter"));
     }

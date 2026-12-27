@@ -769,6 +769,7 @@ fn legacy_container_selection_refused_before_effects() {
             opts.private_root = Some(private.clone());
             opts.wait_on_block = Some(Duration::ZERO);
             opts.defer_backoff = Duration::ZERO;
+            opts.legacy_resume = true;
             opts
         };
 
@@ -890,6 +891,123 @@ fn schema_4_run_options(repo: &Path, private: &Path) -> RunOptions {
     opts.defer_backoff = Duration::ZERO;
     opts.legacy_writer = false;
     opts
+}
+
+#[cfg(unix)]
+const NO_HOME_MOUNTS: &str = "UPSTROKE_NO_HOME_MOUNTS";
+
+/// Without a home folder nobody can say where the user's own sign-ins lie, so no configured mount
+/// can be checked against them.
+#[cfg(unix)]
+#[test]
+fn configured_mounts_refuse_when_default_credential_exclusions_have_no_home() {
+    for home in ["", "relative"].map(std::ffi::OsStr::new) {
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "runner::container::resolve::tests::no_home_mounts_child",
+            &[("HOME", home), (NO_HOME_MOUNTS, home)],
+            Duration::from_secs(120),
+        );
+        let passed = ended.status.is_some_and(|status| status.success());
+        assert!(passed && ended.stdout.contains("1 passed"), "{ended}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn no_home_mounts_child() {
+    if std::env::var_os(NO_HOME_MOUNTS).is_none() {
+        return;
+    }
+    let (_tree, repo) = temp_repo("mounts-no-home");
+    let private_tree = scratch("mounts-no-home-private");
+    let private = private_tree.path();
+    let refusal_with = |mounts: &str| {
+        let config = format!(
+            "[runner]\nkind = \"container\"\nimage = \"{REFERENCE}\"\nmounts = [{mounts}]\n\
+             credential_volumes = {{ claude-code = \"{CLAUDE_VOLUME}\" }}\n"
+        );
+        fs::write(repo.join("upstroke.toml"), config).expect("config");
+        let opts = schema_4_run_options(&repo, private);
+        crate::engine::run_with(&opts, &RecordingAdapters::default())
+            .expect_err("the fixture has no container runtime")
+            .to_string()
+    };
+    let refused = "configured container mounts are refused because HOME (on Windows USERPROFILE) \
+                   holds no absolute path, so the default host credential folders cannot be \
+                   withheld; set it to the host home folder or remove every configured mount";
+    let mount = format!("{{ source = \"{}\", target = \"/data\" }}", repo.display());
+    assert_eq!(refusal_with(&mount), refused);
+    let control = refusal_with("");
+    assert!(
+        control.contains("runtime"),
+        "the control: without a mount the run gets as far as the runtime: {control}"
+    );
+}
+
+#[cfg(unix)]
+const RELATIVE_HOME: &str = "UPSTROKE_RELATIVE_HOME";
+
+/// A caller that withholds the listed folders itself gets no refusal for an empty or relative
+/// home, so the list must name the folders that such a home stands for.
+#[cfg(unix)]
+#[test]
+fn relative_home_keeps_credential_exclusions() {
+    for home in ["", "relative"].map(std::ffi::OsStr::new) {
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "runner::container::resolve::tests::relative_home_child",
+            &[("HOME", home), (RELATIVE_HOME, home)],
+            Duration::from_secs(120),
+        );
+        let passed = ended.status.is_some_and(|status| status.success());
+        assert!(passed && ended.stdout.contains("1 passed"), "{ended}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn relative_home_child() {
+    let Some(home) = std::env::var_os(RELATIVE_HOME).map(PathBuf::from) else {
+        return;
+    };
+    let world = mount_world("mount-relative-home");
+    std::env::set_current_dir(&world.root).expect("this process runs no other test");
+    let names = [".claude", ".claude.json", ".codex", ".copilot", ".gemini"];
+    let locations = host_credential_locations();
+    assert!(
+        locations.ends_with(&names.map(|name| home.join(name))),
+        "the list doesn't end with the five default folders"
+    );
+
+    let git = world.repo.join(".git");
+    let context = MountContext::bind_with(
+        &world.repo,
+        fixtures::plain_checkout(&git),
+        &world.private,
+        &locations,
+    )
+    .expect("the listed folders bind");
+    let resolve = |source: &Path| {
+        let mounted = mounted_selection(vec![configured(source, "/data", true)]);
+        resolve_container(&ready_runtime().0, &mounted, &context)
+    };
+    for name in names {
+        let withheld = world.root.join(&home).join(name);
+        let source = withheld.join("nested");
+        fs::create_dir_all(&source).expect("a folder in a credential location");
+        let expected = format!(
+            "its source lies inside `{}`, a host credential location",
+            withheld.display()
+        );
+        match resolve(&source) {
+            Err(InspectionRefusal::MountRefused { reason, .. }) => {
+                assert!(reason.contains(&expected), "{reason}");
+            }
+            other => panic!("`{}` resolved as {other:?}", source.display()),
+        }
+    }
+    resolve(&world.shared).expect("the control: a folder beside them can be mounted");
 }
 
 #[test]

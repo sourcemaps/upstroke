@@ -103,13 +103,21 @@ pub fn probe_extensions(base: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The operator's `.upstroke` folder, in the home folder that HOME names, on
+/// Windows USERPROFILE. The other of the two is asked only when that one isn't
+/// set, because the programs upstroke starts get both as they are: with another
+/// home than theirs, a relative HOME would lead only them into the checkout.
+///
+/// `None` when the variable that decides holds no absolute path. An empty or
+/// relative value would name a folder inside the current directory.
 pub fn user_upstroke_dir() -> Option<PathBuf> {
-    let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    let [first, other] = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
     } else {
-        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        ["HOME", "USERPROFILE"]
     };
-    Some(PathBuf::from(home?).join(".upstroke"))
+    let home = PathBuf::from(std::env::var_os(first).or_else(|| std::env::var_os(other))?);
+    home.is_absolute().then(|| home.join(".upstroke"))
 }
 
 pub fn find_program(name: &str) -> Option<PathBuf> {
@@ -759,6 +767,215 @@ mod tests {
                 parent.display()
             ),
         }
+    }
+
+    /// The four places in a row's scratch tree: the name, the folder below the
+    /// tree, and the `run_usd` that the place's machine-level settings set.
+    #[cfg(unix)]
+    const HOME_RULE_PLACES: [(&str, &str, f64); 4] = [
+        ("checkout", "checkout", 1.5),
+        ("sub", "checkout/sub", 2.5),
+        ("first", "first", 3.5),
+        ("second", "second", 4.5),
+    ];
+
+    /// The rows: the name, HOME, USERPROFILE, and the home that is expected.
+    /// `first` and `second` stand for the absolute paths of those two homes, and
+    /// every other value is set as it is written here.
+    #[cfg(unix)]
+    const HOME_RULE_ROWS: [(&str, &str, &str, Option<&str>); 6] = [
+        ("empty, empty", "", "", None),
+        ("relative, empty", "sub", "", None),
+        ("relative, relative", ".", "sub", None),
+        ("empty, first", "", "first", None),
+        ("relative, first", "sub", "first", None),
+        ("first, second", "first", "second", Some("first")),
+    ];
+
+    /// The variables [`home_rule_child`] is told its row's name, its checkout and
+    /// the home that is expected by. Without all three it does nothing. The last
+    /// one is empty when no home is expected.
+    #[cfg(unix)]
+    const HOME_RULE_ROW: &str = "UPSTROKE_TEST_HOME_RULE_ROW";
+    #[cfg(unix)]
+    const HOME_RULE_CHECKOUT: &str = "UPSTROKE_TEST_HOME_RULE_CHECKOUT";
+    #[cfg(unix)]
+    const HOME_RULE_EXPECTED: &str = "UPSTROKE_TEST_HOME_RULE_EXPECTED";
+
+    /// The line [`home_rule_child`] prints last, so that a child which did
+    /// nothing cannot pass for one that held its row.
+    #[cfg(unix)]
+    fn home_rule_line(row: &str) -> String {
+        format!("home_rule_child held the row `{row}`")
+    }
+
+    /// Every row is run, and those that failed are reported together.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_is_not_an_absolute_path_is_no_home() {
+        use std::ffi::OsStr;
+
+        let mut failures = Vec::new();
+        for (row, home, profile, expected) in HOME_RULE_ROWS {
+            let scratch = scratch("util-home-rule");
+            let tree = scratch.path();
+            let mut files = Vec::new();
+            for (place, folder, run_usd) in HOME_RULE_PLACES {
+                let state = tree.join(folder).join(".upstroke");
+                std::fs::create_dir_all(&state).expect("a place's `.upstroke` folder");
+                let pools = format!(
+                    "[pools.{place}]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n"
+                );
+                let settings = format!("[budgets]\nrun_usd = {run_usd}\n");
+                for (name, text, connect_writes) in [
+                    ("pools.toml", pools, expected == Some(place)),
+                    (crate::config::MACHINE_SETTINGS, settings, false),
+                ] {
+                    let path = state.join(name);
+                    std::fs::write(&path, &text).expect("a place's file");
+                    files.push((path, text, connect_writes));
+                }
+            }
+
+            let value = |written: &str| match written {
+                "first" | "second" => tree.join(written),
+                _ => PathBuf::from(written),
+            };
+            let child = crate::agent::proc::test_support::run_test_isolated(
+                "util::tests::home_rule_child",
+                &[
+                    ("HOME", value(home).as_os_str()),
+                    ("USERPROFILE", value(profile).as_os_str()),
+                    (HOME_RULE_ROW, OsStr::new(row)),
+                    (HOME_RULE_CHECKOUT, tree.join("checkout").as_os_str()),
+                    (HOME_RULE_EXPECTED, OsStr::new(expected.unwrap_or(""))),
+                ],
+                std::time::Duration::from_secs(60),
+            );
+
+            if !(child.status.is_some_and(|status| status.success())
+                && child.stdout.contains("1 passed")
+                && child.stderr.contains(&home_rule_line(row)))
+            {
+                failures.push(format!("`{row}`: the child did not hold its row: {child}"));
+            }
+            for (path, text, connect_writes) in files {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("`{row}`: {}: {error}", path.display()));
+                if (bytes != text.as_bytes()) != connect_writes {
+                    failures.push(format!(
+                        "`{row}`: {} {}",
+                        path.display(),
+                        if connect_writes {
+                            "is the home's pools file, and `connect` did not write it"
+                        } else {
+                            "is not the home's pools file, and it changed"
+                        }
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The child of the test above: in its row's checkout, what the callers of
+    /// [`user_upstroke_dir`] do, and the function itself last, so that a failure
+    /// shows what a wrong home leads to.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn home_rule_child() {
+        use crate::config::{self, CapturedConfig, MACHINE_SETTINGS};
+        use crate::connect::{self, ConnectOptions, Wrote};
+
+        let (Ok(row), Some(checkout), Ok(expected)) = (
+            std::env::var(HOME_RULE_ROW),
+            std::env::var_os(HOME_RULE_CHECKOUT).map(PathBuf::from),
+            std::env::var(HOME_RULE_EXPECTED),
+        ) else {
+            return;
+        };
+        let tree = checkout.parent().expect("the row's scratch tree");
+        let home = HOME_RULE_PLACES
+            .into_iter()
+            .find(|(place, ..)| *place == expected);
+        let state = home.map(|(_, folder, _)| tree.join(folder).join(".upstroke"));
+        std::env::set_current_dir(&checkout).expect("the checkout is the working folder");
+
+        let captured = CapturedConfig::capture(None, &checkout, None);
+        let mut read: Vec<PathBuf> = captured
+            .files()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        let mut files = vec![checkout.join("upstroke.toml")];
+        if let Some(state) = &state {
+            files.extend([state.join(MACHINE_SETTINGS), state.join("pools.toml")]);
+        }
+        read.sort();
+        files.sort();
+        assert_eq!(
+            read, files,
+            "`{row}`: the checkout's own settings file and the home's two files are read, and \
+             no others"
+        );
+
+        let config = config::load(None, &checkout, None, &mut Vec::new())
+            .unwrap_or_else(|error| panic!("`{row}`: the settings do not load: {error}"));
+        assert_eq!(
+            (
+                config.machine_settings,
+                config.machine_dir,
+                config.budgets.run_usd
+            ),
+            (
+                state.as_ref().map(|state| state.join(MACHINE_SETTINGS)),
+                state.clone(),
+                home.map(|(_, _, run_usd)| run_usd)
+            ),
+            "`{row}`: the machine-level settings are the home's, or there are none"
+        );
+        let pools: Vec<&str> = config.pools.iter().map(|pool| pool.name.as_str()).collect();
+        assert_eq!(
+            pools,
+            Vec::from_iter(home.map(|(place, ..)| place)),
+            "`{row}`: the pools are the home's one pool, or there are none"
+        );
+
+        let root = crate::rundir::default_private_root();
+        assert!(
+            root.is_absolute() && !root.starts_with(&checkout),
+            "`{row}`: the private root {} is relative or in the checkout",
+            root.display()
+        );
+        assert_eq!(
+            root,
+            state
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("upstroke")),
+            "`{row}`: the private root is the home's, or the one for temporary files"
+        );
+
+        let options = ConnectOptions {
+            pools_path: None,
+            force: true,
+        };
+        let connected =
+            connect::run_with(&options, &crate::agent::BuiltinAdapters, std::iter::empty());
+        match (connected, &state) {
+            (Ok(report), Some(state)) => assert_eq!(
+                (report.path, report.outcome),
+                (state.join("pools.toml"), Wrote::Written),
+                "`{row}`: `connect` writes the home's pools file"
+            ),
+            (Err(UpstrokeError::Refused { message }), None) => assert!(
+                message.contains("cannot find a home directory"),
+                "`{row}`: `connect` is refused for another reason: {message}"
+            ),
+            (answer, _) => panic!("`{row}`: `connect` answered {answer:?}"),
+        }
+
+        assert_eq!(user_upstroke_dir(), state, "`{row}`: the function itself");
+        crate::workspace_manager::fixture::say(&home_rule_line(&row));
     }
 
     #[test]

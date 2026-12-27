@@ -251,8 +251,8 @@ impl EventLog {
         match site {
             EventSite::OpenLog => {
                 hooks.phase(site, HookPhase::Before);
-                let opened =
-                    Self::open_funnel(site, path, warnings, hooks).map_err(|(_, error)| error);
+                let opened = Self::open_funnel(site, path, None, warnings, hooks, open_log)
+                    .map_err(|(_, error)| error);
                 if opened.is_ok() {
                     hooks.phase(site, HookPhase::After);
                 }
@@ -315,11 +315,15 @@ impl EventLog {
         ))
     }
 
+    /// Opens the log through `open` where that open could change it: to cut a torn tail and to
+    /// append.
     fn open_funnel(
         site: EventSite,
         path: &Path,
+        committed_first_line_sha256: Option<&str>,
         warnings: &mut Vec<String>,
         hooks: &mut dyn EventHooks,
+        open: impl Fn(&OpenOptions, &Path) -> std::io::Result<File>,
     ) -> Result<(Self, Vec<u8>), (BarrierStep, UpstrokeError)> {
         let io = |source| {
             (
@@ -330,52 +334,71 @@ impl EventLog {
                 },
             )
         };
+        let unproven = |message| {
+            (
+                BarrierStep::ProvePrefixStable,
+                UpstrokeError::Refused { message },
+            )
+        };
         let existing = match crate::util::read_file_bounded(path) {
-            Ok(bytes) => Some(bytes),
+            Ok(existing) => Some(existing),
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
             Err(source) => return Err(io(source)),
         };
+        if let Some(expected) = committed_first_line_sha256 {
+            // A committed opening authorizes repair only of the file carrying it.
+            let found = existing.as_deref().unwrap_or_default();
+            committed_opening_detail(found, expected).map_err(unproven)?;
+        }
         let created = existing.is_none();
-        let mut truncated = false;
-        let mut prefix = Vec::new();
+        let mut prefix = existing.unwrap_or_default();
+        let keep = prefix
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1);
+        let torn = prefix.len() - keep;
+        let truncated = torn > 0;
 
-        if let Some(existing) = existing {
-            if !existing.is_empty() && existing.last() != Some(&b'\n') {
-                let keep = existing
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
-                    .map_or(0, |index| index + 1);
-                OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map_err(io)?
-                    .set_len(keep as u64)
-                    .map_err(io)?;
-                hooks
-                    .durability_ledger()
-                    .record(DurableStep::Truncated, path, keep as u64);
-                warnings.push(torn_tail_warning(path, existing.len() - keep));
-                truncated = true;
-                prefix.extend_from_slice(&existing[..keep]);
-                for mode in InjectionMode::ALL {
-                    apply(
-                        hooks.point(site, SubEffectPoint::TruncateTornTail, *mode),
-                        site,
-                        SubEffectPoint::TruncateTornTail,
-                        path,
-                    )
-                    .map_err(|error| (BarrierStep::OpenLog, error))?;
-                }
-            } else {
-                prefix = existing;
+        if truncated {
+            let mut options = OpenOptions::new();
+            options
+                .write(true)
+                .read(committed_first_line_sha256.is_some());
+            let mut cutter = open(&options, path).map_err(io)?;
+            if let Some(expected) = committed_first_line_sha256 {
+                // The path may name another file by now. Only the one that was read is cut.
+                let found = read_opened_bounded(&mut cutter).map_err(io)?;
+                committed_opening_detail(&found, expected)
+                    .and_then(|()| compare_prefix(&found, &prefix, "log read before the cut"))
+                    .map_err(unproven)?;
+            }
+            cutter.set_len(keep as u64).map_err(io)?;
+            drop(cutter);
+            hooks
+                .durability_ledger()
+                .record(DurableStep::Truncated, path, keep as u64);
+            warnings.push(torn_tail_warning(path, torn));
+            prefix.truncate(keep);
+            for mode in InjectionMode::ALL {
+                apply(
+                    hooks.point(site, SubEffectPoint::TruncateTornTail, *mode),
+                    site,
+                    SubEffectPoint::TruncateTornTail,
+                    path,
+                )
+                .map_err(|error| (BarrierStep::OpenLog, error))?;
             }
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(io)?;
+        // Without a commit record this may be the first open, which creates the log.
+        let mut options = OpenOptions::new();
+        if committed_first_line_sha256.is_none() {
+            options.create(true);
+        }
+        options
+            .read(committed_first_line_sha256.is_some())
+            .append(true);
+        let file = open(&options, path).map_err(io)?;
 
         if created {
             sync_directory(path, hooks, site, SubEffectPoint::Create)
@@ -1023,6 +1046,53 @@ pub fn first_line_digest(bytes: &[u8]) -> Option<String> {
     Some(crate::rundir::run_started_sha256(bytes.get(..end)?))
 }
 
+fn open_log(options: &OpenOptions, path: &Path) -> std::io::Result<File> {
+    options.open(path)
+}
+
+/// Reads the opened file from its start, up to the length it has now.
+fn read_opened_bounded(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let bound = file.metadata()?.len();
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    Read::by_ref(file).take(bound).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Says where `found` stops being `expected`, the bytes of the log that `base` names.
+fn compare_prefix(found: &[u8], expected: &[u8], base: &str) -> Result<(), String> {
+    if found.len() != expected.len() {
+        return Err(format!(
+            "the reread is {} byte(s) where the {base} was {}",
+            found.len(),
+            expected.len()
+        ));
+    }
+    match found
+        .iter()
+        .zip(expected)
+        .position(|(found, expected)| found != expected)
+    {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "the reread differs from the {base} at byte {first}"
+        )),
+    }
+}
+
+fn committed_opening_detail(bytes: &[u8], expected: &str) -> Result<(), String> {
+    match first_line_digest(bytes) {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "the committed first line digests {actual}, and the commit record says {expected}"
+        )),
+        None => Err(format!(
+            "the commit record says the first line digests {expected}, and the proven prefix has \
+             no committed first line"
+        )),
+    }
+}
+
 pub fn establish_stable_prefix(
     path: &Path,
     inputs: FrozenInputs,
@@ -1031,78 +1101,48 @@ pub fn establish_stable_prefix(
     hooks: &mut dyn EventHooks,
 ) -> Result<StablePrefix, BarrierError> {
     hooks.phase(EventSite::OpenLog, HookPhase::Before);
-    let (log, normalized) = EventLog::open_funnel(EventSite::OpenLog, path, warnings, hooks)
-        .map_err(|(step, error)| BarrierError {
-            step,
-            path: path.to_path_buf(),
-            detail: error.to_string(),
-        })?;
+    let site = EventSite::OpenLog;
+    let recorded = committed_first_line_sha256;
+    let (mut log, normalized) = EventLog::open_funnel(
+        site, path, recorded, warnings, hooks, open_log,
+    )
+    .map_err(|(step, error)| BarrierError {
+        step,
+        path: path.to_path_buf(),
+        detail: error.to_string(),
+    })?;
     hooks.phase(EventSite::OpenLog, HookPhase::After);
 
     hooks.phase(EventSite::ProvePrefixStable, HookPhase::Before);
-    let reread = crate::util::read_file_bounded(path).map_err(|source| BarrierError {
+    let unstable = |detail| BarrierError {
         step: BarrierStep::ProvePrefixStable,
         path: path.to_path_buf(),
-        detail: format!("the log could not be reread ({source})"),
-    })?;
-
-    if !reread.is_empty() && reread.last() != Some(&b'\n') {
-        return Err(BarrierError {
-            step: BarrierStep::ProvePrefixStable,
-            path: path.to_path_buf(),
-            detail: "the reread does not end at a commit marker — a torn tail reappeared after \
-                     the truncation"
-                .to_owned(),
-        });
-    }
-    if reread.len() != normalized.len() {
-        return Err(BarrierError {
-            step: BarrierStep::ProvePrefixStable,
-            path: path.to_path_buf(),
-            detail: format!(
-                "the reread is {} byte(s) where the prefix synced at open was {}",
-                reread.len(),
-                normalized.len()
-            ),
-        });
-    }
-    if reread != normalized {
-        let first = reread
-            .iter()
-            .zip(&normalized)
-            .position(|(reread, synced)| reread != synced)
-            .unwrap_or(0);
-        return Err(BarrierError {
-            step: BarrierStep::ProvePrefixStable,
-            path: path.to_path_buf(),
-            detail: format!("the reread differs from the prefix synced at open at byte {first}"),
-        });
-    }
-    if let Some(expected) = committed_first_line_sha256 {
-        match first_line_digest(&reread) {
-            Some(actual) if actual == expected => {}
-            Some(actual) => {
-                return Err(BarrierError {
-                    step: BarrierStep::ProvePrefixStable,
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "the committed first line digests {actual}, and the commit record says \
-                         {expected}"
-                    ),
-                });
-            }
-            None => {
-                return Err(BarrierError {
-                    step: BarrierStep::ProvePrefixStable,
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "the commit record says the first line digests {expected}, and the proven \
-                         prefix has no committed first line"
-                    ),
-                });
-            }
+        detail,
+    };
+    let prove = |reread: std::io::Result<Vec<u8>>, log: &str| {
+        let reread =
+            reread.map_err(|source| unstable(format!("{log} could not be reread ({source})")))?;
+        if !reread.is_empty() && reread.last() != Some(&b'\n') {
+            return Err(unstable(
+                "the reread does not end at a commit marker — a torn tail reappeared after the \
+                 truncation"
+                    .to_owned(),
+            ));
         }
-    }
+        compare_prefix(&reread, &normalized, "prefix synced at open").map_err(unstable)?;
+        Ok(reread)
+    };
+    let reread = match committed_first_line_sha256 {
+        None => prove(crate::util::read_file_bounded(path), "the log")?,
+        Some(expected) => {
+            // The next event goes into the opened file, and a later reader finds the log by its
+            // name. So both must hold the bytes that were synced.
+            let opened = prove(read_opened_bounded(&mut log.file), "the opened log")?;
+            committed_opening_detail(&opened, expected).map_err(unstable)?;
+            prove(crate::util::read_file_bounded(path), "the log")?;
+            opened
+        }
+    };
     hooks.phase(EventSite::ProvePrefixStable, HookPhase::After);
 
     let events = TopologyFold::parse_log(&reread).map_err(|error| BarrierError {

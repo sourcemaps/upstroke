@@ -27,7 +27,7 @@ It is for work you have already designed and written down as a plan. You come ba
   resumes the run after a crash, a question or a budget stop.
 
 ## How it works
-Each task in the plan ([Plans](#plans)) runs in its own git worktree; a run an older binary created (schema 1–3) resumes on the sequential path instead. Gates are your `[[gates]]`
+Each task in the plan ([Plans](#plans)) runs in its own git worktree; schema 1–3 runs from older binaries are refused on `upstroke resume` (start a new run). Gates are your `[[gates]]`
 commands or, with none configured, ones derived from `Cargo.toml`, `go.mod` or a `package.json`
 test script; any other repository has no gates until you add them. A change verified against an
 older head is checked again on the combined tree before it lands.
@@ -136,7 +136,8 @@ cmd = "cargo test"
   checkout as untrusted, and offers the model no skills, your own included. So on the host runner
   Codex leaves out the settings, hooks and command rules of the repository's `.codex/` folder and
   does not give the model the repository's `AGENTS.md`;
-  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover.
+  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover:
+  a resume that upstroke now refuses.
   Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
   included. Put what your workers need in your own Codex configuration: it still applies to
   everything the attempt does not set, the details of the sandbox included. No worker gets a
@@ -147,11 +148,7 @@ cmd = "cargo test"
   across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or
   Copilot — is reviewed by a model from another family; distinct or uncatalogued aliases under a
   different model name through another CLI are not detected. A fresh run is not created if
-  that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md));
-  only a run an older binary created (schema 1–3) warns and falls back to the
-  frozen same-model reviewer. The Codex roster-upgrade refusal in
-  [§17](design/17_design_configuration_reference.md) also applies to those older runs when the CLI
-  passes the entire earlier roster and its required efforts but fails an added model or effort.
+  that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md)).
   With `[routing] review = { cross_family = false }` a model can
   review its own work, and the run warns, naming the tasks.
   A configured blast-radius second opinion is stricter: it needs both families, and both must pass.
