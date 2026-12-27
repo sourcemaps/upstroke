@@ -270,7 +270,8 @@ pub fn host_credential_locations() -> Vec<PathBuf> {
     } else {
         ["HOME", "USERPROFILE"]
     };
-    let home = std::env::var_os(first).or_else(|| std::env::var_os(other));
+    let home = crate::runner::container::env_var_os(first)
+        .or_else(|| crate::runner::container::env_var_os(other));
     let upstroke_dir = home.map(|home| PathBuf::from(home).join(".upstroke"));
     host_credential_locations_under(upstroke_dir.as_deref())
 }

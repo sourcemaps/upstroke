@@ -32,8 +32,8 @@ fn now_ms() -> u64 {
         clippy::disallowed_methods,
         reason = "src/ulid.rs is the wall-clock ULID minting funnel (effects/allowlist.toml)"
     )]
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let now = SystemTime::now();
+    now.duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }

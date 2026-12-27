@@ -530,9 +530,9 @@ fn engine_resume_is_refused(home: &Path, repo: &Path, run_id: &str, says: &str) 
 #[cfg(unix)]
 pub(super) fn engine_resume_child() {
     let (Some(repo), Ok(run_id), Ok(says)) = (
-        std::env::var_os(ENGINE_RESUME_REPO).map(PathBuf::from),
-        std::env::var(ENGINE_RESUME_RUN),
-        std::env::var(ENGINE_RESUME_SAYS),
+        crate::util::test_ambient::env_var_os(ENGINE_RESUME_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(ENGINE_RESUME_RUN),
+        crate::util::test_ambient::env_var(ENGINE_RESUME_SAYS),
     ) else {
         return;
     };

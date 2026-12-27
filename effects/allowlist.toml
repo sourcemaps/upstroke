@@ -1348,9 +1348,12 @@ review = """
 Mints run and incarnation identifiers from wall-clock milliseconds and a fresh \
 `RandomState` draw. File-level `clippy::disallowed_methods` is denied (with \
 `clippy::disallowed_types` and `clippy::disallowed_macros` forbidden), and the \
-allowance is two per-site `#[expect]` attributes: one on `SystemTime::now()` in \
-`now_ms` and one on `RandomState::new()` in `host_draw`. Any third denied call \
-in this module is a build error, and `expect_sites` pins the exact count."""
+allowance is two statement-scoped `#[expect]` attributes: one on `let now = \
+SystemTime::now();` in `now_ms` and one on `let state = RandomState::new();` in \
+`host_draw`. `expect_sites` pins the exact two attribute sites, and \
+`ambient_authority_denials_refuse_clock_env_and_randomness` verifies the exact \
+two disallowed call sites in production code so no third denied call can hide \
+under either attribute."""
 
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5

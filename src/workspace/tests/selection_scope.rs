@@ -1062,7 +1062,7 @@ fn write_capable_library_defaults_refuse_without_an_absolute_home() {
 #[test]
 #[ignore = "subprocess helper"]
 fn no_home_defaults_child() {
-    let Some(tree) = env::var_os(NO_HOME_TREE).map(PathBuf::from) else {
+    let Some(tree) = crate::util::test_ambient::env_var_os(NO_HOME_TREE).map(PathBuf::from) else {
         return;
     };
     let repo = tree.join("repo");
