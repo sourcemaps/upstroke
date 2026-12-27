@@ -52,10 +52,14 @@ pub(super) fn agent_reports<'a>(
             |discovery| catalog::missing_from(id, &discovery.models),
         );
         if !missing.is_empty() {
+            let consequence = if id == codex::ADAPTER_ID {
+                codex::UNLISTED_MODELS_ARE_REFUSED
+            } else {
+                "Cross-family review binds to catalogued names, so one this CLI rejects fails at \
+                 runtime — upgrade upstroke or pin a model it lists."
+            };
             warnings.push(format!(
-                "{id} does not advertise catalogued model(s): {}. Cross-family review \
-                 binds to catalogued names, so one this CLI rejects fails at runtime — \
-                 upgrade upstroke or pin a model it lists.",
+                "{id} does not advertise catalogued model(s): {}. {consequence}",
                 missing.join(", ")
             ));
         }

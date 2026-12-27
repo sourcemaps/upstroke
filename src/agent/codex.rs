@@ -26,6 +26,11 @@ use crate::util;
 
 pub const ADAPTER_ID: &str = "codex";
 
+/// What the warnings of `connect` and `capacity` say about catalogued models Codex does not list.
+pub(crate) const UNLISTED_MODELS_ARE_REFUSED: &str = "A run that binds one of these models is \
+     refused before it starts work — pin a model that `codex debug models` lists, or upgrade the \
+     Codex CLI.";
+
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 mod probe_ordinal {

@@ -2426,7 +2426,10 @@ mod tests {
             ),
             (
                 Roster::EarlierModelMissing,
-                Some("does not advertise catalogued model(s): gpt-5.6-sol."),
+                Some(
+                    "does not advertise catalogued model(s): gpt-5.6-sol. A run that binds one of \
+                     these models is refused before it starts work",
+                ),
             ),
             (
                 Roster::EarlierEffortMissing,

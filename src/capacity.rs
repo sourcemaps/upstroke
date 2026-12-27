@@ -981,10 +981,14 @@ pub fn report(
             Ok((version, discovery)) => {
                 let missing = crate::catalog::missing_from(&pool.agent, &discovery.models);
                 if !missing.is_empty() {
+                    let consequence = if pool.agent == crate::agent::codex::ADAPTER_ID {
+                        crate::agent::codex::UNLISTED_MODELS_ARE_REFUSED
+                    } else {
+                        "Pins and cross-family review may bind to a `--model` value this CLI \
+                         rejects — upgrade upstroke or pin a model it lists."
+                    };
                     warnings.push(format!(
-                        "{} does not advertise catalogued model(s): {}. Pins and cross-family \
-                         review may bind to a `--model` value this CLI rejects — upgrade upstroke \
-                         or pin a model it lists.",
+                        "{} does not advertise catalogued model(s): {}. {consequence}",
                         pool.agent,
                         missing.join(", ")
                     ));
