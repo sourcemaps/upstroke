@@ -100,6 +100,8 @@ pub(super) struct Damage {
     /// The first rung of every task and the reviewers are Codex models: [`CODEX_RUNG`],
     /// [`CODEX_PRIMARY`], [`CODEX_ALTERNATIVE`], and [`CODEX_SECOND_OPINION`] for alpha alone.
     pub(super) codex_bindings: bool,
+    /// The run has probed [`CODEX`], so a question can offer it. Nothing is bound to it.
+    pub(super) codex_probed: bool,
     /// The mounts the container runner records, in both records.
     pub(super) recorded_mounts: Vec<crate::topology::events::RecordedMount>,
 }

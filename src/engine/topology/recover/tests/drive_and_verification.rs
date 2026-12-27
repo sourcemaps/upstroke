@@ -43,6 +43,8 @@ pub(super) struct DriveSeams {
     /// `EventLogAnswers` with a zero wait, not from `answer`.
     pub(super) answers_from_run_dir: bool,
     pub(super) counting_question_ids: bool,
+    /// What the run's probes reported, by agent.
+    pub(super) caps: Vec<(String, Caps)>,
 }
 
 /// How [`DrivenAnswers`] delivers the seam's answer. PR #249's refusals
@@ -112,6 +114,26 @@ impl crate::engine::topology::attempt::AttemptPlans for DrivenPlans<'_> {
             .borrow_mut()
             .push(request.implementer.clone());
         self.frozen.verification(request)
+    }
+
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        self.frozen.reported_caps()
+    }
+}
+
+/// The scaffold's adapters and one that answers for [`CODEX`], which the scaffold does not know.
+struct DrivenAdapters {
+    scaffold: crate::engine::topology::scaffold::ScaffoldAdapters,
+    codex: crate::engine::topology::scaffold::AnsweringAdapter,
+}
+
+impl AdapterSource for DrivenAdapters {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        if id == CODEX {
+            Some(&self.codex)
+        } else {
+            self.scaffold.get(id)
+        }
     }
 }
 
@@ -441,7 +463,10 @@ pub(super) fn drive_handle_observing(
         reject: seams.input_rejected,
         git_error: seams.input_git_error,
     };
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
+    let adapters = DrivenAdapters {
+        scaffold: crate::engine::topology::scaffold::ScaffoldAdapters::new(),
+        codex: crate::engine::topology::scaffold::AnsweringAdapter::passing(CODEX),
+    };
     let paths = crate::rundir::RunPaths::with_private_root(
         &fixture.repo_root,
         &fixture.started.run_id,
@@ -460,7 +485,7 @@ pub(super) fn drive_handle_observing(
             paths: &paths,
             gates: &gates,
             pools: &[],
-            caps: &[],
+            caps: &seams.caps,
             worker_timeout: Duration::from_secs(300),
             decisions: &[],
         },

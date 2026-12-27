@@ -67,6 +67,19 @@ pub(super) struct RunBinding {
     pub(super) effort: Effort,
 }
 
+impl RunBinding {
+    /// The one-off binding that an answer chose for `task`.
+    pub(super) fn chosen(task: &str, one_off: &BindingOverride) -> Self {
+        Self {
+            role: BindingRole::Chosen {
+                task: task.to_owned(),
+            },
+            binding: PassBinding::new(one_off.agent.as_str(), one_off.model.as_str()),
+            effort: one_off.effort,
+        }
+    }
+}
+
 impl fmt::Display for RunBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
@@ -130,13 +143,7 @@ pub(super) fn registry_bindings<'a>(
             });
         }
         if let Some(one_off) = chosen(entry.key) {
-            found.push(RunBinding {
-                role: BindingRole::Chosen {
-                    task: task.to_owned(),
-                },
-                binding: PassBinding::new(one_off.agent.as_str(), one_off.model.as_str()),
-                effort: one_off.effort,
-            });
+            found.push(RunBinding::chosen(task, one_off));
         }
         if let Some(reviews) = entry.reviews.bindings() {
             found.extend(reviewers(task, reviews, efforts.review));

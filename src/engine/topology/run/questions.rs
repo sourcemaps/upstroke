@@ -1,4 +1,6 @@
+use super::super::preflight::{RunBinding, first_unsupported};
 use super::*;
+use crate::topology::events::BindingOverride;
 
 impl TopologyRun {
     pub(in crate::engine::topology) fn ingest_answers(
@@ -110,15 +112,12 @@ impl TopologyRun {
                     asked.key.index()
                 ),
             })?;
+        let one_off =
+            super::super::repair::one_off_binding(entry, asked.key, id, option_index, agent)?;
+        refuse_unsupported_choice(id, entry, &one_off, seams)?;
         Ok(Answer4::Answered {
             option_index,
-            binding_override: Some(super::super::repair::one_off_binding(
-                entry,
-                asked.key,
-                id,
-                option_index,
-                agent,
-            )?),
+            binding_override: Some(one_off),
         })
     }
 
@@ -272,4 +271,31 @@ impl TopologyRun {
             options: crate::engine::coordinator::topology_question_options(kind),
         })
     }
+}
+
+/// `Ok` when, by what the run's probes reported, its agent can run `one_off`, which an answer to
+/// question `id` chose for the task of `entry`.
+fn refuse_unsupported_choice(
+    id: &QuestionId,
+    entry: &TaskEntry,
+    one_off: &BindingOverride,
+    seams: &RunSeams<'_>,
+) -> Result<(), UpstrokeError> {
+    let chosen = [RunBinding::chosen(entry.display_id.as_str(), one_off)];
+    let Some((bound, reason)) =
+        first_unsupported(&chosen, &seams.plans.reported_caps(), seams.clock)
+    else {
+        return Ok(());
+    };
+    // It claims nothing about the rest of the run: a resume is recorded by now, and other tasks
+    // may be running. It asks for no other answer, since a question takes only one.
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "question {id}: the chosen binding `{}` at effort `{}` cannot be used: {reason}. The \
+             answer was not recorded, and the task it is for was not started. Restore support in \
+             the recorded runner and resume this run, or start a new run with supported bindings.",
+            bound.binding.describe(),
+            bound.effort
+        ),
+    })
 }

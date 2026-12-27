@@ -1,4 +1,7 @@
 use super::*;
+use crate::agent::ListedModel;
+use crate::engine::topology::attempt::AttemptPlans;
+use crate::topology::events::FrozenQuestion;
 
 #[derive(Debug, Clone, Copy)]
 enum InterruptedRepairPrefix {
@@ -383,6 +386,242 @@ fn one_off_binding_answer_activates_the_repair(delivery: AnswerDelivery) {
     assert_eq!(fold.task_state(repair), Some(TaskState::Merged));
     assert!(driven.invocations_balance);
     assert_eq!(driven.entitlements_held, 0);
+}
+
+/// What a one-off binding for [`CODEX`] picks at the repair floor, where it runs at high effort.
+const CODEX_ONE_OFF: &str = "gpt-6-astra";
+
+/// The list entry that supports the one-off binding. The model retires one second after the time
+/// that `Frozen` shows, which is long past by the clock of the system.
+fn supported_one_off() -> ListedModel {
+    ListedModel {
+        name: CODEX_ONE_OFF.to_owned(),
+        efforts: vec![Effort::High],
+        retirement_at: Some("2026-08-23T09:41:03Z".to_owned()),
+    }
+}
+
+/// What the probes of a run report where the Codex CLI lists `model` and no other.
+fn codex_listing(model: ListedModel) -> Vec<(String, Caps)> {
+    let caps = Caps {
+        version: "1.0".to_owned(),
+        json_output: true,
+        session_resume: true,
+        cost_reporting: false,
+        read_only_mode: true,
+        acp: false,
+        model_list: true,
+        models: Some(vec![model]),
+    };
+    vec![(CODEX.to_owned(), caps)]
+}
+
+/// A run whose repair waits for a person to name its agent, and the question, which offers Codex.
+fn repair_that_codex_may_run(tag: &str) -> (Fixture, FrozenQuestion) {
+    let fixture = Fixture::build(
+        tag,
+        Damage {
+            two_tasks: true,
+            small_only: true,
+            codex_probed: true,
+            ..Damage::default()
+        },
+    );
+    let (rejection, _repair) = plant_rejected_repair(&fixture);
+    let question = rejection
+        .repair
+        .admission
+        .question()
+        .expect("a repair without a rung asks for an agent")
+        .clone();
+    (fixture, question)
+}
+
+/// The seams of a run whose person picks Codex and whose Codex CLI lists `model` and no other.
+fn picking_codex(delivery: AnswerDelivery, model: ListedModel) -> DriveSeams {
+    DriveSeams {
+        answer: Some(crate::ir::Answer::Answered {
+            text: CODEX.to_owned(),
+        }),
+        answer_delivery: delivery,
+        caps: codex_listing(model),
+        ..DriveSeams::default()
+    }
+}
+
+#[test]
+fn an_answer_that_picks_an_unsupported_binding_is_not_recorded() {
+    for delivery in [AnswerDelivery::Polled, AnswerDelivery::Blocking] {
+        unsupported_binding_answer_is_not_recorded(delivery);
+    }
+}
+
+/// One run is resumed for each case in turn, so each resume checks the same answer again. The last
+/// resume finds the support restored.
+fn unsupported_binding_answer_is_not_recorded(delivery: AnswerDelivery) {
+    let (fixture, question) =
+        repair_that_codex_may_run(&format!("unsupported-binding-{delivery:?}"));
+    let repair = question.key;
+    let cases = [
+        (
+            ListedModel {
+                name: CODEX_RUNG.to_owned(),
+                ..supported_one_off()
+            },
+            format!("codex 1.0 does not list model `{CODEX_ONE_OFF}`"),
+        ),
+        (
+            ListedModel {
+                efforts: Effort::ALL
+                    .into_iter()
+                    .filter(|effort| *effort != Effort::High)
+                    .collect(),
+                ..supported_one_off()
+            },
+            format!("codex 1.0 lists model `{CODEX_ONE_OFF}` without the effort level `high`"),
+        ),
+        (
+            ListedModel {
+                retirement_at: Some(TS.to_owned()),
+                ..supported_one_off()
+            },
+            format!("model `{CODEX_ONE_OFF}` was retired on {TS}"),
+        ),
+    ];
+    for (model, reason) in cases {
+        let mut expected = durable_kinds(&fixture);
+        expected.push("run_resumed".to_owned());
+        let driven = drive(&fixture, &picking_codex(delivery, model), 1);
+        let Some(Err(error)) = driven.progress.first() else {
+            panic!(
+                "{delivery:?}: the answer went through although {reason}: {:?}",
+                driven.progress
+            );
+        };
+        assert_eq!(
+            message(error),
+            format!(
+                "question {}: the chosen binding `{CODEX}/{CODEX_ONE_OFF}` at effort `high` \
+                 cannot be used: {reason}. The answer was not recorded, and the task it is for \
+                 was not started. Restore support in the recorded runner and resume this run, or \
+                 start a new run with supported bindings.",
+                question.id
+            ),
+            "{delivery:?}"
+        );
+        assert_eq!(
+            durable_kinds(&fixture),
+            expected,
+            "{delivery:?}: {reason}: the log holds more than the record of the resume"
+        );
+        assert!(
+            driven.runs.is_empty(),
+            "{delivery:?}: {reason}: a process ran: {:?}",
+            driven.runs
+        );
+        let fold = replayed(&fixture);
+        assert!(
+            fold.open_questions()
+                .is_some_and(|open| open.contains_key(&question.id)),
+            "{delivery:?}: {reason}: the question is closed"
+        );
+        assert_eq!(fold.task_state(repair), Some(TaskState::AwaitingInput));
+    }
+
+    let driven = drive(&fixture, &picking_codex(delivery, supported_one_off()), 1);
+    assert!(
+        matches!(
+            driven.progress.first(),
+            Some(Ok(Progress::Answered {
+                key,
+                declined: false,
+                ..
+            })) if *key == repair
+        ),
+        "{delivery:?}: the same answer is recorded once the support is back: {:?}",
+        driven.progress
+    );
+    assert_eq!(answers_of(&driven.log, repair).len(), 1, "{delivery:?}");
+}
+
+#[test]
+fn an_answer_that_picks_a_supported_binding_is_recorded_as_before() {
+    for delivery in [AnswerDelivery::Polled, AnswerDelivery::Blocking] {
+        supported_binding_answer_is_recorded(delivery);
+    }
+}
+
+fn supported_binding_answer_is_recorded(delivery: AnswerDelivery) {
+    let (fixture, question) = repair_that_codex_may_run(&format!("supported-binding-{delivery:?}"));
+    let repair = question.key;
+    let option_index = question
+        .options
+        .iter()
+        .position(|option| option == CODEX)
+        .and_then(|index| u32::try_from(index).ok())
+        .expect("codex is among the agents the question offers");
+
+    let driven = drive(&fixture, &picking_codex(delivery, supported_one_off()), 3);
+    assert!(
+        matches!(
+            driven.progress.as_slice(),
+            [
+                Ok(Progress::Answered { key: answered, declined: false, .. }),
+                Ok(Progress::Settled { key: settled, accepted: true, .. }),
+                Ok(Progress::Integrated { key: integrated, .. }),
+            ] if [answered, settled, integrated].into_iter().all(|key| *key == repair)
+        ),
+        "{delivery:?}: the answer is recorded, and the repair runs and merges: {:?}",
+        driven.progress
+    );
+
+    let answers = answers_of(&driven.log, repair);
+    assert_eq!(answers.len(), 1, "{delivery:?}");
+    assert_eq!(
+        answers[0].answer,
+        crate::topology::events::Answer4::Answered {
+            option_index,
+            binding_override: Some(crate::topology::events::BindingOverride {
+                key: repair,
+                question: question.id.clone(),
+                option_index,
+                agent: CODEX.to_owned(),
+                model: CODEX_ONE_OFF.to_owned(),
+                effort: Effort::High,
+            }),
+        },
+        "{delivery:?}"
+    );
+    let starts = attempt_starts_of(&driven.log, repair);
+    assert_eq!(starts.len(), 1, "{delivery:?}");
+    assert_eq!(
+        starts[0].binding,
+        RungBinding {
+            tier: Tier::Mid,
+            agent: CODEX.to_owned(),
+            model: CODEX_ONE_OFF.to_owned(),
+            pinned: true,
+            effort: Effort::High,
+        },
+        "{delivery:?}"
+    );
+}
+
+/// The plans of a real run are `SharedPlans`. Without their list, every answer that picks Codex
+/// would be refused.
+#[test]
+fn shared_plans_report_the_capabilities_they_hold() {
+    let caps = codex_listing(supported_one_off());
+    let plans = crate::engine::assembly::SharedPlans {
+        adapters: Arc::new(crate::engine::topology::scaffold::ScaffoldAdapters::new()),
+        paths: crate::rundir::RunPaths::from_parts(PathBuf::new(), PathBuf::new()),
+        gates: Vec::new(),
+        pools: Vec::new(),
+        caps: caps.clone(),
+        worker_timeout: Duration::from_secs(300),
+        decisions: Vec::new(),
+    };
+    assert_eq!(plans.reported_caps(), caps);
 }
 
 #[test]

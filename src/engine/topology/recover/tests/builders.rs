@@ -190,7 +190,7 @@ pub(super) fn run_started(
             if damage.integration_second_opinion {
                 agents.push(crate::engine::topology::scaffold::REVIEW_AGENT.to_owned());
             }
-            if damage.codex_bindings {
+            if damage.codex_bindings || damage.codex_probed {
                 agents.push(CODEX.to_owned());
             }
             agents
