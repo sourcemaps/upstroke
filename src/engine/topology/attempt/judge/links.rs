@@ -401,10 +401,12 @@ fn look_at(
     // Systems refuse a name with different errors, and give the same ones for other reasons. A path
     // that is too long is refused though each name in it is a good one: an entry can be there, and
     // a program finds it from a folder on the way. So the last name has to be refused in the same
-    // way at the top of the checkout too, and a path to the checkout that is as long has to work.
-    // If not, its length can be the reason. A listed entry is neither missing nor a name that no
-    // system takes, whatever its lookup says. That, and every other error, such as one of the disk
-    // or a refused access, stays an error.
+    // way at the top of the checkout too. On Unix the dot padding makes the second lookup exactly
+    // as long in bytes as `checkout.join(last)`. Windows removes that padding while making the
+    // plain absolute checkout verbatim; production has already limited `<checkout>/.git` to 220
+    // UTF-8 bytes. A listed entry is neither missing nor a name that no system takes, whatever its
+    // lookup says. That, and every other error, such as one of the disk or a refused access, stays
+    // an error.
     let number = error
         .raw_os_error()
         .filter(|number| NAME_REFUSED.contains(number));
@@ -502,6 +504,14 @@ fn only_cygwin_links(name: &OsStr, attributes: u32) -> bool {
     attributes & SYSTEM != 0 || (shortcut && attributes & READ_ONLY != 0)
 }
 
+/// Whether `attributes`, which Windows gives for an entry, are those of a reparse point. Every link
+/// is one, and an entry of another kind can lead somewhere else too.
+#[cfg(any(windows, test))]
+fn is_reparse_point(attributes: u32) -> bool {
+    const REPARSE_POINT: u32 = 0x400;
+    attributes & REPARSE_POINT != 0
+}
+
 /// What stands under a name of the checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -519,7 +529,8 @@ type Entries = BTreeMap<OsString, Kind>;
 
 /// Every entry of `checkout`. No link is followed. Git's own entry at the top is listed and
 /// nothing in it is, so where it is a folder it stands there like a submodule's. On Windows it is
-/// an error when one is a file that only programs of Cygwin and MSYS take for a link.
+/// an error when one is a file that only programs of Cygwin and MSYS take for a link, or a reparse
+/// point that Rust does not take for one.
 fn entries_in(checkout: &Path) -> Result<Entries, UpstrokeError> {
     let mut entries = Entries::new();
     let mut folders = vec![PathBuf::new()];
@@ -535,6 +546,24 @@ fn entries_in(checkout: &Path) -> Result<Entries, UpstrokeError> {
             empty = false;
             let path = folder.join(entry.file_name());
             let kind = entry.file_type().map_err(refused)?;
+            #[cfg(windows)]
+            if !kind.is_symlink() {
+                use std::os::windows::fs::MetadataExt as _;
+                let attributes = entry.metadata().map_err(refused)?.file_attributes();
+                let unsupported = if is_reparse_point(attributes) {
+                    Some("a reparse point stands here, and where it leads cannot be told")
+                } else if !kind.is_dir() && only_cygwin_links(&entry.file_name(), attributes) {
+                    Some("only programs of Cygwin take this file for a link; use Git for Windows")
+                } else {
+                    None
+                };
+                if let Some(what) = unsupported {
+                    return Err(UpstrokeError::Io {
+                        path: checkout.join(&path),
+                        source: io::Error::new(ErrorKind::Unsupported, what),
+                    });
+                }
+            }
             let kind = if kind.is_symlink() {
                 Kind::Link
             } else if kind.is_dir() {
@@ -544,20 +573,6 @@ fn entries_in(checkout: &Path) -> Result<Entries, UpstrokeError> {
                 // Until something is found in it.
                 Kind::Submodule
             } else {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt as _;
-                    let attributes = entry.metadata().map_err(refused)?.file_attributes();
-                    if only_cygwin_links(&entry.file_name(), attributes) {
-                        return Err(UpstrokeError::Io {
-                            path: checkout.join(&path),
-                            source: io::Error::new(
-                                ErrorKind::Unsupported,
-                                "only programs of Cygwin take this file for a link; use Git for Windows",
-                            ),
-                        });
-                    }
-                }
                 Kind::File
             };
             entries.insert(slashed(&path), kind);
@@ -3638,6 +3653,29 @@ mod tests {
                 names.map(|name| only_cygwin_links(OsStr::new(name), attributes)),
                 expected,
                 "{names:?}, attributes: {attributes:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entry_with_the_reparse_attribute_is_told_apart() {
+        for (attributes, expected) in [
+            (0x400, true),
+            // With the one of a folder, and with the one Windows gives a new file.
+            (0x400 | 0x10, true),
+            (0x400 | 0x20, true),
+            // None, and those two without it.
+            (0, false),
+            (0x10, false),
+            (0x20, false),
+            // The bits next to it.
+            (0x200, false),
+            (0x800, false),
+        ] {
+            assert_eq!(
+                is_reparse_point(attributes),
+                expected,
+                "attributes: {attributes:#x}"
             );
         }
     }
