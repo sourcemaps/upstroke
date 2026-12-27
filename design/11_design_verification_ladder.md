@@ -107,7 +107,8 @@ writes, and for each name as it is written, also one that ends in a dot. Any oth
 of the disk or a refused access, stops the run and is never read as a missing name. So does a listed
 entry that is not found, or that is found as a link and is listed as none, or the other way round, and
 on Windows a file that only programs of Cygwin and MSYS take for a link; Git for Windows writes none.
-On Windows a reparse point that the check does not recognize as a link stops the run as well.
+On Windows, a listed reparse point that Rust treats as something other than a symlink stops the run.
+The scan lists a top-level `.git` folder and skips its contents.
 
 **What stays open.**
 

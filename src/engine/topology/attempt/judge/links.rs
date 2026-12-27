@@ -401,12 +401,12 @@ fn look_at(
     // Systems refuse a name with different errors, and give the same ones for other reasons. A path
     // that is too long is refused though each name in it is a good one: an entry can be there, and
     // a program finds it from a folder on the way. So the last name has to be refused in the same
-    // way at the top of the checkout too. On Unix the dot padding makes the second lookup exactly
-    // as long in bytes as `checkout.join(last)`. Windows removes that padding while making the
-    // plain absolute checkout verbatim; production has already limited `<checkout>/.git` to 220
-    // UTF-8 bytes. A listed entry is neither missing nor a name that no system takes, whatever its
-    // lookup says. That, and every other error, such as one of the disk or a refused access, stays
-    // an error.
+    // way at the top of the checkout too. The lookup of the checkout padded with dots must also
+    // succeed. On Unix that path is exactly as long in bytes as `checkout.join(last)`. Windows
+    // removes that padding while making the plain absolute checkout verbatim; production has
+    // already limited `<checkout>/.git` to 220 UTF-8 bytes. A listed entry is neither missing nor
+    // a name that no system takes, whatever its lookup says. That, and every other error, such as
+    // one of the disk or a refused access, stays an error.
     let number = error
         .raw_os_error()
         .filter(|number| NAME_REFUSED.contains(number));
@@ -504,9 +504,11 @@ fn only_cygwin_links(name: &OsStr, attributes: u32) -> bool {
     attributes & SYSTEM != 0 || (shortcut && attributes & READ_ONLY != 0)
 }
 
-/// Whether `attributes`, which Windows gives for an entry, are those of a reparse point. Every link
-/// is one, and an entry of another kind can lead somewhere else too.
+/// Whether the Windows attributes mark a reparse point. Every Windows symlink Rust reports is a
+/// reparse point. Other entries can carry the attribute too.
 #[cfg(any(windows, test))]
+// Catch removal of the Windows production use despite the module's allowance.
+#[warn(dead_code)]
 fn is_reparse_point(attributes: u32) -> bool {
     const REPARSE_POINT: u32 = 0x400;
     attributes & REPARSE_POINT != 0
