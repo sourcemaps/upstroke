@@ -40,12 +40,9 @@ Node.js, download the Windows x64 archive from
 
 ## Runtime prerequisites
 
-These runtime prerequisites — including system tools (such as Node.js 18+ and Git 2.41+) and
-user-level agent CLIs discovered by `upstroke connect` — are not declared as npm dependencies:
+npm does not install these for you:
 
-- **Node.js 18+** — required at runtime even when installed with `pnpm`, `yarn`, or `bun`, because
-  the `upstroke` launcher starts with `#!/usr/bin/env node` (matching `engines.node >=18` in
-  `package.json`)
+- **Node.js 18+** — needed at runtime even when you install with `pnpm`, `yarn` or `bun`
 - **Git 2.41+** (Git 2.40 is refused)
 - **Claude Code** on `PATH`
 - **Codex CLI** for the default cross-family review plan (unless
@@ -73,65 +70,42 @@ user-level agent CLIs discovered by `upstroke connect` — are not declared as n
 
 ## Unattended runs
 
-Node.js resets inherited ignored `SIGHUP`, `SIGINT`, and `SIGQUIT` dispositions to default at
-startup and when spawning the native binary:
+Node.js resets ignored `SIGHUP`, `SIGINT` and `SIGQUIT` to their defaults when it starts and when
+it starts the native binary. So `nohup upstroke ...` through this launcher does not survive a closed
+terminal or a lost SSH connection, and `Ctrl-C` ends a background job in a script that ignores
+those signals. The attempt that was running ends; `upstroke resume <run-id>` continues the run.
 
-- `nohup upstroke ...` invoked through the npm launcher does not survive a terminal close or SSH
-  disconnect (the running attempt terminates mid-flight, though the run can be continued with
-  `upstroke resume <run-id>`).
-- Likewise, in non-interactive shell scripts that ignore `SIGINT`/`SIGQUIT` for background jobs, a
-  terminal `Ctrl-C` terminates an npm-launched run even though it would spare a directly invoked
-  native binary.
+For an unattended run, use one of these:
 
-For unattended runs, use one of these alternatives:
+- `tmux` or `screen` (Linux and macOS).
+- Linux: `setsid upstroke run plan.md --budget 15 > ../run.log 2>&1 < /dev/null &`. Keep the log
+  file outside the repository: a new file there makes the run refuse to start. macOS has no
+  `setsid`.
+- macOS: a `launchd` job.
+- The native binary itself under `nohup`: the one in the platform package, or one installed with
+  Cargo or from the releases page (see [Install](#install)).
 
-- Run inside `tmux` or `screen` (Linux and macOS).
-- **Linux-only:** Detach into a new session with `setsid` (for example:
-  `setsid upstroke run plan.md --budget 15 > run.log 2>&1 < /dev/null &`). macOS does not ship
-  `setsid`; on macOS, run inside `tmux` or `screen`, manage the job with `launchd`, or invoke the
-  platform package's native binary directly under `nohup` (or install natively via Cargo or
-  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases)).
-- **macOS:** Manage the job with `launchd`.
-- Invoke the platform package's native binary directly under `nohup`, or install natively via Cargo
-  (`cargo install upstroke --locked`) or
-  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
+**Stopping a run**
 
-**Stopping a run:**
+- **Linux and macOS:** send `SIGTERM` or `SIGINT` to the launcher, **not** `SIGKILL`. The launcher
+  forwards `SIGTERM`, `SIGINT`, `SIGHUP` and `SIGQUIT` to the engine. It cannot forward `SIGKILL`,
+  so `SIGKILL` to the launcher alone leaves the engine running.
+- **Windows:** there is no graceful stop. Console `Ctrl-C` stops the engine at once, through the
+  launcher or directly. A `SIGTERM` or `SIGINT` sent to the launcher's process is not passed on: it
+  ends the launcher by force. When the engine ends, Windows ends its agents on the host runner. On
+  the container runner there is no cleanup reaper, so agent containers can keep running until the
+  next `upstroke run` or `upstroke resume` reclaims them.
 
-- **Linux and macOS (Unix):** For a graceful shutdown, send `SIGTERM` or `SIGINT` — **not**
-  `SIGKILL` — to the launcher PID. The launcher registers signal handlers before spawning and
-  forwards `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT` to the native binary; `SIGKILL` cannot be
-  caught or forwarded, so sending `SIGKILL` to the launcher PID alone leaves the native `upstroke`
-  engine running.
-- **Windows:** `upstroke.exe` does not register a Windows console `Ctrl-C` handler, so pressing
-  console `Ctrl-C` (`CTRL_C_EVENT`) — or invoking and signaling `upstroke.exe` directly — stops the
-  engine immediately rather than performing a graceful shutdown. On the host runner, Windows ends
-  supervised child agents with the console/Job Object; on the container runner, Windows has no
-  cleanup reaper, so agent containers can remain running until the next `upstroke run` or
-  `upstroke resume` reclaims them. Through the npm launcher, Node.js on Windows does not forward
-  POSIX `SIGTERM` (or `SIGINT` sent via `process.kill` or `kill -TERM <node_pid>`) to JavaScript
-  signal handlers (sending them to the launcher PID forcibly terminates the launcher), while on
-  console `Ctrl-C` the launcher catches `SIGINT` without calling `child.kill('SIGINT')` (so it does
-  not preempt `upstroke.exe` with `TerminateProcess`) and waits for `upstroke.exe` to exit. In all
-  cases, `upstroke resume <run-id>` continues the interrupted run.
+Once the engine has ended, `upstroke resume <run-id>` continues the interrupted run.
 
 ## Unix Node.js launcher limitations
 
-Because the npm launcher runs under Node.js and spawns the native binary as a child process, two
-Unix-specific limitations apply when invoking `upstroke` through the npm shim:
+Two things do not pass through the launcher on Unix. If you need either, use the native binary.
 
-- **Non-UTF-8 Unix arguments and environment variables:** Node.js lossily decodes invalid UTF-8 byte
-  sequences into Unicode replacement characters (`U+FFFD`) in both `process.argv` (command-line
-  arguments) and `process.env` (environment variables, including path-valued variables such as
-  `HOME` and `TMPDIR` that the native engine reads as raw OS strings) before JavaScript executes.
-- **Inherited non-standard file descriptors:** The launcher spawns the native binary with
-  `stdio: 'inherit'`, forwarding only `stdin`, `stdout`, and `stderr` (fds 0–2). Extra inherited
-  file descriptors beyond standard streams (such as fd 3 accessed via `/dev/fd/3` or shell process
-  substitution `<(...)`) are not forwarded to the child process and fail to open (for example with
-  `ENOENT`).
-- **Workaround:** Invoke the platform package's native `upstroke` binary directly, or install
-  natively via Cargo (`cargo install upstroke --locked`) or
-  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
+- **Arguments and environment variables that are not UTF-8.** Node.js replaces the invalid bytes with
+  `U+FFFD`, in paths such as `HOME` and `TMPDIR` too.
+- **Open files beyond standard input, output and error.** File descriptor 3 and above, such as
+  `/dev/fd/3` or a shell's `<(...)`, are not passed on and fail to open.
 
 ## Links and license
 
