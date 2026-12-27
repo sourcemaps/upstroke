@@ -259,9 +259,20 @@ impl MountContext {
     }
 }
 
+/// The folders that can hold the user's sign-ins, for a caller that keeps mounts out of them.
+///
+/// An empty or relative home counts here, unlike in `user_upstroke_dir`: a list without its
+/// folders would let a mount reach them.
 #[must_use]
 pub fn host_credential_locations() -> Vec<PathBuf> {
-    host_credential_locations_under(crate::util::user_upstroke_dir().as_deref())
+    let [first, other] = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    let home = std::env::var_os(first).or_else(|| std::env::var_os(other));
+    let upstroke_dir = home.map(|home| PathBuf::from(home).join(".upstroke"));
+    host_credential_locations_under(upstroke_dir.as_deref())
 }
 
 /// `upstroke_dir` is the home folder's `.upstroke`; the default locations lie beside it.

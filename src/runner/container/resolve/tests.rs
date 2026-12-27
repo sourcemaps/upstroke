@@ -945,6 +945,71 @@ fn no_home_mounts_child() {
     );
 }
 
+#[cfg(unix)]
+const RELATIVE_HOME: &str = "UPSTROKE_RELATIVE_HOME";
+
+/// A caller that withholds the listed folders itself gets no refusal for an empty or relative
+/// home, so the list must name the folders that such a home stands for.
+#[cfg(unix)]
+#[test]
+fn relative_home_keeps_credential_exclusions() {
+    for home in ["", "relative"].map(std::ffi::OsStr::new) {
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "runner::container::resolve::tests::relative_home_child",
+            &[("HOME", home), (RELATIVE_HOME, home)],
+            Duration::from_secs(120),
+        );
+        let passed = ended.status.is_some_and(|status| status.success());
+        assert!(passed && ended.stdout.contains("1 passed"), "{ended}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn relative_home_child() {
+    let Some(home) = std::env::var_os(RELATIVE_HOME).map(PathBuf::from) else {
+        return;
+    };
+    let world = mount_world("mount-relative-home");
+    std::env::set_current_dir(&world.root).expect("this process runs no other test");
+    let names = [".claude", ".claude.json", ".codex", ".copilot", ".gemini"];
+    let locations = host_credential_locations();
+    assert!(
+        locations.ends_with(&names.map(|name| home.join(name))),
+        "the list doesn't end with the five default folders"
+    );
+
+    let git = world.repo.join(".git");
+    let context = MountContext::bind_with(
+        &world.repo,
+        fixtures::plain_checkout(&git),
+        &world.private,
+        &locations,
+    )
+    .expect("the listed folders bind");
+    let resolve = |source: &Path| {
+        let mounted = mounted_selection(vec![configured(source, "/data", true)]);
+        resolve_container(&ready_runtime().0, &mounted, &context)
+    };
+    for name in names {
+        let withheld = world.root.join(&home).join(name);
+        let source = withheld.join("nested");
+        fs::create_dir_all(&source).expect("a folder in a credential location");
+        let expected = format!(
+            "its source lies inside `{}`, a host credential location",
+            withheld.display()
+        );
+        match resolve(&source) {
+            Err(InspectionRefusal::MountRefused { reason, .. }) => {
+                assert!(reason.contains(&expected), "{reason}");
+            }
+            other => panic!("`{}` resolved as {other:?}", source.display()),
+        }
+    }
+    resolve(&world.shared).expect("the control: a folder beside them can be mounted");
+}
+
 #[test]
 fn a_schema_4_host_run_under_a_held_lease_is_refused_by_the_worktree_lock() {
     let (_tree, repo) = temp_repo("schema4-host-control");
