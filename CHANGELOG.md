@@ -186,11 +186,14 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
-- `upstroke resume` now refuses a run of event schema 1 to 3 before it takes a lock or writes a
-  file. A repository can commit such a run, and its resume wrote and deleted files where the run's
-  log and links led. Start a new run. `status` and `export-decisions` still read such a run; the
-  `resume` that `status` may name for it is refused. Other entries of this section that speak of
-  resuming such a run are about builds before this change.
+- Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
+  new run. A repository can commit such a run, and its resume wrote and deleted files where the
+  run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that
+  `status` may name for it is refused. Other entries of this section that speak of resuming such a
+  run are about builds before this change.
+- A clean committed log opens for append without overwrite access. Resume proves the cutting handle
+  before trimming a torn tail and compares the synced bytes through the append handle and the public
+  name.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
@@ -363,12 +366,11 @@
   folder.
 - For users of the library: given no private root, `engine::resume_with` and
   `engine::resume_harness` now also go on only in the folder today's home folder gives. They used
-  to go on wherever the run's log says. With `ResumeOptions::private_root` set, every resume
-  refuses a run that recorded another folder, and it no longer follows a link on the recorded
-  path. Library callers now receive an error from `RunPaths::new` and
-  `Workspace::recorded_objects_scope(None)` when no absolute home exists; use the explicit-root
-  forms. Configured container mounts also refuse when the default host credential exclusions
-  cannot be established.
+  to go on wherever the run's log says. An explicit private root must match the recorded root as
+  supplied or after resolving the supplied path. Library callers now receive an error from
+  `RunPaths::new` and `Workspace::recorded_objects_scope(None)` when no absolute home exists; use
+  the explicit-root forms. Configured container mounts also refuse when the default host credential
+  exclusions cannot be established.
 - `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
   home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's

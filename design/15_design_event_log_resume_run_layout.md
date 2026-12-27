@@ -90,18 +90,16 @@ keeps its idempotent skeleton creation; schema-4 creation keeps its separate
 marker and reciprocal-owner protocol.
 
 **A run's private folder is the one in the user's home folder.**
-`upstroke resume` goes on only when the folder the run recorded is the one
-today's home folder gives, as it is spelled or with today's links resolved.
-Otherwise, or when no home folder is set as an absolute path, it refuses before
-that resume takes its worktree lease or run lock or writes anything. When an
-amendment is supplied, its offer has already observed whether the run is live;
-that observation can take and release an observation lock. The recorded path is
-compared and never followed. The resume keeps to the log it compared: under its
-locks, the committed first line is proved through a read/write handle before a
-torn tail is cut, and the normalized bytes and opening digest are proved again
-through the exact append handle before it is handed out. A caller of the
-library can name a private root instead; the recorded folder must then be that
-one. This paragraph was added on 2026-12-23.
+By default, resume requires the recorded private root to match today's home
+root as spelled or after resolving today's path. A library caller can supply
+the root. A home refusal precedes the resume's worktree lease, run lock and
+writes. Preparing an amendment can already have taken and released an
+observation lock. Under the resume locks, the cutter must match the inspected
+bytes and prove the committed first line before truncation. After sync, resume
+compares the normalized bytes through the append handle and the public name
+before replay. An identical substitute can pass. The name can change after the
+final read. The later lines of a log are not proven. This paragraph was added
+on 2026-12-23.
 
 **A marker-less run directory is reclaimed only on a complete listing.** At
 startup the census may reclaim a public run directory that has no marker only
