@@ -192,6 +192,27 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- `upstroke run` and `upstroke resume` no longer overwrite what they find at
+  `.upstroke/.gitignore`, except an empty file. A repository could commit a link there, or at
+  `.upstroke`, and have a file of yours replaced by a single `*`. Both now refuse a link there,
+  and a file without `*` or one they can't read. They also refuse a link at `.upstroke`, at
+  `.upstroke/runs` or among the run folders there or directly in one of them, in the folder they
+  were started in and at the checkout's root, and a resume refuses one in the run's own folder:
+  through it upstroke could write or remove files elsewhere, or lose its lock on the checkout, so
+  that a second `run` there was not refused. This version doesn't resume a run through such a
+  link, nor one whose run folder isn't where it was when the run started. Both also stop at a run
+  folder they can't list, a finished run's included; before, such a folder could be passed over. A
+  resume also refuses a run whose private folder lies in the checkout, or in another Git checkout
+  at `~/.upstroke/runs` or where a link there leads (but not one that holds `~/.upstroke` too). It
+  refuses a commit id in the log that Git could take for an option to write a file, and a pin or
+  candidate ref in the log that isn't the run's own, and it clears a leftover ref lock only for
+  the run's own refs. It still runs the gate commands its log records, with the runner recorded
+  there, so resume only runs you started. `run` looks for none of this, so a run can start that
+  can't be resumed. Both also stop if the folder they were started in leads out of the checkout
+  through a link, which can happen on Windows. `run` also refuses a plan, settings file or project
+  manifest that leads to that lock's file. On Linux and macOS it also refuses one if an error,
+  such as a failed disk read, leaves open whether reading it would open that file. A manifest that
+  isn't there stops nothing, as before.
 - Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
   new run. A repository can commit such a run, and its resume wrote and deleted files where the
   run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that

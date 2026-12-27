@@ -257,6 +257,16 @@ pub fn owed_for(
         }
     }
 
+    // As for a pin in `reclaim_stale_residue`: nothing proves this line of the log.
+    if prepared.candidate.candidate_ref != names.candidate_ref {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "the log names `{}` as a candidate's ref, and this run's is `{}`",
+                prepared.candidate.candidate_ref.0, names.candidate_ref.0
+            ),
+        });
+    }
+
     let unfinished = generation.class == GenerationClass::Promoting || pin.is_some();
     Ok(CandidateRecovery {
         promotion: unfinished.then(|| PromotingCandidate {

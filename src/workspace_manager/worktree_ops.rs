@@ -62,13 +62,19 @@ impl WorkspaceManager {
     /// A slot refusal, [`Refusal::AddWithoutIntent`], the containment refusals,
     /// [`UpstrokeError::Io`] for intent metadata errors other than `NotFound`,
     /// a Git error for a destination that could not be made or was not an empty
-    /// directory, or [`UpstrokeError::RegistryRefused`].
+    /// directory, or [`UpstrokeError::RegistryRefused`]. Also a commit that begins
+    /// with `-` (`Refusal::NotAnObjectId`).
     pub fn add_worktree(
         &self,
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         commit: &str,
     ) -> Result<PathBuf, UpstrokeError> {
+        // It can come from the run's log, which a repository can commit. A branch name is allowed
+        // here, so only what Git would take for an option is refused.
+        if commit.starts_with('-') {
+            ObjectId::new(commit.to_owned())?;
+        }
         let path = self.slot_target(slot)?;
         #[cfg(windows)]
         refuse_git_dir_over_budget(&path, crate::runner::host::GitdirRule::Windows)?;

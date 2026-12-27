@@ -28,6 +28,10 @@ use super::preflight::{
     preflight_with_recorded, validate_inputs,
 };
 use super::report::{RunReport, last_reason};
+use super::run_exclusion::{
+    BEFORE_A_RESUME, make_missing_run_exclusion, refuse_a_private_folder_in_the_checkout,
+    refuse_links_on_the_way,
+};
 use super::topology::recover::RootDerived;
 use crate::topology::effects::EventSite;
 
@@ -100,10 +104,16 @@ fn resume_from(
 ) -> Result<RunReport, UpstrokeError> {
     if let Some(root) = root {
         let _contained = contain_write_command(&mut NoHooks)?;
+        refuse_links_on_the_way(&opts.repo_root, Some(root.run_id()))?;
+        // `prepare_resume` uses `root` up, and this folder is looked at only after that.
+        let private_dir = root.private_dir().to_path_buf();
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
         let workspace = Workspace::open(&opts.repo_root)?;
-        workspace.ensure_run_exclusions()?;
+        refuse_a_private_folder_in_the_checkout(&workspace, &private_dir)?;
+        make_missing_run_exclusion(&workspace, &opts.repo_root, BEFORE_A_RESUME, || {
+            workspace.ensure_run_exclusions()
+        })?;
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
     }

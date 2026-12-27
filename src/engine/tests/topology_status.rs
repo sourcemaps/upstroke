@@ -371,6 +371,39 @@ fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_writes_nothing
 }
 
 #[test]
+fn a_start_folder_that_leads_out_of_the_checkout_is_refused() {
+    checkout_and_lease::a_start_folder_that_leads_out_of_the_checkout_is_refused();
+}
+
+#[test]
+fn a_schema_4_resume_refuses_a_private_folder_in_another_checkout_and_changes_nothing() {
+    checkout_and_lease::a_schema_4_resume_refuses_a_private_folder_in_another_checkout_and_changes_nothing();
+}
+
+#[test]
+fn only_what_git_could_take_for_a_checkout_counts_around_the_private_folder() {
+    checkout_and_lease::only_what_git_could_take_for_a_checkout_counts_around_the_private_folder();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_stops_at_an_option_where_a_candidates_base_belongs() {
+    checkout_and_lease::a_schema_4_resume_stops_at_an_option_where_a_candidates_base_belongs();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_takes_no_pin_that_is_not_the_runs_own() {
+    checkout_and_lease::a_schema_4_resume_takes_no_pin_that_is_not_the_runs_own();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_schema_4_resume_takes_no_candidate_ref_that_is_not_the_runs_own() {
+    checkout_and_lease::a_schema_4_resume_takes_no_candidate_ref_that_is_not_the_runs_own();
+}
+
+#[test]
 fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
     checkout_and_lease::only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file();
 }

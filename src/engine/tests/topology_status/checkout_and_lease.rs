@@ -4,7 +4,11 @@
     clippy::disallowed_macros
 )]
 
-use super::super::super::run_exclusion::make_missing_run_exclusion;
+use crate::workspace_manager::fixture::{link_directory, unlink_directory};
+
+use super::super::super::run_exclusion::{
+    make_missing_run_exclusion, refuse_a_private_folder_in_the_checkout,
+};
 use super::super::*;
 use super::{ExclusionState, assert_admitted_and_published, public_snapshot, put_exclusion};
 
@@ -750,8 +754,8 @@ pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_wri
     assert!(!before.is_empty(), "the premise: it lies in the checkout");
 
     let mut resume = resume_options(&repo, &run_id);
-    resume.private_root = None;
-    let answered = resume_with(&resume, &source);
+    resume.private_root = Some(tree.path().to_path_buf());
+    let answered = public_resume_with(&resume, &source);
     let moved = moved_entries(&before, &private_snapshot(&private));
     assert!(moved.is_empty(), "in the private folder: {moved:?}");
     let refused = answered.expect_err("the folder is refused").to_string();
@@ -763,6 +767,374 @@ pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_wri
              folder together with the log. This command started no worker."
         )),
         "{refused}"
+    );
+}
+
+/// PR819-START-FOLDER-SYMLINK-ESCAPE: on Windows a command can be started behind a link that leads
+/// out of the checkout. Git builds differ in the repository they then find, so the look is asked
+/// directly, with the root Git names for the checkout itself.
+pub(super) fn a_start_folder_that_leads_out_of_the_checkout_is_refused() {
+    let (tree, repo) = temp_engine_repo("topology-start-link");
+    let outside = tree.path().join("outside");
+    let inside = repo.join("inside");
+    let alias = tree.path().join("alias");
+    for folder in [&outside, &inside] {
+        fs_create_dir_all(folder.join("sub")).expect("a folder with one below it");
+    }
+    link_directory(&outside, &repo.join("out"));
+    link_directory(&inside, &repo.join("in"));
+    link_directory(&repo, &alias);
+    let workspace = Workspace::open(&repo).expect("the workspace");
+    let looked = |folder: &Path| {
+        let made = std::cell::Cell::new(false);
+        make_missing_run_exclusion(&workspace, folder, "Do this.", || {
+            made.set(true);
+            Ok(())
+        })
+        .map(|()| made.get())
+        .map_err(|error| error.to_string())
+    };
+
+    for folder in [
+        repo.clone(),
+        inside.join("sub"),
+        repo.join("in"),
+        repo.join("in").join("sub"),
+        alias,
+    ] {
+        assert_eq!(looked(&folder), Ok(true), "{}", folder.display());
+    }
+    for folder in [repo.join("out"), repo.join("out").join("sub"), outside] {
+        assert_eq!(
+            looked(&folder),
+            Err(format!(
+                "`{}`, the folder this command was started in, leads out of the checkout at `{}`. \
+                 A run's files go below that folder, and a repository can commit a link that leads \
+                 elsewhere, so a run and a resume stop there. This command started no worker.",
+                folder.display(),
+                workspace.root().display()
+            ))
+        );
+    }
+}
+
+/// PR819-SECOND-WORKTREE-PRIVATE-FOLDER and PR819-PRIVATE-ROOT-BESIDE-ANOTHER-CHECKOUT: the private
+/// folder a log names can lie in a second checkout below the private root, a worktree called `runs`
+/// or a clone that a link at `runs` leads into, and a repository can commit it there. A resume
+/// refuses it before it writes beside `runs` or acts on the log's later records. A private root that
+/// is a clone itself is the caller's own choice, and the resume goes on there.
+pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_another_checkout_and_changes_nothing() {
+    for layout in [
+        "a worktree called runs",
+        "runs leads into a clone",
+        "the root is a clone",
+    ] {
+        let (tree, repo) = temp_engine_repo("topology-private-elsewhere");
+        let beside = tree.path();
+        let other = beside.join("other");
+        let (checkout, root, kept) = match layout {
+            "a worktree called runs" => (Some(beside.join("runs")), beside.to_path_buf(), None),
+            "runs leads into a clone" => (
+                Some(other.clone()),
+                beside.join("plain"),
+                Some(other.join("a").join("b").join("kept")),
+            ),
+            _ => (None, other.clone(), None),
+        };
+        if layout == "a worktree called runs" {
+            git_in(&repo, &["worktree", "add", "-q", "--detach", "../runs"]);
+        } else {
+            git_in(&repo, &["clone", "-q", ".", "../other"]);
+        }
+        fs_create_dir_all(&root).expect("the private root");
+        let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+            TOPOLOGY_STUB_EDIT,
+            1,
+        )));
+        let mut opts = topology_options(&repo);
+        opts.private_root = Some(root.clone());
+        let run_id = parked_and_answered(&opts, &source);
+        if let Some(kept) = kept {
+            let runs = root.join("runs");
+            fs_create_dir_all(kept.parent().expect("a folder in the clone"))
+                .expect("folders in the clone");
+            fs_rename(&runs, &kept).expect("the run folders, moved");
+            link_directory(&kept, &runs);
+        }
+        let private = private_dir_of(&repo, &run_id);
+        let settings = root.join("git");
+        fs_write(settings.join("recorded-objects.gitconfig"), "[user]\n")
+            .expect("a file of the user's");
+        let before = [private_snapshot(&private), private_snapshot(&settings)];
+
+        let mut resume = resume_options(&repo, &run_id);
+        resume.private_root = Some(root.clone());
+        let answered = public_resume_with(&resume, &source);
+        let Some(checkout) = checkout else {
+            let report = answered.expect("the resume completes the run");
+            assert_eq!(
+                report.outcome(),
+                RunOutcome::Complete,
+                "{layout}: {report:#?}"
+            );
+            until_released(&repo, &run_id);
+            continue;
+        };
+        let after = [private_snapshot(&private), private_snapshot(&settings)];
+        for (before, after) in before.iter().zip(&after) {
+            let moved = moved_entries(before, after);
+            assert!(moved.is_empty(), "{layout}: {moved:?}");
+        }
+        let refused = answered.expect_err("the folder is refused").to_string();
+        let checkout = fs::canonicalize(&checkout).expect("the second checkout");
+        assert!(
+            refused.contains(&format!(
+                "this run's log names `{}` as its private folder, and that lies in the Git \
+                 checkout at `{}`. A repository can commit such a folder together with the log, \
+                 so a resume stops there. This command started no worker.",
+                private.display(),
+                checkout.display()
+            )),
+            "{layout}: {refused}"
+        );
+    }
+}
+
+/// What counts as a checkout around the private folder is what Git could take for one: not an empty
+/// folder called `.git`, for example. The look is asked directly, because this needs no run.
+pub(super) fn only_what_git_could_take_for_a_checkout_counts_around_the_private_folder() {
+    let (tree, repo) = temp_engine_repo("topology-checkout-forms");
+    let workspace = Workspace::open(&repo).expect("the workspace");
+    let root = tree.path().join("root");
+    let private = root.join("runs").join("x");
+    fs_create_dir_all(&private).expect("the private folder");
+    let git = root.join("runs").join(".git");
+    let aside = tree.path().join("aside");
+    let looked = || {
+        refuse_a_private_folder_in_the_checkout(&workspace, &private)
+            .map_err(|error| error.to_string())
+    };
+    let counts = |what: &str| {
+        let refusal = looked().expect_err(what);
+        assert!(
+            refusal.contains("lies in the Git checkout at `"),
+            "{what}: {refusal}"
+        );
+    };
+
+    assert_eq!(looked(), Ok(()), "nothing");
+    fs_create_dir(&git).expect("an empty folder");
+    assert_eq!(looked(), Ok(()), "an empty folder");
+    fs_write(git.join("HEAD"), "ref: refs/heads/main\n").expect("its HEAD");
+    counts("a folder with a HEAD");
+    fs_rename(&git, &aside).expect("the folder, moved");
+    link_directory(&aside, &git);
+    counts("a link to a folder with a HEAD");
+    fs_remove_file(aside.join("HEAD")).expect("its HEAD, removed");
+    assert_eq!(looked(), Ok(()), "a link to an empty folder");
+    unlink_directory(&git);
+    fs_write(&git, "gitdir: elsewhere\n").expect("a file");
+    counts("a file");
+
+    #[cfg(unix)]
+    {
+        let file = tree.path().join("file");
+        fs_rename(&git, &file).expect("the file, moved");
+        fs_symlink(&file, &git).expect("a link to it");
+        counts("a link to a file");
+        fs_remove_file(&file).expect("the file, removed");
+        assert_eq!(looked(), Ok(()), "a link that leads nowhere");
+        fs_remove_file(&git).expect("the link, removed");
+        fs_create_dir(&git).expect("a folder");
+        fs_symlink("refs/heads/main", git.join("HEAD")).expect("a HEAD that is a link");
+        counts("a folder whose HEAD is a link");
+        fs_remove_file(git.join("HEAD")).expect("the HEAD, removed");
+        fs_remove_dir(&git).expect("the folder, removed");
+        fs_symlink(&git, &git).expect("a link to itself");
+        let refusal = looked().expect_err("a link to itself");
+        assert!(
+            refusal.contains("/.git` can't be looked at: "),
+            "a link to itself: {refusal}"
+        );
+    }
+}
+
+/// PR819-LOG-NAMED-COMMIT-ID-IS-A-GIT-OPTION, the whole way: a log holds `--output=<file>` as the base
+/// of a queued candidate whose change the run's branch already has. A resume used to empty that file
+/// and end `Complete`. It stops now and leaves the file alone. The log is a real run's, cut before the
+/// second candidate's verification, with the branch put back to where it stood then.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_stops_at_an_option_where_a_candidates_base_belongs() {
+    let (tree, repo) = temp_engine_repo("topology-option-base");
+    seed(
+        &repo,
+        TWO_INDEPENDENT_TASKS,
+        Some("[engine]\nmax_parallel = 2\n"),
+    );
+    let mut opts = topology_options(&repo);
+    opts.pools_path = Some(stub_pool_file(&tree));
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        "printf 'edited by the topology stub\\n' > \"out.$$.txt\"",
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run completes");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    let run_id = report.run_id.clone();
+    until_released(&repo, &run_id);
+
+    let log = rundir::public_dir(&repo, &run_id).join("events.jsonl");
+    let text = fs::read_to_string(&log).expect("the log");
+    let mut kept: Vec<String> = Vec::new();
+    let mut stale = None;
+    for line in text.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).expect("an event");
+        if event["event"] == "merge_verification_started" {
+            stale = Some(event);
+            break;
+        }
+        kept.push(line.to_owned());
+    }
+    let stale = stale.expect("the premise: one merge was stale");
+    let candidate = &stale["data"]["candidate"];
+    let commit = candidate["commit_sha"].as_str().expect("its commit");
+    let head = stale["data"]["expected_head"]
+        .as_str()
+        .expect("the branch's commit then");
+    let branch = format!("refs/heads/upstroke/run-{run_id}");
+    git_in(&repo, &["update-ref", &branch, head]);
+
+    let notes = tree.path().join("notes-of-the-user.txt");
+    fs_write(&notes, "one\ntwo\n").expect("the user's file");
+    let option = format!("--output={}", notes.display());
+    let mut planted = 0;
+    for line in &mut kept {
+        let event: serde_json::Value = serde_json::from_str(line).expect("an event");
+        let data = &event["data"];
+        if data["key"] != candidate["key"] && data["candidate"]["key"] != candidate["key"] {
+            continue;
+        }
+        for field in ["base_sha", "parent_sha"] {
+            if let Some(base) = data[field].as_str() {
+                *line = line.replace(
+                    &format!("\"{field}\":\"{base}\""),
+                    &format!("\"{field}\":\"{option}\""),
+                );
+                planted += 1;
+            }
+        }
+        *line = line.replace(commit, head);
+    }
+    assert!(planted > 0, "the premise: the log holds the option");
+    fs_write(&log, format!("{}\n", kept.join("\n"))).expect("the log, changed");
+
+    let mut resume = resume_options(&repo, &run_id);
+    resume.private_root = None;
+    let answered = resume_with(&resume, &source);
+    assert_eq!(
+        fs::read_to_string(&notes).expect("the user's file"),
+        "one\ntwo\n",
+        "the resume left the user's file alone"
+    );
+    let refused = answered.expect_err("the base is refused").to_string();
+    assert!(
+        refused.contains(&format!("refusing `{option}` as an object id")),
+        "{refused}"
+    );
+    until_released(&repo, &run_id);
+}
+
+#[cfg(unix)]
+const PLANTED: &str = "refs/heads/planted";
+
+/// Cuts the log of a finished run after its first event `kind`, with [`PLANTED`] for the ref that
+/// event gives at `name`, puts the run's branch back to `head`, and resumes under the run's own
+/// private root. With `stands` the user has that branch, at `commit`. It has to be as it was.
+#[cfg(unix)]
+fn a_planted_ref_name_is_refused(
+    kind: &str,
+    [name, head, commit]: [&str; 3],
+    stands: bool,
+    says: &str,
+) {
+    let (tree, repo) = temp_engine_repo("topology-planted-ref");
+    let config = "[engine]\nmax_parallel = 2\n";
+    seed(&repo, TWO_INDEPENDENT_TASKS, Some(config));
+    let mut opts = topology_options(&repo);
+    opts.pools_path = Some(stub_pool_file(&tree));
+    let source = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        "printf 'edited by the topology stub\\n' > \"out.$$.txt\"",
+        0,
+    )));
+    let report = run_with(&opts, &source).expect("the run completes");
+    assert_eq!(report.outcome(), RunOutcome::Complete, "{report:#?}");
+    let run_id = report.run_id.clone();
+    until_released(&repo, &run_id);
+
+    let log = rundir::public_dir(&repo, &run_id).join(rundir::EVENT_LOG);
+    let text = fs::read_to_string(&log).expect("the log");
+    let mut kept: Vec<String> = Vec::new();
+    let mut found = None;
+    for line in text.lines() {
+        kept.push(line.to_owned());
+        let event: serde_json::Value = serde_json::from_str(line).expect("an event");
+        if event["event"] == kind {
+            found = Some(event);
+            break;
+        }
+    }
+    let event = found.expect("the premise: the log holds that event");
+    let field = |at: &str| {
+        event
+            .pointer(at)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("the premise: {kind} has {at}"))
+    };
+    let own = field(name);
+    let last = kept.pop().expect("its line").replace(own, PLANTED);
+    kept.push(last);
+    fs_write(&log, format!("{}\n", kept.join("\n"))).expect("the log, changed");
+    let branch = format!("refs/heads/upstroke/run-{run_id}");
+    git_in(&repo, &["update-ref", &branch, field(head)]);
+    if stands {
+        git_in(&repo, &["update-ref", PLANTED, field(commit)]);
+    }
+
+    let before = git_in(&repo, &["for-each-ref", PLANTED]);
+    let answered = public_resume_with(&resume_options(&repo, &run_id), &source);
+    let after = git_in(&repo, &["for-each-ref", PLANTED]);
+    assert_eq!(after, before, "the resume acted on the planted name");
+    let refused = answered.expect_err("the name is refused").to_string();
+    assert!(
+        refused.contains(says) && refused.contains(&format!("this run's is `{own}`")),
+        "{refused}"
+    );
+    until_released(&repo, &run_id);
+}
+
+/// PR819-LOG-NAMED-PIN-DELETES-A-BRANCH: the log's first line is the user's own, and a later one
+/// names a branch as a verification's pin. A resume used to delete that branch.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_takes_no_pin_that_is_not_the_runs_own() {
+    a_planted_ref_name_is_refused(
+        "merge_verification_started",
+        [
+            "/data/basis/prepared_ref",
+            "/data/expected_head",
+            "/data/proposed_sha",
+        ],
+        true,
+        "the log names `refs/heads/planted` as the pin of verification ",
+    );
+}
+
+/// The same for a candidate's ref. A resume used to make a branch of that name.
+#[cfg(unix)]
+pub(super) fn a_schema_4_resume_takes_no_candidate_ref_that_is_not_the_runs_own() {
+    a_planted_ref_name_is_refused(
+        "candidate_prepared",
+        ["/data/candidate_ref", "/data/base_sha", "/data/commit_sha"],
+        false,
+        "the log names `refs/heads/planted` as a candidate's ref, ",
     );
 }
 

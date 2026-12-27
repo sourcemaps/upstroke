@@ -43,15 +43,8 @@ pub(super) fn refuse_links_on_the_way(
             });
         }
     }
-    let mut left: Vec<PathBuf> = run
-        .map(|run| rundir::public_dir(checkout, run))
-        .into_iter()
-        .collect();
-    while let Some(path) = left.pop() {
-        let Some(kind) = standing_at(&path)? else {
-            continue;
-        };
-        if kind.is_symlink() {
+    if let Some(run) = run {
+        if let Some(link) = link_at_or_below(&rundir::public_dir(checkout, run))? {
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a link at or inside the run's own folder, and upstroke never makes \
@@ -59,12 +52,9 @@ pub(super) fn refuse_links_on_the_way(
                      can commit a link, so it stops at one. A run can be resumed only with its \
                      folder where it was when the run started, its log and plan in it, and no \
                      link. This command started no worker and wrote nothing through it.",
-                    path.display()
+                    link.display()
                 ),
             });
-        }
-        if kind.is_dir() {
-            left.extend(entries_of(&path)?);
         }
     }
     for entry in entries_of(&rundir::runs_root(checkout))? {
@@ -104,16 +94,30 @@ pub(super) fn refuse_links_on_the_way(
     Ok(())
 }
 
-/// Refuses the private folder a resume's log names when it lies in the checkout: a repository can
-/// commit both, and the engine writes a run's settings and reviews there without asking whether a
-/// link stands at one of their files.
+/// The first link found at `top` or anywhere below it.
+fn link_at_or_below(top: &Path) -> Result<Option<PathBuf>, UpstrokeError> {
+    let mut left = vec![top.to_path_buf()];
+    while let Some(path) = left.pop() {
+        let Some(kind) = standing_at(&path)? else {
+            continue;
+        };
+        if kind.is_symlink() {
+            return Ok(Some(path));
+        }
+        if kind.is_dir() {
+            left.extend(entries_of(&path)?);
+        }
+    }
+    Ok(None)
+}
+
+/// Refuses the private folder a resume's log names when it lies in this checkout, or in another one
+/// below the private root. A repository can commit that folder together with the log.
 pub(super) fn refuse_a_private_folder_in_the_checkout(
     workspace: &Workspace,
     private_dir: &Path,
 ) -> Result<(), UpstrokeError> {
-    let resolved =
-        |path: &Path| fs::canonicalize(path).map_err(|error| not_looked_at(path, &error));
-    if resolved(private_dir)?.starts_with(resolved(workspace.root())?) {
+    if lies_in(private_dir, workspace.root())? {
         return Err(UpstrokeError::Refused {
             message: format!(
                 "this run's log names `{}` as its private folder, and that lies in the checkout. A \
@@ -124,7 +128,89 @@ pub(super) fn refuse_a_private_folder_in_the_checkout(
             ),
         });
     }
+    if let Some(checkout) = checkout_around(private_dir)? {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "this run's log names `{}` as its private folder, and that lies in the Git \
+                 checkout at `{}`. A repository can commit such a folder together with the log, \
+                 so a resume stops there. This command started no worker.",
+                private_dir.display(),
+                checkout.display()
+            ),
+        });
+    }
     Ok(())
+}
+
+/// The Git checkout that holds `private_dir` and not its private root, if one does: at `runs`, at
+/// the run's own folder, or where a link at `runs` leads. The root itself is not asked. It is the
+/// user's own: today's home folder gives it, or a caller of the library named it.
+fn checkout_around(private_dir: &Path) -> Result<Option<PathBuf>, UpstrokeError> {
+    let run = resolved(private_dir)?;
+    // `RootDerived` takes a private folder only in the form `<private root>/runs/<run>`.
+    let root = resolved(private_dir.ancestors().nth(2).unwrap_or(private_dir))?;
+    for place in run.ancestors().take_while(|place| !root.starts_with(place)) {
+        if is_checkout(place)? {
+            return Ok(Some(place.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether Git could take `place` for the top of a checkout. It follows a link at `.git`, and it
+/// passes over a folder of that name with no `HEAD` in it. `HEAD` itself can be a link that leads
+/// nowhere yet.
+fn is_checkout(place: &Path) -> Result<bool, UpstrokeError> {
+    let git = place.join(".git");
+    let found = fs::metadata(&git).and_then(|found| {
+        if found.is_dir() {
+            fs::symlink_metadata(git.join("HEAD")).map(drop)
+        } else {
+            Ok(())
+        }
+    });
+    match found {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(UpstrokeError::Refused {
+            message: format!(
+                "`{}` can't be looked at: {error}. It could show that this run's private folder \
+                 lies in a Git checkout, and a repository can commit such a folder, so a resume \
+                 stops there. This command started no worker.",
+                git.display()
+            ),
+        }),
+    }
+}
+
+/// `path` with every link on the way followed.
+fn resolved(path: &Path) -> Result<PathBuf, UpstrokeError> {
+    fs::canonicalize(path).map_err(|error| not_looked_at(path, &error))
+}
+
+/// Whether `folder`, with every link on the way followed, is `root` or lies below it. The folders
+/// themselves are compared, because a path can spell one in another letter case.
+#[cfg(unix)]
+fn lies_in(folder: &Path, root: &Path) -> Result<bool, UpstrokeError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = |path: &Path| {
+        fs::metadata(path)
+            .map(|found| (found.dev(), found.ino()))
+            .map_err(|error| not_looked_at(path, &error))
+    };
+    let root = found(root)?;
+    for place in resolved(folder)?.ancestors() {
+        if found(place)? == root {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Windows gives a resolved path in the letter case it is stored in.
+#[cfg(not(unix))]
+fn lies_in(folder: &Path, root: &Path) -> Result<bool, UpstrokeError> {
+    Ok(resolved(folder)?.starts_with(resolved(root)?))
 }
 
 /// What stands at `path` itself, or `None` for nothing.
@@ -166,6 +252,10 @@ fn not_looked_at(path: &Path, error: &std::io::Error) -> UpstrokeError {
 /// `repo_root` is where the run's files go. It is a folder below the workspace's root when the
 /// command was started in one.
 ///
+/// The folder a command was started in is asked about first. On Windows it can lie behind a link
+/// that leads out of the checkout, and Git builds differ in whether they still find this repository
+/// from there.
+///
 /// A file put there between this look and that write is not noticed.
 pub(super) fn make_missing_run_exclusion(
     workspace: &Workspace,
@@ -173,6 +263,17 @@ pub(super) fn make_missing_run_exclusion(
     way_out: &str,
     make: impl FnOnce() -> Result<(), UpstrokeError>,
 ) -> Result<(), UpstrokeError> {
+    if !lies_in(repo_root, workspace.root())? {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "`{}`, the folder this command was started in, leads out of the checkout at `{}`. \
+                 A run's files go below that folder, and a repository can commit a link that leads \
+                 elsewhere, so a run and a resume stop there. This command started no worker.",
+                repo_root.display(),
+                workspace.root().display()
+            ),
+        });
+    }
     for checkout in [workspace.root(), repo_root] {
         refuse_links_on_the_way(checkout, None)?;
     }

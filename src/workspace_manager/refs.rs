@@ -266,8 +266,19 @@ impl WorkspaceManager {
             .collect())
     }
 
-    /// Refuse a symbolic ref without touching it.
+    /// Refuse a name outside `refs/`, and a symbolic ref without touching it. Every ref function asks
+    /// here first. The name can come from the run's log, which a repository can commit, and Git takes
+    /// `HEAD` for a ref too: without that file it no longer sees a repository there. Which name below
+    /// `refs/` it is, is not asked here.
     fn refuse_symbolic(&self, refname: &str) -> Result<(), UpstrokeError> {
+        if !refname.starts_with("refs/") {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "refusing to touch `{refname}`: it lies outside `refs/`, where Git keeps `HEAD` \
+                     and other files of its own, and every ref of a run lies below `refs/`"
+                ),
+            });
+        }
         let output = self.git(
             &self.base,
             &[
@@ -318,15 +329,12 @@ impl WorkspaceManager {
     ///    while that lease is held, and this coordinator's own writes are
     ///    waited on. On Windows the coordinator's ambient kill-on-close job
     ///    ends its children with it (INV-18).
-    /// 2. **The ref is the run's own.** The two integration sites write the
-    ///    ref `run_started` recorded as the run's integration ref, which
-    ///    `DESIGN.md` §26 treats as the run's: a head the log did not put
-    ///    there is foreign integration state and is refused, never adopted.
-    ///    Every other Ref site writes under the run's namespace,
-    ///    `RUN_REF_ROOT/<run-id>/`, which nothing but this engine writes
-    ///    (`refuse_unexpected_refs`), and a name offered to one of those sites
-    ///    from outside it is left exactly as it was before this function
-    ///    existed, Git refusing on it as before.
+    /// 2. **The ref is the run's own.** At the two integration sites its name is the branch a run
+    ///    of this id makes, `refs/heads/upstroke/run-<run-id>`. At every site it can be a plain
+    ///    name under the run's namespace, `RUN_REF_ROOT/<run-id>/`, which nothing but this engine
+    ///    writes (`refuse_unexpected_refs`). The name is asked before the lock is looked at,
+    ///    because it can come from the run's log, which a repository can commit. For any other
+    ///    name the lock is left where it is, and Git answers.
     /// 3. **The ref is not in `packed-refs`.** `git pack-refs --prune` is the
     ///    one Git command that takes another ref's lock: it packs, commits the
     ///    packed file, and only then locks each loose ref it deletes. A ref
@@ -355,19 +363,25 @@ impl WorkspaceManager {
         refname: &str,
         new: Option<&str>,
     ) -> Result<Option<PathBuf>, UpstrokeError> {
+        let namespace = self.run_ref_namespace();
+        let own = refname.strip_prefix(&namespace).is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.starts_with('.') && !part.contains('\\'))
+        });
+        let integration = matches!(
+            site,
+            RefSite::CreateIntegration | RefSite::CompareAndSwapIntegration
+        );
+        let branch = format!("refs/heads/upstroke/run-{}", self.run_id);
+        if !(own || (integration && refname == branch)) {
+            return Ok(None);
+        }
         let lock = self.ref_lock_path(refname);
         let content = match read_prefix(&lock, REF_LOCK_READ_BOUND) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(UpstrokeError::Io { path: lock, source }),
         };
-        let integration = matches!(
-            site,
-            RefSite::CreateIntegration | RefSite::CompareAndSwapIntegration
-        );
-        if !integration && !refname.starts_with(&self.run_ref_namespace()) {
-            return Ok(None);
-        }
         let named = content.strip_suffix(b"\n").unwrap_or(&content);
         let ours = named.is_empty() || new.is_some_and(|new| new.as_bytes() == named);
         if !ours {

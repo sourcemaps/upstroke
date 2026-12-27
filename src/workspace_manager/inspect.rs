@@ -458,7 +458,8 @@ impl WorkspaceManager {
     /// The containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
     /// registration is not whole; and that refusal for an answer read while it
-    /// is not whole.
+    /// is not whole. Also a commit that is no full object id
+    /// (`Refusal::NotAnObjectId`).
     pub fn changed_paths(&self, slot: &Slot, base: &str) -> Result<PathSet, UpstrokeError> {
         self.changed_paths_pausing(&mut NoHooks, slot, base)
     }
@@ -478,6 +479,8 @@ impl WorkspaceManager {
     ) -> Result<PathSet, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        // As in `candidate_diff`: it can come from the run's log.
+        ObjectId::new(base.to_owned())?;
         let output = self
             .git_ok(
                 &path,
@@ -525,7 +528,8 @@ impl WorkspaceManager {
     /// The containment refusals, a Git error, or a diff whose bytes are not
     /// UTF-8 — which is not a diff any reviewer can be shown; either Git error
     /// is [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
-    /// registration is not whole.
+    /// registration is not whole. Also a commit that is no full object id
+    /// (`Refusal::NotAnObjectId`).
     pub fn candidate_diff(
         &self,
         slot: &Slot,
@@ -534,6 +538,11 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate()?;
         let path = self.slot_target(slot)?;
+        // Both can come from the run's log, which a repository can commit, and Git takes a value
+        // like `--output=<file>` for an option and writes that file.
+        for commit in [parent, tree] {
+            ObjectId::new(commit.to_owned())?;
+        }
         let mut argv: Vec<OsString> = crate::workspace::REVIEW_DIFF_FLAGS
             .iter()
             .map(OsString::from)

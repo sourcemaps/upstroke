@@ -480,7 +480,8 @@ impl WorkspaceManager {
     ///
     /// The containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
-    /// registration is not whole ([`Self::refused_if_pruned`]).
+    /// registration is not whole ([`Self::refused_if_pruned`]). Also a commit
+    /// that is no full object id (`Refusal::NotAnObjectId`).
     pub fn proposal_cherry_pick(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -489,6 +490,10 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        // It can come from the run's log, which a repository can commit, and Git takes a value
+        // like `--output=<file>` for an option and writes that file, even after
+        // `--end-of-options` (tried on Git 2.43.0).
+        super::ObjectId::new(commit.to_owned())?;
         funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::ProposalCherryPick),
@@ -596,7 +601,8 @@ impl WorkspaceManager {
     /// after the pick, Git reads the already-present change as a clean one and
     /// an empty head's change as an empty one (executed on Git 2.43.0 and
     /// 2.55.0), so the observation is checked as it is returned
-    /// ([`Self::answered_whole`]).
+    /// ([`Self::answered_whole`]). Also a commit that is no full object id
+    /// (`Refusal::NotAnObjectId`).
     pub fn repair_materialize(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -605,6 +611,10 @@ impl WorkspaceManager {
     ) -> Result<Materialized, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        // It can come from the run's log, which a repository can commit, and Git takes a value
+        // like `--output=<file>` for an option and writes that file, even after
+        // `--end-of-options` (tried on Git 2.43.0).
+        super::ObjectId::new(commit.to_owned())?;
         let observed = funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::RepairMaterialize),

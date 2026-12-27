@@ -868,10 +868,185 @@ fn a_lock_outside_the_run_namespace_is_left_for_git_to_refuse() {
     }
 }
 
-/// The two integration sites write the ref `run_started` recorded, wherever
-/// it lives -- the scaffold's is `refs/heads/upstroke/run-<id>` -- so a stale
-/// lock on it is reclaimed by its name being the run's integration ref rather
-/// than by the namespace.
+/// PR819-LOG-NAMED-REF-DELETES-A-LOCK-FILE: a run's log names its refs, and a repository can commit a
+/// log. A lock file goes only where the name is one of the run's own. Every other name is refused
+/// and costs no file: outside `refs/` by the engine, below it by Git.
+#[test]
+fn a_ref_name_that_is_not_the_runs_own_costs_no_lock_file() {
+    let fixture = Fixture::created("ref-lock-other-name");
+    let outside = fixture.root.join("outside").join("victim");
+    let absolute = outside.to_str().expect("a path in UTF-8").to_owned();
+    let out_of_the_run = run_ref("../../../../../../outside/victim");
+    let backslash = run_ref("a\\victim");
+    for (site, name) in [
+        (RefSite::CreateIntegration, absolute.as_str()),
+        (RefSite::CreateIntegration, "../../outside/victim"),
+        (RefSite::CreateIntegration, "refs/heads/elsewhere"),
+        (RefSite::CreateIntegration, out_of_the_run.as_str()),
+        (RefSite::CreateCandidates, out_of_the_run.as_str()),
+        (RefSite::CreateCandidates, backslash.as_str()),
+    ] {
+        let lock = lock_of(&fixture, name);
+        write_file(&lock, b"");
+        let error = fixture
+            .manager
+            .create_ref_zero_old(&mut NoHooks, site, name, &fixture.head)
+            .expect_err("the name or the lock is refused");
+        assert!(lock.exists(), "{name}: the lock file is gone");
+        if name.starts_with("refs/") {
+            assert!(
+                matches!(&error, UpstrokeError::Git { .. }),
+                "{name}: Git's own refusal: {error}"
+            );
+        } else {
+            assert!(
+                error.to_string().contains("it lies outside `refs/`"),
+                "{name}: {error}"
+            );
+        }
+    }
+}
+
+/// PR819-LOG-NAMED-PIN-DELETES-A-BRANCH: a run's log names its refs, and Git takes `HEAD` for one. With
+/// a detached `HEAD` nothing else stops a delete of it, and Git then sees no repository there. No ref
+/// function takes a name outside `refs/`.
+#[test]
+fn a_ref_name_outside_refs_is_refused_and_head_stays() {
+    let fixture = Fixture::created("ref-outside-refs");
+    git(&fixture.base, &["checkout", "-q", "--detach"]);
+    let manager = &fixture.manager;
+    let head_file = manager.common_git_dir().join("HEAD");
+    let before = fs::read_to_string(&head_file).expect("the HEAD file");
+    assert_eq!(
+        before.trim(),
+        fixture.head,
+        "the premise: HEAD is detached at the commit the log would name"
+    );
+    let calls: [(&str, Result<(), UpstrokeError>); 4] = [
+        ("read", manager.direct_ref_target("HEAD").map(drop)),
+        (
+            "create",
+            manager.create_ref_zero_old(
+                &mut NoHooks,
+                RefSite::CreateCandidates,
+                "HEAD",
+                &fixture.head,
+            ),
+        ),
+        (
+            "swap",
+            manager.compare_and_swap_ref(
+                &mut NoHooks,
+                RefSite::CompareAndSwapIntegration,
+                "HEAD",
+                &fixture.head,
+                &fixture.head,
+            ),
+        ),
+        (
+            "delete",
+            manager.delete_ref_expected_old(
+                &mut NoHooks,
+                RefSite::DeletePreparedPin,
+                "HEAD",
+                &fixture.head,
+            ),
+        ),
+    ];
+    assert_eq!(
+        fs::read_to_string(&head_file).ok().as_deref(),
+        Some(before.as_str()),
+        "the HEAD file is as it was"
+    );
+    for (call, answer) in calls {
+        let refused = answer.expect_err(call).to_string();
+        assert!(
+            refused.contains("refusing to touch `HEAD`: it lies outside `refs/`"),
+            "{call}: {refused}"
+        );
+    }
+}
+
+/// PR819-LOG-NAMED-COMMIT-ID-IS-A-GIT-OPTION: a commit id can come from a run's log, and a repository
+/// can commit a log. With `--output=<file>` in its place Git would empty that file. Each call that
+/// could write a file, or make a worktree, refuses such a value before Git sees it.
+#[test]
+fn a_recorded_commit_that_is_an_option_never_reaches_git() {
+    type Call<'a> = Box<dyn Fn() -> Result<(), UpstrokeError> + 'a>;
+    let fixture = Fixture::created("commit-is-an-option");
+    let manager = &fixture.manager;
+    let head = fixture.head.as_str();
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let unmade = fixture.task("beta", 1);
+    manager
+        .write_intent(&mut NoHooks, &unmade)
+        .expect("the intent");
+    let notes = fixture.root.join("notes-of-the-user.txt");
+    write_file(&notes, b"one\ntwo\n");
+    let output = format!("--output={}", notes.display());
+    let output = output.as_str();
+    let calls: Vec<(&str, &str, Call<'_>)> = vec![
+        (
+            "candidate_diff, the base",
+            output,
+            Box::new(|| manager.candidate_diff(&slot, output, head).map(drop)),
+        ),
+        (
+            "candidate_diff, the commit",
+            output,
+            Box::new(|| manager.candidate_diff(&slot, head, output).map(drop)),
+        ),
+        (
+            "changed_paths",
+            output,
+            Box::new(|| manager.changed_paths(&slot, output).map(drop)),
+        ),
+        (
+            "proposal_cherry_pick",
+            output,
+            Box::new(|| {
+                manager
+                    .proposal_cherry_pick(&mut NoHooks, &slot, output)
+                    .map(drop)
+            }),
+        ),
+        (
+            "repair_materialize",
+            output,
+            Box::new(|| {
+                manager
+                    .repair_materialize(&mut NoHooks, &slot, output)
+                    .map(drop)
+            }),
+        ),
+        (
+            "add_worktree",
+            "--no-checkout",
+            Box::new(|| {
+                manager
+                    .add_worktree(&mut NoHooks, &unmade, "--no-checkout")
+                    .map(drop)
+            }),
+        ),
+    ];
+    for (call, value, run) in calls {
+        let refused = run().expect_err(call).to_string();
+        assert!(
+            refused.contains(&format!("refusing `{value}` as an object id")),
+            "{call}: {refused}"
+        );
+        assert_eq!(
+            fs::read_to_string(&notes).expect("the user's file"),
+            "one\ntwo\n",
+            "{call}"
+        );
+    }
+    assert!(!manager.slot_path(&unmade).exists(), "no worktree was made");
+}
+
+/// The two integration sites write the run's branch,
+/// `refs/heads/upstroke/run-<id>`, which lies outside the namespace, so a
+/// stale lock on it is reclaimed by that one name.
 #[test]
 fn the_integration_sites_reclaim_a_stale_lock_on_the_recorded_integration_ref() {
     let fixture = Fixture::created("ref-lock-integration");
