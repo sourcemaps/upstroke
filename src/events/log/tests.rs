@@ -538,6 +538,250 @@ fn a_torn_tail_is_truncated_on_open_with_a_warning_at_both_open_sites() {
     }
 }
 
+/// The log lies in the checkout, so what stands there is the run's only when its first line is
+/// the one the commit record names. Any other file is refused as it was found.
+#[test]
+fn a_committed_opening_is_proved_before_a_torn_replacement_is_cut() {
+    let (path, run) = replayable_prefix("committed-opening");
+    let recorded = first_line_digest(&run);
+    let open = |found: &[u8]| {
+        fs::write(&path, found).expect("seed");
+        let mut warnings = Vec::new();
+        let opened = establish_stable_prefix(
+            &path,
+            inputs(),
+            recorded.as_deref(),
+            &mut warnings,
+            &mut NoEventHooks,
+        );
+        let left = fs::read(&path).expect("the log");
+        (opened.map(|_| ()), warnings, left)
+    };
+    let tail = b"{\"b\":2 unfinished".as_slice();
+    let foreign = [b"{\"a\":1}\n".as_slice(), tail].concat();
+    let unfinished = run.strip_suffix(b"\n").expect("one committed line");
+    for (found, says) in [
+        (foreign.as_slice(), "the committed first line digests"),
+        (tail, "has no committed first line"),
+        (unfinished, "has no committed first line"),
+    ] {
+        let (opened, warnings, left) = open(found);
+        let error = opened.expect_err("a log the commit record does not name is refused");
+        assert!(left == found, "the refused open changed the log: {error}");
+        assert_eq!(error.step, BarrierStep::ProvePrefixStable);
+        assert!(error.detail.contains(says), "{error}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let (opened, warnings, left) = open(&[run.as_slice(), tail].concat());
+    opened.expect("the control: the run's own log opens");
+    assert!(
+        left == run && warnings.len() == 1,
+        "the control: its torn tail is cut and reported: {warnings:?}"
+    );
+}
+
+/// Once the log is open for appending, puts a copy in its place and changes the opened file.
+struct Exchange(Option<(PathBuf, PathBuf)>);
+
+impl EventHooks for Exchange {
+    fn synced(&mut self, _record: &SyncRecord) {
+        if let Some((path, opened)) = self.0.take() {
+            let mut bytes = fs::read(&path).expect("the log");
+            fs::rename(&path, &opened).expect("move the opened log aside");
+            fs::write(&path, &bytes).expect("a copy in its place");
+            bytes[0] = b'[';
+            fs::write(&opened, bytes).expect("change the opened log");
+        }
+    }
+}
+
+/// The next event goes into the opened file, so that one is proved, whatever its path names by
+/// then.
+#[test]
+fn the_stable_prefix_is_proved_through_the_append_handle() {
+    let (path, run) = replayable_prefix("append-handle");
+    let mut exchange = Exchange(Some((path.to_path_buf(), path.with_extension("opened"))));
+    let error = establish_stable_prefix(
+        &path,
+        inputs(),
+        first_line_digest(&run).as_deref(),
+        &mut Vec::new(),
+        &mut exchange,
+    )
+    .expect_err("the opened log is not the one that was synced");
+    assert!(
+        exchange.0.is_none() && fs::read(&path).expect("the path") == run,
+        "the premise: the path names the bytes that were synced"
+    );
+    assert_eq!(error.step, BarrierStep::ProvePrefixStable);
+    assert!(error.detail.contains("at byte 0"), "{error}");
+}
+
+/// Once the log is synced, moves it aside unchanged and puts other bytes in its place.
+struct Renamed(Option<(PathBuf, PathBuf, Vec<u8>)>);
+
+impl EventHooks for Renamed {
+    fn synced(&mut self, _record: &SyncRecord) {
+        if let Some((path, opened, named)) = self.0.take() {
+            fs::rename(&path, &opened).expect("move the opened log aside");
+            fs::write(&path, named).expect("other bytes in its place");
+        }
+    }
+}
+
+/// Later readers find the log by its name, so the name must still lead to what was synced.
+#[test]
+fn the_public_name_still_names_the_synced_prefix() {
+    let (path, run) = replayable_prefix("public-name");
+    let recorded = first_line_digest(&run);
+    let whole = [run.as_slice(), topology_line(1).committed_bytes()].concat();
+    fs::write(&path, &whole).expect("a second committed line");
+    let establish = |hooks: &mut dyn EventHooks| {
+        establish_stable_prefix(&path, inputs(), recorded.as_deref(), &mut Vec::new(), hooks)
+            .map(|_| ())
+    };
+    establish(&mut NoEventHooks).expect("the control: an unchanged log opens");
+
+    let opened = path.with_extension("opened");
+    let mut renamed = Renamed(Some((path.to_path_buf(), opened.clone(), run.clone())));
+    let error = establish(&mut renamed).expect_err("the path names a shorter log");
+    assert_eq!(error.step, BarrierStep::ProvePrefixStable);
+    let lengths = format!(
+        "the reread is {} byte(s) where the prefix synced at open was {}",
+        run.len(),
+        whole.len()
+    );
+    assert!(error.detail.contains(&lengths), "{error}");
+    assert!(
+        fs::read(&opened).expect("the opened log") == whole
+            && fs::read(&path).expect("the named log") == run,
+        "the refusal changed one of the two logs"
+    );
+}
+
+/// The cut opens the log again. When that open finds other bytes, neither file is cut.
+#[test]
+fn a_changed_cut_handle_keeps_its_bytes() {
+    let (path, run) = replayable_prefix("changed-cut");
+    let recorded = first_line_digest(&run).expect("one committed line");
+    let torn = [run.as_slice(), b"{\"b\":2 unfinished"].concat();
+    let aside = path.with_extension("aside");
+    let open = |other: &[u8]| {
+        fs::write(&path, &torn).expect("a torn log");
+        let other = std::cell::Cell::new(Some(other));
+        let mut warnings = Vec::new();
+        let mut witness = Witness::default().recording_durability();
+        let opened = EventLog::open_funnel(
+            EventSite::OpenLog,
+            &path,
+            Some(&recorded),
+            &mut warnings,
+            &mut witness,
+            |options, path| {
+                if let Some(other) = other.take() {
+                    fs::rename(path, &aside)?;
+                    fs::write(path, other)?;
+                }
+                options.open(path)
+            },
+        );
+        (opened.map(|(_, prefix)| prefix), warnings, witness.steps())
+    };
+    let tail = b"{\"c\":3 unfinished".as_slice();
+    for other in [
+        [run.as_slice(), tail].concat(),
+        [torn.as_slice(), tail].concat(),
+        [b"{\"a\":1}\n", tail].concat(),
+    ] {
+        let (opened, warnings, steps) = open(&other);
+        let (step, error) = opened.expect_err("the cut found other bytes");
+        assert_eq!(step, BarrierStep::ProvePrefixStable, "{error}");
+        assert!(warnings.is_empty() && steps.is_empty(), "{warnings:?}");
+        assert!(
+            fs::read(&aside).expect("the log read first") == torn
+                && fs::read(&path).expect("the log in its place") == other,
+            "the refusal changed one of the two logs: {error}"
+        );
+    }
+
+    let (opened, warnings, steps) = open(&torn);
+    assert_eq!(opened.expect("the control: the same bytes are cut"), run);
+    assert_eq!(fs::read(&path).expect("the log"), run);
+    assert_eq!(
+        steps,
+        [
+            DurableStep::Truncated,
+            DurableStep::SyncedFile,
+            DurableStep::SyncedDirectory
+        ]
+    );
+    match warnings.as_slice() {
+        [warning] => assert!(
+            warning.contains("discarded 17 trailing byte(s)"),
+            "{warning}"
+        ),
+        other => panic!("one cut gives one warning: {other:?}"),
+    }
+
+    fs::remove_file(&path).expect("remove the log");
+    establish_stable_prefix(
+        &path,
+        inputs(),
+        Some(&recorded),
+        &mut Vec::new(),
+        &mut NoEventHooks,
+    )
+    .expect_err("a run with a commit record has a log");
+    assert!(!path.exists(), "the refusal put a new log there");
+}
+
+/// Refuses an open through which a byte already written could change, as an append-only file does.
+/// It tries the options on a copy.
+fn append_only(options: &OpenOptions, path: &Path) -> std::io::Result<File> {
+    let copy = path.with_extension("copy");
+    let written = fs::read(path)?;
+    fs::write(&copy, &written)?;
+    let mut tried = options.open(&copy)?;
+    tried.seek(SeekFrom::Start(0))?;
+    tried.write_all(b"!")?;
+    if fs::read(&copy)?.starts_with(&written) {
+        return options.open(path);
+    }
+    Err(std::io::Error::other("an open for overwriting"))
+}
+
+/// An append-only log takes every event. Only a torn tail needs an open that can overwrite.
+#[test]
+fn a_clean_log_never_requests_overwrite_access() {
+    let (path, run) = replayable_prefix("append-only");
+    let recorded = first_line_digest(&run).expect("one committed line");
+    let routes = [None, Some(recorded.as_str())];
+    let open = |committed: Option<&str>| {
+        EventLog::open_funnel(
+            EventSite::OpenLog,
+            &path,
+            committed,
+            &mut Vec::new(),
+            &mut NoEventHooks,
+            append_only,
+        )
+    };
+    for committed in routes {
+        let (mut log, _) = open(committed).expect("a clean log opens without it");
+        log.append_topology(EventSite::Append, &topology_line(1))
+            .expect("and takes an event");
+    }
+    for committed in routes {
+        let torn = [run.as_slice(), b"{\"b\":2 unfinished"].concat();
+        fs::write(&path, &torn).expect("a torn log");
+        let (step, error) = open(committed).expect_err("the control: the cut asks for it");
+        assert_eq!(step, BarrierStep::OpenLog);
+        assert!(error.to_string().contains("for overwriting"), "{error}");
+        assert!(fs::read(&path).expect("the log") == torn, "{error}");
+    }
+}
+
 #[test]
 fn an_injected_sync_failure_at_open_names_syncprefix_and_hands_out_no_handle() {
     let path = log_path("sync-fails");

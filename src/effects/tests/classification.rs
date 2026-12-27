@@ -9,14 +9,16 @@ pub(super) mod checks {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
+    use crate::effects::tests::records::{WindowsSysClassification, WindowsSysUndeniedEffect};
     use crate::effects::tests::{
-        ClippyToml, ModuleClassification, Wrappers, denylist, denylist_from, repo_root,
-        scanned_sources, wrappers, wrappers_from,
+        ClippyToml, ModuleClassification, WindowsSysEffect, Wrappers, denylist, denylist_from,
+        repo_root, scanned_sources, wrappers, wrappers_from,
     };
     use crate::effects::{
         CLASSIFIED_MODULES, CLIPPY_TOML, OwnerHeader, OwnerScope, RUSTC_WHITESPACE, WRAPPERS_TOML,
-        blank_comments_and_strings, externally_reachable_fns, production_code,
-        reachable_fn_multiplicity, reachable_fn_owners,
+        blank_comments_and_strings, externally_reachable_fns, is_rustc_whitespace,
+        past_comments_and_whitespace, production_code, reachable_fn_multiplicity,
+        reachable_fn_owners,
     };
 
     pub(in crate::effects::tests) fn reachable_fns_are_classified() {
@@ -1053,5 +1055,1883 @@ pub(super) mod checks {
                  `{item}` an effect"
             );
         }
+    }
+
+    pub(in crate::effects::tests) fn windows_sys_items_are_classified_and_denied() {
+        let record = wrappers();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut unread: Vec<String> = Vec::new();
+        let texts: Vec<(String, String)> = scanned_sources()
+            .into_iter()
+            .map(|(file, source)| (file, win32_text(&source)))
+            .collect();
+        for (file, text) in &texts {
+            match windows_sys_paths(text) {
+                Ok(paths) => used.extend(paths),
+                Err(error) => unread.push(format!("{file}:\n{error}")),
+            }
+        }
+        assert!(
+            unread.is_empty(),
+            "the `windows_sys` paths these files name cannot be read:\n{}",
+            unread.join("\n")
+        );
+        assert!(
+            used.len() >= 75,
+            "only {} `windows_sys` paths were found",
+            used.len()
+        );
+
+        assert_each_win32_class_fault_is_found();
+        let faults = win32_class_faults(&record.windows, &used, &denylist().paths());
+        assert!(
+            faults.is_empty(),
+            "the classes of the `[windows_sys]` table do not hold:\n{}",
+            faults.join("\n")
+        );
+
+        let faults = win32_effect_faults(&record.windows, &texts);
+        assert!(
+            faults.is_empty(),
+            "the `files` of the `[[windows_sys.effect]]` and `[[windows_sys.undenied_effect]]` \
+             rows and the tree disagree:\n{}",
+            faults.join("\n")
+        );
+
+        let faults = extern_block_faults(&EXTERN_BLOCK_FILES, &texts);
+        assert!(
+            faults.is_empty(),
+            "`EXTERN_BLOCK_FILES` and the tree disagree:\n{}",
+            faults.join("\n")
+        );
+    }
+
+    /// The scanned sources that hold an `extern` block. Such a block can declare
+    /// a Win32 function under another name, with `link_name` or by its number,
+    /// which neither [`win32_effect_faults`] nor a Clippy denial sees. The one
+    /// here declares a function of macOS.
+    const EXTERN_BLOCK_FILES: [&str; 1] = ["src/agent/proc/termination/helper_ack.rs"];
+
+    /// Where the `listed` files and those of `texts`, each a file and its
+    /// [`win32_text`], that hold an `extern` block are not the same, one entry
+    /// for each file.
+    fn extern_block_faults(listed: &[&str], texts: &[(String, String)]) -> Vec<String> {
+        const WHY: &str = "The list is there because an `extern` block can declare a Win32 \
+                           function under another name, with `link_name` or by its number, which \
+                           no other check of the policy sees";
+        let listed: BTreeSet<&str> = listed.iter().copied().collect();
+        let holders: BTreeSet<&str> = texts
+            .iter()
+            .filter(|(_, text)| holds_an_extern_block(text))
+            .map(|(file, _)| file.as_str())
+            .collect();
+        let unlisted = holders.difference(&listed).map(|file| {
+            format!("{file} holds an `extern` block, and `EXTERN_BLOCK_FILES` lacks it. {WHY}")
+        });
+        let without_one = listed.difference(&holders).map(|file| {
+            format!("{file} holds no `extern` block, and `EXTERN_BLOCK_FILES` has it. {WHY}")
+        });
+        unlisted.chain(without_one).collect()
+    }
+
+    /// Whether the whole word `extern` stands in `text` before anything but the
+    /// whole word `fn` or `crate`. The ABI is a string, which is blanked, or a
+    /// macro's variable, which is neither word.
+    fn holds_an_extern_block(text: &str) -> bool {
+        const EXTERN: &str = "extern";
+        word_starts(text, EXTERN).any(|at| {
+            let mut cursor = Cursor {
+                text,
+                at: at + EXTERN.len(),
+            };
+            !cursor.eat_word("fn") && !cursor.eat_word("crate")
+        })
+    }
+
+    /// Where the classes of `windows` do not hold, one entry for each fault.
+    /// `used` has the paths below `windows_sys::` that the tree names, and
+    /// `denied` every path `clippy.toml` denies.
+    ///
+    /// A path is in one class, and once in it, and one that the tree names is in
+    /// a class. The class `effect` and the denials below `windows_sys::` are one
+    /// set, so no path of another class is denied. An `undenied_effect` row
+    /// lists a file and gives a reason. A `not_an_effect` path is one the tree
+    /// names.
+    fn win32_class_faults(
+        windows: &WindowsSysClassification,
+        used: &BTreeSet<String>,
+        denied: &BTreeSet<&str>,
+    ) -> Vec<String> {
+        const EFFECT: &str = "effect";
+        const UNDENIED_EFFECT: &str = "undenied_effect";
+        const NOT_AN_EFFECT: &str = "not_an_effect";
+
+        let effect = windows.effect.iter().map(|row| (&row.path, EFFECT));
+        let undenied_effect = windows
+            .undenied_effect
+            .iter()
+            .map(|row| (&row.path, UNDENIED_EFFECT));
+        let not_an_effect = windows
+            .not_an_effect
+            .iter()
+            .map(|path| (path, NOT_AN_EFFECT));
+        let mut classes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (path, class) in effect.chain(undenied_effect).chain(not_an_effect) {
+            classes.entry(path).or_default().push(class);
+        }
+        let denied: BTreeSet<&str> = denied
+            .iter()
+            .filter_map(|path| path.strip_prefix("windows_sys::"))
+            .collect();
+
+        let mut faults = Vec::new();
+        for path in used {
+            if !classes.contains_key(path.as_str()) {
+                faults.push(format!(
+                    "the tree names `{path}`, and {WRAPPERS_TOML} does not classify it"
+                ));
+            }
+        }
+        for (path, classes) in &classes {
+            if classes.len() > 1 {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` more than once: {}",
+                    classes.join(", ")
+                ));
+            }
+            if classes.contains(&EFFECT) && !denied.contains(path) {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` as `{EFFECT}`, and {CLIPPY_TOML} does \
+                     not deny it"
+                ));
+            }
+            if classes.contains(&NOT_AN_EFFECT) && !used.contains(*path) {
+                faults.push(format!(
+                    "{WRAPPERS_TOML} classifies `{path}` as `{NOT_AN_EFFECT}`, and the tree does \
+                     not name it"
+                ));
+            }
+        }
+        for path in &denied {
+            let given = classes.get(path).map(Vec::as_slice).unwrap_or_default();
+            if !given.contains(&EFFECT) {
+                faults.push(format!(
+                    "{CLIPPY_TOML} denies `{path}`, and its classes in {WRAPPERS_TOML} are \
+                     {given:?}, without `{EFFECT}`"
+                ));
+            }
+        }
+        for row in &windows.undenied_effect {
+            let path = &row.path;
+            if row.files.is_empty() {
+                faults.push(format!(
+                    "the `{UNDENIED_EFFECT}` row of `{path}` in {WRAPPERS_TOML} lists no file"
+                ));
+            }
+            if row.why_not_denied.trim().is_empty() {
+                faults.push(format!(
+                    "the `{UNDENIED_EFFECT}` row of `{path}` in {WRAPPERS_TOML} gives no reason"
+                ));
+            }
+        }
+        faults
+    }
+
+    /// Shows [`win32_class_faults`] a table that holds, then the same table with
+    /// one change at a time, and compares every fault it finds.
+    fn assert_each_win32_class_fault_is_found() {
+        const DENIED: &str = "Win32::System::Pipes::ConnectNamedPipe";
+        const UNDENIED: &str = "Win32::System::Pipes::CreatePipe";
+        const PLAIN: &str = "Win32::System::Pipes::PIPE_WAIT";
+        const LISTED: &str = "src/listed.rs";
+
+        let used = BTreeSet::from([DENIED, UNDENIED, PLAIN].map(str::to_owned));
+        let connect_denial = format!("windows_sys::{DENIED}");
+        let pipe_denial = format!("windows_sys::{UNDENIED}");
+        let denials = BTreeSet::from(["libc::kill", connect_denial.as_str()]);
+        let denied_row = || WindowsSysEffect {
+            path: DENIED.to_owned(),
+            files: vec![LISTED.to_owned()],
+        };
+        let undenied_row = || WindowsSysUndeniedEffect {
+            path: UNDENIED.to_owned(),
+            files: vec![LISTED.to_owned()],
+            why_not_denied: "The pipe has no name.".to_owned(),
+        };
+        let table = || WindowsSysClassification {
+            effect: vec![denied_row()],
+            undenied_effect: vec![undenied_row()],
+            not_an_effect: vec![PLAIN.to_owned()],
+        };
+        let faults_after = |change: fn(&mut WindowsSysClassification)| {
+            let mut windows = table();
+            change(&mut windows);
+            win32_class_faults(&windows, &used, &denials)
+        };
+        let twice = |path: &str, classes: &str| {
+            format!("{WRAPPERS_TOML} classifies `{path}` more than once: {classes}")
+        };
+        let unclassified = |path: &str| {
+            format!("the tree names `{path}`, and {WRAPPERS_TOML} does not classify it")
+        };
+        let denied_as = |path: &str, classes: &str| {
+            format!(
+                "{CLIPPY_TOML} denies `{path}`, and its classes in {WRAPPERS_TOML} are {classes}, \
+                 without `effect`"
+            )
+        };
+
+        assert_eq!(faults_after(|_| {}), Vec::<String>::new());
+
+        assert_eq!(
+            faults_after(|windows| windows.undenied_effect.clear()),
+            [unclassified(UNDENIED)]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.clear()),
+            [unclassified(PLAIN)]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.effect.clear()),
+            [unclassified(DENIED), denied_as(DENIED, "[]")]
+        );
+
+        let mut windows = table();
+        windows.effect.push(denied_row());
+        windows.undenied_effect.push(undenied_row());
+        windows.not_an_effect.push(PLAIN.to_owned());
+        assert_eq!(
+            win32_class_faults(&windows, &used, &denials),
+            [
+                twice(DENIED, "effect, effect"),
+                twice(UNDENIED, "undenied_effect, undenied_effect"),
+                twice(PLAIN, "not_an_effect, not_an_effect"),
+            ]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push(UNDENIED.to_owned())),
+            [twice(UNDENIED, "undenied_effect, not_an_effect")]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push(DENIED.to_owned())),
+            [twice(DENIED, "effect, not_an_effect")]
+        );
+
+        assert_eq!(
+            win32_class_faults(&table(), &used, &BTreeSet::from(["libc::kill"])),
+            [format!(
+                "{WRAPPERS_TOML} classifies `{DENIED}` as `effect`, and {CLIPPY_TOML} does not \
+                 deny it"
+            )]
+        );
+        assert_eq!(
+            win32_class_faults(
+                &table(),
+                &used,
+                &BTreeSet::from([connect_denial.as_str(), pipe_denial.as_str()])
+            ),
+            [denied_as(UNDENIED, "[\"undenied_effect\"]")]
+        );
+        assert_eq!(
+            faults_after(|windows| windows.not_an_effect.push("Win32::Gone".to_owned())),
+            [format!(
+                "{WRAPPERS_TOML} classifies `Win32::Gone` as `not_an_effect`, and the tree does \
+                 not name it"
+            )]
+        );
+
+        assert_eq!(
+            faults_after(|windows| windows
+                .undenied_effect
+                .iter_mut()
+                .for_each(|row| row.files.clear())),
+            [format!(
+                "the `undenied_effect` row of `{UNDENIED}` in {WRAPPERS_TOML} lists no file"
+            )]
+        );
+        assert_eq!(
+            faults_after(|windows| windows
+                .undenied_effect
+                .iter_mut()
+                .for_each(|row| row.why_not_denied = " \n".to_owned())),
+            [format!(
+                "the `undenied_effect` row of `{UNDENIED}` in {WRAPPERS_TOML} gives no reason"
+            )]
+        );
+    }
+
+    /// What the rows of both effect classes of `windows`, each a function and the
+    /// files that may name it, and `sources`, each a file and its [`win32_text`],
+    /// disagree about, one entry for each fault.
+    ///
+    /// A file names a function when its text holds the last part of the
+    /// function's path as a whole word: in an import, a full path, a path through
+    /// `super::`, or a declaration by hand under that name. A raw name counts as
+    /// the plain one, which is how the text has it.
+    /// The files that name a function have to be exactly those in its row.
+    /// Because the comparison goes by the name, a `use` that makes a function
+    /// public or renames it is a fault in any file. So is a source whose
+    /// `windows_sys` paths cannot be read, since it could hold such a `use`, and a
+    /// `use` of the macro `include`: the test that refuses `include!` in every
+    /// source knows it by that name alone.
+    fn win32_effect_faults(
+        windows: &WindowsSysClassification,
+        sources: &[(String, String)],
+    ) -> Vec<String> {
+        let denied = windows.effect.iter().map(|row| (&row.path, &row.files));
+        let undenied = windows
+            .undenied_effect
+            .iter()
+            .map(|row| (&row.path, &row.files));
+        let rows: Vec<(&String, &Vec<String>)> = denied.chain(undenied).collect();
+        let effects: Vec<&str> = rows.iter().map(|(path, _)| path.as_str()).collect();
+        let mut faults = Vec::new();
+        for (file, text) in sources {
+            for (path, files) in &rows {
+                let name = last_part(path);
+                let names_it = word_starts(text, name).next().is_some();
+                let listed = files.contains(file);
+                if names_it && !listed {
+                    faults.push(format!(
+                        "{file} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does \
+                         not list it"
+                    ));
+                }
+                if listed && !names_it {
+                    faults.push(format!(
+                        "{file} does not name `{name}`, and the row of `{path}` in \
+                         {WRAPPERS_TOML} lists it"
+                    ));
+                }
+            }
+            let imports_include = word_starts(text, "include")
+                .any(|at| use_around(text.get(..at).unwrap_or_default()).is_some());
+            if imports_include {
+                faults.push(format!(
+                    "{file} imports `include`, which can bring in a file that no check reads"
+                ));
+            }
+            let named = windows_sys_names(text, &effects).unwrap_or_else(|error| {
+                faults.push(format!(
+                    "{file} names `windows_sys` paths that cannot be read: {error}"
+                ));
+                Vec::new()
+            });
+            for Named { path, import } in named {
+                let path = path.join("::");
+                let Some(import) = import.filter(|_| effects.contains(&path.as_str())) else {
+                    continue;
+                };
+                if import.visibility == Visibility::Public {
+                    push_once(
+                        &mut faults,
+                        format!(
+                            "{file} imports `{path}` with a public `use`, which hands it on to \
+                             other files"
+                        ),
+                    );
+                }
+                if let Some(alias) = import.binding.filter(|name| name != last_part(&path)) {
+                    push_once(
+                        &mut faults,
+                        format!(
+                            "{file} renames `{path}` to `{alias}` in a `use`, which hides the \
+                             name its row goes by"
+                        ),
+                    );
+                }
+            }
+        }
+        for (path, files) in &rows {
+            for file in *files {
+                if !sources.iter().any(|(scanned, _)| scanned == file) {
+                    faults.push(format!(
+                        "{file} is not among the scanned sources, and the row of `{path}` in \
+                         {WRAPPERS_TOML} lists it"
+                    ));
+                }
+            }
+        }
+        faults
+    }
+
+    pub(in crate::effects::tests) fn win32_effects_are_named_only_where_their_rows_list() {
+        const CONNECT: &str = "Win32::System::Pipes::ConnectNamedPipe";
+        const TERMINATE: &str = "Win32::System::Threading::TerminateProcess";
+        const LISTED: &str = "src/listed.rs";
+        const OTHER: &str = "src/other.rs";
+        const IMPORTS_AND_CALLS: &str = "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+             fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n";
+        const BLOCK: &str = "extern \"system\" {\n\
+             \x20   #[link_name = \"ConnectNamedPipe\"]\n\
+             \x20   fn connect(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> i32;\n\
+             }\n";
+        const WHY_LISTED: &str = "The list is there because an `extern` block can declare a Win32 \
+                                  function under another name, with `link_name` or by its number, \
+                                  which no other check of the policy sees";
+        let rows = || {
+            [
+                (CONNECT.to_owned(), vec![LISTED.to_owned()]),
+                (TERMINATE.to_owned(), Vec::new()),
+            ]
+            .into_iter()
+        };
+        // The same rows in one effect class and then in the other: the
+        // comparison is the same for both.
+        let in_effect = WindowsSysClassification {
+            effect: rows()
+                .map(|(path, files)| WindowsSysEffect { path, files })
+                .collect(),
+            undenied_effect: Vec::new(),
+            not_an_effect: Vec::new(),
+        };
+        let in_undenied_effect = WindowsSysClassification {
+            effect: Vec::new(),
+            undenied_effect: rows()
+                .map(|(path, files)| WindowsSysUndeniedEffect {
+                    path,
+                    files,
+                    why_not_denied: String::new(),
+                })
+                .collect(),
+            not_an_effect: Vec::new(),
+        };
+        let unlisted = |name: &str, path: &str| {
+            vec![format!(
+                "{OTHER} names `{name}`, and the row of `{path}` in {WRAPPERS_TOML} does not list \
+                 it"
+            )]
+        };
+        let public = || {
+            vec![format!(
+                "{LISTED} imports `{CONNECT}` with a public `use`, which hands it on to other files"
+            )]
+        };
+        let renamed = |alias: &str| {
+            vec![format!(
+                "{LISTED} renames `{CONNECT}` to `{alias}` in a `use`, which hides the name its \
+                 row goes by"
+            )]
+        };
+        let cases = [
+            (
+                "the listed file imports the function and calls it",
+                vec![(LISTED, IMPORTS_AND_CALLS)],
+                Vec::new(),
+            ),
+            (
+                "another file names it only in a comment and in a string",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "// `ConnectNamedPipe` waits for a client.\n\
+                         const OPERATION: &str = \"ConnectNamedPipe\";\n",
+                    ),
+                ],
+                Vec::new(),
+            ),
+            (
+                "another file has a longer name that begins with the function's",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn wait() { ConnectNamedPipeOrStop(pipe) }\n"),
+                ],
+                Vec::new(),
+            ),
+            (
+                "a second file names it by its full path",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 {\n\
+                         \x20   windows_sys::Win32::System::Pipes::ConnectNamedPipe(pipe, overlapped)\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it by an import",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, PIPE_WAIT};\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it through `super::`",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 { super::ConnectNamedPipe(pipe, overlapped) }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file declares it by hand",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "extern \"system\" {\n\
+                         \x20   fn ConnectNamedPipe(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> i32;\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "the listed file no longer names it",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::PIPE_WAIT;\n",
+                )],
+                vec![format!(
+                    "{LISTED} does not name `ConnectNamedPipe`, and the row of `{CONNECT}` in \
+                     {WRAPPERS_TOML} lists it"
+                )],
+            ),
+            (
+                "the listed file is not among the sources",
+                vec![(OTHER, "fn other() {}\n")],
+                vec![format!(
+                    "{LISTED} is not among the scanned sources, and the row of `{CONNECT}` in \
+                     {WRAPPERS_TOML} lists it"
+                )],
+            ),
+            (
+                "a file names a function whose list is empty",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn stop() -> i32 { TerminateProcess(process, 1) }\n"),
+                ],
+                unlisted("TerminateProcess", TERMINATE),
+            ),
+            (
+                "the listed file imports it with `pub(crate) use`",
+                vec![(
+                    LISTED,
+                    "pub(crate) use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `pub use`, inside a nested group",
+                vec![(
+                    LISTED,
+                    "pub use windows_sys::Win32::{\n\
+                     \x20   Foundation::HANDLE,\n\
+                     \x20   System::{IO::OVERLAPPED, Pipes::{ConnectNamedPipe, PIPE_WAIT}},\n\
+                     };\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `as` and another name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as connect;\n\
+                     fn wait() -> i32 { connect(pipe, overlapped) }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file renames its own import, in a second `use`",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     use self::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file holds a `windows_sys` path that cannot be read",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     use windows_sys::Win32::Foundation::*;\n",
+                )],
+                vec![format!(
+                    "{LISTED} names `windows_sys` paths that cannot be read: \
+                     `windows_sys::Win32::Foundation::*` is a glob import, so the items it brings \
+                     in cannot be seen"
+                )],
+            ),
+            (
+                "the listed file imports the function by its raw name and calls it",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n\
+                     fn connect() -> i32 { r#ConnectNamedPipe(pipe, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a second file names it by an import, with a raw name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it by its full path, with a raw name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "fn connect() -> i32 {\n\
+                         \x20   windows_sys::Win32::System::Pipes::r#ConnectNamedPipe(pipe, overlapped)\n\
+                         }\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "the listed file imports it by its raw name, with `as` and another name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it by its raw name, with a public `use`",
+                vec![(
+                    LISTED,
+                    "pub(crate) use windows_sys::Win32::System::Pipes::r#ConnectNamedPipe;\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file renames it, with raw names in the path and a raw crate name",
+                vec![(
+                    LISTED,
+                    "use r#windows_sys::Win32::r#System::r#Pipes::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it with a macro's `$vis use`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($vis:vis) => {\n\
+                     \x20       $vis use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file imports it with `$(pub)? use` in a macro",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   () => {\n\
+                     \x20       $(pub)? use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                public(),
+            ),
+            (
+                "the listed file renames it through a path whose head is a macro's `$path`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($path:ident) => {\n\
+                     \x20       use $path::ConnectNamedPipe as connect;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file renames it through a path whose head a macro repeats",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($path:ident)::+) => {\n\
+                     \x20       use $($path)::+::ConnectNamedPipe as connect;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file imports it with an `as` that a macro can leave out",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($name:ident)?) => {\n\
+                     \x20       use windows_sys::Win32::System::Pipes::ConnectNamedPipe $(as $name)?;\n\
+                     \x20   };\n\
+                     }\n",
+                )],
+                vec![format!(
+                    "{LISTED} names `windows_sys` paths that cannot be read: \
+                     `windows_sys::{CONNECT}` is followed by a macro's `$` in a `use`, so the name \
+                     it binds cannot be seen"
+                )],
+            ),
+            (
+                "the listed file renames it to a name that goes on after `_` outside ASCII",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as _\u{301};\n",
+                )],
+                renamed("_\u{301}"),
+            ),
+            (
+                "the listed file renames it to a name whose first character is no letter",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as \u{212E};\n",
+                )],
+                renamed("\u{212E}"),
+            ),
+            (
+                "another file has a name that goes on after the function's outside ASCII",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (OTHER, "fn wait() { ConnectNamedPipe\u{301}(pipe) }\n"),
+                ],
+                Vec::new(),
+            ),
+            (
+                "a raw `r#use` is a name, and the call after it stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect(r#use: HANDLE) -> isize { ConnectNamedPipe(r#use, overlapped) as isize }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a `use<…>` is a type's capture list, and the call after it stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect<'a, T>(pipe: &'a Pipe<T>) -> impl Sized + use<'a, T> {\n\
+                     \x20   ConnectNamedPipe(pipe.handle, overlapped) as isize\n\
+                     }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the listed file imports it after an item, in a block and under an attribute",
+                vec![(
+                    LISTED,
+                    "mod first { use super::ConnectNamedPipe; }\n\
+                     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     #[cfg(test)]\n\
+                     use self::ConnectNamedPipe;\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the last `use` before the function is the keyword, and a macro's matcher holds one",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   (use) => { use windows_sys::Win32::System::Pipes::ConnectNamedPipe; };\n\
+                     }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "another file imports `include` under another name",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "use std::include as bring;\nbring!(\"other.inc\");\n",
+                    ),
+                ],
+                vec![format!(
+                    "{OTHER} imports `include`, which can bring in a file that no check reads"
+                )],
+            ),
+            (
+                "the listed file renames it in a `use` right after a byte order mark",
+                vec![(
+                    LISTED,
+                    "\u{FEFF}use windows_sys::Win32::System::Pipes::ConnectNamedPipe as connect;\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "a second file names it after a first line that Rust drops, with a quote in it",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "#!tool \"\n\
+                         use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "a second file names it on a first line that opens an attribute",
+                vec![
+                    (LISTED, IMPORTS_AND_CALLS),
+                    (
+                        OTHER,
+                        "#! /* on */ [cfg(windows)] use super::ConnectNamedPipe;\n",
+                    ),
+                ],
+                unlisted("ConnectNamedPipe", CONNECT),
+            ),
+            (
+                "the listed file renames it in a group, after a glob and a group that closes",
+                vec![(
+                    LISTED,
+                    "use super::{\n\
+                     \x20   io::*,\n\
+                     \x20   wait::{Pending},\n\
+                     \x20   ConnectNamedPipe as connect,\n\
+                     };\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "the listed file's macro renames it behind an optional `$(…)?`",
+                vec![(
+                    LISTED,
+                    "macro_rules! import {\n\
+                     \x20   ($($module:ident)?) => { use $($module::)?ConnectNamedPipe as connect; };\n\
+                     }\n",
+                )],
+                renamed("connect"),
+            ),
+            (
+                "a call after a public `use` of another item stands in no import",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     pub use crate::pipe::Listener;\n\
+                     fn connect() -> i32 { ConnectNamedPipe(pipe, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a cast of the function after its import renames nothing",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn address() -> usize { ConnectNamedPipe as usize }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "a name that begins with `use` is not the keyword",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe;\n\
+                     fn connect(user: HANDLE) -> i32 { ConnectNamedPipe(user, overlapped) }\n",
+                )],
+                Vec::new(),
+            ),
+            (
+                "the listed file imports it with `as _`, which binds no name",
+                vec![(
+                    LISTED,
+                    "use windows_sys::Win32::System::Pipes::ConnectNamedPipe as _;\n",
+                )],
+                Vec::new(),
+            ),
+        ];
+        let read = |sources: Vec<(&str, &str)>| -> Vec<(String, String)> {
+            sources
+                .into_iter()
+                .map(|(file, source)| (file.to_owned(), win32_text(source)))
+                .collect()
+        };
+        for (what, sources, expected) in cases {
+            let sources = read(sources);
+            for (class, windows) in [
+                ("effect", &in_effect),
+                ("undenied_effect", &in_undenied_effect),
+            ] {
+                assert_eq!(
+                    win32_effect_faults(windows, &sources),
+                    expected,
+                    "{what}, with the rows in `{class}`: {sources:#?}"
+                );
+            }
+        }
+
+        // Declarations by hand under another name, which the comparison above
+        // cannot see: `LISTED` is the one file that may hold an `extern` block.
+        let block_in = |file: &str| {
+            vec![format!(
+                "{file} holds an `extern` block, and `EXTERN_BLOCK_FILES` lacks it. {WHY_LISTED}"
+            )]
+        };
+        let no_block_in = |file: &str| {
+            vec![format!(
+                "{file} holds no `extern` block, and `EXTERN_BLOCK_FILES` has it. {WHY_LISTED}"
+            )]
+        };
+        let cases = [
+            (
+                "the listed file holds a block",
+                vec![(LISTED, BLOCK), (OTHER, "fn other() {}\n")],
+                Vec::new(),
+            ),
+            (
+                "a file that is not listed holds a block",
+                vec![(LISTED, BLOCK), (OTHER, BLOCK)],
+                block_in(OTHER),
+            ),
+            (
+                "the listed file holds no block",
+                vec![(LISTED, "fn listed() {}\n")],
+                no_block_in(LISTED),
+            ),
+            (
+                "`extern \"system\" fn` is an item and a type, and no block",
+                vec![
+                    (LISTED, BLOCK),
+                    (
+                        OTHER,
+                        "extern \"system\" fn handler(event: u32) -> i32 { 1 }\n\
+                         type Handler = unsafe extern \"system\" fn(u32) -> i32;\n",
+                    ),
+                ],
+                Vec::new(),
+            ),
+            (
+                "`extern crate` is no block",
+                vec![(LISTED, BLOCK), (OTHER, "extern crate alloc;\n")],
+                Vec::new(),
+            ),
+            (
+                "`unsafe extern` opens a block",
+                vec![
+                    (LISTED, BLOCK),
+                    (OTHER, "unsafe extern \"C\" {\n    safe fn connect();\n}\n"),
+                ],
+                block_in(OTHER),
+            ),
+            (
+                "a block whose ABI is a macro's `$abi`",
+                vec![
+                    (LISTED, BLOCK),
+                    (
+                        OTHER,
+                        "macro_rules! declare {\n\
+                         \x20   ($abi:literal) => {\n\
+                         \x20       extern $abi { fn connect(); }\n\
+                         \x20   };\n\
+                         }\n",
+                    ),
+                ],
+                block_in(OTHER),
+            ),
+        ];
+        for (what, sources, expected) in cases {
+            let sources = read(sources);
+            assert_eq!(
+                extern_block_faults(&[LISTED], &sources),
+                expected,
+                "{what}: {sources:#?}"
+            );
+        }
+    }
+
+    const WINDOWS_SYS: &str = "windows_sys";
+
+    /// The text the checks of Win32 names read: `source` with its comments and
+    /// strings blanked and each name written the plain way, as Rust reads it.
+    ///
+    /// A raw name loses its `r#`, and `r#use`, `r#as` and `r#pub` get two
+    /// underscores in its place, since they would read as the keywords without
+    /// it. The Kelvin sign, U+212A, becomes a capital K: it is the one character
+    /// outside ASCII that Rust reads as an ASCII letter.
+    ///
+    /// What Rust drops at the head of a file goes before the blanking: a byte
+    /// order mark, which would count as a part of the first name, and a first
+    /// line that begins with `#!` and opens no attribute, whose quotes would hide
+    /// the code after them.
+    fn win32_text(source: &str) -> String {
+        const RAW: &str = "r#";
+        const KEYWORDS: [&str; 3] = ["use", "as", "pub"];
+        const SHEBANG: &str = "#!";
+        let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+        let next = past_comments_and_whitespace(source, SHEBANG.len(), false);
+        let code = if source.starts_with(SHEBANG) && source.as_bytes().get(next) != Some(&b'[') {
+            source.split_once('\n').map_or("", |(_, code)| code)
+        } else {
+            source
+        };
+        let code = blank_comments_and_strings(code);
+        let mut text = String::with_capacity(code.len());
+        let mut copied = 0;
+        for (at, _) in code.match_indices(RAW) {
+            let head = code.get(..at).unwrap_or_default();
+            let name = leading_name(code.get(at + RAW.len()..).unwrap_or_default());
+            if name.is_empty() || head.ends_with(is_ident_char) {
+                continue;
+            }
+            text.push_str(head.get(copied..).unwrap_or_default());
+            if KEYWORDS.contains(&name) {
+                text.push_str("__");
+            }
+            copied = at + RAW.len();
+        }
+        text.push_str(code.get(copied..).unwrap_or_default());
+        text.replace('\u{212A}', "K")
+    }
+
+    /// Every path below `windows_sys::` that `text`, a source's [`win32_text`],
+    /// names, without that prefix: plain paths in code, single imports,
+    /// and groups nested to any depth over any white space. `self` in a group
+    /// names the module before it, and `X as Y` names `X`.
+    ///
+    /// The reading refuses where it cannot be sure, naming the path, and one
+    /// refusal makes the whole reading one. A path that ends at a namespace is
+    /// refused, the items reached through it being out of sight: the crate
+    /// itself, `Win32`, `Wdk` and the areas directly under them, a path the text
+    /// continues with `::` elsewhere, a name a `use` binds followed by a `::`
+    /// that opens neither a turbofish nor a call of `default`, and a `::` or a
+    /// group followed by no item. So is a last part without a capital
+    /// that the text neither calls nor continues as a path to a function, a glob,
+    /// and a group that never closes.
+    fn windows_sys_paths(text: &str) -> Result<BTreeSet<String>, String> {
+        let named = windows_sys_names(text, &[])?;
+        Ok(named.iter().map(|name| name.path.join("::")).collect())
+    }
+
+    /// Every path [`windows_sys_paths`] reads in `text`, under the same refusals,
+    /// each time it is named and with what the `use` that names it makes of it.
+    ///
+    /// A `use` can reach an item through another path than the crate's, such as
+    /// `self::` or `super::`. One whose name is the last part of a path in
+    /// `effects` is read too, as naming that path.
+    fn windows_sys_names(text: &str, effects: &[&str]) -> Result<Vec<Named>, String> {
+        let mut trees = UseTrees::default();
+        for at in word_starts(text, WINDOWS_SYS) {
+            let held_by = use_around(text.get(..at).unwrap_or_default());
+            let mut cursor = Cursor {
+                text,
+                at: at + WINDOWS_SYS.len(),
+            };
+            let read = if cursor.eat("::") {
+                trees.tree(&mut cursor, Vec::new(), held_by)
+            } else {
+                Err(ends_at_a_namespace(&[]))
+            };
+            if let Err(error) = read {
+                push_once(&mut trees.errors, error);
+            }
+        }
+        for effect in effects {
+            let name = last_part(effect);
+            for at in word_starts(text, name) {
+                let held_by = use_around(text.get(..at).unwrap_or_default());
+                let mut cursor = Cursor {
+                    text,
+                    at: at + name.len(),
+                };
+                if held_by.is_none() || trees.read_to.contains(&cursor.at) {
+                    continue;
+                }
+                let path = effect.split("::").map(str::to_owned).collect();
+                if let Err(error) = trees.leaf(&mut cursor, path, held_by) {
+                    push_once(&mut trees.errors, error);
+                }
+            }
+        }
+        trees.finish(text)
+    }
+
+    /// A path a reading named and, in a `use`, what that makes of the item.
+    struct Named {
+        path: Vec<String>,
+        import: Option<Import>,
+    }
+
+    struct Import {
+        /// The name the `use` binds, which is none for `as _`.
+        binding: Option<String>,
+        visibility: Visibility,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visibility {
+        /// Nothing stands between the `use` and the item, the brace or the
+        /// attribute before it.
+        Private,
+        /// Something does: `pub`, `pub(…)` whatever the parentheses hold, or what
+        /// a macro can put a `pub` in, such as `$vis`.
+        Public,
+    }
+
+    #[derive(Default)]
+    struct UseTrees {
+        named: Vec<Named>,
+        namespaces: BTreeSet<Vec<String>>,
+        /// Where the last part of each path read ends in the text.
+        read_to: BTreeSet<usize>,
+        errors: Vec<String>,
+    }
+
+    impl UseTrees {
+        /// Reads on from just after a `::` that follows `path`.
+        fn tree(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            mut path: Vec<String>,
+            held_by: Option<Visibility>,
+        ) -> Result<(), String> {
+            loop {
+                self.namespaces.insert(path.clone());
+                if cursor.eat("*") {
+                    return Err(format!(
+                        "`{}::*` is a glob import, so the items it brings in cannot be seen",
+                        spelled(&path)
+                    ));
+                }
+                if cursor.eat("{") {
+                    return self.group(cursor, &path, held_by);
+                }
+                let Some(part) = cursor.ident() else {
+                    return Err(ends_at_a_namespace(&path));
+                };
+                path.push(part.to_owned());
+                let mut ahead = *cursor;
+                if !ahead.eat("::") || ahead.next_is("<") {
+                    return self.leaf(cursor, path, held_by);
+                }
+                *cursor = ahead;
+            }
+        }
+
+        /// Reads on from just after the `{` that follows `prefix::`.
+        fn group(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            prefix: &[String],
+            held_by: Option<Visibility>,
+        ) -> Result<(), String> {
+            let never_closes =
+                || format!("`{}::{{` opens a group that never closes", spelled(prefix));
+            let mut empty = true;
+            loop {
+                if cursor.at_end() || cursor.next_is(";") {
+                    return Err(never_closes());
+                }
+                if cursor.eat("}") {
+                    return if empty {
+                        Err(ends_at_a_namespace(prefix))
+                    } else {
+                        Ok(())
+                    };
+                }
+                if cursor.eat_word("self") {
+                    let module = prefix.last().map_or(WINDOWS_SYS, String::as_str);
+                    let import = imported(cursor, prefix, module, held_by)?;
+                    self.named.push(Named {
+                        path: prefix.to_vec(),
+                        import,
+                    });
+                } else {
+                    self.tree(cursor, prefix.to_vec(), held_by)?;
+                }
+                empty = false;
+                if !cursor.eat(",") && !cursor.next_is("}") {
+                    return Err(never_closes());
+                }
+            }
+        }
+
+        /// Reads what follows the last part of `path`.
+        fn leaf(
+            &mut self,
+            cursor: &mut Cursor<'_>,
+            path: Vec<String>,
+            held_by: Option<Visibility>,
+        ) -> Result<(), String> {
+            self.read_to.insert(cursor.at);
+            let a_function = continues_as_a_function(*cursor);
+            let last = path.last().map_or("", String::as_str);
+            let capital = last.starts_with(char::is_uppercase);
+            let import = imported(cursor, &path, last, held_by)?;
+            if capital || a_function {
+                self.named.push(Named { path, import });
+            } else {
+                push_once(
+                    &mut self.errors,
+                    format!(
+                        "`{}` ends at a name in lower case that the text neither calls nor \
+                         continues as a path to a function, so it cannot be told from a module",
+                        spelled(&path)
+                    ),
+                );
+            }
+            Ok(())
+        }
+
+        fn finish(self, text: &str) -> Result<Vec<Named>, String> {
+            let Self {
+                named,
+                namespaces,
+                read_to: _,
+                mut errors,
+            } = self;
+            for Named { path, import } in &named {
+                let binding = import.as_ref().and_then(|import| import.binding.as_ref());
+                let a_namespace = path.is_empty()
+                    || namespaces.contains(path)
+                    || is_an_area(path)
+                    || binding.is_some_and(|name| heads_a_path(text, name));
+                if a_namespace {
+                    push_once(&mut errors, ends_at_a_namespace(path));
+                }
+            }
+            if errors.is_empty() {
+                Ok(named)
+            } else {
+                Err(errors.join("\n"))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Cursor<'t> {
+        text: &'t str,
+        at: usize,
+    }
+
+    impl<'t> Cursor<'t> {
+        fn rest(&self) -> &'t str {
+            self.text.get(self.at..).unwrap_or_default()
+        }
+
+        fn skip_space(&mut self) {
+            let rest = self.rest();
+            self.at += rest.len() - rest.trim_start_matches(is_rustc_whitespace).len();
+        }
+
+        fn at_end(mut self) -> bool {
+            self.skip_space();
+            self.rest().is_empty()
+        }
+
+        /// After any white space, `token` if it comes next.
+        fn eat(&mut self, token: &str) -> bool {
+            self.skip_space();
+            let found = self.rest().starts_with(token);
+            if found {
+                self.at += token.len();
+            }
+            found
+        }
+
+        fn next_is(mut self, token: &str) -> bool {
+            self.eat(token)
+        }
+
+        fn ident(&mut self) -> Option<&'t str> {
+            self.skip_space();
+            let word = leading_name(self.rest());
+            if word.is_empty() || word.starts_with(|character: char| character.is_ascii_digit()) {
+                return None;
+            }
+            self.at += word.len();
+            Some(word)
+        }
+
+        fn eat_word(&mut self, word: &str) -> bool {
+            let mut ahead = *self;
+            let found = ahead.ident() == Some(word);
+            if found {
+                *self = ahead;
+            }
+            found
+        }
+    }
+
+    /// Whether `character` can stand in a name. In a [`win32_text`] every
+    /// character outside ASCII does: the comments, the strings and the white
+    /// space that could hold another are blanked.
+    fn is_ident_char(character: char) -> bool {
+        character.is_ascii_alphanumeric() || character == '_' || !character.is_ascii()
+    }
+
+    /// The name characters `text` begins with.
+    fn leading_name(text: &str) -> &str {
+        text.split(|character| !is_ident_char(character))
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// Where `word` stands in `text` as a whole name, and not as a part of a longer one.
+    fn word_starts(text: &str, word: &str) -> impl Iterator<Item = usize> {
+        text.match_indices(word)
+            .map(|(at, _)| at)
+            .filter(move |&at| {
+                let before = text.get(..at).and_then(|head| head.chars().next_back());
+                let after = text
+                    .get(at + word.len()..)
+                    .and_then(|tail| tail.chars().next());
+                !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+            })
+    }
+
+    /// The visibility of the `use` declaration that the text `before` an
+    /// occurrence ends in, if one holds it: no use tree holds a `;`, so the last
+    /// whole word `use` after the last `;` is the keyword, whatever stands
+    /// between it and the occurrence. A `use` before a `<` is the capture list of
+    /// a type. Outside a declaration, `as` is a cast and binds nothing.
+    fn use_around(before: &str) -> Option<Visibility> {
+        const USE: &str = "use";
+        let statement = before.rfind(';').map_or(0, |at| at + 1);
+        let keyword = word_starts(before.get(statement..).unwrap_or_default(), USE)
+            .map(|at| statement + at)
+            .filter(|at| {
+                let after = Cursor {
+                    text: before,
+                    at: at + USE.len(),
+                };
+                !after.next_is("<")
+            })
+            .last()?;
+        let declared = before.get(..keyword).unwrap_or_default();
+        Some(visibility_at_the_end_of(declared))
+    }
+
+    /// The visibility of an import whose `use` follows `declared`. It is private
+    /// when, white space aside, nothing stands there or the text ends in the `;`
+    /// or the `}` of an item, the `{` of a block or the `]` of an attribute. After
+    /// anything else it counts as public: after `pub` and `pub(…)`, and after a
+    /// macro's `$vis` or `$(pub)?`, which can hold one.
+    fn visibility_at_the_end_of(declared: &str) -> Visibility {
+        let declared = declared.trim_end_matches(is_rustc_whitespace);
+        if declared.is_empty() || declared.ends_with([';', '{', '}', ']']) {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        }
+    }
+
+    /// What the `use` of visibility `held_by` makes of the item `path` names: it
+    /// binds `name`, or what `as` renames it to. A macro's `$` after the item is
+    /// refused, since it can hold an `as`. Nothing outside a `use`, where `as` is
+    /// a cast the caller does not read.
+    fn imported(
+        cursor: &mut Cursor<'_>,
+        path: &[String],
+        name: &str,
+        held_by: Option<Visibility>,
+    ) -> Result<Option<Import>, String> {
+        let Some(visibility) = held_by else {
+            return Ok(None);
+        };
+        let binding = if cursor.eat_word("as") {
+            match cursor.ident() {
+                Some("_") => None,
+                Some(alias) => Some(alias.to_owned()),
+                None => {
+                    return Err(format!(
+                        "`{}` is renamed by an `as` that names nothing",
+                        spelled(path)
+                    ));
+                }
+            }
+        } else if cursor.next_is("$") {
+            return Err(format!(
+                "`{}` is followed by a macro's `$` in a `use`, so the name it binds cannot be seen",
+                spelled(path)
+            ));
+        } else {
+            Some(name.to_owned())
+        };
+        Ok(Some(Import {
+            binding,
+            visibility,
+        }))
+    }
+
+    /// The last part of a path, which is the name of the item.
+    fn last_part(path: &str) -> &str {
+        path.rsplit_once("::").map_or(path, |(_, name)| name)
+    }
+
+    /// Whether what follows a last part shows a function or a macro, which no
+    /// module is: a call, a `!` that is no `!=`, or the `::<` of a path to a
+    /// generic function.
+    fn continues_as_a_function(cursor: Cursor<'_>) -> bool {
+        let rest = cursor.rest().trim_start_matches(is_rustc_whitespace);
+        rest.starts_with('(')
+            || rest
+                .strip_prefix('!')
+                .is_some_and(|tail| !tail.starts_with('='))
+            || rest.strip_prefix("::").is_some_and(|tail| {
+                tail.trim_start_matches(is_rustc_whitespace)
+                    .starts_with('<')
+            })
+    }
+
+    /// Whether `name` is followed anywhere in `text` by a `::` that opens neither
+    /// a turbofish nor a call of `default`, as a module a `use` bound would be:
+    /// at the head of a path or after `self::`, `super::`, `crate::` or any
+    /// other, since a module bound in one place is reached through the paths of
+    /// others. A `::` followed by the whole word `default` and then `(`, over any
+    /// white space, calls the `Default` of a type: windows-sys gives its types
+    /// `Default`, and none of its namespaces holds an item named `default`, so
+    /// that call shows no module. Every other `::` after the name does, also
+    /// where the text follows the same name with `::default()` elsewhere.
+    fn heads_a_path(text: &str, name: &str) -> bool {
+        word_starts(text, name).any(|at| {
+            let mut cursor = Cursor {
+                text,
+                at: at + name.len(),
+            };
+            cursor.eat("::")
+                && !cursor.next_is("<")
+                && !(cursor.eat_word("default") && cursor.next_is("("))
+        })
+    }
+
+    /// windows-sys mirrors the metadata namespaces `Windows.Win32.<Area>` and
+    /// `Windows.Wdk.<Area>` and declares every item in an area or below one, so
+    /// `Win32`, `Wdk` and each path one part below them is a namespace.
+    fn is_an_area(path: &[String]) -> bool {
+        matches!(path, [root] | [root, _] if root == "Win32" || root == "Wdk")
+    }
+
+    fn spelled(path: &[String]) -> String {
+        std::iter::once(WINDOWS_SYS)
+            .chain(path.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    fn ends_at_a_namespace(path: &[String]) -> String {
+        format!(
+            "`{}` ends at a namespace, so the items reached through it cannot be seen",
+            spelled(path)
+        )
+    }
+
+    fn push_once(errors: &mut Vec<String>, error: String) {
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+    }
+
+    pub(in crate::effects::tests) fn windows_sys_use_trees_are_read() {
+        let paths = |names: &[&str]| -> Result<BTreeSet<String>, String> {
+            Ok(names.iter().map(|name| (*name).to_owned()).collect())
+        };
+        let namespace = |path: &str| {
+            format!("`{path}` ends at a namespace, so the items reached through it cannot be seen")
+        };
+        let lower_case = |path: &str| {
+            format!(
+                "`{path}` ends at a name in lower case that the text neither calls nor continues \
+                 as a path to a function, so it cannot be told from a module"
+            )
+        };
+        let glob = |path: &str| {
+            format!("`{path}::*` is a glob import, so the items it brings in cannot be seen")
+        };
+        let never_closes = |path: &str| format!("`{path}::{{` opens a group that never closes");
+        let rows = [
+            (
+                "plain paths in code: constants, a type and a call",
+                "let access = windows_sys::Win32::Foundation::GENERIC_READ\n\
+                 \x20   | windows_sys::Win32::Foundation::GENERIC_WRITE;\n\
+                 let handle: windows_sys::Win32::Foundation::HANDLE = open(access);\n\
+                 unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::GENERIC_READ",
+                    "Win32::Foundation::GENERIC_WRITE",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "single imports, one directly under an area and one from `::`",
+                "use windows_sys::Win32::System::Threading::OpenProcess;\n\
+                 use windows_sys::Win32::Security::ACL;\n\
+                 use ::windows_sys::core::PCWSTR;\n",
+                paths(&[
+                    "Win32::Security::ACL",
+                    "Win32::System::Threading::OpenProcess",
+                    "core::PCWSTR",
+                ]),
+            ),
+            (
+                "a grouped import",
+                "use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "groups nested to any depth",
+                "use windows_sys::{\
+                 Win32::{Foundation::{CloseHandle, HANDLE}, \
+                 Storage::{FileSystem::{CreateFileW, OPEN_EXISTING}}, System::IO::OVERLAPPED}, \
+                 core::PCWSTR};\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Storage::FileSystem::CreateFileW",
+                    "Win32::Storage::FileSystem::OPEN_EXISTING",
+                    "Win32::System::IO::OVERLAPPED",
+                    "core::PCWSTR",
+                ]),
+            ),
+            (
+                "groups over several lines, with trailing commas",
+                "#[cfg(windows)]\n\
+                 use windows_sys::Win32::Storage::FileSystem::{\n\
+                 \x20   CreateFileW, FILE_SHARE_READ,\n\
+                 \x20   OPEN_EXISTING,\n\
+                 };\n\
+                 use windows_sys::Win32::{\n\
+                 \x20   Foundation::{HANDLE,},\n\
+                 \x20   System::IO::OVERLAPPED,\n\
+                 };\n",
+                paths(&[
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Storage::FileSystem::CreateFileW",
+                    "Win32::Storage::FileSystem::FILE_SHARE_READ",
+                    "Win32::Storage::FileSystem::OPEN_EXISTING",
+                    "Win32::System::IO::OVERLAPPED",
+                ]),
+            ),
+            (
+                "any white space rustc reads, between every token",
+                "use windows_sys :: Win32\n\t::  Foundation::\u{000B}{ CloseHandle ,\u{2029}\n \
+                 HANDLE , } ;\n\
+                 let code = windows_sys\n    ::Win32 ::Foundation:: GetLastError ();\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::GetLastError",
+                    "Win32::Foundation::HANDLE",
+                ]),
+            ),
+            (
+                "`self` in a group names the module before it, which is a namespace",
+                "use windows_sys::Win32::Storage::FileSystem::{self, CreateFileW};\n",
+                Err(namespace("windows_sys::Win32::Storage::FileSystem")),
+            ),
+            (
+                "`self` in a nested group, renamed",
+                "use windows_sys::Win32::System::{IO::{self as io}, Threading::OpenProcess};\n",
+                Err(namespace("windows_sys::Win32::System::IO")),
+            ),
+            (
+                "`X as Y` names `X`, and `as _` too",
+                "use windows_sys::Win32::Foundation::{CloseHandle as close_handle, \
+                 HANDLE as RawHandle};\n\
+                 use windows_sys::Win32::System::IO::OVERLAPPED as _;\n\
+                 let raw: RawHandle = 0 as RawHandle;\n",
+                paths(&[
+                    "Win32::Foundation::CloseHandle",
+                    "Win32::Foundation::HANDLE",
+                    "Win32::System::IO::OVERLAPPED",
+                ]),
+            ),
+            (
+                "an `as` in code is a cast, and binds no name",
+                "let raw = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as usize;\n\
+                 let limit = usize::MAX;\n",
+                paths(&["Win32::Foundation::INVALID_HANDLE_VALUE"]),
+            ),
+            (
+                "an imported type whose `default` is called, alone",
+                "use windows_sys::Win32::Foundation::FILETIME;\n\
+                 let mut created = FILETIME::default();\n",
+                paths(&["Win32::Foundation::FILETIME"]),
+            ),
+            (
+                "an imported type whose `default` is called for the rest of a record",
+                "use windows_sys::Win32::System::IO::OVERLAPPED;\n\
+                 let mut record = OVERLAPPED {\n\
+                 \x20   hEvent: event,\n\
+                 \x20   ..OVERLAPPED::default()\n\
+                 };\n",
+                paths(&["Win32::System::IO::OVERLAPPED"]),
+            ),
+            (
+                "an imported type whose `default` is called, over any white space",
+                "use windows_sys::Win32::System::IO::OVERLAPPED;\n\
+                 let record = OVERLAPPED\n    ::\u{000B}default\t ();\n",
+                paths(&["Win32::System::IO::OVERLAPPED"]),
+            ),
+            (
+                "a path that ends at an area, followed by no item",
+                "use windows_sys::Win32::Foundation;\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "the crate itself",
+                "extern crate windows_sys;\nuse windows_sys as sys;\n",
+                Err(namespace("windows_sys")),
+            ),
+            (
+                "a path the text continues elsewhere",
+                "use windows_sys::Win32::Storage::FileSystem;\n\
+                 let file = unsafe { windows_sys::Win32::Storage::FileSystem::CreateFileW(name) };\n",
+                Err(namespace("windows_sys::Win32::Storage::FileSystem")),
+            ),
+            (
+                "a name a `use` binds, heading a path",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let connected = unsafe { Pipes::ConnectNamedPipe(pipe, overlapped) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through `super::`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let created = unsafe { super::Pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through `self::`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let connected = unsafe { self::Pipes::ConnectNamedPipe(pipe, overlapped) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, imported from through `self::`",
+                "pub(crate) use windows_sys::Win32::System::Pipes;\n\
+                 use self::Pipes::WaitNamedPipeW;\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, reached through another module's path",
+                "pub(crate) use windows_sys::Win32::System::Pipes;\n\
+                 let called = unsafe { crate::capacity_serve::Pipes::CallNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "the name an `as` binds, heading a path",
+                "use windows_sys::Win32::System::Pipes as pipes;\n\
+                 let created = unsafe { pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed once by a call of `default` and once by a path",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let defaults = Pipes::default();\n\
+                 let created = unsafe { Pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed by a longer name that begins with `default`",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let named = unsafe { Pipes::default_name(pipe) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a name a `use` binds, followed by a `default` that is not called",
+                "use windows_sys::Win32::System::Pipes;\n\
+                 let made = Pipes::default;\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a `::` followed by no item",
+                "macro_rules! code {\n\
+                 \x20   ($name:ident) => {\n\
+                 \x20       windows_sys::Win32::Foundation::$name\n\
+                 \x20   };\n\
+                 }\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that holds no item",
+                "use windows_sys::Win32::Foundation::{};\n",
+                Err(namespace("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a last part in lower case, called as a function and as a macro",
+                "let closed = unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };\n\
+                 let name = windows_sys::core::w!(\"pipe\");\n",
+                paths(&["Win32::Networking::WinSock::closesocket", "core::w"]),
+            ),
+            (
+                "a last part in lower case, continued as a path to a function",
+                "let block = unsafe { windows_sys::Win32::System::Memory::local_block::<u8>(n) };\n",
+                paths(&["Win32::System::Memory::local_block"]),
+            ),
+            (
+                "a last part in lower case that a `use` imports",
+                "use windows_sys::Win32::Networking::WinSock::closesocket;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a last part in lower case that code names and does not call",
+                "let close = windows_sys::Win32::Networking::WinSock::closesocket;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a last part in lower case compared, a `!=` being no macro",
+                "let same = windows_sys::Win32::Networking::WinSock::closesocket != close;\n",
+                Err(lower_case(
+                    "windows_sys::Win32::Networking::WinSock::closesocket",
+                )),
+            ),
+            (
+                "a module in lower case",
+                "use windows_sys::core;\n",
+                Err(lower_case("windows_sys::core")),
+            ),
+            (
+                "a glob import",
+                "use windows_sys::Win32::Foundation::*;\n",
+                Err(glob("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a glob in a nested group",
+                "use windows_sys::Win32::{Foundation::HANDLE, System::IO::*};\n",
+                Err(glob("windows_sys::Win32::System::IO")),
+            ),
+            (
+                "a glob of the crate",
+                "use windows_sys::*;\n",
+                Err(glob("windows_sys")),
+            ),
+            (
+                "a group that never closes",
+                "use windows_sys::Win32::Foundation::{CloseHandle, HANDLE",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that never closes, after a trailing comma",
+                "use windows_sys::Win32::Foundation::{CloseHandle,\n",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "a group that reaches the end of its `use` unclosed",
+                "use windows_sys::Win32::Foundation::{CloseHandle,;\nfn main() {}\n",
+                Err(never_closes("windows_sys::Win32::Foundation")),
+            ),
+            (
+                "an outer group that never closes, its inner group closed",
+                "use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE};\nfn main() {}\n",
+                Err(never_closes("windows_sys::Win32")),
+            ),
+            (
+                "an `as` that names nothing",
+                "use windows_sys::Win32::Foundation::HANDLE as;\n",
+                Err(
+                    "`windows_sys::Win32::Foundation::HANDLE` is renamed by an `as` that names \
+                     nothing"
+                        .to_owned(),
+                ),
+            ),
+            (
+                "each error names its path, and a path read beside one is not returned",
+                "use windows_sys::Win32::Foundation::{self, HANDLE};\n\
+                 use windows_sys::Win32::System::IO::*;\n\
+                 use windows_sys::core;\n",
+                Err([
+                    glob("windows_sys::Win32::System::IO"),
+                    lower_case("windows_sys::core"),
+                    namespace("windows_sys::Win32::Foundation"),
+                ]
+                .join("\n")),
+            ),
+            (
+                "a longer name that only ends in `windows_sys`",
+                "use my_windows_sys::Win32::Foundation::{self, HANDLE};\n\
+                 let closed = crate::my_windows_sys::Win32::Foundation::CloseHandle(handle);\n",
+                paths(&[]),
+            ),
+            (
+                "a longer name that only begins with it",
+                "use windows_sys_ext::Win32::*;\nlet value = windows_sys2::core::w;\n",
+                paths(&[]),
+            ),
+            (
+                "comments and strings, blanked before the reading",
+                "// use windows_sys::Win32::Foundation::*;\n\
+                 let doc = \"windows_sys::core\";\n\
+                 use windows_sys::Win32::Foundation::HANDLE; /* windows_sys::Win32 */\n",
+                paths(&["Win32::Foundation::HANDLE"]),
+            ),
+            (
+                "raw names inside a path",
+                "use windows_sys::Win32::r#System::r#Pipes::ConnectNamedPipe;\n",
+                paths(&["Win32::System::Pipes::ConnectNamedPipe"]),
+            ),
+            (
+                "a raw crate name, and a raw name at the end of a path",
+                "let closed = unsafe { r#windows_sys::Win32::Foundation::r#CloseHandle(handle) };\n",
+                paths(&["Win32::Foundation::CloseHandle"]),
+            ),
+            (
+                "a namespace an `as` binds to a raw name, heading a path",
+                "use windows_sys::Win32::System::Pipes as r#pipes;\n\
+                 let created = unsafe { r#pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "a raw namespace an `as` binds to a plain name, heading a path",
+                "use windows_sys::Win32::System::r#Pipes as pipes;\n\
+                 let created = unsafe { pipes::CreateNamedPipeW(name) };\n",
+                Err(namespace("windows_sys::Win32::System::Pipes")),
+            ),
+            (
+                "the Kelvin sign, which Rust reads as a capital K",
+                "let limit = windows_sys::Win32::System::JobObjects::\
+                 JOB_OBJECT_LIMIT_\u{212A}ILL_ON_JOB_CLOSE;\n",
+                paths(&["Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"]),
+            ),
+            (
+                "a cast after an earlier `use` binds no name",
+                "use windows_sys::Win32::Foundation::HANDLE;\n\
+                 let raw = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as usize;\n\
+                 let limit = usize::MAX;\n",
+                paths(&[
+                    "Win32::Foundation::HANDLE",
+                    "Win32::Foundation::INVALID_HANDLE_VALUE",
+                ]),
+            ),
+            (
+                "an imported function called with a turbofish",
+                "use windows_sys::Win32::Foundation::CloseHandle;\n\
+                 let closed = CloseHandle::<u8>(handle);\n",
+                paths(&["Win32::Foundation::CloseHandle"]),
+            ),
+        ];
+        for (rule, source, expected) in rows {
+            assert_eq!(
+                windows_sys_paths(&win32_text(source)),
+                expected,
+                "{rule}:\n{source}"
+            );
+        }
+
+        // Where the plain name would read as a keyword, and where an `r#` stands
+        // before no name or behind a name character.
+        assert_eq!(
+            win32_text("r#use r#as r#pub r#user r#\u{212A}ill r# use 1r#use"),
+            "__use __as __pub user Kill r# use 1r#use"
+        );
     }
 }

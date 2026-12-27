@@ -49,6 +49,7 @@ use crate::capacity::{MAX_TOKEN_ENV_CHARS, Pool, UsageProvider};
 use crate::error::UpstrokeError;
 use crate::runner::Runner;
 use crate::runner::host::KeyCase;
+use crate::util::terminal::TerminalLines;
 
 pub mod provider;
 pub mod transport;
@@ -345,14 +346,15 @@ impl RefreshReport {
     /// its estimates.
     #[must_use]
     pub fn render(&self) -> String {
-        use std::fmt::Write as _;
-
+        let mut out = TerminalLines::default();
         if self.pools.is_empty() {
-            return "refresh: no pool names a `usage_provider`, so no provider was asked \
-                    (DESIGN.md §17)\n"
-                .to_owned();
+            out.push(format_args!(
+                "refresh: no pool names a `usage_provider`, so no provider was asked \
+                 (DESIGN.md §17)"
+            ));
+            return out.into_string();
         }
-        let mut out = String::from("refresh:\n");
+        out.push(format_args!("refresh:"));
         for refreshed in &self.pools {
             let said = match &refreshed.outcome {
                 Outcome::Stored(windows) => {
@@ -372,9 +374,12 @@ impl RefreshReport {
                     format!("failed — {why}; the report stored before, if any, stands")
                 }
             };
-            let _ = writeln!(out, "  {} [{}]: {said}", refreshed.pool, refreshed.provider);
+            out.push(format_args!(
+                "  {} [{}]: {said}",
+                refreshed.pool, refreshed.provider
+            ));
         }
-        out
+        out.into_string()
     }
 }
 
@@ -1360,6 +1365,47 @@ agent = \"claude-code\"
         assert!(
             rendered.contains("no pool names a `usage_provider`"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn the_rendering_keeps_each_text_on_its_line_and_shows_its_controls() {
+        let refreshed = |pool: &str, outcome: Outcome| PoolRefresh {
+            pool: pool.to_owned(),
+            provider: UsageProvider::OpenaiCost,
+            outcome,
+        };
+        let month = UsageWindow {
+            label: "month".to_owned(),
+            used: 12.5,
+            resets_at: Some(NOON),
+        };
+        let report = RefreshReport {
+            pools: vec![
+                refreshed(
+                    "work\nrefresh: other\u{1b}[1A",
+                    Outcome::Failed("no answer\r\nrefresh: other\u{1b}[2J".to_owned()),
+                ),
+                refreshed(
+                    "spare",
+                    Outcome::Skipped("no name\nrefresh: other\u{9b}2J".to_owned()),
+                ),
+                refreshed("plain", Outcome::Stored(vec![month])),
+            ],
+        };
+
+        assert_eq!(
+            report.render(),
+            "refresh:\n\
+             \x20 work refresh: other\\u{1b}[1A [openai-cost]: failed — no answer  refresh: \
+             other\\u{1b}[2J; the report stored before, if any, stands\n\
+             \x20 spare [openai-cost]: skipped — no name refresh: other\\u{9b}2J\n\
+             \x20 plain [openai-cost]: stored — 12.5 used this month, resets \
+             2026-11-23T12:00:00Z\n"
+        );
+        assert_eq!(
+            RefreshReport::default().render(),
+            "refresh: no pool names a `usage_provider`, so no provider was asked (DESIGN.md §17)\n"
         );
     }
 

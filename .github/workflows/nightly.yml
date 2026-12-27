@@ -8,8 +8,9 @@ name: Nightly
 # The steps of the `build` job are copied from the `binaries` job of
 # release.yml, so that a nightly is made the way a release is. Change the two
 # together. What differs is here on purpose: the checkout takes the chosen
-# commit, there is no cargo cache (a cache saved on `master` could be restored
-# by a release), and the archive gets a nightly name after it is verified.
+# commit, and the archive gets a nightly name after it is verified. Neither
+# has a cargo cache: a tag's run can read one saved on `master`, and nothing
+# verifies it.
 
 on:
   # Minute 37, because GitHub delays or drops schedules at the start of an hour.

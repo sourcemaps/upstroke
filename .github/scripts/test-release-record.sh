@@ -1544,7 +1544,7 @@ def parse_workflow_yaml_text(raw_text, source_name="<memory>"):
                     item, idx = parse_block(idx + 1, base + 1)
                     items.append(item)
                 elif KEY_VAL_RE.match(after_dash):
-                    k, v, idx = parse_mapping_entry(after_dash, idx, item_indent, base)
+                    k, v, idx = parse_mapping_entry(after_dash, idx, item_indent, item_indent)
                     mapping = {k: v}
                     while idx < n:
                         idx = next_sig(idx)
@@ -2239,6 +2239,13 @@ if isinstance(gh_rel_job, dict):
         check(
             str(dl_with.get("merge-multiple", "")).lower() == "true",
             f"github-release actions/download-artifact must set merge-multiple: true, got {dl_with.get('merge-multiple')!r}",
+        )
+        wanted_pattern = (
+            "upstroke-{" + ",".join(asset[len("upstroke-"):] for asset in canonical_assets) + "}"
+        )
+        check(
+            dl_with.get("pattern") == wanted_pattern,
+            f"github-release actions/download-artifact must set pattern to '{wanted_pattern}', got {dl_with.get('pattern')!r}",
         )
     action_indices = [
         i for i, s in enumerate(gh_steps)
@@ -4249,6 +4256,303 @@ def run_d2c_maintaining_negative_controls(maint_text):
     return nc_errors
 
 
+# The actions the release workflow may use. Whoever adds one first reads whether it restores a cache.
+RELEASE_ACTIONS = {
+    "actions/checkout",
+    "actions/download-artifact",
+    "actions/setup-node",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "dtolnay/rust-toolchain",
+    "rust-lang/crates-io-auth-action",
+    "softprops/action-gh-release",
+}
+
+
+def check_release_restores_no_cache(rel_raw_text):
+    """No job of the release workflow may restore a cache. A tag's run can read one that a run on `master` saved, and nothing
+    verifies it. That includes the test jobs, whose code runs in the same workflow run as the jobs that publish.
+
+    This reads the file's text, so the YAML form doesn't matter. setup-node can cache by default, so it may stand only once: in the
+    npm job, where check_d2c_release_invariants reads its input.
+
+    This check and check_release_downloads_own_files look for caches and other runs' files in the steps with `uses` and their inputs.
+    They are aimed at mistakes made in good faith. They don't see what a `run` script fetches, for example with `gh run download` or
+    `curl`, what `actions/checkout` brings with `ref` or `repository`, what a container image holds, what a listed action does by
+    itself, or a word hidden on purpose, for example by a YAML escape. Whoever reads a change of this workflow looks for those.
+    """
+    uses_key_re = re.compile(r"""(?<![\w-])uses["']?\s*:""", re.IGNORECASE)
+    uses_line_re = re.compile(r"(?:- )?uses: ([^\s@]+)@[0-9a-f]{40}(?: +#.*)?")
+    cache_off_line = "package-manager-cache: false"
+
+    cache_errors = []
+    setup_node_count = 0
+    for raw_ln in rel_raw_text.splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith("#"):
+            continue
+        if uses_key_re.search(ln):
+            m = uses_line_re.fullmatch(ln)
+            if m is None or m.group(1) not in RELEASE_ACTIONS:
+                cache_errors.append(
+                    f"release.yml may only use a listed action, as `uses: NAME@<40 hex>`, found {ln!r}"
+                )
+            elif m.group(1) == "actions/setup-node":
+                setup_node_count += 1
+        if ln != cache_off_line and "cache" in ln.lower():
+            cache_errors.append(f"release.yml must not restore a cache, found {ln!r}")
+    if setup_node_count != 1:
+        cache_errors.append(
+            "release.yml must use actions/setup-node exactly once, in the npm job, because it can cache by default, "
+            f"found {setup_node_count}"
+        )
+    return cache_errors
+
+
+# The inputs that each job of the release workflow gives actions/download-artifact. A job that isn't listed doesn't use it.
+RELEASE_DOWNLOAD_INPUTS = {
+    "github-release": {"path", "merge-multiple", "pattern"},
+    "test-linux-musl-arm64": {"name", "path"},
+    "test-linux-musl-x64": {"name", "path"},
+    "test-macos": {"name", "path"},
+    "test-windows": {"name", "path"},
+}
+
+
+def check_release_downloads_own_files(rel_dict, rel_raw_text):
+    """A job of the release workflow may download only what a job of the same run uploaded. Inputs such as `run-id` with
+    `github-token` make actions/download-artifact take files of another run, and `name` goes before `pattern`. So each of its steps
+    has exactly the inputs that RELEASE_DOWNLOAD_INPUTS lists for its job.
+
+    It reads the parsed file, so it also counts the action's lines in the text: a line that is no step it has read is an error.
+
+    The docstring of check_release_restores_no_cache says what these checks don't see.
+    """
+    download_errors = []
+    steps_read = 0
+    for job_id, job in rel_dict.get("jobs", {}).items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or not str(step.get("uses", "")).startswith("actions/download-artifact@"):
+                continue
+            steps_read += 1
+            wanted = RELEASE_DOWNLOAD_INPUTS.get(job_id)
+            found = step.get("with")
+            if wanted is None:
+                download_errors.append(f"release.yml job {job_id!r} must not use actions/download-artifact")
+            elif not isinstance(found, dict) or set(found) != wanted:
+                download_errors.append(
+                    f"release.yml job {job_id!r} must give actions/download-artifact exactly the inputs "
+                    f"{sorted(wanted)}, found {found!r}"
+                )
+    lines_in_text = sum(
+        bool(re.match(r"(?:- )?uses: actions/download-artifact@", ln.strip())) for ln in rel_raw_text.splitlines()
+    )
+    if steps_read != lines_in_text:
+        download_errors.append(
+            f"release.yml has {lines_in_text} actions/download-artifact lines, but this check reads {steps_read} such steps"
+        )
+    return download_errors
+
+
+def run_release_cache_negative_controls(rel_raw_text):
+    """Deterministic in-memory mutation tests for check_release_restores_no_cache and check_release_downloads_own_files."""
+
+    def run_both_checks(raw_text):
+        parsed, _ = parse_workflow_yaml_text(raw_text)
+        return check_release_restores_no_cache(raw_text) + check_release_downloads_own_files(parsed, raw_text)
+
+    # The controls need a clean workflow to add to.
+    if run_both_checks(rel_raw_text):
+        return []
+    nc_errors = []
+
+    verify_step = "      - run: cargo fmt --check\n"
+    binaries_step = "      - name: Record toolchain version\n"
+    new_job = "  verify:\n"
+    release_download_input = "          merge-multiple: true\n"
+    # The upload has the same `name`, so only both lines together stand once.
+    macos_download_inputs = "          name: upstroke-tests-macos\n          path: ${{ runner.temp }}\n"
+    actions_rule = "may only use a listed action"
+    word_rule = "must not restore a cache"
+    setup_node_rule = "must use actions/setup-node exactly once"
+    no_download_rule = "must not use actions/download-artifact"
+    inputs_rule = "must give actions/download-artifact exactly the inputs"
+    count_rule = "actions/download-artifact lines, but this check reads"
+
+    # (case, whole lines in front of which the text is added, added text, rules that must speak)
+    cases = [
+        (
+            "verify-rust-cache",
+            verify_step,
+            "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n",
+            (actions_rule, word_rule),
+        ),
+        (
+            "binaries-rust-cache",
+            binaries_step,
+            "      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000\n",
+            (actions_rule, word_rule),
+        ),
+        (
+            "step-in-braces",
+            binaries_step,
+            "      - { uses: actions/checkout@0000000000000000000000000000000000000000 }\n",
+            (actions_rule,),
+        ),
+        (
+            "reusable-workflow",
+            new_job,
+            (
+                "  another-archive:\n"
+                "    uses: ./.github/workflows/another-archive.yml\n"
+            ),
+            (actions_rule,),
+        ),
+        (
+            "unlisted-action",
+            binaries_step,
+            "      - uses: actions/setup-go@0000000000000000000000000000000000000000\n",
+            (actions_rule,),
+        ),
+        (
+            "cache-input-in-braces",
+            binaries_step,
+            (
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with: { cache: pip }\n"
+            ),
+            (word_rule,),
+        ),
+        (
+            "cache-input-capital",
+            binaries_step,
+            (
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          Cache: pip\n"
+            ),
+            (word_rule,),
+        ),
+        (
+            "package-manager-cache-true",
+            binaries_step,
+            (
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          package-manager-cache: true\n"
+            ),
+            (word_rule,),
+        ),
+        (
+            "setup-node-without-its-line",
+            binaries_step,
+            "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n",
+            (setup_node_rule,),
+        ),
+        (
+            "setup-node-line-on-another-step",
+            binaries_step,
+            (
+                "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n"
+                "      - uses: actions/setup-python@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          package-manager-cache: false\n"
+            ),
+            (setup_node_rule,),
+        ),
+        (
+            "release-download-from-another-run",
+            release_download_input,
+            (
+                "          run-id: 1234567890\n"
+                "          github-token: ${{ github.token }}\n"
+            ),
+            (inputs_rule,),
+        ),
+        (
+            "release-download-by-name",
+            release_download_input,
+            "          name: upstroke-x86_64-unknown-linux-musl.tar.gz\n",
+            (inputs_rule,),
+        ),
+        (
+            "test-download-from-another-run",
+            macos_download_inputs,
+            "          run-id: 1234567890\n",
+            (inputs_rule,),
+        ),
+        (
+            "download-in-binaries",
+            binaries_step,
+            "      - uses: actions/download-artifact@0000000000000000000000000000000000000000\n",
+            (no_download_rule,),
+        ),
+        (
+            "download-after-folded-name",
+            binaries_step,
+            (
+                "      - name: >-\n"
+                "          Fetch the archives\n"
+                "        uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          name: upstroke-tests-windows\n"
+                "          path: ${{ runner.temp }}\n"
+            ),
+            (no_download_rule,),
+        ),
+        (
+            "allowed-download-after-folded-name",
+            "      - name: Test, and witness that the suite ran\n",
+            (
+                "      - name: >-\n"
+                "          Fetch the archives\n"
+                "        uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          name: upstroke-tests-windows\n"
+                "          path: ${{ runner.temp }}\n"
+            ),
+            (),
+        ),
+        (
+            "download-under-capital-steps",
+            new_job,
+            (
+                "  reuse-artifacts:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    Steps:\n"
+                "      - uses: actions/download-artifact@0000000000000000000000000000000000000000\n"
+                "        with:\n"
+                "          run-id: 1234567890\n"
+                "          github-token: ${{ github.token }}\n"
+            ),
+            (count_rule,),
+        ),
+    ]
+    for case_name, anchor, added, rules in cases:
+        places = [m.start() for m in re.finditer("^" + re.escape(anchor), rel_raw_text, re.MULTILINE)]
+        if len(places) != 1:
+            nc_errors.append(
+                f"negative control {case_name!r}: expected exactly 1 line {anchor!r}, found {len(places)}"
+            )
+            continue
+        at = places[0]
+        got_errors = run_both_checks(rel_raw_text[:at] + added + rel_raw_text[at:])
+        if len(got_errors) != len(rules) or any(
+            sum(rule in got for got in got_errors) != 1 for rule in rules
+        ):
+            nc_errors.append(
+                f"negative control {case_name!r}: expected exactly 1 message from each of {rules!r} "
+                f"and no other, got {got_errors!r}"
+            )
+
+    return nc_errors
+
+
+errors.extend(check_release_restores_no_cache(rel_raw))
+errors.extend(check_release_downloads_own_files(rel, rel_raw))
+errors.extend(run_release_cache_negative_controls(rel_raw))
 errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
 errors.extend(check_d2c_release_invariants(rel, rel_raw))

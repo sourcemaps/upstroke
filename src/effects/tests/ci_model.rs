@@ -404,6 +404,25 @@ pub(super) const BUILD_TESTS_UNIX_JOB_FIELDS: [&str; 7] = [
 
 pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];
 
+pub(super) const DOWNLOAD_FIRST_TRY_FIELDS: [&str; 6] = [
+    "continue-on-error",
+    "id",
+    "name",
+    "timeout-minutes",
+    "uses",
+    "with",
+];
+
+pub(super) const DOWNLOAD_SECOND_TRY_FIELDS: [&str; 5] =
+    ["if", "name", "timeout-minutes", "uses", "with"];
+
+pub(super) const DOWNLOAD_FIRST_TRY_ID: &str = "download";
+
+pub(super) const DOWNLOAD_SECOND_TRY_CONDITION: &str =
+    "steps.download.outcome != 'success' || steps.download.outputs.download-path == ''";
+
+pub(super) const DOWNLOAD_TRY_TIMEOUT_MINUTES: i64 = 3;
+
 pub(super) const RECORD_RUST_VERSION_STEP_FIELDS: [&str; 4] = ["id", "name", "run", "shell"];
 
 pub(super) const TEMP_FOLDS_CASE_KEY: &str = "UPSTROKE_TEST_TEMP_FOLDS_CASE";

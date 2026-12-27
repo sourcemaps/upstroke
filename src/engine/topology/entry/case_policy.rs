@@ -53,7 +53,7 @@ pub(super) fn case_policy_holds(
                 "run `{run_id}` recorded a case-sensitive path policy (`case_fold = false`), and \
                  the filesystem its execution root {execution_root} is on now folds case: two \
                  task paths that differ only in case would be leased as disjoint while naming one \
-                 file. The record is never rewritten, so nothing was locked or recovered; resume \
+                 file. The record is never rewritten, so nothing was recovered; resume \
                  where the execution root is case-sensitive, or start a new run here"
             ),
         }),

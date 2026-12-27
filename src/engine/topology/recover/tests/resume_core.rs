@@ -192,6 +192,24 @@ fn resume_with_explicit_private_root_mismatch_refused_before_any_lock() {
 }
 
 #[test]
+fn a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written() {
+    records_and_barrier::a_given_private_root_is_compared_with_the_recorded_one_as_that_is_written(
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal() {
+    records_and_barrier::a_given_private_root_that_cannot_be_resolved_is_an_io_error_and_not_a_refusal();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root() {
+    records_and_barrier::a_given_private_root_that_leads_nowhere_is_an_io_error_and_not_another_root();
+}
+
+#[test]
 fn malformed_recorded_locator_refused_before_any_lock() {
     records_and_barrier::malformed_recorded_locator_refused_before_any_lock();
 }
@@ -204,6 +222,24 @@ fn resume_derives_private_root_from_record_when_default_changed() {
 #[test]
 fn resume_refuses_missing_private_half() {
     records_and_barrier::resume_refuses_missing_private_half();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error() {
+    records_and_barrier::a_private_half_that_cannot_be_looked_at_under_the_locks_is_an_io_error();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks() {
+    records_and_barrier::a_private_half_behind_a_link_that_leads_nowhere_is_an_io_error_under_the_locks();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_the_private_half_is_refused_under_the_locks_however_the_recorded_path_ends() {
+    records_and_barrier::a_link_in_place_of_the_private_half_is_refused_under_the_locks_however_the_recorded_path_ends();
 }
 
 #[test]

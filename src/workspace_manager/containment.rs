@@ -345,9 +345,11 @@ pub(super) fn refuse_unreal_directory(path: &Path) -> Result<(), UpstrokeError> 
 /// comparison pass through here, so a comparison is between like spellings
 /// either way.
 ///
-/// Crate-visible for one more caller: `Workspace::recorded_objects_scope`
+/// Crate-visible for two more callers. `Workspace::recorded_objects_scope`
 /// spells the recorded-objects include's common directory through it, so that
 /// spelling is this module's (`engine::topology::entry::one_spelling`).
+/// `engine::topology::prelock::is_resolved_form_of` compares a private root
+/// recorded without the prefix with a resolved one through it.
 #[cfg(windows)]
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     use std::path::Prefix;

@@ -317,7 +317,8 @@ pub(super) fn assert_every_child_module_of_the_container_funnel_states_its_own_l
     );
     assert_eq!(
         stated_lint_level("#![deny(disallowed_methods)]\n", GOVERNED[0]),
-        Some("deny")
+        None,
+        "a name without `clippy::` states nothing to a Clippy that does not know it"
     );
     assert_eq!(
         stated_lint_level(

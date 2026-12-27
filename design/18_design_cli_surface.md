@@ -41,9 +41,9 @@ the agent's first pool, passing over its paid pools while it has an included one
 
 The output file would be created in an existing directory that is not Upstroke's own state, under a
 name where nothing exists. Upstroke's own state here means four directories, followed where one is a
-link: `~/.upstroke` (or `upstroke` in the temporary directory when no home is set), its `runs`,
-`.upstroke` in the current directory, and its `runs`. Any other place where Upstroke keeps files is
-outside this contract. A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
+link: `~/.upstroke`, its `runs`, `.upstroke` in the current directory, and its `runs`. With no home
+set, only the last two count. Any other place where Upstroke keeps files is outside this contract.
+A `.upstroke` part anywhere in the path, and the name `upstroke.toml`, are
 refused too. The path reported is the resolved directory and the name, and is the exact path that
 was checked. The route through links, changes made while the command runs, and a second mount are
 outside this contract. Nothing is reserved, so a later writer checks again and creates the file only
@@ -223,7 +223,7 @@ earlier pool's warning is not shown until the refusal is fixed (CW-05). It is pr
 `error:` reason is (above): a line feed inside it starts an indented line. The report's reading
 gives such a refusal as a warning only when the settings it reads alone (`[routing.strategy]` and
 `[capacity]`, with the pools file) are accepted, and a line feed in it, as in a runner `kind` that
-holds one, splits that warning across lines; when they are refused too, the report stops with the
+holds one, becomes a space there; when they are refused too, the report stops with the
 same `error:` line. The document lists every pool of the pools file, in order, as `read`,
 `unavailable` or `not-asked`, with the reason for each that was not read. The reasons are codes,
 and the set can grow while `schema` stays 1: a reader goes by `state`. Under `schema` 1, each
@@ -397,6 +397,16 @@ context keeps its own line feeds as line breaks, and each of its lines is saniti
 Where a question, the line announcing it or the waiting line holds a control character other than a
 tab, line feed or carriage return, a typed `\u{` in it is shown as `\u{5c}u{`, so typed text reads
 apart from an escape.
+
+The reports of `validate`, `run --dry-run`, `capacity`, `capacity --refresh` and `connect` sanitize
+each assembled line as `status` sanitizes its lines: a line feed, carriage return or tab becomes a
+space, and any other control character becomes its visible escape, whoever wrote the text: the plan,
+a settings file, a run's log, an agent's CLI or a provider. A typed `\u{` is shown there as it was
+typed. The widths of the preview's columns measure the sanitized cells. Two texts of `connect`
+differ: a discovery note keeps its line breaks, as said above, and every other control character in
+it becomes a space; in the proposed file of a refusal every one but a line feed is shown as an
+escape, because the user compares that text with the file on disk.
+
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
 one line per record in log order, with its id, `human via` and how it reached the run, the tasks it

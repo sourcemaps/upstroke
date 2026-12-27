@@ -125,6 +125,7 @@ pub(super) fn a_first_line_digest_that_disagrees_with_the_commit_record_refuses(
         "{}",
         error.detail
     );
+    assert!(!empty.exists() && warnings.is_empty(), "{warnings:?}");
 }
 pub(super) fn every_barrier_step_is_reachable_and_named() {
     assert_eq!(BarrierStep::ALL.len(), 4);
