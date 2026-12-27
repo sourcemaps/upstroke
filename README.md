@@ -131,13 +131,13 @@ cmd = "cargo test"
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
   commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
   checkout as untrusted, lists no skills for the model, and turns off Codex's web tool, its image
-  generation, its goals, its memories, its apps, and its plugins (your own plugins included). An
-  administrator's configuration can override each of these. An MCP server in your own Codex
-  configuration can still apply; one that a plugin brings is off with the plugin. Your own Codex
-  command rules and the repository's do not apply, because Codex could run a command they allow
-  outside the sandbox. A command they forbid can therefore run, inside the sandbox. A rule that must
-  hold belongs in the administrator's rules, `/etc/codex/rules` on Linux. Codex workers are refused
-  on Windows. On the
+  generation, its goals, the account's history and notes tools, its memories, its apps, and its
+  plugins (your own plugins included). An administrator's configuration can override each of these.
+  An MCP server in your own Codex configuration can still apply; one that a plugin brings is off
+  with the plugin. Your own Codex command rules and the repository's do not apply, because Codex
+  could run a command they allow outside the sandbox. A command they forbid can therefore run,
+  inside the sandbox. A rule that must hold belongs in the administrator's rules, `/etc/codex/rules`
+  on Linux. Codex workers are refused on Windows. On the
   host runner a Codex worker can by default write to the checkout and, unless your own Codex
   configuration shuts them out, to `/tmp` and the folder `TMPDIR` names. It can also write to a
   folder that configuration adds under `[sandbox_workspace_write]`. On the host runner a command of

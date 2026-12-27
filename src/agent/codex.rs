@@ -321,16 +321,19 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
 /// outside the sandbox: Codex's web tool, its image generation, which writes into the user's Codex
 /// folder, its apps, and its plugins, which can bring an MCP server of their own. Its goals: Codex
 /// can take up a goal the model set when the session is resumed. Its memories: notes from the
-/// user's own sessions. The list leaves alone the MCP servers in the user's own Codex
-/// configuration.
+/// user's own sessions. Account history and notes tools reach outside the sandbox. Both switches
+/// are needed because `context_management` can enable `token_budget` with notes. The list leaves
+/// alone the MCP servers in the user's own Codex configuration.
 ///
 /// `connectors` and `memory_tool` are older names of `apps` and `memories`. Codex applies the names
 /// in alphabetical order, so a user's older name would win. `imagegenext`, the older name of
 /// `image_generation`, needs no entry: Codex skips it once the current name is set.
-const TURNED_OFF: [&str; 8] = [
+const TURNED_OFF: [&str; 10] = [
     r#"web_search="disabled""#,
     "features.image_generation=false",
     "features.goals=false",
+    "features.token_budget=false",
+    "features.context_management=false",
     "features.apps=false",
     "features.connectors=false",
     "features.plugins=false",
@@ -1180,6 +1183,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "-c",
             "features.goals=false",
             "-c",
+            "features.token_budget=false",
+            "-c",
+            "features.context_management=false",
+            "-c",
             "features.apps=false",
             "-c",
             "features.connectors=false",
@@ -1232,8 +1239,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             named, expected,
             "every attempt must name its own sandbox and Codex's profile for it, its checkout, \
              approval policy and approvals reviewer, take no command rules of the user's, list no \
-             skills, and turn off the web tool, image generation, goals, the account's apps, the \
-             plugins and the memories"
+             skills, and turn off the web tool, image generation, goals, the account's history and \
+             notes tools, the account's apps, the plugins and the memories"
         );
     }
 
@@ -1243,6 +1250,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             r#"web_search="live""#,
             "features.image_generation=true",
             "features.goals=true",
+            "features.token_budget=true",
+            "features.context_management=true",
             "features.apps=true",
             "features.connectors=true",
             "features.plugins=true",
@@ -1266,6 +1275,8 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                     r#"web_search="disabled""#,
                     "features.image_generation=false",
                     "features.goals=false",
+                    "features.token_budget=false",
+                    "features.context_management=false",
                     "features.apps=false",
                     "features.connectors=false",
                     "features.plugins=false",
@@ -1379,6 +1390,10 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 "features.image_generation=false",
                 "-c",
                 "features.goals=false",
+                "-c",
+                "features.token_budget=false",
+                "-c",
+                "features.context_management=false",
                 "-c",
                 "features.apps=false",
                 "-c",

@@ -237,10 +237,11 @@
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing.
 - Unless an administrator's configuration turns one back on, a Codex attempt, a reviewer's included,
-  no longer gets Codex's built-in web tool, its image generation, its goals, its apps or its
-  plugins, your own included, whatever your own Codex configuration says. An MCP server in your own
-  Codex configuration can still apply; one that a plugin brings is off with the plugin. Codex's
-  memories are off in an attempt too, if you had turned them on. Put what workers need in the plan.
+  no longer gets Codex's built-in web tool, its image generation, its goals, the account's history
+  and notes tools, its apps or its plugins, your own included, whatever your own Codex configuration
+  says. An MCP server in your own Codex configuration can still apply; one that a plugin brings is
+  off with the plugin. Codex's memories are off in an attempt too, if you had turned them on. Put
+  what workers need in the plan.
   Your own Codex command rules (`rules/*.rules`) no longer apply to an attempt either, nor do the
   repository's where an administrator's configuration trusts the checkout: Codex could run a command
   they allowed outside the sandbox, in a review too. The rules that forbid a command are left out
