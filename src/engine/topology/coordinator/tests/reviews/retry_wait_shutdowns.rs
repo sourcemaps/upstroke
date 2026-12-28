@@ -424,3 +424,284 @@ pub(super) fn a_finish_with_a_kept_charge() {
     );
     assert_eq!(charges(), 2, "each charge is recorded once");
 }
+
+/// Each charge of the log: its task (none for a verification), and how many reviews it has.
+fn charges_of(wide: &Wide) -> Vec<(Option<TaskKey>, usize)> {
+    let events = wide.env.durable_events();
+    let charge = |event: &TopologyEvent| match &event.body {
+        TopologyEventBody::AttemptCharged { data } => Some((Some(data.key), data.reviews.len())),
+        TopologyEventBody::MergeVerificationCharged { data } => Some((None, data.reviews.len())),
+        _ => None,
+    };
+    events.iter().filter_map(charge).collect()
+}
+
+/// The last task's worker holds the one slot of its agent, and a first review waits for it: that
+/// of the first attempt, or, with a third task, that of the second candidate's verification.
+pub(super) fn a_shutdown_while_first_reviews_wait_for_a_slot_records_no_review() {
+    let charged = [(2, 1), (3, 2)].map(|(count, last)| {
+        let last = Some(TaskKey(last));
+        let names = ["alpha", "beta", "gamma"].into_iter().take(count);
+        let tasks: Vec<_> = names.map(WideTask::independent).collect();
+        let (tag, runner) = ("coordinator-queued-first-review", holding(&tasks, &[]));
+        let mut wide = Wide::started_with(tag, &tasks, 2, WidePlans::default(), runner);
+        let runner = Arc::clone(&wide.env.runner);
+        let review = |of: &InvocationId| matches!(role_of(of), Some(AttemptRole::ReviewPass(_)));
+        let mut held = None;
+        let mut scheduler = Scheduler::scripted(
+            &runner,
+            Box::new(|view: &Quiescent<'_>| {
+                if held.is_some() {
+                    return None;
+                }
+                // Reviews go last: the second attempt's is in line before the third worker.
+                let next = released(view, |of| worker(of) != last && !review(of))
+                    .or_else(|| released(view, |of| worker(of) != last));
+                next.or_else(|| {
+                    let workers: Vec<_> = view.invoking.iter().map(worker).collect();
+                    held = Some((workers, view.live.len(), verification_live(view)));
+                    assert!(view.injector.inject(ToCoordinator::Shutdown));
+                    Some(Release::Injected)
+                })
+            }),
+        );
+        let mut hooks = wide.env.hooks();
+        let one = crate::engine::topology::scaffold::SlotLimitsOf::Exactly(1, 1);
+        let (seams, pipelines) = (wide.env.seams(), wide.env.pipelines_limited(one));
+        wide.run
+            .run_concurrently(&seams, &pipelines, &mut hooks, Some(&mut scheduler))
+            .expect_err("the shutdown ends the command");
+        drop(scheduler);
+        let expected = Some((vec![last], 2, count == 3));
+        assert_eq!(held, expected, "the last worker runs, one review waits");
+        charges_of(&wide)
+    });
+    assert_eq!(
+        charged,
+        [vec![(Some(TaskKey(0)), 0)], Vec::new()],
+        "a review that never had a slot is no review of its attempt or its verification"
+    );
+}
+
+/// Asks the coordinator's thread for a review's re-ask. The first call it lets through.
+struct ReAsking {
+    first: InvocationId,
+    asked: std::sync::mpsc::Sender<(InvocationId, Reply)>,
+}
+
+impl crate::engine::topology::preflight::Registrar for ReAsking {
+    fn admit(
+        &self,
+        invocation: &InvocationId,
+        _: Option<(SlotPair, Standing)>,
+    ) -> Result<(), UpstrokeError> {
+        if *invocation == self.first {
+            return Ok(());
+        }
+        let (reply, answer) = oneshot::channel();
+        drop(self.asked.send((invocation.clone(), reply)));
+        answer.blocking_recv().expect("the reply")
+    }
+
+    fn ended(&self, _: &InvocationId, _: InvocationEnd) -> Result<(), UpstrokeError> {
+        Ok(())
+    }
+}
+
+/// Runs a review whose first reply is priced and holds no verdict, and asks the coordinator for
+/// its re-ask: at once, or, with `granted`, as the waiter that the holder's slot goes to. Says
+/// what is wrong unless the refusal ends the review as a cancelled one, with its first price told.
+fn a_re_ask_refused(
+    coordinator: &mut Coordinator<'_>,
+    (pipeline, key): (u64, u32),
+    granted: Option<&Waiting>,
+) -> Option<String> {
+    use crate::agent::AdapterSource;
+    use crate::engine::topology::attempt::ReviewPasses;
+    use crate::engine::topology::preflight::{Carried, Registering, Slots};
+    use crate::engine::topology::scaffold::{AGENT, AnsweringAdapter, ScaffoldAdapters, exited};
+
+    let pipeline = PipelineId(pipeline);
+    let of = AttemptIdentities::new(TaskKey(key), GenerationId(0), AttemptNumber(1));
+    let (pass, reask) = (of.review_pass(0, 0), of.review_reask(0, 0));
+    let standing = Standing::of(coordinator.run.fold(), &pass);
+    let cancel = coordinator.live[&pipeline].cancel.clone();
+    let (asked, asks) = std::sync::mpsc::channel();
+    let first = pass.clone();
+    let asking = ReAsking { first, asked };
+    let review = move || {
+        let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "re-ask")
+            .expect("a scratch tree");
+        let reply = |_: &_| Ok(exited(0, AnsweringAdapter::NO_VERDICT.to_owned()));
+        let runner = RecordingRunner::new().answering(Box::new(reply));
+        let carried = Carried::new(cancel, Vec::new());
+        let pool = None;
+        let slots = Slots::Pipeline { standing, pool };
+        let adapters = ScaffoldAdapters::pricing_what_is_printed(None, Some(PASS_COST));
+        let told = std::cell::RefCell::new(Vec::new());
+        let effort = crate::ir::Effort::High;
+        let ended = crate::engine::attempt::LegacyReviewPasses.run(
+            &crate::review::ReviewCx {
+                adapter: adapters.get(AGENT).expect("the reviewer's adapter"),
+                profile: crate::review::profile_for(AGENT, "opus", "review", effort),
+                lens: crate::review::Lens::Acceptance,
+                task: crate::review::ReviewSubject {
+                    title: "alpha",
+                    body: "",
+                    acceptance: &[],
+                },
+                diff: "",
+                artifacts: &[],
+                decisions: &[],
+                workspace: tree.path(),
+                settings_dir: tree.path(),
+                reviews_dir: tree.path(),
+                stem: "re-ask".to_owned(),
+                timeout: BOUND,
+                spent: Some(&|price| told.borrow_mut().push(price)),
+            },
+            &Registering::new(&runner, &asking, slots).carrying(&carried),
+            &crate::review::ReviewInvocations { pass, reask },
+        );
+        let (ended, told) = (format!("{ended:?}"), told.into_inner());
+        let right = told == [Some(PASS_COST)]
+            && ended.starts_with("Err(")
+            && ended.contains("cancelled before any process of it started");
+        (!right).then(|| format!("{told:?}, {ended}"))
+    };
+    std::thread::scope(|scope| {
+        let review = scope.spawn(review);
+        let (invocation, reply) = asks.recv_timeout(BOUND).expect("the re-ask registers");
+        let message = if let Some(ids) = granted {
+            let waiting = (pipeline, reply);
+            coordinator.replies.insert(ids.waiter.clone(), waiting);
+            ToCoordinator::Ended {
+                pipeline: PipelineId(3),
+                invocation: ids.holder.clone(),
+                end: InvocationEnd::Completed,
+            }
+        } else {
+            ToCoordinator::Admit {
+                pipeline,
+                invocation,
+                pair: None,
+                reply,
+            }
+        };
+        let handled = coordinator.handle(Origin::Pipeline, message);
+        handled.expect("the message is handled");
+        review.join().expect("the review returns")
+    })
+}
+
+/// The three places at which a coordinator that has not cancelled the pipeline yet refuses it.
+pub(super) fn a_re_ask_refused_before_its_pipeline_is_cancelled_is_a_cancelled_one() {
+    let wrong = [
+        ("re-ask-halted", Decline::Halting, (4, 3)),
+        ("re-ask-closed", Decline::UnderABudgetStop, (1, 0)),
+        ("re-ask-granted", Decline::Halting, (2, 2)),
+    ]
+    .map(|(tag, decline, of)| {
+        let refused = |coordinator: &mut Coordinator<'_>, ids: &Waiting| {
+            a_re_ask_refused(coordinator, of, (tag == "re-ask-granted").then_some(ids))
+        };
+        with_a_waiter_behind_a_decline(tag, decline, refused).found
+    });
+    assert_eq!(wrong, [None, None, None], "halted, closed, granted a slot");
+}
+
+/// Answers as the run's runner does, but a signal comes once a review is granted, and `refusing`,
+/// a runner of the product, is asked to start `program` for it.
+#[cfg(unix)]
+struct ASignalAtTheReview {
+    inner: Arc<RecordingRunner>,
+    refusing: Box<dyn Runner>,
+    program: &'static str,
+}
+
+#[cfg(unix)]
+impl Runner for ASignalAtTheReview {
+    fn run<'a>(
+        &'a self,
+        request: &'a crate::runner::RunnerRequest,
+        call: crate::runner::RunnerCall<'a>,
+    ) -> crate::runner::RunFuture<'a> {
+        if request.role != crate::runner::ExecutionRole::Review {
+            return self.inner.run(request, call);
+        }
+        crate::agent::proc::stop::alone::signal();
+        let cancellation = call.into_parts().cancellation;
+        Box::pin(async move {
+            let mut request = request.clone();
+            request.command = crate::runner::CommandSpec::new(self.program);
+            let call = crate::runner::RunnerCall::new(cancellation);
+            self.refusing.run(&request, call).await
+        })
+    }
+}
+
+/// The first review of an attempt or a verification had its slot when a signal came. The signal
+/// refuses its start, or the start fails for a reason of its own.
+#[cfg(unix)]
+pub(super) fn a_review_beside_a_signal() {
+    use crate::engine::topology::entry::container_runtime;
+    use crate::engine::topology::scaffold::{container_host, container_runner};
+    use crate::runner::container::container_name_for;
+    use crate::runner::container::runtime::{ContainerRuntime, RuntimeOp};
+
+    let Some(case) = crate::agent::proc::stop::alone::case() else {
+        return;
+    };
+    let its_own = case.ends_with("its own");
+    let tasks = [WideTask::independent("alpha")];
+    let (mut wide, recorded) = if case.contains("verification") {
+        let wide = stale_at_width_one("signal-at-a-verification", 1, unlimited());
+        (wide, Vec::new())
+    } else {
+        let runner = RecordingRunner::new().answering(wide_responder(&tasks, &[]));
+        let plans = WidePlans::default();
+        let wide = Wide::durable("signal-at-an-attempt", &tasks, 1, plans, runner);
+        (wide, vec![(Some(TaskKey(0)), usize::from(its_own))])
+    };
+    let refusing: Box<dyn Runner> = if case.starts_with("container") {
+        let identity = wide.env.identity(INC_1);
+        let docker: Box<dyn ContainerRuntime> = if its_own {
+            // Another image was started from, and the signal refuses the cleanup alone.
+            let review = AttemptIdentities::new(TaskKey(0), GenerationId(0), AttemptNumber(1));
+            let (key, run) = (&identity.repo_key, &identity.run_id);
+            let name = container_name_for(key, run, INC_1, &review.review_pass(0, 0));
+            let docker = container_host();
+            docker.substitute_reported_image_id(&name, "sha256:another");
+            let refusal = "`docker rm` could not be started: agent error: process launch \
+                           interrupted by a termination signal";
+            docker.set_docker_stderr(RuntimeOp::Remove, refusal);
+            Box::new(docker)
+        } else {
+            container_runtime::for_runner(&identity)
+        };
+        let poll = Duration::from_millis(2);
+        let base = &wide.env.fixture.base;
+        Box::new(container_runner(identity, base, docker, poll))
+    } else {
+        Box::new(crate::runner::host::HostRunner::new())
+    };
+    let runner = ASignalAtTheReview {
+        inner: Arc::clone(&wide.env.runner),
+        refusing,
+        program: if its_own { "no-such-program" } else { "true" },
+    };
+    let mut hooks = wide.env.hooks();
+    let ended = if case.starts_with("sequential") {
+        let seams = wide.env.seams_over(&runner);
+        format!("{:?}", wide.run.step(&seams, &mut hooks))
+    } else {
+        let (seams, none) = (wide.env.seams(), BTreeMap::new());
+        let pipelines = wide.env.pipelines_over(Arc::new(runner));
+        let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, none);
+        let ended = coordinator.drive(&crate::agent::proc::stop::listen(|| {}));
+        coordinator.join();
+        format!("{ended:?}")
+    };
+    assert_eq!(charges_of(&wide), recorded, "{case}: {ended}");
+    assert!(its_own || ended.starts_with("Err("), "{ended}");
+}

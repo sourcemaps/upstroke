@@ -24,6 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::error::UpstrokeError;
+
 /// The longest a terminating signal waits for a run's records.
 pub(crate) const RECORD_BOUND: Duration = Duration::from_secs(5);
 
@@ -37,6 +39,9 @@ const PARK_BOUND: Duration = RECORD_BOUND.saturating_add(Duration::from_secs(1))
 pub(super) const REPEAT_GRACE: Duration = Duration::from_millis(500);
 
 const POLL: Duration = Duration::from_millis(5);
+
+/// Why no process starts once a terminating signal is stored.
+pub(super) const LAUNCH_REFUSED: &str = "process launch interrupted by a termination signal";
 
 struct Listener {
     #[cfg(unix)]
@@ -141,6 +146,22 @@ pub(crate) fn requested() -> bool {
 #[cfg(not(unix))]
 pub(crate) fn requested() -> bool {
     false
+}
+
+/// Whether `error`, for which a runner started nothing, is a terminating signal's refusal of the
+/// launch. The container runner holds the refusal of its client as text, and after its cause it
+/// names what the cleanup could not do, which the signal may have refused as well: that part is
+/// not the cause.
+pub(crate) fn refused_the_launch(error: &UpstrokeError) -> bool {
+    match error {
+        UpstrokeError::Agent { message } => message == LAUNCH_REFUSED,
+        UpstrokeError::Refused { message } => {
+            let cause = message.split(". The cancel could not release").next();
+            let refusal = format!("could not be started: agent error: {LAUNCH_REFUSED}");
+            cause.is_some_and(|cause| cause.contains(&refusal))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a terminating signal came after the grace of an earlier one: closed (0) until the

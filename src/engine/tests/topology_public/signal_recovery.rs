@@ -517,7 +517,8 @@ fn charged_once(held: Held, signals: &[&str], number: i32) -> Duration {
     for _ in 0..600 {
         let holder = fs::read_to_string(held_pid(&repo))
             .ok()
-            .and_then(|pid| pid.trim().parse::<u32>().ok())
+            // The whole line: a part of the number could be another process's.
+            .and_then(|pid| pid.strip_suffix('\n')?.parse::<u32>().ok())
             .filter(|pid| process_exists(*pid));
         let stuck = held != Held::StuckPipeline || stuck_marker(&repo).exists();
         if let (true, Some(holder), Some(run_id)) = (stuck, holder, rundir::latest_run(&repo)) {
@@ -662,7 +663,7 @@ pub(super) fn run_a_signal_during_a_merge_check_keeps_the_price_its_first_reply_
 pub(super) fn run_a_signal_beside_a_stuck_pipeline_ends_the_process_at_its_bound() {
     let lived = charged_once(Held::StuckPipeline, &["TERM"], 15);
     assert!(
-        lived >= crate::agent::proc::stop::RECORD_BOUND,
+        lived >= Duration::from_millis(5_000),
         "the process waits out its bound for the pipeline that never returns: {lived:?}"
     );
 }

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::agent::ProcessOutput;
-use crate::error::UpstrokeError;
+use crate::agent::proc::stop;
+use crate::error::{ProcessFate, UpstrokeError};
 use crate::runner::{
     Cancellation, InvocationId, RunFuture, Runner, RunnerCall, RunnerError, RunnerRequest,
 };
@@ -163,7 +164,7 @@ impl<R: Registrar + ?Sized> Runner for Registering<'_, R> {
                 None => call,
             };
             let outcome = self.inner.run(request, call).await;
-            self.settle(request, outcome)
+            self.settle(request, outcome.map_err(|failure| self.stopped(failure)))
         })
     }
 
@@ -214,7 +215,27 @@ impl<R: Registrar + ?Sized> Registering<'_, R> {
         };
         self.registrar
             .admit(&request.invocation, slots)
-            .map_err(refused)
+            .map_err(|error| match self.carried {
+                Some(carried) if carried.cancellation.is_cancelled() => {
+                    RunnerError::cancelled(&request.invocation, ProcessFate::NeverStarted)
+                }
+                _ => refused(error),
+            })
+    }
+
+    /// `failure`, as a cancellation if a terminating signal refused the start of a pipeline's
+    /// call. Any other failure stays what it is, whether or not a signal is pending.
+    fn stopped(&self, failure: RunnerError) -> RunnerError {
+        if self.carried.is_none()
+            || failure.is_cancelled()
+            || failure.fate != ProcessFate::NeverStarted
+            || !stop::refused_the_launch(&failure.source)
+        {
+            return failure;
+        }
+        let mut cancelled = RunnerError::cancelled(&failure.invocation, failure.fate);
+        cancelled.source = failure.source;
+        cancelled
     }
 
     fn settle(

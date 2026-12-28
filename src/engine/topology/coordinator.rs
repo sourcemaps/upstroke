@@ -202,12 +202,12 @@ impl TopologyRun {
 // publishes, appends and spawns nothing further whatever it does with the error.
 // The appends made past the stop are O14(b)'s record of the review passes a
 // verification charged, which an integration's recording point leaves to
-// `finish`, and the record of each kept attempt's charge: `finish` makes them in
-// that order after its last receive, and after each receive once a terminating
-// signal is requested, every transition having returned and before anything
-// settles or closes, with the stop lifted for each append alone. A wait that
-// begins with an interrupt recorded does not wait. The run reopens when the
-// coordinator is gone.
+// `finish`, and the record of each kept attempt's charge, in that order. While a
+// terminating signal is requested, `finish` makes them on entry and after each
+// receive, and in every case once more after its last receive, before anything
+// settles or closes. Every transition has returned by then, and the stop is
+// lifted for each append alone. A wait that begins with an interrupt recorded
+// does not wait. The run reopens when the coordinator is gone.
 //
 // A signal that ends the process (`agent::proc::stop`) is a shutdown the signal
 // monitor asks for before it kills the agents. The handler stores the signal

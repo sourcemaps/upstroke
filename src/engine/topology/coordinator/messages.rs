@@ -1,5 +1,14 @@
 use super::*;
 
+/// Refuses a request of a pipeline that receives no more grants. The pipeline's own cancellation
+/// comes before the reply, so that the pipeline reads why its request was refused.
+fn refuse(live: Option<&Live>, invocation: &InvocationId, reply: Reply) {
+    if let Some(live) = live {
+        live.cancel.cancel();
+    }
+    let _ = reply.send(Err(cancelled(invocation)));
+}
+
 impl Coordinator<'_> {
     pub(super) fn next_message(&mut self) -> Result<(Origin, ToCoordinator), UpstrokeError> {
         if let Some(deferred) = self.deferred.pop_front() {
@@ -320,14 +329,14 @@ impl Coordinator<'_> {
                 pipeline.0
             )),
             Some(live) if live.cancelled || self.interrupted() => {
-                let _ = reply.send(Err(cancelled(&invocation)));
+                refuse(Some(live), &invocation, reply);
                 if origin == Origin::Pipeline {
                     self.set_busy(pipeline, Busy::Running);
                 }
                 return;
             }
             Some(live) if live.identity.owns(&invocation) && !live.identity.open_in(self.run) => {
-                let _ = reply.send(Err(cancelled(&invocation)));
+                refuse(Some(live), &invocation, reply);
                 self.set_busy(pipeline, Busy::Running);
                 return;
             }
@@ -415,7 +424,7 @@ impl Coordinator<'_> {
                 continue;
             };
             if !self.receives(pipeline) {
-                let _ = reply.send(Err(cancelled(&invocation)));
+                refuse(self.live.get(&pipeline), &invocation, reply);
                 self.set_busy(pipeline, Busy::Running);
                 self.run.warn(format!(
                     "the broker granted `{invocation}` to pipeline {}, which is cancelled, serves \

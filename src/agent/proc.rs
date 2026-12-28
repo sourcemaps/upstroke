@@ -1995,7 +1995,7 @@ mod termination {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if locked.terminating || PENDING_TERMINATION.load(Ordering::SeqCst) != 0 {
                 return Err(UpstrokeError::Agent {
-                    message: "process launch interrupted by a termination signal".to_owned(),
+                    message: super::stop::LAUNCH_REFUSED.to_owned(),
                 });
             }
             if !locked.suspending && locked.spawning == 0 {

@@ -811,34 +811,40 @@ generation and number, and holds `cost_usd`, the price the attempt's worker repo
 the review passes the attempt was charged, in order, in the `Vec<ReviewRecord>` shape an attempt's
 own record carries them in. They are the passes that had returned and, last, a pass that was still
 running, if one of its processes had returned. That last pass is recorded as unavailable, with the
-price known so far. A price nobody reported is `null`, and so is a reported one that is negative
-or not finite. An `attempt_finished` or a `candidate_prepared` carries the same spend, so a process
-appends this record only for an attempt that ends with neither in the log: its own error or its
-pipeline's panic, a settlement that failed before its append, or its cancellation by a halt, a
-shutdown, an invocation left unresolved or any other error that ends the command. An attempt with
-neither a known worker's price nor a charged pass gets no record. The sequential driver, which runs
-where the adapter source cannot be shared between threads, appends the record before its step
-returns the attempt's error. The concurrent driver, which runs everywhere else and at every
-`max_parallel`, one included, appends its records as the command ends: once every pipeline has
-ended, after the record of an open verification's passes if there is one, in the order the attempts'
-completions arrived, and before a halt's closure settles anything.
+price known so far. A reviewer invocation cancelled before it starts, whether it was waiting for a
+slot or a signal refused its launch, adds neither a charge nor a review to `attempt_charged` or
+`merge_verification_charged`, and if an earlier invocation of that pass returned, the record keeps
+the pass once as unavailable at its known price so far. A price nobody reported is `null`, and so is
+a reported one that is negative or not finite. An `attempt_finished` or a `candidate_prepared`
+carries the same spend, so a process appends this record only for an attempt that ends with neither
+in the log: its own error or its pipeline's panic, a settlement that failed before its append, or
+its cancellation by a halt, a shutdown, an invocation left unresolved or any other error that ends
+the command. An attempt with neither a known worker's price nor a charged pass gets no record. The
+sequential driver, which runs where the adapter source cannot be shared between threads, appends the
+record before its step returns the attempt's error. The concurrent driver, which runs everywhere
+else and at every `max_parallel`, one included, appends its records as the command ends: once every
+pipeline has ended, after the record of an open verification's passes if there is one, in the order
+the attempts' completions arrived, and before a halt's closure settles anything.
 
 A signal that ends the process on Unix (SIGINT, SIGTERM, SIGHUP or SIGQUIT) is a shutdown for the
 concurrent driver, and the one case in which its records do not wait for every pipeline. The signal
 monitor asks the coordinator to shut down, then kills the agents, then waits until the records are
 written, and then ends the process by the same signal. The coordinator reads the signal before it
 acts on a message, so a worker, a gate or a reviewer that the monitor killed is never settled as a
-failure. From the signal on, no agent, gate or reviewer starts. A step that is under way ends, or
-stops before its next change to a worktree or a ref, and what it has already recorded stands. A
-halt whose closure has not begun is left to the next resume. The process may end before its last
-pipeline returns, so each record is appended as its completion arrives, and an attempt's record can
-stand before that of an open verification's passes; the fold takes both orders. The wait ends at
-most five seconds after the monitor saw the signal. It runs on the monitor's own thread, so a
-pipeline that does not return, a held lock or a full disk cannot extend it, and what is not in the
-log by then stays unknown spend. A second signal ends the wait at once, unless it comes in the
-first half second, when it is taken for a copy of the first, because a terminal or a wrapper can
-send one request twice. A coordinator at rest, waiting for an answer or for a limit to reset, has
-nothing to record, and the process ends at once. The sequential driver records nothing at a signal.
+failure. After the signal is recorded, an agent, gate or reviewer can still start only if its launch
+already passed the process supervisor's admission check, and the monitor waits for such a launch to
+register or fail before killing the registered groups, even if five seconds elapse or a qualifying
+second signal arrives. A step that is under way ends, or stops before its next change to a worktree
+or a ref, and what it has already recorded stands. A halt whose closure has not begun is left to the
+next resume. The process may end before its last pipeline returns, so each record is appended as its
+completion arrives, and an attempt's record can stand before that of an open verification's passes;
+the fold takes both orders. The wait ends at most five seconds after the monitor saw the signal. It
+runs on the monitor's own thread, so a pipeline that does not return, a held lock or a full disk
+cannot extend it, and what is not in the log by then stays unknown spend. A second signal ends the
+wait at once, unless it comes in the first half second, when it is taken for a copy of the first,
+because a terminal or a wrapper can send one request twice. A coordinator at rest, waiting for an
+answer or for a limit to reset, has nothing to record, and the process ends at once. The sequential
+driver records nothing at a signal.
 
 The fold admits the record only for the attempt in flight in its task's open generation. It refuses
 one with neither a price nor a pass, one with a price, the worker's or a pass's, that is negative or

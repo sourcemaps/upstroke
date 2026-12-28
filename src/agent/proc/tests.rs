@@ -3600,45 +3600,45 @@ fn a_lost_group_settles_unresolved_even_when_the_leader_reaps_cleanly() {
 #[cfg(unix)]
 #[test]
 fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
-    let begun = Instant::now();
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    const SECOND: Duration = Duration::from_secs(1);
     let listeners = stop::Listeners::new();
-    let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let counting = || {
-        let asked = Arc::clone(&asked);
-        move || {
-            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    };
-    let asks = || asked.load(std::sync::atomic::Ordering::SeqCst);
-    let first = listeners.listen(counting());
-    let second = listeners.listen(counting());
-
-    let signalled = listeners.ask();
-    assert_eq!(asks(), 2, "each listener is asked once");
-    let ended = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            signalled.wait(&stop::Repeats::new());
-            ended.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        first.owes(false);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(
-            !ended.load(std::sync::atomic::Ordering::SeqCst),
-            "the second listener still owes its record"
-        );
-        drop(second);
+    let asked = [0, 0].map(|none| Arc::new(AtomicU32::new(none)));
+    let asks = || asked.each_ref().map(|asked| asked.load(SeqCst));
+    let both = asked.each_ref().map(|asked| {
+        let asked = Arc::clone(asked);
+        listeners.listen(move || {
+            asked.fetch_add(1, SeqCst);
+        })
     });
-    let waited = begun.elapsed();
-    assert!(
-        waited < stop::RECORD_BOUND,
-        "the wait ends with the last record, not at its bound: {waited:?}"
-    );
+    // How long a stop waits, by a clock that moves only while it rests.
+    let waited = |tick: &dyn Fn(Duration)| {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let stop = listeners.ask_with(|pause| {
+            now.set(now.get() + pause);
+            tick(now.get());
+            now.get()
+        });
+        stop.wait(&stop::Repeats::new());
+        now.get()
+    };
+    for (last, other) in [(0, 1), (1, 0)] {
+        both[other].owes(false);
+        let ended = waited(&|now| both[last].owes(now < SECOND));
+        assert_eq!(ended, SECOND, "the wait ends with the record of {last}");
+    }
+    assert_eq!(asks(), [2, 2], "each stop asks each listener once");
 
-    first.owes(true);
-    drop(first);
-    listeners.ask().wait(&stop::Repeats::new());
-    assert_eq!(asks(), 2, "a listener that is gone is not asked");
+    let [first, second] = both;
+    second.owes(true);
+    assert_eq!(waited(&|_| {}), Duration::from_millis(5_000), "the bound");
+    let gone = std::cell::Cell::new(Some(second));
+    let ended = waited(&|now| drop((now >= SECOND).then(|| gone.take())));
+    assert_eq!(ended, SECOND, "a listener that is gone owes no record");
+    first.owes(false);
+    assert_eq!(waited(&|_| {}), Duration::ZERO);
+    assert_eq!(asks(), [5, 4], "a listener that is gone is not asked");
 }
 
 #[cfg(unix)]

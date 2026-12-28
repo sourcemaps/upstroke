@@ -87,8 +87,11 @@ pub(super) fn run_a_failed_append_of_the_cancelled_verifications_terminal_resume
         let run_id = wide.run.fold().started().expect("started").run_id.clone();
         let pin = crate::engine::topology::integrate::prepared_pin_ref(&run_id, SequenceId(1));
         let runner = std::sync::Arc::clone(&wide.env.runner);
+        let review = SequenceIdentities::new(SequenceId(1)).review_pass(0, 0);
         let mut scheduler = cancelling(&runner, sibling_parked_on, move |view| {
-            armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The decline comes once the review has run: only a review that ran is charged.
+            let ran = view.invoking.contains(&review);
+            armed.fetch_or(ran, std::sync::atomic::Ordering::SeqCst);
             released(view, |invocation| {
                 matches!(invocation, InvocationId::Sequence { .. })
             })
