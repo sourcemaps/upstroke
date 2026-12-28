@@ -18,6 +18,11 @@ bash .github/scripts/test-docs-consistency.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
+The full test command MUST pass locally once per pull request, on the head that first goes to its
+final review. The other eight, and the tests of the changed area, MUST pass before every push. A
+head that moves after the local full run relies on CI's full matrix and the merge queue
+(`MAINTAINING.md` step 3).
+
 CI splits the nine across jobs on every push to `master`, every merge-queue entry, and every
 full-matrix pull request: `classify` inspects the diff first; `lint` runs rustfmt, Clippy
 and the five Bash gates; `build-tests-linux`, `build-tests-macos`, and `build-tests-windows`

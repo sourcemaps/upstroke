@@ -17,6 +17,10 @@
 //!   Appending would make a repository's gate list depend on a file outside
 //!   it, with no way for the repository to take one away.
 //!
+//! One thing a repository cannot win: a container the machine-level file sets
+//! up. A repository may repeat that container's mounts and credential volumes,
+//! or drop its mounts, not add to them or change them.
+//!
 //! Everything here is a pure function over parsed values.
 
 #![forbid(
@@ -27,7 +31,7 @@
 
 use std::path::Path;
 
-use super::bounded_name;
+use super::{RunnerKind, RunnerSelection, bounded_name};
 use crate::error::UpstrokeError;
 
 /// `over` laid on `base`: tables merge, everything else replaces.
@@ -126,6 +130,47 @@ pub(super) fn beneath(error: UpstrokeError, machine: &Path) -> UpstrokeError {
         },
         other => other,
     }
+}
+
+/// Refuses a merged runner that widens the container the machine-level file
+/// sets up.
+///
+/// A mount names a folder of the user's and a credential volume a signed-in
+/// account, so only the user's own file may add or change one. Where that file
+/// sets up no container, there is nothing to widen.
+pub(super) fn refuse_widened_container(
+    machine: &RunnerSelection,
+    merged: &RunnerSelection,
+    machine_path: &Path,
+    repo_path: &Path,
+) -> Result<(), UpstrokeError> {
+    if machine.kind != RunnerKind::Container {
+        return Ok(());
+    }
+    let key = if merged
+        .mounts
+        .iter()
+        .any(|mount| !machine.mounts.contains(mount))
+    {
+        "mounts"
+    } else if merged
+        .credential_volumes
+        .iter()
+        .any(|(agent, volume)| machine.credential_volumes.get(agent) != Some(volume))
+    {
+        "credential_volumes"
+    } else {
+        return Ok(());
+    };
+    Err(UpstrokeError::Config {
+        path: repo_path.to_path_buf(),
+        message: format!(
+            "`[runner] {key}` adds to or changes the container that the machine-level settings in \
+             {} set up; a repository may repeat what they give it, not widen it. Make the change \
+             in that file, or take it out of this one",
+            machine_path.display()
+        ),
+    })
 }
 
 #[cfg(test)]

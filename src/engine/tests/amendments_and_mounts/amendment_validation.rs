@@ -98,7 +98,7 @@ pub(super) fn run_an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_
     };
     let refused_as_not_schema_4 = |said: &str| {
         said.contains("an amendment is a record of a schema-4 run's log")
-            && said.contains("Nothing was locked, appended or dispatched")
+            && said.contains("No lock is held, and nothing was appended or dispatched")
     };
     let record = PlanAmended {
         amendment: AmendmentId("a-fedcba9876543210fedcba9876543210".to_owned()),

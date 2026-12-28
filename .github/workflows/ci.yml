@@ -239,7 +239,23 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
           rm -f "$archive"
 
+      # The first try may stall or fail, so it has a limit of its own and one
+      # second try. The action has also ended as a success with half a file;
+      # it sets `download-path` only after the whole download, so the condition
+      # reads both. The second try replaces what the first left, and its failure
+      # fails the job.
       - name: Download test archive
+        id: download
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-linux
+          path: ${{ runner.temp }}
+
+      - name: Download test archive, second try
+        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''
+        timeout-minutes: 3
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: upstroke-tests-linux
@@ -395,7 +411,19 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
           rm -f "$archive"
 
+      # As in `test-linux`: a limit for each try, and one second try.
       - name: Download test archive
+        id: download
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-macos
+          path: ${{ runner.temp }}
+
+      - name: Download test archive, second try
+        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''
+        timeout-minutes: 3
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: upstroke-tests-macos
@@ -577,7 +605,19 @@ jobs:
           Expand-Archive -Path $archive -DestinationPath $dir -Force
           Remove-Item -Force $archive
 
+      # As in `test-linux`: a limit for each try, and one second try.
       - name: Download test archive
+        id: download
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-windows
+          path: ${{ runner.temp }}
+
+      - name: Download test archive, second try
+        if: steps.download.outcome != 'success' || steps.download.outputs.download-path == ''
+        timeout-minutes: 3
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: upstroke-tests-windows

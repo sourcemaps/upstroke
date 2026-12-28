@@ -1019,3 +1019,163 @@ fn a_capacity_section_refuses_an_unknown_scope_and_an_unknown_key() {
         );
     }
 }
+
+const USERS_CONTAINER: &str = r#"[runner]
+kind = "container"
+image = "upstroke-dev:1"
+credential_volumes = { claude-code = "users-login" }
+mounts = [{ source = "/srv/data", target = "/data" }]
+"#;
+
+fn refused_for_widening(tag: &str, repo: &str, key: &str, value: &str) {
+    let layers = Layers::new(tag, Some(USERS_CONTAINER), Some(repo));
+    let mut warnings = Vec::new();
+    let error = layers
+        .load(&mut warnings)
+        .expect_err("a repository cannot widen the user's container");
+    let UpstrokeError::Config { path, message } = &error else {
+        panic!("a config error: {error}");
+    };
+    assert_eq!(path, &layers.repo_file());
+    assert!(
+        message.contains(&format!("`[runner] {key}`")),
+        "the refusal names the key: {message}"
+    );
+    assert!(
+        message.contains(&layers.machine_file().display().to_string()),
+        "the refusal names the user's file: {message}"
+    );
+    assert!(
+        !message.contains(value),
+        "the refusal does not repeat the value: {message}"
+    );
+}
+
+#[test]
+fn a_repository_cannot_add_a_mount_to_the_users_container() {
+    refused_for_widening(
+        "config-widen-mount-added",
+        r#"[runner]
+mounts = [
+    { source = "/srv/data", target = "/data" },
+    { source = "/srv/other-folder", target = "/other" },
+]
+"#,
+        "mounts",
+        "other-folder",
+    );
+}
+
+#[test]
+fn a_repository_cannot_make_a_mount_of_the_users_container_writable() {
+    refused_for_widening(
+        "config-widen-mount-writable",
+        r#"[runner]
+mounts = [{ source = "/srv/data", target = "/data", read_only = false }]
+"#,
+        "mounts",
+        "/srv/data",
+    );
+}
+
+#[test]
+fn a_repository_cannot_add_or_change_a_credential_volume_of_the_users_container() {
+    for (tag, agent) in [
+        ("config-widen-volume-added", "codex"),
+        ("config-widen-volume-changed", "claude-code"),
+    ] {
+        refused_for_widening(
+            tag,
+            &format!("[runner.credential_volumes]\n{agent} = \"other-login\"\n"),
+            "credential_volumes",
+            "other-login",
+        );
+    }
+}
+
+#[test]
+fn a_repository_may_repeat_what_the_users_container_has() {
+    let layers = Layers::new(
+        "config-widen-repeated",
+        Some(USERS_CONTAINER),
+        Some(USERS_CONTAINER),
+    );
+    let mut warnings = Vec::new();
+    let cfg = layers
+        .load(&mut warnings)
+        .expect("a repeated container widens nothing");
+    assert_eq!(cfg.runner.mounts.len(), 1);
+    assert_eq!(cfg.runner.credential_volumes.len(), 1);
+}
+
+#[test]
+fn a_repository_may_drop_the_mounts_of_the_users_container() {
+    let layers = Layers::new(
+        "config-widen-dropped",
+        Some(USERS_CONTAINER),
+        Some("[runner]\nmounts = []\n"),
+    );
+    let mut warnings = Vec::new();
+    let cfg = layers
+        .load(&mut warnings)
+        .expect("a container with fewer mounts is not wider");
+    assert_eq!(cfg.runner.kind, RunnerKind::Container);
+    assert!(cfg.runner.mounts.is_empty(), "{:?}", cfg.runner.mounts);
+}
+
+#[test]
+fn a_repository_may_name_its_own_image_for_the_users_container() {
+    let layers = Layers::new(
+        "config-widen-image",
+        Some(USERS_CONTAINER),
+        Some("[runner]\nimage = \"repository-tools:2\"\n"),
+    );
+    let mut warnings = Vec::new();
+    let cfg = layers
+        .load(&mut warnings)
+        .expect("an image is the repository's to name");
+    assert_eq!(cfg.runner.image.as_deref(), Some("repository-tools:2"));
+    assert_eq!(
+        cfg.runner.mounts,
+        vec![RunnerMount {
+            source: PathBuf::from("/srv/data"),
+            target: "/data".to_owned(),
+            read_only: true,
+        }],
+        "the user's mount stays"
+    );
+}
+
+#[test]
+fn a_container_only_the_repository_sets_up_keeps_its_mounts() {
+    let layers = Layers::new(
+        "config-widen-repository-only",
+        Some("[engine]\nmax_parallel = 2\n"),
+        Some(USERS_CONTAINER),
+    );
+    let mut warnings = Vec::new();
+    let cfg = layers
+        .load(&mut warnings)
+        .expect("the user's file sets up no container to widen");
+    assert_eq!(cfg.runner.mounts.len(), 1);
+    assert_eq!(cfg.runner.credential_volumes.len(), 1);
+}
+
+#[test]
+fn a_resume_is_not_refused_for_mounts_the_repository_adds_today() {
+    let layers = Layers::new(
+        "config-widen-resume",
+        Some(USERS_CONTAINER),
+        Some("[runner]\nmounts = [{ source = \"/srv/other-folder\", target = \"/other\" }]\n"),
+    );
+    let mut warnings = Vec::new();
+    load_with(
+        None,
+        &layers.repo,
+        Some(&layers.machine_dir.join("pools.toml")),
+        &|_| true,
+        EngineLimits::TopologyResume,
+        &mut warnings,
+    )
+    .expect("a resume runs with the runner its run recorded");
+}

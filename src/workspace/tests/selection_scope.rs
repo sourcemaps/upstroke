@@ -1021,6 +1021,63 @@ fn undecodable_scope_helper() {
 }
 
 #[cfg(unix)]
+const NO_HOME_TREE: &str = "UPSTROKE_NO_HOME_TREE";
+
+/// Without a home folder, neither the folder for temporary files nor one in the checkout stands
+/// in for the private root a caller left out.
+#[cfg(unix)]
+#[test]
+fn write_capable_library_defaults_refuse_without_an_absolute_home() {
+    for home in ["", "relative"].map(OsStr::new) {
+        let tree = scratch("no-home-defaults");
+        selection_repository(&tree.path().join("repo"), &[("README.md", "readme\n")]);
+        let temporary = tree.path().join("tmp");
+        test_fixture::create_dir(&temporary).expect("the folder for temporary files");
+        let ended = crate::agent::proc::test_support::run_test_isolated(
+            "workspace::tests::selection_scope::no_home_defaults_child",
+            &[
+                ("HOME", home),
+                ("TMPDIR", temporary.as_os_str()),
+                (NO_HOME_TREE, tree.path().as_os_str()),
+            ],
+            Duration::from_secs(120),
+        );
+        let passed = ended.status.is_some_and(|status| status.success());
+        assert!(passed && ended.stdout.contains("1 passed"), "{ended}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn no_home_defaults_child() {
+    let Some(tree) = env::var_os(NO_HOME_TREE).map(PathBuf::from) else {
+        return;
+    };
+    let repo = tree.join("repo");
+    env::set_current_dir(&repo).expect("the checkout is the working folder");
+    let ws = Workspace::open(&repo).expect("open the checkout");
+    let answers = [
+        crate::rundir::RunPaths::new(&repo, "01KZTPR7B00000000000000003").map(|_| ()),
+        test_fixture::recorded_objects_scope(&ws, None).map(|_| ()),
+    ];
+    assert_eq!(
+        answers.map(|answer| answer.expect_err("no home folder is set").to_string()),
+        [
+            "RunPaths::new needs HOME (on Windows USERPROFILE) to hold an absolute path; call \
+             RunPaths::with_private_root to choose one explicitly",
+            "recorded_objects_scope(None) needs HOME (on Windows USERPROFILE) to hold an absolute \
+             path; pass Some(private_root) explicitly. Nothing was written",
+        ]
+    );
+    for made in ["tmp/upstroke", "repo/relative", "repo/.upstroke"] {
+        assert!(!tree.join(made).exists(), "the refused calls made {made}");
+    }
+    test_fixture::recorded_objects_scope(&ws, Some(&tree.join("private")))
+        .expect("the control: a private root that is given needs no home folder");
+}
+
+#[cfg(unix)]
 #[test]
 fn a_work_tree_the_engine_made_reads_the_runs_common_dir_under_a_relative_common_dir() {
     let tree = scratch("relative-common-slot");

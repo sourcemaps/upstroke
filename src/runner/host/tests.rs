@@ -3834,7 +3834,7 @@ fn production_control() {
             include_str!("../../engine/coordinator.rs"),
             "fn run_harness(",
         ),
-        (include_str!("../../engine/resume.rs"), "fn resume_harness("),
+        (include_str!("../../engine/resume.rs"), "fn resume_from("),
     ];
     // Each conductor's body, to the first `}` that closes an item at column 0: since
     // PR12 the legacy construction follows the schema-4 dispatch in the same body,

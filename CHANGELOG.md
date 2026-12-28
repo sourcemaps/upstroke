@@ -9,6 +9,8 @@
 - `upstroke connect` now lists a Codex login by API key as `api-key`. Earlier versions listed it as
   `subscription-window`. If you sign Codex in with an API key and your pools file has the old label,
   change that pool's `kind` to `api-key` and restart the capacity handler.
+- A release run now builds everything from scratch instead of starting from a build cache kept
+  between runs. It publishes only the five archives it built for that release.
 - A Codex attempt, fresh or resumed, now names its sandbox, the approval policy `never` and its
   checkout as untrusted, and offers the model no skills, your own included. A resumed attempt used
   to take its sandbox from Codex's configuration, and a repository the user's Codex trusts could
@@ -190,6 +192,14 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
+  new run. A repository can commit such a run, and its resume wrote and deleted files where the
+  run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that
+  `status` may name for it is refused. Other entries of this section that speak of resuming such a
+  run are about builds before this change.
+- A clean committed log opens for append without overwrite access. Resume proves the cutting handle
+  before trimming a torn tail and compares the synced bytes through the append handle and the public
+  name.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
@@ -327,6 +337,11 @@
 - `[runner] mounts` now takes effect on Unix and Windows, as part of the run's recorded execution
   identity; a config accepted while mounts were inert may now be refused. On Windows a source must
   be on a drive letter, and a link, junction or other reparse point is refused.
+- If your own `~/.upstroke/upstroke.toml` sets up a container, a repository's `upstroke.toml` can no
+  longer add a mount or a credential volume to it, or change one: a new run is refused, and the
+  message names both files and the key. Before, the repository's mounts simply took the place of
+  yours. The repository may still repeat or drop your mounts and name another image. If a repository
+  of yours needs a mount, add it to your own file. A resumed run keeps what it started with.
 - A decline, or a lineage member's failed settlement, meeting an open verification of its lineage
   now cancels it instead of releasing it, ending in `merge_verification_interrupted` (INV-07, L13).
 - A schema-4 integration verification that ends with no terminal carrying the review passes it paid
@@ -351,6 +366,27 @@
   requires `upstroke-ci` and `upstroke-pr-policy` only; the review obligation stands (2026-08-23).
 - Renamed project from `tactus` to `upstroke`. Binary, crate, env-var prefix (`UPSTROKE_*`), user
   directory (`~/.upstroke`) and run directory (`.upstroke/`) all change; no aliases.
+- `upstroke run` and `upstroke resume` now need a home folder: `HOME`, on Windows `USERPROFILE`,
+  must hold an absolute path. With neither set, they kept a run's worktrees and logs in `upstroke`
+  under the system's temporary folder, which on a shared machine another local user can create
+  first. `upstroke resume` also goes on only when the folder the run recorded is the one today's
+  home folder gives, so a run started under another home folder needs that one set. A run started
+  without a home folder cannot be resumed; start it again.
+- An empty or relative home folder no longer counts. `HOME`, on Windows `USERPROFILE`, still
+  decides whenever it is set, and the other of the two only when it isn't. Upstroke used to look
+  for `.upstroke` in the current directory then, and could take a repository's files for your own
+  pools file and machine settings. A command that needs the home folder, such as `upstroke connect`
+  without `--pools` or `upstroke capacity serve` without `--dir`, now refuses without a home
+  folder.
+- For users of the library: given no private root, `engine::resume_with` and
+  `engine::resume_harness` now also go on only in the folder today's home folder gives. They used
+  to go on wherever the run's log says. An explicit private root must match the recorded root as
+  supplied or after resolving the supplied path. Library callers now receive an error from
+  `RunPaths::new` and `Workspace::recorded_objects_scope(None)` when no absolute home exists; use
+  the explicit-root forms. Configured container mounts also refuse when the default host credential
+  exclusions cannot be established.
+- `upstroke plan --dry-run` and `upstroke status` no longer look in that temporary folder when no
+  home folder is set.
 - `upstroke export-decisions <run-id>`: a local, read-only JSONL/CSV projection of a finished run's
   plan and attempt log (`DESIGN.md` §25).
 - `upstroke skill install --agent <agent>` writes the skill that ships with Upstroke into the skill
@@ -358,6 +394,19 @@
   it is installed, and `upstroke skill uninstall --agent <agent>` deletes it. Nothing is installed
   unless you ask, and a copy that differs from the built-in text is replaced or deleted only with
   `--force`.
+- `upstroke validate`, `upstroke run --dry-run`, `upstroke capacity`, `upstroke capacity --refresh`
+  and `upstroke connect` now show control characters from a plan, a settings file, a run's log, an
+  agent program or a provider as text, as `upstroke status` does. Such text can no longer add a line
+  to a report, change its colors or clear the screen: a line feed, carriage return or tab is printed
+  as a space, and any other control character as its `\u{..}` escape. In the library,
+  `validate::Report`'s `capacity` and the `id` and `deps` of `validate::Row` now hold this text as
+  it is shown. When `upstroke connect` refuses to overwrite your pools file, the text it proposes
+  shows a tab or carriage return as an escape too; an agent's notes keep their line breaks, and
+  every other control character in them stays a space. The files these commands write are unchanged.
+  `upstroke export-decisions` prints its warnings the same way, and its JSON, the JSON columns of
+  its CSV included, now has U+007F to U+009F as `\u00XX` escapes, which give a JSON reader the same
+  values. When its CSV goes to a terminal, each control character of a cell is shown as an escape;
+  in a file or a pipe only the JSON columns change.
 
 ## 0.1.0 — 2026-08-10
 

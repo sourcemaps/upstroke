@@ -148,6 +148,49 @@ disallowed-methods = [
     { path = "windows_sys::Win32::System::JobObjects::SetInformationJobObject", reason = "UPSTROKE-EFFECT R22: kill-on-close is set here" },
     { path = "windows_sys::Win32::System::JobObjects::TerminateJobObject", reason = "UPSTROKE-EFFECT R22: kills a whole job" },
 
+    # -- windows_sys: the named-pipe transport -------------------------------
+    # The raw Win32 calls that create, connect, wait on or talk through a named
+    # pipe, register a process-wide console handler, or create a directory.
+    # Their one permitted caller is `upstroke::capacity_serve::win_pipe`, the
+    # Windows transport of `capacity serve` (design §18), under the module allow
+    # its funnel row in `effects/allowlist.toml` records; every other module
+    # reaches the pipe through that module's wrappers, which are denied below.
+    # Seven are calls the transport never makes, denied so that no module starts
+    # to: the A forms take their name in another encoding, `DisconnectNamedPipe`
+    # throws away the bytes the peer has not read, and `CallNamedPipeW`,
+    # `TransactNamedPipe` and `ImpersonateNamedPipeClient` are not part of this
+    # transport. Like the entries above, these resolve only where windows_sys is
+    # linked: the msvc-target clippy run enforces them, and `effects::tests::
+    # socket_denials_refuse_types_and_constructors` proves each refusal on Windows.
+    #
+    # Five calls that a pipe is used with are deliberately absent: `CreatePipe`,
+    # `CreateFileW`, `ReadFile`, `SetNamedPipeHandleState` and `WriteFile`. All
+    # five are effects that are not denied: their
+    # `[[windows_sys.undenied_effect]]` rows in `effects/wrappers.toml` say why,
+    # and hold the files that may name them.
+    #
+    # A denial says nothing in a module whose allow covers this lint. There the
+    # `[windows_sys]` table of `effects/wrappers.toml` holds: it has a row for
+    # each function denied under `windows_sys::`, here and above, and the row's
+    # `files` are the source files that may name the function. `effects::tests::
+    # every_windows_sys_item_the_tree_names_is_classified_and_the_effects_are_denied`
+    # fails on a file that names one and is not in its row, and on a file in the
+    # row that no longer names it. What that comparison cannot see is listed in
+    # `effects/wrappers.toml`, above the `[windows_sys]` table and after the
+    # words "These limits stay".
+    { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeW", reason = "UPSTROKE-EFFECT: creates an instance of a named pipe, a server end any local process can open by its name; only upstroke::capacity_serve::win_pipe may call it" },
+    { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeA", reason = "UPSTROKE-EFFECT: creates an instance of a named pipe whose name is in the ANSI code page; only upstroke::capacity_serve::win_pipe may call it, and it names its pipe in UTF-16" },
+    { path = "windows_sys::Win32::System::Pipes::ConnectNamedPipe", reason = "UPSTROKE-EFFECT: waits for a client to open a pipe instance and connects the server end to it; only upstroke::capacity_serve::win_pipe may call it" },
+    { path = "windows_sys::Win32::System::Pipes::DisconnectNamedPipe", reason = "UPSTROKE-EFFECT: forces the client off a pipe instance and throws away the bytes it has not read; only upstroke::capacity_serve::win_pipe may call it, and it never does" },
+    { path = "windows_sys::Win32::System::Pipes::WaitNamedPipeW", reason = "UPSTROKE-EFFECT: waits until an instance of a named pipe is free for a client to open; only upstroke::capacity_serve::win_pipe may call it" },
+    { path = "windows_sys::Win32::System::Pipes::WaitNamedPipeA", reason = "UPSTROKE-EFFECT: waits until an instance of a named pipe, named in the ANSI code page, is free to open; only upstroke::capacity_serve::win_pipe may call it, and it names its pipe in UTF-16" },
+    { path = "windows_sys::Win32::System::Pipes::CallNamedPipeW", reason = "UPSTROKE-EFFECT: opens a named pipe, writes a message, reads the reply and closes it, in one call; only upstroke::capacity_serve::win_pipe may call it, and its transport does not" },
+    { path = "windows_sys::Win32::System::Pipes::CallNamedPipeA", reason = "UPSTROKE-EFFECT: opens a named pipe named in the ANSI code page, writes a message, reads the reply and closes it, in one call; only upstroke::capacity_serve::win_pipe may call it, and its transport does not" },
+    { path = "windows_sys::Win32::System::Pipes::TransactNamedPipe", reason = "UPSTROKE-EFFECT: writes a message to a message-mode pipe and reads the reply in one operation; only upstroke::capacity_serve::win_pipe may call it, and its byte-mode transport does not" },
+    { path = "windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient", reason = "UPSTROKE-EFFECT: makes the calling thread act with the security identity of the pipe's client; only upstroke::capacity_serve::win_pipe may call it, and its server never acts as its client" },
+    { path = "windows_sys::Win32::System::Console::SetConsoleCtrlHandler", reason = "UPSTROKE-EFFECT: adds or removes a process-wide handler for Ctrl-C, Ctrl-Break, a console close and a shutdown; only upstroke::capacity_serve::win_pipe may call it, for the console guard that stops its server" },
+    { path = "windows_sys::Win32::Storage::FileSystem::CreateDirectoryW", reason = "UPSTROKE-EFFECT: creates a directory with the security descriptor it is given; only upstroke::capacity_serve::win_pipe may call it, for the transport's serve directory" },
+
     # -- crate-internal effectful wrappers ----------------------------------
     # `mechanism` (3): "every pubfn of a legacy or shared module is classified
     # effectful or effect-free by review; effectful wrappers are added to the
@@ -188,6 +231,20 @@ disallowed-methods = [
     { path = "upstroke::capacity_serve::ask", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `ask` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
     { path = "upstroke::capacity_serve::close", reason = "UPSTROKE-WRAPPER: capacity serve hardened Unix socket client `close` exchange; invoked only by CLI or wired capacity client adapters (DESIGN.md §13, §18, §27)" },
     { path = "upstroke::capacity_serve::serve", reason = "UPSTROKE-WRAPPER: capacity serve Unix socket listener and durable replay log; invoked only by `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27)" },
+    # The Windows named-pipe transport's stop signal, the console guard that
+    # stops it, the open of its serve directory, the client's connect, the
+    # server's listen and accept, and the line read and write of a connection.
+    # Each path exists on every target, where it refuses off Windows, so it
+    # resolves on every host.
+    { path = "upstroke::capacity_serve::win_pipe::StopSignal::create", reason = "UPSTROKE-WRAPPER: creates the Windows transport's stop signal, an unnamed manual-reset Win32 event whose handle no child inherits (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::StopSignal::stop", reason = "UPSTROKE-WRAPPER: sets the Windows transport's stop signal for every holder of it, for good, which tells the server to stop (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::install_console_stop", reason = "UPSTROKE-WRAPPER: registers the Windows transport's process-wide console handler, which sets the server's stop signal on each Ctrl-C, Ctrl-Break, console close or shutdown event that reaches it, until its guard is dropped (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::open_serve_dir", reason = "UPSTROKE-WRAPPER: opens the Windows transport's serve directory once, after making a missing one, with a protected access list that admits the user alone, when `make_missing` is set, checks its type, owner and access list through that handle, and names the pipe from the same handle's final path, holding it open (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::connect", reason = "UPSTROKE-WRAPPER: opens the Windows transport's existing pipe as a client the server may only identify, waiting under a deadline while every instance is busy, and checks its type, owner and access list through that handle before anything is written (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::listen", reason = "UPSTROKE-WRAPPER: creates the first instance of the Windows transport's pipe, owned by the user with a protected access list that admits the user alone, and refuses a name another server or a squatter holds (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::PipeListener::accept", reason = "UPSTROKE-WRAPPER: waits by overlapped Win32 connect under the server's stop signal for a client of the Windows transport's pipe, and creates the next owner-only instance before it hands the connected one out (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::PipeConnection::receive_line", reason = "UPSTROKE-WRAPPER: reads one bounded line from a connected pipe of the Windows transport, by overlapped Win32 reads under a deadline and the server's stop signal (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::capacity_serve::win_pipe::PipeConnection::send_line", reason = "UPSTROKE-WRAPPER: writes one line to a connected pipe of the Windows transport, by overlapped Win32 writes under a deadline and the server's stop signal (DESIGN.md §13, §18, §20, §27)" },
     # The legacy engine's own conductors, in the classification domain since
     # #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`): `pub(super)` items of the private
     # modules `engine::{attempt,coordinator,resume}`, which every module under

@@ -100,12 +100,13 @@ pub(in crate::config) fn load_captured_with(
         None => interpret(raw, repo_path, limits, &mut Warnings::Alone(warnings))?,
         Some(machine) => {
             let mut machine_warnings = Vec::new();
-            interpret(
+            let machine_runner = interpret(
                 machine.raw,
                 machine.path.clone(),
                 limits,
                 &mut Warnings::Layered(&mut machine_warnings),
-            )?;
+            )?
+            .runner;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
             let merged = layers::merge(machine.table, repo_table);
@@ -126,6 +127,15 @@ pub(in crate::config) fn load_captured_with(
             };
             let mut config =
                 interpret(raw, repo_path.clone(), limits, &mut merged_sink).map_err(layered)?;
+            // A resume runs with the runner its run recorded, so only a new run is checked.
+            if matches!(limits, EngineLimits::Fresh | EngineLimits::Topology) {
+                layers::refuse_widened_container(
+                    &machine_runner,
+                    &config.runner,
+                    &machine.path,
+                    &repo_path,
+                )?;
+            }
             if !supplied.is_empty() {
                 warnings.push(format!(
                     "machine-level settings from {} apply beneath {}: {}",

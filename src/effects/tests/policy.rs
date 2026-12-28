@@ -46,6 +46,18 @@ pub(super) const PACKET_PRIMITIVES: &[&str] = &[
     "libc::execvp",
     "windows_sys::Win32::Storage::FileSystem::LockFileEx",
     "windows_sys::Win32::Storage::FileSystem::UnlockFileEx",
+    "windows_sys::Win32::System::Pipes::CreateNamedPipeW",
+    "windows_sys::Win32::System::Pipes::CreateNamedPipeA",
+    "windows_sys::Win32::System::Pipes::ConnectNamedPipe",
+    "windows_sys::Win32::System::Pipes::DisconnectNamedPipe",
+    "windows_sys::Win32::System::Pipes::WaitNamedPipeW",
+    "windows_sys::Win32::System::Pipes::WaitNamedPipeA",
+    "windows_sys::Win32::System::Pipes::CallNamedPipeW",
+    "windows_sys::Win32::System::Pipes::CallNamedPipeA",
+    "windows_sys::Win32::System::Pipes::TransactNamedPipe",
+    "windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient",
+    "windows_sys::Win32::System::Console::SetConsoleCtrlHandler",
+    "windows_sys::Win32::Storage::FileSystem::CreateDirectoryW",
     "upstroke::util::write_json",
 ];
 
