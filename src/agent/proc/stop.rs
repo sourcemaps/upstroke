@@ -10,8 +10,9 @@
 //! end of a process never takes one the monitor killed for an ordinary failure.
 //!
 //! End: the wait is over when no listener owes a record, when [`RECORD_BOUND`] has passed since
-//! the monitor saw the signal, or when a second signal comes after `REPEAT_GRACE`. The bound
-//! runs on the monitor's own thread, so a lock, a full disk or a slow write cannot extend it.
+//! the monitor saw the signal, or when a second signal comes after `REPEAT_GRACE`. One within the
+//! grace is dropped, however late the monitor comes to this wait. The bound runs on the monitor's
+//! own thread, so a lock, a full disk or a slow write cannot extend it.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -142,19 +143,20 @@ pub(crate) fn requested() -> bool {
     false
 }
 
-/// Whether a terminating signal has come while an earlier one was already pending.
+/// Whether a terminating signal came after the grace of an earlier one: closed (0) until the
+/// monitor opens it (1) after the grace, so that only a later repeat marks it (2).
 #[cfg(unix)]
-pub(super) struct Repeats(AtomicBool);
+pub(super) struct Repeats(std::sync::atomic::AtomicU8);
 
 #[cfg(unix)]
 impl Repeats {
     pub(super) const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(std::sync::atomic::AtomicU8::new(0))
     }
 
     /// Notes a repeat. The signal handler calls it, so it is one atomic operation.
     pub(super) fn came(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        let _ = (self.0).compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -173,31 +175,38 @@ pub(super) fn ask() -> Stop<impl Fn(Duration) -> Duration> {
 
 #[cfg(unix)]
 impl<C: Fn(Duration) -> Duration> Stop<C> {
+    /// Rests, returns the time since the signal was seen, and opens `repeats` after the grace.
+    fn rest(&self, repeats: &Repeats, pause: Duration) -> Duration {
+        let since = (self.clock)(pause);
+        if since >= REPEAT_GRACE {
+            let _ = (repeats.0).compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        since
+    }
+
     /// Asks for the process groups until no spawn is under way, and returns them.
-    pub(super) fn registered<T>(&self, _repeats: &Repeats, groups: impl Fn() -> Option<T>) -> T {
+    pub(super) fn registered<T>(&self, repeats: &Repeats, groups: impl Fn() -> Option<T>) -> T {
         loop {
             if let Some(groups) = groups() {
                 return groups;
             }
-            (self.clock)(Duration::from_millis(1));
+            self.rest(repeats, Duration::from_millis(1));
         }
     }
 
     /// Waits until no listener owes a record, the bound is over, or a repeat ends the wait.
     pub(super) fn wait(&self, repeats: &Repeats) {
-        let mut since = (self.clock)(Duration::ZERO);
+        let mut since = self.rest(repeats, Duration::ZERO);
         while since < RECORD_BOUND
             && self
                 .listeners
                 .iter()
                 .any(|listener| listener.owes.load(Ordering::SeqCst))
         {
-            // Read on every pass, so that a repeat within the grace is dropped.
-            let again = repeats.0.swap(false, Ordering::SeqCst);
-            if again && since >= REPEAT_GRACE {
+            if repeats.0.load(Ordering::SeqCst) == 2 {
                 return;
             }
-            since = (self.clock)(POLL);
+            since = self.rest(repeats, POLL);
         }
     }
 }
