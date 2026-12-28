@@ -205,9 +205,9 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
 
         assert!(
             refused.contains(
-                "` is unusable (it is a link). Replace the entry itself with a readable \
-                 regular UTF-8 file containing the single line `*`. Commit any tracked repair \
-                 before a fresh run"
+                "` is unusable (it is a link). A nonempty entry passes only if the entry itself is \
+                 a readable regular UTF-8 file containing `*`. A missing entry or an empty \
+                 readable regular file triggers a write attempt"
             ),
             "{shape}: {refused}"
         );
@@ -278,9 +278,9 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
         assert!(refused.contains("it is a link"), "{refused}");
         assert!(
             refused.contains(
-                "` is unusable (it is a link). Replace the entry itself with a readable \
-                 regular UTF-8 file containing the single line `*`. Commit any tracked repair \
-                 before a fresh run"
+                "` is unusable (it is a link). A nonempty entry passes only if the entry itself is \
+                 a readable regular UTF-8 file containing `*`. A missing entry or an empty \
+                 readable regular file triggers a write attempt"
             ),
             "{refused}"
         );
@@ -346,10 +346,9 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         let refused = answered.expect_err("the link is refused").to_string();
         assert!(
             refused.contains(&format!(
-                "{at}` is a symbolic link at Upstroke's public directory boundary. Replace the \
-                 link itself with the needed original directory or file from a trusted copy, or \
-                 move the unused link outside the checkout. Commit any tracked repair before a \
-                 fresh run"
+                "{at}` is a symbolic link at Upstroke's public directory boundary. A repository \
+                 can commit links that redirect run file operations. Resume requires the public \
+                 folder to resolve to its recorded path. This command started no worker"
             )),
             "{at}: {refused}"
         );
@@ -401,9 +400,9 @@ pub(super) fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_roo
         .to_string();
     assert!(
         refused.ends_with(
-            "/.upstroke` is a symbolic link at Upstroke's public directory boundary. Replace the \
-             link itself with the needed original directory or file from a trusted copy, or move \
-             the unused link outside the checkout. Commit any tracked repair before a fresh run"
+            "/.upstroke` is a symbolic link at Upstroke's public directory boundary. A repository \
+             can commit links that redirect run file operations. Resume requires the public folder \
+             to resolve to its recorded path. This command started no worker"
         ),
         "{refused}"
     );
@@ -423,11 +422,9 @@ pub(super) fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_roo
 pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_nothing_through_it() {
     let says = |link: &Path| {
         format!(
-            "`{}` is a symbolic link at or inside the selected public run folder. Preserve the \
-             run's files. Restore needed entries from a matching trusted copy at the recorded \
-             public location, replacing the links themselves. Move unused links outside the \
-             checkout. Resume from the original starting directory. For a fresh run, use a clean \
-             checkout without links in the public paths it scans",
+            "`{}` is a symbolic link at or inside the selected public run folder. A repository can \
+             commit links that redirect run file operations. Resume requires the public folder to \
+             resolve to its recorded path. This command started no worker",
             link.display()
         )
     };
@@ -580,9 +577,9 @@ pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes
 /// The refusal of a link directly under `.upstroke/runs`.
 fn refused_among_the_run_folders(link: &Path) -> String {
     format!(
-        "`{}` is a symbolic link directly under `.upstroke/runs`. Replace the link \
-         itself with the needed original directory or file from a trusted copy, or move the unused \
-         link outside the checkout. Commit any tracked repair before a fresh run",
+        "`{}` is a symbolic link directly under `.upstroke/runs`. A repository can commit links \
+         that redirect run file operations. Resume requires the public folder to resolve to its \
+         recorded path. This command started no worker",
         link.display()
     )
 }
@@ -639,9 +636,8 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
     let refusal = |name: &str| {
         format!(
             "/.upstroke/runs/x/{name}` is a symbolic link directly inside a public run folder. \
-             Replace the link itself with the needed original directory or file from a trusted \
-             copy, or move the unused link outside the checkout. Commit any tracked repair before \
-             a fresh run"
+             A repository can commit links that redirect run file operations. Resume requires the \
+             public folder to resolve to its recorded path. This command started no worker"
         )
     };
     let put = |repo: &Path, name: &str| {
@@ -721,9 +717,9 @@ pub(super) fn a_run_refuses_settings_that_lead_to_the_checkouts_lease() {
         );
         assert!(
             refused.contains(
-                "/.git/upstroke-worktree.lock` under this platform's comparison. Select a \
-                 separate valid input file where supported, or replace the input alias itself. \
-                 Commit any tracked repair and retry from a clean checkout"
+                "/.git/upstroke-worktree.lock` under this platform's comparison. On Unix, reading \
+                 it can release the lock this command holds. The input and lease must compare as \
+                 distinct on this platform. This command started no worker and made no run folder"
             ),
             "{shape}: {refused}"
         );
@@ -791,7 +787,11 @@ pub(super) fn a_schema_4_resume_refuses_a_private_folder_in_the_checkout_and_wri
     assert!(refused.contains("private run folder `"), "{refused}");
     assert!(
         refused.contains(&format!("{run_id}` resolves inside checkout `"))
-            && refused.ends_with("`. Start a new run with a private root outside the checkout"),
+            && refused.ends_with(
+                "`. A repository can commit such a folder together with the log that names it, so \
+                 a resume accepts a private run folder only outside the checkout. This command \
+                 started no worker"
+            ),
         "{refused}"
     );
 }
@@ -913,10 +913,8 @@ pub(super) fn a_schema_4_resume_refuses_private_checkout_markers_and_preserves_p
         assert!(
             refused.contains(&format!(
                 "private run folder `{}` has a Git checkout marker at `{}` along its resolved \
-                 ancestry. Restore the trusted private layout at its recorded path so the run \
-                 folder resolves outside the checkout and clear of the reported marker. For a \
-                 fresh run, choose a private root outside Git checkouts whose `runs` and run \
-                 directories resolve beneath it, with no checkout markers along that path",
+                 ancestry. A repository can commit such a folder together with the log that names \
+                 it, so a resume stops at this marker. This command started no worker",
                 private.display(),
                 checkout.join(".git").display()
             )),
@@ -1157,10 +1155,7 @@ fn a_planted_ref_name_is_refused(
     let refused = answered.expect_err("the name is refused").to_string();
     assert!(
         refused.contains(says)
-            && refused.ends_with(&format!(
-                "`refs/heads/planted`. Expected `{own}`. Restore a trusted copy of the run or start \
-                 a new run"
-            )),
+            && refused.ends_with(&format!("`refs/heads/planted`. Expected `{own}`")),
         "{refused}"
     );
     until_released(&repo, &run_id);
@@ -1244,9 +1239,9 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
     assert_eq!(
         look("no star"),
         Err(format!(
-            "Upstroke's ignore file `{}` is unusable (it holds no `*`). Replace the entry itself \
-             with a readable regular UTF-8 file containing the single line `*`. Commit any tracked \
-             repair before a fresh run",
+            "Upstroke's ignore file `{}` is unusable (it holds no `*`). A nonempty entry passes \
+             only if the entry itself is a readable regular UTF-8 file containing `*`. A missing \
+             entry or an empty readable regular file triggers a write attempt",
             path.display()
         ))
     );

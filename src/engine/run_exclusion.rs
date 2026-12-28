@@ -12,10 +12,10 @@ use crate::error::UpstrokeError;
 use crate::rundir;
 use crate::workspace::Workspace;
 
-/// What to do about a refused link at the public boundary, among the run folders or in one.
-const REPLACE_THE_LINK: &str = "Replace the link itself with the needed original directory or file \
-     from a trusted copy, or move the unused link outside the checkout. Commit any tracked repair \
-     before a fresh run";
+/// Why a link at or in a public folder is refused, and what a resume needs.
+const A_LINK_STOPS: &str = "A repository can commit links that redirect run file operations. \
+     Resume requires the public folder to resolve to its recorded path. This command started no \
+     worker";
 
 /// Refuses a symbolic link at `.upstroke` or `.upstroke/runs` in `checkout`, at an entry immediately
 /// under `runs` or at a direct child of a real run directory there and, for a resume of `run`, at or
@@ -33,7 +33,7 @@ pub(super) fn refuse_links_on_the_way(
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a symbolic link at Upstroke's public directory boundary. \
-                     {REPLACE_THE_LINK}",
+                     {A_LINK_STOPS}",
                     folder.display()
                 ),
             });
@@ -43,11 +43,8 @@ pub(super) fn refuse_links_on_the_way(
         if let Some(link) = link_at_or_below(&rundir::public_dir(checkout, run))? {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "`{}` is a symbolic link at or inside the selected public run folder. Preserve \
-                     the run's files. Restore needed entries from a matching trusted copy at the \
-                     recorded public location, replacing the links themselves. Move unused links \
-                     outside the checkout. Resume from the original starting directory. For a \
-                     fresh run, use a clean checkout without links in the public paths it scans",
+                    "`{}` is a symbolic link at or inside the selected public run folder. \
+                     {A_LINK_STOPS}",
                     link.display()
                 ),
             });
@@ -61,7 +58,7 @@ pub(super) fn refuse_links_on_the_way(
             return Err(UpstrokeError::Refused {
                 message: format!(
                     "`{}` is a symbolic link directly under `.upstroke/runs`. \
-                     {REPLACE_THE_LINK}",
+                     {A_LINK_STOPS}",
                     entry.display()
                 ),
             });
@@ -74,7 +71,7 @@ pub(super) fn refuse_links_on_the_way(
                 return Err(UpstrokeError::Refused {
                     message: format!(
                         "`{}` is a symbolic link directly inside a public run folder. \
-                         {REPLACE_THE_LINK}",
+                         {A_LINK_STOPS}",
                         inside.display()
                     ),
                 });
@@ -110,8 +107,9 @@ pub(super) fn refuse_a_private_folder_in_the_checkout(
     if lies_in(private_dir, workspace.root())? {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "private run folder `{}` resolves inside checkout `{}`. Start a new run with a \
-                 private root outside the checkout",
+                "private run folder `{}` resolves inside checkout `{}`. A repository can commit \
+                 such a folder together with the log that names it, so a resume accepts a private \
+                 run folder only outside the checkout. This command started no worker",
                 private_dir.display(),
                 workspace.root().display()
             ),
@@ -121,10 +119,8 @@ pub(super) fn refuse_a_private_folder_in_the_checkout(
         return Err(UpstrokeError::Refused {
             message: format!(
                 "private run folder `{}` has a Git checkout marker at `{}` along its resolved \
-                 ancestry. Restore the trusted private layout at its recorded path so the run \
-                 folder resolves outside the checkout and clear of the reported marker. For a \
-                 fresh run, choose a private root outside Git checkouts whose `runs` and run \
-                 directories resolve beneath it, with no checkout markers along that path",
+                 ancestry. A repository can commit such a folder together with the log that names \
+                 it, so a resume stops at this marker. This command started no worker",
                 private_dir.display(),
                 checkout.join(".git").display()
             ),
@@ -269,9 +265,9 @@ pub(super) fn make_missing_run_exclusion(
     };
     Err(UpstrokeError::Refused {
         message: format!(
-            "Upstroke's ignore file `{}` is unusable ({why}). Replace the entry itself with a \
-             readable regular UTF-8 file containing the single line `*`. Commit any tracked repair \
-             before a fresh run",
+            "Upstroke's ignore file `{}` is unusable ({why}). A nonempty entry passes only if the \
+             entry itself is a readable regular UTF-8 file containing `*`. A missing entry or an \
+             empty readable regular file triggers a write attempt",
             path.display()
         ),
     })

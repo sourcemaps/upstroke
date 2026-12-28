@@ -45,7 +45,9 @@ use super::report::{
 };
 use super::run_exclusion::{make_missing_run_exclusion, refuse_links_on_the_way};
 
-/// Starts a run, or validates it in dry-run mode, with the built-in adapters.
+/// Starts a run with the built-in adapters.
+///
+/// For validation, see [`crate::validate::run`].
 ///
 /// # Errors
 ///
@@ -54,7 +56,9 @@ pub fn run(opts: &RunOptions) -> Result<RunReport, UpstrokeError> {
     run_with(opts, &BuiltinAdapters)
 }
 
-/// Starts a run, or validates it in dry-run mode, with the caller's own adapters.
+/// Starts a run with the caller's own adapters.
+///
+/// For validation, see [`crate::validate::run`].
 ///
 /// # Errors
 ///
@@ -66,7 +70,9 @@ pub fn run_with(
     run_harness(opts, &Harness::new(adapters))
 }
 
-/// Starts a run, or validates it in dry-run mode, with the supplied harness.
+/// Starts a run with the supplied harness.
+///
+/// For validation, see [`crate::validate::run`].
 ///
 /// # Errors
 ///

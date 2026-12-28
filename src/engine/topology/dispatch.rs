@@ -224,8 +224,8 @@ fn create_worktree(
     if open.base.0 == "-" {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "task `{}` generation `{}` records `-` as its base. Restore a trusted run record \
-                 with the recorded commit ID or start a new run",
+                "task `{}` generation `{}` records `-` as its base. Worktree creation refuses \
+                 Git's previous-checkout shorthand as a recorded base",
                 open.key, open.generation.0
             ),
         });

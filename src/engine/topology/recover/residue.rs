@@ -151,8 +151,7 @@ pub(super) fn reclaim_stale_residue(
         if pinned.pin != own {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "verification `{}` records pin `{}`. Expected `{}`. Restore a trusted copy of \
-                     the run or start a new run",
+                    "verification `{}` records pin `{}`. Expected `{}`",
                     pinned.sequence.0, pinned.pin.0, own.0
                 ),
             });

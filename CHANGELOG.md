@@ -194,13 +194,13 @@
   the path's length, not the kind's.
 - Live schema-4 startup attempts to write `*\n` when the checkout-root `.upstroke/.gitignore` is
   missing or is a readable, empty regular file. A nonempty entry passes this check if it is a
-  readable regular UTF-8 file containing `*`. For a tracked ignore file, commit a suitable rule
-  before starting a fresh run.
+  readable regular UTF-8 file containing `*`.
 - `run` and `resume` refuse observed symbolic links at `.upstroke`, at `.upstroke/runs`, immediately
   under `runs` or directly inside an enumerated run directory, at the starting directory and the Git
   checkout root. Resume also walks the selected public directory recursively. The scan treats
-  `NotFound` as absence and refuses other inspection errors. Both commands also refuse a starting
-  directory outside the checkout Git reports.
+  `NotFound` as absence and refuses other inspection errors. Resume requires the public folder to
+  resolve to its recorded path. A copy at a different resolved path fails that check. Both commands
+  also refuse a starting directory outside the checkout Git reports.
 - A resume refuses a private run folder inside the current checkout. Resume checks the resolved
   private run directory and its ancestors, stopping before the first one that also contains the
   authorized private root. A non-directory `.git` entry, including a stale gitfile, counts as a
@@ -218,9 +218,11 @@
   `changed_paths_pausing`, `proposal_cherry_pick` and `repair_materialize` of `WorkspaceManager`
   require full, nonzero hexadecimal IDs in the repository's storage format. Resolve revision names,
   abbreviations and expressions to full IDs first. For `changed_paths` and `changed_paths_pausing`,
-  pass a base ID and filter the returned paths where you previously passed a pathspec. For a
-  whole-index comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods
-  take one commit ID per call. `repair_materialize` checks the operand before resetting the slot.
+  pass a base ID. Where you previously passed a pathspec, filter the paths of a `PathSet::Prefixes`
+  answer. A `PathSet::RepoWide` answer carries no paths and can cover changes anywhere in the
+  repository. An exact pathspec result needs a separate path-limited comparison. For a whole-index
+  comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods take one commit
+  ID per call. `repair_materialize` checks the operand before resetting the slot.
 - For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
   checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
   intent checks. Recovery refuses a recorded `-` before writing a new intent.

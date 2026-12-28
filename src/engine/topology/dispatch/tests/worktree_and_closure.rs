@@ -592,9 +592,10 @@ fn a_recorded_base_that_is_gits_previous_checkout_is_refused_before_the_intent()
     .expect_err("the recorded base is refused");
     assert!(
         matches!(&refused, UpstrokeError::Refused { .. })
-            && refused
-                .to_string()
-                .contains(" records `-` as its base. Restore a trusted run record "),
+            && refused.to_string().contains(
+                " records `-` as its base. Worktree creation refuses Git's previous-checkout \
+                 shorthand as a recorded base"
+            ),
         "{refused}"
     );
     assert_eq!(

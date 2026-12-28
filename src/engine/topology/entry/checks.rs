@@ -124,8 +124,9 @@ pub(super) fn refuse_the_lease_among<T: PartialEq>(
         let message = match find(input) {
             Ok(found) if found == held => format!(
                 "input `{}` matches the worktree lease at `{}` under this platform's comparison. \
-                 Select a separate valid input file where supported, or replace the input alias \
-                 itself. Commit any tracked repair and retry from a clean checkout",
+                 On Unix, reading it can release the lock this command holds. The input and lease \
+                 must compare as distinct on this platform. This command started no worker and \
+                 made no run folder",
                 input.display(),
                 lease.display()
             ),
