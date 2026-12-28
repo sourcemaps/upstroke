@@ -3,178 +3,178 @@
 [![CI](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml/badge.svg)](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/sourcemaps/upstroke.svg)](LICENSE)
 
-`upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
-GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
-the run's gates (your build and test commands) and, by default, a model review.
+**722 tests passed. The fix was still wrong. It never got committed.**
 
-A coding agent will tell you a task is done. Whether it is, you find out yourself: run the tests,
-read the diff, send it back with the failure, try a stronger model, then again for the next task.
-In [a recorded run](https://upstroke.rs/) an agent's fix built cleanly, passed all 722 tests and
-was still wrong; the reviewer rejected it and the retry got it right. `upstroke` does that
-supervision for you.
+A coding agent tells you it's done. Then you run the tests, read the diff, send it back, and start
+again with the next task. `upstroke` does that part for you. Give it a written plan, and it works
+through it with the agents you already use (Claude Code, Codex, GitHub Copilot, Antigravity). It
+commits only what passes your build and test commands, if there are any, and by default a model
+review. The agent's word counts for nothing.
 
-It is for work you have already designed and written down as a plan. You come back to:
+The 722 tests are from [a run recorded in August 2026](https://upstroke.rs/#evidence) on a published
+.NET library. The agent's fix built cleanly and passed every one of them, but it could break the
+build of projects that use the library. The reviewer rejected it, `upstroke` sent it back with the
+reasons, and the second try was right.
 
-- **Verified work on its own branch**, `upstroke/run-<id>`; your own branch is not touched.
-- **Retries and escalation, done for you.** A failed gate or rejected review sends the task back
-  with the gate log or the reviewer's required changes, then up to a stronger model, and when the
-  chain runs out it becomes a question for you. An agent that needs a decision, or a change that
-  cannot be reviewed, asks sooner. A question holds that task and its dependents while the rest
-  keeps going.
-- **Cheaper models first.** By default fixes, tests, docs and chores start on a small model,
-  implementation on a mid-tier one, design and review on a frontier one.
-- **A full account.** A ledger of every attempt, model and reported cost, and an event log that
-  resumes the run after a crash, a question or a budget stop.
+`upstroke` is also built with itself. More than 1,600 commits in this repository came out of its own
+runs, and `git log --oneline -E --grep="^upstroke: .+ attempt"` lists them.
 
-## How it works
-Each task in the plan ([Plans](#plans)) runs in its own git worktree; schema 1–3 runs from older binaries are refused on `upstroke resume` (start a new run). Gates are your `[[gates]]`
-commands or, with none configured, ones derived from `Cargo.toml`, `go.mod` or a `package.json`
-test script; any other repository has no gates until you add them. A change verified against an
-older head is checked again on the combined tree before it lands.
+```sh
+upstroke validate plan.md          # shows the tasks, models, checks and reviewers; spends nothing
+upstroke run plan.md --budget 15   # works through the plan on a branch of its own
+```
 
-## Status
-`v0.1.0`, the sequential conductor, is the only tagged release ([CHANGELOG](CHANGELOG.md)). This
-README describes `master`, where v0.2 is in progress and unreleased; capacity is tracked for the
-whole machine and reported, not acted on.
+[Install it](#quick-start), and run it only on repositories and plans you trust: the checks run the
+repository's own code as your OS account ([Security](#security)).
 
-## Install
-From a checkout of `master`, `cargo install --locked --path .` builds `upstroke` into Cargo's `bin`
-directory (`~/.cargo/bin` unless you set another root), which must be on your `PATH`. You need Rust 1.85+ (edition 2024), Git 2.41+ (2.40 is refused) and
-[Claude Code](https://docs.claude.com/en/docs/claude-code/overview) on `PATH`, on Windows, macOS or
-Linux. A default run also needs the Codex CLI: its review plan names an alternative reviewer from
-another model family, which is probed before the run is created, unless
-`[routing] review = { cross_family = false }` ([design/17](design/17_design_configuration_reference.md), "Which CLIs a schema-4 run needs").
-On Windows, Codex can review but not implement.
+**Status:** `v0.1.0` is the only tagged release. This page describes `master`, where v0.2 is in
+progress and unreleased ([what differs](https://upstroke.rs/#versions)).
 
-To try `master` without compiling it, sign in to GitHub and open the latest
-[Nightly run](https://github.com/sourcemaps/upstroke/actions/workflows/nightly.yml): it packages the
-newest commit that passed CI, or links the run that already did. The archives are kept for five days.
-They are not releases: `upstroke --version` prints the version in `Cargo.toml`, so only the archive
-name and `SHA256SUMS` identify the commit.
+## What doesn't get through
+
+| When an agent… | `upstroke`… |
+|---|---|
+| says it's done but changed nothing | fails the attempt. An empty diff can never pass. |
+| fails your build or test command | sends the work back with the end of the log, then up that task's list of models, then to you. |
+| passes every test and is still wrong | has a reviewer waiting, told to look for reasons to reject the change. |
+| gets a review reply with no readable verdict | asks the reviewer once more, then counts it as a fail. |
+| changes a binary file, or more than fits in one review | doesn't trim the change to fit. It asks you. |
+| runs on the reviewer's own model | gives the review to a model from another family, unless you turn that off. |
+| finishes after other work has landed | checks the two together before anything reaches the branch. |
+
+Review is on unless you turn it off, and the rows about it hold only while it is on.
+
+You come back to a branch, `upstroke/run-<id>`, with the work that passed. `upstroke` doesn't commit
+to your own branch and never pushes: read the work, then merge it or throw it away. If a task needs
+a decision from you, only that task and the ones that depend on it wait. Declining the question ends
+the whole run, unless you set it to go on. After a crash, an unanswered question or a budget stop,
+`upstroke resume` continues from the run's event log.
 
 ## Quick start
+
+**Only run it on repositories and plans you trust.** [Security](#security) says why.
+
+You need Rust 1.85+ to build it, Git 2.41+, and the Claude Code and Codex CLIs on your `PATH`, on
+Windows, macOS or Linux. In a checkout of this repository:
+
+```sh
+cargo install --locked --path .
+```
+
+Then, in your own repository, with your plan committed:
+
 | Command | What it does |
 |---|---|
-| `upstroke connect` | Discovers agent CLIs and writes `~/.upstroke/pools.toml`. |
-| `upstroke skill status` | Shows where the skill that ships with Upstroke is installed, for each agent. |
-| `upstroke skill install --agent claude-code` | Opt-in: writes that skill to `~/.claude/skills/upstroke/SKILL.md`, so the agent you talk to knows how to plan and supervise runs. Also `codex`, `copilot` and `antigravity`. |
-| `upstroke skill uninstall --agent claude-code` | Deletes it again. |
-| `upstroke validate plan.md` | Prints the task graph, model chains, gates and reviewers, at zero spend. |
-| `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
-| `upstroke plan --out plan.md --brief brief.md --dry-run` | Checks what drafting a plan from a brief would use: the output path, the brief, the settings and the model it would ask. Asks no model, writes nothing, spends nothing. Drafting is not built yet. A run may still refuse the pool named: its profile and sign-in are not checked. |
-| `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
-| `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
-| `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code, Codex and Antigravity subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |
-| `upstroke capacity serve [--pools <path>] [--dir <path>]` | On Unix, runs the local Unix-socket capacity handler (`serve.sock`) with a durable append-only decision log (`serve.log`) under `~/.upstroke/capacity/serve` (or `--dir`), loading pools from `~/.upstroke/pools.toml` (or `--pools`). |
-| `upstroke run plan.md --budget 15` | Runs for real on a `upstroke/run-<id>` branch; needs a clean working tree. |
-| `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
-| `upstroke answer <question-id>` | Answers a question that parked a task. |
-| `upstroke resume <run-id> [--budget 30]` | Continues a stopped run from its event log. |
-| `upstroke resume <run-id> --amend edit.md` | Applies an edit of task text to a stopped run before anything is dispatched. |
-| `upstroke export-decisions <run-id> [--format csv]` | Exports a finished run's routing decisions. |
+| `upstroke connect` | Finds your agent CLIs and writes `~/.upstroke/pools.toml`. |
+| `upstroke validate plan.md` | Shows what a run would do. Spends nothing. |
+| `upstroke run plan.md --budget 15` | Runs the plan. This spends money, and needs a clean working tree. |
+| `upstroke status` | Shows the latest run: every attempt, its model and its reported cost. |
+| `upstroke answer <question-id>` | Answers a question that is holding up a task. A stopped run then needs `resume`. |
+| `upstroke resume <run-id> --budget 30` | Continues a stopped run. It doesn't remember the last `--budget`, so give one again. |
 
-`run` and `resume` exit `0` when the run is complete, `2` when it is parked on unanswered
-questions, `3` when it stopped at its budget (raise it and `resume`), and `1` when it halted or
-the command failed. A command-line usage error also exits `2`.
+- **No Codex?** It reviews the work that the usual reviewer's own model wrote. To do without it, put
+  `review = { cross_family = false }` under `[routing]` in `upstroke.toml`. A second opinion you
+  configure can still need it. On Windows, Codex can review but not write the code.
+- **Rather not write the plan by hand?** `upstroke skill install --agent claude-code` teaches the
+  agent you talk to how to write a plan and look after a run.
+- **Rather not compile?** Sign in to GitHub and open the latest
+  [Nightly run](https://github.com/sourcemaps/upstroke/actions/workflows/nightly.yml). It has
+  archives of a recent commit that passed CI, or links the run that does. They are not releases.
 
-A run has no budget unless you set `--budget` or `[budgets]`. A budget stops new work once the
-reported spend of finished work reaches it; work already started, and its reviews, can exceed it.
-Costs are API-equivalent, so notional on a subscription, and a total marked `?` is missing a price
-a CLI did not report.
+[design/18](design/18_design_cli_surface.md) has every command, and the
+[skill's guide](skills/upstroke/SKILL.md) the exit codes of `run` and `resume`.
 
-## Plans
-Tasks are top-level `##`/`###` sections, excluding acceptance headings; a plan with no task
-sections uses its top-level checklist items or numbered steps instead. Dependencies follow document
-order unless annotated: an HTML-comment annotation grammar refines a plan without changing how it
-renders ([design/09](design/09_design_plan_ingestion.md)).
+## The plan
+
+The plan is your part: a Markdown file with one section per task. Say what done means, and settle
+the open choices while you are still there to settle them. `upstroke` doesn't repair a bad plan.
+
 ```markdown
 ## Design the pagination API
 <!-- upstroke: id=api-design kind=design depends= tier=frontier out=api-contract -->
 
 ## Fix off-by-one in list endpoint
 <!-- upstroke: id=fix-obo kind=fix depends=api-design min=mid paths=src/api/** -->
-```
-A task is ready to run unattended when its worker and reviewer can reach the same verdict:
-observable acceptance criteria, named boundary conditions, inspectable evidence, choices settled
-while you are present.
 
-## Configuration
-Pools are user-level, in `~/.upstroke/pools.toml`, written by `upstroke connect`; routing, gates and
-budgets are repo-level, in `upstroke.toml`. Any of those settings can also be written once for the
-whole machine, in `~/.upstroke/upstroke.toml`: the repository's file is laid over it and wins
-wherever both speak, except that it can't widen a container you set up there. Zero config works;
-the configuration reference is [design/17](design/17_design_configuration_reference.md).
+The last page loses its final item when the total is a multiple of the page size.
+
+Acceptance:
+- With 20 items and a page size of 10, page 2 returns items 11 to 20.
+- A test covers a total that is an exact multiple of the page size.
+```
+
+The comments are optional ([design/09](design/09_design_plan_ingestion.md)). Without them, each task
+waits for the one before it, and words in the heading choose the first model: "fix" or "test" a
+small one, "design" a frontier one, and a heading with no word it knows a mid-tier one.
+
+The checks are your own commands. If you set none, they come from a `Cargo.toml`, a `go.mod` or the
+`package.json` test script at the root of the repository. **Any other repository has none until you
+add them** to `upstroke.toml`, and until then only the review checks the work:
+
 ```toml
-[routing]
-fix = { chain = ["small", "mid", "frontier"], attempts_per = 2 }
-[budgets]
-run_usd = 15.0                         # api-equivalent; reaching it ends the run (exit 3)
 [[gates]]
 name = "test"
-cmd = "cargo test"
+cmd = "make test"
 ```
 
-## Guarantees
-- **Agents edit files; the engine owns git and never pushes.**
-- **The engine never calls a model API.** Models run only inside the vendors' own CLIs.
-- **A run makes no network request of its own.** One command does, and only when asked:
-  `upstroke capacity --refresh` reads the documented billing endpoint of each pool you opted in,
-  through `curl`, with a key from an environment variable you name
-  ([design/13](design/13_design_capacity_engine.md)). `upstroke capacity --windows` makes none of
-  its own: it starts Claude Code's, Codex's or Antigravity's own CLI for the subscription pools it
-  asks, and any request to a provider is that CLI's.
-- **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
-  captured.
-- **An empty diff can never pass.**
-- **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
-  holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
-  writes inside the working directory or turn off its built-in web search
-  ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
-  a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
-  commands it runs. Every Codex attempt names its sandbox and approval policy itself, names the
-  checkout as untrusted, and offers the model no skills, your own included. So on the host runner
-  Codex leaves out the settings, hooks and command rules of the repository's `.codex/` folder and
-  does not give the model the repository's `AGENTS.md`;
-  [design/20](design/20_design_safety_and_permissions.md) names one older case this does not cover:
-  a resume that upstroke now refuses.
-  Codex still adds a skill's text when the prompt names it as `$name`, a repository's skill
-  included. Put what your workers need in your own Codex configuration: it still applies to
-  everything the attempt does not set, the details of the sandbox included. No worker gets a
-  skip-all-permissions flag; the design's one exception is Codex under the container runner, where
-  the container is the boundary ([design/20](design/20_design_safety_and_permissions.md)).
-- **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
-  A task that ran on the reviewer's own underlying model — matched by canonical model identity
-  across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or
-  Copilot — is reviewed by a model from another family; distinct or uncatalogued aliases under a
-  different model name through another CLI are not detected. A fresh run is not created if
-  that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md)).
-  With `[routing] review = { cross_family = false }` a model can
+[design/17](design/17_design_configuration_reference.md) is the reference for the settings.
+
+## What it promises, and where that ends
+
+- **Agents edit files; `upstroke` owns Git and never pushes.** Each task gets its own worktree.
+- **Models run only inside the vendors' own CLIs.** `upstroke` never calls a model API, and a run
+  makes no network request of its own. One command does, when you ask: `upstroke capacity --refresh`
+  reads the billing endpoints you opted in to.
+- **Review is independent unless you configure otherwise.** `upstroke` can't tell when two CLIs
+  offer the same model under names it doesn't know, and a reviewer you pin that isn't in its model
+  list gets no stand-in from another family, only a warning. With `cross_family = false` a model can
   review its own work, and the run warns, naming the tasks.
-  A configured blast-radius second opinion is stricter: it needs both families, and both must pass.
-- **Host commands are cleaned up.** On Windows every supervised command is assigned to a
-  kill-on-close Job Object before its primary thread runs, so its ordinary descendants are
-  terminated after a direct-child exit, a timeout or abrupt conductor death; Unix uses a process
-  group and a cleanup reaper. Containers differ: on Windows a killed conductor's containers last
-  until the next `run` or `resume`.
+  A configured blast-radius second opinion is stricter: it needs both families, and both must pass
+  ([design/11](design/11_design_verification_ladder.md)).
+- **Host commands are cleaned up**, with the ordinary processes they start. On Windows every
+  supervised command is assigned to a kill-on-close Job Object before its primary thread runs; Unix
+  uses a process group and a cleanup reaper, and code that deliberately leaves the group escapes
+  them. Containers differ: on Windows a killed run's last until the next `run` or `resume`.
+- **A pass isn't proof.** Two runs of one task with the same settings ended differently: review
+  rejected one, and the other stopped to ask a question ([design/23](design/23_design_risks.md)).
+- **A budget isn't a hard cap.** There is none unless you set one. It stops new work, not work
+  already started or its reviews, and counts only the cost a CLI reports, which Codex, Copilot and
+  Antigravity don't. Costs are at API prices, so notional on a subscription.
+- **Capacity is reported, not acted on.** `upstroke capacity` estimates what is left in each of your
+  plans. Runs don't act on those estimates yet.
 
 ## Security
+
 Host-run mode is for trusted repositories and plans, because gates run the candidate's own build
-and test code as your OS account. Use a dedicated OS account or VM for untrusted input
-([design/20](design/20_design_safety_and_permissions.md)).
+and test code as your OS account. That code can find your own checkout and change it, and the run's
+records in `.upstroke` too. Use a dedicated OS account or VM for untrusted input.
+
+Agents get narrow permissions, but those are a second line of defence, not an OS boundary:
+
+- **Antigravity's** settings do not keep its file writes inside the working directory. They can't
+  turn off its built-in web search either, for a worker or a reviewer.
+- **Codex's** sandbox on the host limits what a worker writes, not which commands it runs. Your own
+  Codex configuration applies to whatever `upstroke` doesn't set, and Codex still adds a skill from
+  the repository when the prompt names it as `$name`.
+- **A container** doesn't close the network, and one that only the repository's own `upstroke.toml`
+  sets up does not protect you from that repository.
+
+Before you rely on any of this, read [the full limits](design/20_design_safety_and_permissions.md)
+and [what each agent's settings do and don't stop](design/16_design_agent_adapters.md).
 
 ## Documentation
+
 - [DESIGN.md](DESIGN.md) and [`design/`](design/): the design, one section per file.
-- [MAINTAINING.md](MAINTAINING.md): how changes are reviewed and merged.
-- [CONTRIBUTING.md](CONTRIBUTING.md), [CODING_STANDARDS.md](CODING_STANDARDS.md) and [CHANGELOG.md](CHANGELOG.md).
-- [`findings/`](findings/): the review finding ledger.
+- [CHANGELOG.md](CHANGELOG.md), and [`findings/`](findings/), the open problems we track.
+- [MAINTAINING.md](MAINTAINING.md) and [CODING_STANDARDS.md](CODING_STANDARDS.md): how changes are
+  made, reviewed and merged.
 
 ## Licence
+
 **Apache License 2.0**, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The name is not part of the
 grant (Apache-2.0 §6): use "upstroke" to refer to this project, not to present a modified version
 as the original.
 
 Outside contributions are not being accepted at present; [CONTRIBUTING.md](CONTRIBUTING.md) says
 why, and carries the workflow and the Contributor Licence Agreement. Bug reports and questions are
-welcome as issues. Rust changes follow the [coding standards](CODING_STANDARDS.md), and the design
-lives in [DESIGN.md](DESIGN.md).
+welcome as [issues](https://github.com/sourcemaps/upstroke/issues).
