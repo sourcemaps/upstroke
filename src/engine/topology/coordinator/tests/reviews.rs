@@ -450,6 +450,22 @@ fn a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resum
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn finish_records_kept_charges_before_waiting_for_a_live_pipeline() {
+    crate::agent::proc::stop::alone::run(
+        "engine::topology::coordinator::tests::reviews::a_finish_with_a_kept_charge",
+        &["finish"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn a_finish_with_a_kept_charge() {
+    retry_wait_shutdowns::a_finish_with_a_kept_charge();
+}
+
 #[test]
 fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
     attempt_charges::a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded();

@@ -1702,8 +1702,7 @@ mod termination {
     use self::helper_wait::{rest_between_polls, wait_status_of};
 
     pub(super) static PENDING_TERMINATION: AtomicI32 = AtomicI32::new(0);
-    /// A terminating signal came while an earlier one was already pending.
-    static REPEATED_TERMINATION: AtomicBool = AtomicBool::new(false);
+    static REPEATS: super::stop::Repeats = super::stop::Repeats::new();
     static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
     static CONTINUE_REQUESTED: AtomicBool = AtomicBool::new(false);
     static SUSPEND_ARMED: AtomicBool = AtomicBool::new(false);
@@ -2241,7 +2240,7 @@ mod termination {
                     .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst)
                     .is_err()
                 {
-                    REPEATED_TERMINATION.store(true, Ordering::SeqCst);
+                    REPEATS.came();
                 }
                 notify_guard(signal);
             }
@@ -2343,22 +2342,17 @@ mod termination {
     }
 
     fn monitor(state: Arc<Mutex<State>>) -> ! {
-        // The listeners the pending signal asked, once.
-        let mut asked = None;
         loop {
             let terminating = PENDING_TERMINATION.load(Ordering::SeqCst);
             if terminating != 0 {
                 // Before anything is killed: a coordinator must know why its processes end.
-                let asked = asked.get_or_insert_with(super::stop::ask);
-                let Some(groups) = groups_when_registered(&state, true) else {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                };
+                let asked = super::stop::ask();
+                let groups = asked.registered(&REPEATS, || groups_when_registered(&state, true));
                 signal_groups(&groups, libc::SIGKILL);
                 // The snapshot's leases hold the threads that reap these groups, and those
                 // threads carry the prices the wait below is for.
                 drop(groups);
-                asked.wait(|| REPEATED_TERMINATION.swap(false, Ordering::SeqCst));
+                asked.wait(&REPEATS);
 
                 // SAFETY: all isolated children have been synchronously sent
                 // SIGKILL. Restore the ordinary terminal semantics and

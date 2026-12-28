@@ -73,13 +73,21 @@ impl Listeners {
     }
 
     #[cfg(unix)]
-    pub(super) fn ask(&self) -> Stop {
+    pub(super) fn ask(&self) -> Stop<impl Fn(Duration) -> Duration> {
         let seen = Instant::now();
+        self.ask_with(move |pause| {
+            std::thread::sleep(pause);
+            seen.elapsed()
+        })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ask_with<C>(&self, clock: C) -> Stop<C> {
         let listeners = self.entries().clone();
         for listener in &listeners {
             (listener.ask)();
         }
-        Stop { seen, listeners }
+        Stop { clock, listeners }
     }
 }
 
@@ -134,35 +142,116 @@ pub(crate) fn requested() -> bool {
     false
 }
 
-/// The listeners one terminating signal asked, and when it was seen.
+/// Whether a terminating signal has come while an earlier one was already pending.
 #[cfg(unix)]
-pub(super) struct Stop {
-    seen: Instant,
+pub(super) struct Repeats(AtomicBool);
+
+#[cfg(unix)]
+impl Repeats {
+    pub(super) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Notes a repeat. The signal handler calls it, so it is one atomic operation.
+    pub(super) fn came(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The listeners one terminating signal asked. The clock rests for a pause, and returns the time
+/// since the signal was seen.
+#[cfg(unix)]
+pub(super) struct Stop<C> {
+    clock: C,
     listeners: Vec<Arc<Listener>>,
 }
 
 #[cfg(unix)]
-pub(super) fn ask() -> Stop {
+pub(super) fn ask() -> Stop<impl Fn(Duration) -> Duration> {
     LISTENERS.ask()
 }
 
 #[cfg(unix)]
-impl Stop {
-    /// Waits until no listener owes a record, or the bound is over. `repeated` says whether
-    /// another signal has come since it was last called.
-    pub(super) fn wait(&self, repeated: impl Fn() -> bool) {
-        while self.seen.elapsed() < RECORD_BOUND
+impl<C: Fn(Duration) -> Duration> Stop<C> {
+    /// Asks for the process groups until no spawn is under way, and returns them.
+    pub(super) fn registered<T>(&self, _repeats: &Repeats, groups: impl Fn() -> Option<T>) -> T {
+        loop {
+            if let Some(groups) = groups() {
+                return groups;
+            }
+            (self.clock)(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until no listener owes a record, the bound is over, or a repeat ends the wait.
+    pub(super) fn wait(&self, repeats: &Repeats) {
+        let mut since = (self.clock)(Duration::ZERO);
+        while since < RECORD_BOUND
             && self
                 .listeners
                 .iter()
                 .any(|listener| listener.owes.load(Ordering::SeqCst))
         {
             // Read on every pass, so that a repeat within the grace is dropped.
-            let again = repeated();
-            if again && self.seen.elapsed() >= REPEAT_GRACE {
+            let again = repeats.0.swap(false, Ordering::SeqCst);
+            if again && since >= REPEAT_GRACE {
                 return;
             }
-            std::thread::sleep(POLL);
+            since = (self.clock)(POLL);
+        }
+    }
+}
+
+/// For a test of what follows a stop. The flag [`requested`] reads is one for the whole process
+/// and stays set, so such a test runs in a process of its own.
+#[cfg(unix)]
+#[cfg(test)]
+pub(crate) mod alone {
+    use crate::workspace_manager::fixture::{LINK_BOUND, LinkedChild};
+
+    const CASE: &str = "UPSTROKE_STOP_CASE";
+
+    /// Runs the ignored test `child` once for each of `cases`, each in a process of its own.
+    pub(crate) fn run(child: &str, cases: &[&str]) {
+        let mut failed = Vec::new();
+        for case in cases {
+            let tree = crate::rundir::scratch_tree::acquire(&std::env::temp_dir(), "stop-case")
+                .expect("a scratch tree");
+            let stderr = tree.path().join("stderr");
+            let (process, lines) = LinkedChild::spawn(child, &[(CASE, case.as_ref())], &stderr);
+            let ended = process.wait_within(LINK_BOUND);
+            // The count too, because a name that no test has ends well.
+            if !(ended.is_some_and(|status| status.success())
+                && lines.iter().any(|line| line.contains("1 passed")))
+            {
+                let said = std::fs::read_to_string(&stderr).unwrap_or_default();
+                failed.push(format!("{case}: {ended:?}\n{said}"));
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The case this process was started for: none where every ignored test is run.
+    pub(crate) fn case() -> Option<String> {
+        std::env::var(CASE).ok()
+    }
+
+    /// Stores a terminating signal as the handler does. The monitor, where one runs, stays in
+    /// its question to this listener, so it kills nothing and does not end the process.
+    pub(crate) fn signal() {
+        std::mem::forget(super::listen(|| {
+            loop {
+                std::thread::park();
+            }
+        }));
+        super::super::termination::PENDING_TERMINATION
+            .store(libc::SIGTERM, super::Ordering::SeqCst);
+    }
+
+    /// Returns once the child `pid` has ended. It stays unreaped.
+    pub(crate) fn await_end(pid: u32) {
+        while !super::super::exited_unreaped(pid).expect("a child of this process") {
+            std::thread::yield_now();
         }
     }
 }

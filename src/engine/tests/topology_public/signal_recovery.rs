@@ -575,6 +575,9 @@ fn charged_once(held: Held, signals: &[&str], number: i32) -> Duration {
         panic!("{what}: the stop adds one record and settles nothing, and it added {added:?}");
     };
     assert_eq!(charge["event"], held.record(), "{what}: {charge}");
+    let passes = charge["data"]["reviews"].as_array().map_or(0, Vec::len);
+    let returned = usize::from(held == Held::MergeCheck);
+    assert_eq!(passes, returned, "{what}: only a pass that returned");
     let known: f64 = charge["data"]["reviews"]
         .as_array()
         .into_iter()

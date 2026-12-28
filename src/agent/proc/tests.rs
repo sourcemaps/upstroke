@@ -3618,7 +3618,7 @@ fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
     let ended = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            signalled.wait(|| false);
+            signalled.wait(&stop::Repeats::new());
             ended.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         first.owes(false);
@@ -3637,7 +3637,7 @@ fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
 
     first.owes(true);
     drop(first);
-    listeners.ask().wait(|| false);
+    listeners.ask().wait(&stop::Repeats::new());
     assert_eq!(asks(), 2, "a listener that is gone is not asked");
 }
 
@@ -3646,13 +3646,43 @@ fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
 fn a_repeated_signal_ends_a_stops_wait_only_after_its_grace() {
     let listeners = stop::Listeners::new();
     let _owing = listeners.listen(|| {});
-    let begun = Instant::now();
-    listeners.ask().wait(|| true);
-    let waited = begun.elapsed();
+    let repeats = stop::Repeats::new();
+    let now = std::cell::Cell::new(Duration::ZERO);
+    let clock = |pause| {
+        now.set(now.get() + pause);
+        repeats.came();
+        now.get()
+    };
+    listeners.ask_with(clock).wait(&repeats);
+    let waited = now.get();
     assert!(
         waited >= stop::REPEAT_GRACE && waited < stop::RECORD_BOUND,
         "a repeat is the same request at first, and then ends the wait: {waited:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeat_inside_the_grace_stays_ignored_after_registration_delay() {
+    let ms = Duration::from_millis;
+    // Until 550 ms a spawn is under way, and at 700 ms the last record is written.
+    for (repeat, end) in [(5, 700), (520, 550), (600, 600)] {
+        let listeners = stop::Listeners::new();
+        let owing = listeners.listen(|| {});
+        let repeats = stop::Repeats::new();
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let stop = listeners.ask_with(|pause| {
+            now.set(now.get() + pause);
+            if now.get() == ms(repeat) {
+                repeats.came();
+            }
+            owing.owes(now.get() < ms(700));
+            now.get()
+        });
+        stop.registered(&repeats, || (now.get() >= ms(550)).then_some(()));
+        stop.wait(&repeats);
+        assert_eq!(now.get(), ms(end), "the repeat came at {repeat} ms");
+    }
 }
 
 #[cfg(all(test, unix))]

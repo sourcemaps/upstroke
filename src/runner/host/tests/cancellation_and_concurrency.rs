@@ -5,6 +5,8 @@
 )]
 
 use super::*;
+#[cfg(unix)]
+use crate::topology::effects::{HookPhase, ProcessSite};
 
 #[derive(Debug, Default)]
 struct Witness {
@@ -242,6 +244,60 @@ fn cancelling_a_running_invocation_terminates_it_and_reports_it_cancelled() {
         after_cancel < Duration::from_secs(60),
         "the cancellation took {after_cancel:?} to end a child that would have run 300 seconds"
     );
+}
+
+/// Sends the stop once the child has ended by itself, before its supervisor has looked at it.
+#[cfg(unix)]
+#[derive(Default)]
+struct StopAfterTheEnd(Option<u32>);
+
+#[cfg(unix)]
+impl SpawnHooks for StopAfterTheEnd {
+    fn point(&mut self, _point: SubEffectPoint) -> Injection {
+        Injection::Proceed
+    }
+
+    fn child_created(&mut self, pid: u32) {
+        self.0 = Some(pid);
+    }
+
+    fn phase(&mut self, _site: ProcessSite, phase: HookPhase) -> Injection {
+        if let (HookPhase::After, Some(pid)) = (phase, self.0) {
+            proc::stop::alone::await_end(pid);
+            proc::stop::alone::signal();
+        }
+        Injection::Proceed
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_result_that_exited_before_the_signal_keeps_its_output() {
+    proc::stop::alone::run(
+        "runner::host::tests::cancellation_and_concurrency::a_host_call_before_a_signal",
+        &["exited"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn a_host_call_before_a_signal() {
+    if proc::stop::alone::case().is_none() {
+        return;
+    }
+    let request = crate::runner::gate_request(
+        native().spec("echo reply"),
+        std::env::temp_dir(),
+        Duration::from_secs(60),
+        gate_invocation(),
+    );
+    let mut stopping = StopAfterTheEnd::default();
+    let output = HostRunner::new()
+        .run_blocking_with(&request, RunnerCall::default().observed_by(&mut stopping))
+        .expect("a process that ended before the signal has a result");
+    assert!(proc::stop::requested());
+    assert_eq!((output.code, output.stdout.trim()), (Some(0), "reply"));
 }
 
 pub(super) const RENDEZVOUS_OWN: &str = "UPSTROKE_RENDEZVOUS_OWN";

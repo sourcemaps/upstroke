@@ -338,3 +338,89 @@ pub(super) fn the_record_past_a_stop_leaves_the_run_stopped_for_what_follows() {
     assert!(wide.run.stopped().is_some());
     wide.run.reopen();
 }
+
+/// Beta's charge is kept and gamma's pipeline has not returned when the command finishes.
+#[cfg(unix)]
+pub(super) fn a_finish_with_a_kept_charge() {
+    use crate::agent::proc::stop::alone;
+
+    if alone::case().is_none() {
+        return;
+    }
+    let tasks = three();
+    let (beta, gamma) = (TaskKey(1), TaskKey(2));
+    let mut wide = Wide::durable(
+        "coordinator-finish-kept-charge",
+        &tasks,
+        3,
+        WidePlans::default(),
+        holding(&tasks, &[]),
+    );
+    let runner = Arc::clone(&wide.env.runner);
+    let mut starting = shutdown_at_first_point(&runner);
+    drive(&mut wide, Some(&mut starting)).expect_err("the shutdown ends the command");
+    drop(starting);
+
+    let mut hooks = wide.env.hooks();
+    let seams = wide.env.seams();
+    let pipelines = wide.env.pipelines();
+    let of = |key: TaskKey| PipelineId(u64::from(key.0) + 1);
+    let live = BTreeMap::from([beta, gamma].map(|key| {
+        let pipeline = Live {
+            identity: attempt_identity(key.0),
+            cancel: Cancellation::new(),
+            cancelled: false,
+            busy: Busy::Awaiting,
+            running: None,
+            job: None,
+        };
+        (of(key), pipeline)
+    }));
+    let completed = |key: TaskKey| {
+        let mut charged = crate::engine::topology::attempt::AttemptSpend::default();
+        charged.worker_reported(Some(0.25));
+        ToCoordinator::Judged {
+            pipeline: of(key),
+            identity: attempt_identity(key.0),
+            outcome: Ok(forged()),
+            charged,
+        }
+    };
+    let charges = || count(&wide.env.durable_events(), "attempt_charged");
+    let (outbox, inbox) = mpsc::unbounded_channel();
+    let mut last = Some(completed(gamma));
+    let mut when_it_waited = None;
+    // Called on the coordinator's own thread when it has no message left, so gamma returns only
+    // after the log was read.
+    let mut waiting = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            let last = last.take()?;
+            when_it_waited = Some(charges());
+            assert!(outbox.send(last).is_ok() && view.injector.inject(ToCoordinator::Shutdown));
+            Some(Release::Injected)
+        }),
+    );
+    {
+        let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, live);
+        coordinator.inbox = inbox;
+        coordinator.observer = Some(&mut waiting);
+        coordinator.shut_down();
+        coordinator
+            .handle(Origin::Pipeline, completed(beta))
+            .expect("a discarded completion is no error");
+        alone::signal();
+        let error = coordinator
+            .finish()
+            .expect_err("the shutdown ends the command")
+            .to_string();
+        assert!(error.contains("shut down"), "{error}");
+    }
+    drop(waiting);
+    assert_eq!(
+        when_it_waited,
+        Some(1),
+        "beta's charge is in the log before the command waits for gamma"
+    );
+    assert_eq!(charges(), 2, "each charge is recorded once");
+}
