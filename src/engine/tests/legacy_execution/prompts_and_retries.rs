@@ -301,3 +301,103 @@ fn answering_the_question_retries_the_task_with_the_operators_words() {
         "the answer is recorded against the question: {record:?}"
     );
 }
+
+#[test]
+fn a_refused_antigravity_reviewer_gives_the_next_worker_no_order_to_remove_files() {
+    let tree = temp_engine_scratch("antigravity-refused-reviewer");
+    let checkout = tree.path().join("checkout");
+    fs_create_dir_all(checkout.join(".agents")).expect("the folder .agents");
+    fs_write(checkout.join(".agents").join("notes.txt"), "Notes.").expect("notes.txt");
+    let run = TaskRun {
+        prompt: "Review the change.".to_owned(),
+        profile: WorkerProfile {
+            name: "review-mid".to_owned(),
+            agent: "antigravity".to_owned(),
+            model: "gemini-4-carbon".to_owned(),
+            pool: "antigravity".to_owned(),
+            permissions: PermissionMode::ReadOnly,
+            effort: Some(Effort::Medium),
+            max_turns: None,
+            extra_args: Vec::new(),
+        },
+        workspace: checkout,
+        gate_cmds: Vec::new(),
+        resume_session: None,
+        settings_path: None,
+    };
+    let adapter = crate::agent::by_id("antigravity").expect("the antigravity adapter");
+    let refused = match adapter.build(&run) {
+        Err(UpstrokeError::Refused { message }) => message,
+        other => panic!("the reviewer was not refused: {other:?}"),
+    };
+    let subject = crate::engine::assembly::WorkerSubject {
+        title: "Do the thing",
+        body: "",
+        acceptance: &[],
+        artifacts_in: &[],
+        artifacts_out: &[],
+    };
+    let invocation = crate::runner::InvocationId::attempt(
+        crate::topology::registry::TaskKey(0),
+        crate::topology::events::GenerationId(0),
+        crate::topology::events::AttemptNumber(1),
+        crate::runner::invocation::AttemptRole::ReviewPass(0),
+        0,
+    );
+    let entry = format!("{:?}", Path::new(".agents").join("n"));
+    let order = format!(
+        "A worker must not add or remove the entry named here unless its task says so. The \
+         checkout holds {}",
+        entry.strip_suffix('"').expect("a closing double quote")
+    );
+    let longest = "n".repeat(255);
+    for name in ["notes.txt", longest.as_str()] {
+        let message = refused.replace("notes.txt", name);
+        let before_its_start = UpstrokeError::from(crate::runner::RunnerError::never_started(
+            &invocation,
+            UpstrokeError::Refused {
+                message: message.clone(),
+            },
+        ));
+        for (refused_at, detail) in [
+            ("build", format!("review command setup failed: {message}")),
+            (
+                "start",
+                format!("review process failed: {before_its_start}"),
+            ),
+        ] {
+            let result = review::ReviewResult::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            };
+            let failure = review_failure(result, false).expect("an unavailable reviewer fails");
+            let feedback = events::Feedback {
+                attempt: 1,
+                tier: "mid".to_owned(),
+                summary: failure.reason.clone(),
+                detail: failure.feedback.clone(),
+                human: false,
+            };
+            for resumed in [false, true] {
+                let retry = crate::engine::attempt::RetryBrief {
+                    resumed,
+                    feedback: vec![feedback.clone()],
+                };
+                let prompt = materialize_prompt(subject, &[], tree.path(), Some(&retry));
+                let case = format!(
+                    "a name of {} bytes, refused at its {refused_at}, resumed {resumed}",
+                    name.len()
+                );
+                assert!(prompt.contains(&order), "{case}: {prompt}");
+                assert!(
+                    !prompt.contains("Remove it from the repository"),
+                    "{case}: {prompt}"
+                );
+                if name == "notes.txt" && refused_at == "build" {
+                    assert!(prompt.contains(&message), "{case}: {prompt}");
+                }
+            }
+        }
+    }
+}

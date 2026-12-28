@@ -41,14 +41,16 @@ pub fn merge_rejected(
     let members = fold
         .lineage_members(root)
         .ok_or_else(|| refused("the run has not started"))?;
-    let limit = fold
+    let started = fold
         .started()
-        .ok_or_else(|| refused("the run has not started"))?
-        .limits
-        .max_merge_repairs;
+        .ok_or_else(|| refused("the run has not started"))?;
+    let limit = started.limits.max_merge_repairs;
 
     let key = TaskKey(u32::try_from(registry.len()).map_err(|_| refused("the registry is full"))?);
-    let ladder = repair_ladder(&root_entry.ladder, &root_entry.allowed_agents);
+    let ladder = repair_ladder(
+        &root_entry.ladder,
+        &offered_agents(root_entry, started.path_policy.case_fold),
+    );
     let hints = expand_hints(
         &root_entry.spec.path_hints,
         &candidate_paths(fold, candidate),
@@ -233,6 +235,21 @@ fn repair_ladder(root: &FrozenLadder, allowed_agents: &[String]) -> FrozenLadder
         ceiling,
         effort: root.effort,
         admission: Admission::Runnable,
+    }
+}
+
+/// The agents a person may name for a repair of `root`: all that are allowed, but without
+/// Antigravity where its worker could not do the work (design/16): the repair must write an output
+/// artifact, or another spelling can name the same folder, as the run's `case_fold` records and as
+/// Windows always allows. The question needs an option, so Antigravity stays if it is the only one.
+fn offered_agents(root: &TaskEntry, case_fold: bool) -> Vec<String> {
+    let unable = !root.spec.artifacts_out.is_empty() || case_fold || cfg!(windows);
+    let mut offered = root.allowed_agents.clone();
+    offered.retain(|agent| !unable || agent != crate::agent::antigravity::ADAPTER_ID);
+    if offered.is_empty() {
+        root.allowed_agents.clone()
+    } else {
+        offered
     }
 }
 

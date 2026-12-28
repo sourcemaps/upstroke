@@ -218,6 +218,38 @@ fn a_schema_4_run_runs_two_workers_at_once_and_the_configured_slot_limits_bound_
 
 #[cfg(unix)]
 #[test]
+fn a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening() {
+    parallel_slots_and_announcements::run_a_checkout_an_agent_refuses_while_its_start_waits_keeps_that_start_from_happening();
+}
+
+#[test]
+fn a_run_with_an_antigravity_worker_starts_nothing_where_its_settings_cannot_close_a_folder() {
+    parallel_slots_and_announcements::run_a_run_with_an_antigravity_worker_starts_nothing_where_its_settings_cannot_close_a_folder();
+}
+
+#[test]
+fn a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule() {
+    parallel_slots_and_announcements::run_a_run_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule();
+}
+
+#[test]
+fn a_schema_3_run_with_an_antigravity_agent_starts_no_task_if_head_records_a_submodule() {
+    parallel_slots_and_announcements::run_a_schema_3_run_with_an_antigravity_agent_starts_no_task_if_head_records_a_submodule();
+}
+
+#[test]
+fn a_schema_4_resume_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule()
+ {
+    parallel_slots_and_announcements::run_a_schema_4_resume_with_an_antigravity_agent_starts_nothing_if_its_base_commit_records_a_submodule();
+}
+
+#[test]
+fn a_run_reports_the_version_warning_of_an_agent_that_only_reviews() {
+    parallel_slots_and_announcements::run_a_run_reports_the_version_warning_of_an_agent_that_only_reviews();
+}
+
+#[cfg(unix)]
+#[test]
 fn a_resumed_schema_4_run_acts_on_todays_slot_limits() {
     parallel_slots_and_announcements::run_a_resumed_schema_4_run_acts_on_todays_slot_limits();
 }

@@ -262,11 +262,27 @@ pub(super) fn this_test_binary() -> String {
         .to_owned()
 }
 
+/// The environment entries that production puts on an agent's command: the Git settings of the
+/// Antigravity adapter, which `every_command_carries_the_same_git_settings` holds to this list.
+pub(super) fn agent_entries() -> Vec<(String, String)> {
+    [
+        ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "core.hooksPath"),
+        ("GIT_CONFIG_VALUE_0", "/dev/null"),
+        ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
+        ("GIT_CONFIG_VALUE_1", "false"),
+        ("GIT_CONFIG_KEY_2", "diff.ignoreSubmodules"),
+        ("GIT_CONFIG_VALUE_2", "all"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .to_vec()
+}
+
 pub(super) fn agent_cli_command_at(program: &str, stdin: &[u8]) -> CommandSpec {
     CommandSpec {
         program: program.to_owned(),
         args: vec!["--exact".to_owned(), NO_SUCH_TEST.to_owned()],
-        env: Vec::new(),
+        env: agent_entries(),
         stdin: stdin.to_vec(),
         settings_file: None,
     }
@@ -565,10 +581,19 @@ pub(super) fn assert_role_grid(requests: &[RunnerRequest]) {
         "five distinct timeouts, so a suppression keyed on one value cannot survive"
     );
 
-    assert!(
-        requests.iter().all(|r| r.command.env.is_empty()),
-        "production composes an overlay now; the grid has to carry one too"
-    );
+    for request in requests {
+        let expected = if request.agent.is_some() {
+            agent_entries()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            request.command.env, expected,
+            "{}: an adapter puts entries in the environment of its commands, and nothing puts \
+             any on a gate or the shell probe",
+            request.role
+        );
+    }
 
     let workspaces: BTreeSet<&Path> = requests.iter().map(|r| r.workspace.as_path()).collect();
     assert_eq!(

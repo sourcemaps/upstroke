@@ -36,6 +36,9 @@ pub(super) fn validate_and_resolve(
     if fresh {
         check_worker_efforts(plan, &chains, config)?;
     }
+    if opts.engine_limits == config::EngineLimits::Topology {
+        check_worker_artifacts(plan, &chains)?;
+    }
     Ok(chains)
 }
 
@@ -89,6 +92,33 @@ pub(super) fn check_worker_efforts(
                     ),
                 }
             })?;
+        }
+    }
+    Ok(())
+}
+
+/// The engine has an output artifact written under the run's `.upstroke` folder, which is outside
+/// a schema-4 run's checkouts, where the settings of an Antigravity worker deny every write of its
+/// file tools: each attempt would be paid for and fail.
+fn check_worker_artifacts(plan: &Plan, chains: &[ResolvedChain]) -> Result<(), UpstrokeError> {
+    for (task, chain) in plan.tasks.iter().zip(chains) {
+        let Some(artifact) = task.artifacts_out.first() else {
+            continue;
+        };
+        for rung in &chain.rungs {
+            if rung.binding.agent == agent::antigravity::ADAPTER_ID {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "task `{}` cannot run at tier `{}`: it must write the output artifact \
+                         `{artifact}` outside the checkout, where an Antigravity worker's file \
+                         tools cannot write. Pin another agent for that tier (`[[pins]]`), or \
+                         take the artifact out of the plan: remove `out=` and, for a design \
+                         task, set another `kind`, because the first design task of a plan that \
+                         declares no artifact gets `conventions-brief`.",
+                        task.id, rung.tier
+                    ),
+                });
+            }
         }
     }
     Ok(())

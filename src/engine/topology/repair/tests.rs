@@ -1,8 +1,11 @@
-use crate::engine::topology::scaffold::{ALPHA, Run};
+use crate::engine::topology::scaffold::{self, ALPHA, Run};
 use crate::ir::Tier;
-use crate::topology::events::{RejectionLeaseEffect, SequenceId, SpawnAdmission};
+use crate::topology::events::{
+    RejectionLeaseEffect, SequenceId, SpawnAdmission, TopologyEvent, TopologyEventBody,
+};
+use crate::topology::fold::{FrozenInputs, TopologyFold};
 use crate::topology::paths::PathSet;
-use crate::topology::registry::{Admission, FrozenLadder, FrozenRung, Origin};
+use crate::topology::registry::{Admission, FrozenLadder, FrozenRung, Origin, TaskRegistry};
 
 use super::{admission_for, merge_rejected, repair_ladder};
 
@@ -138,6 +141,84 @@ fn an_empty_tier_intersection_registers_a_human_binding_ladder_with_the_allowed_
         !allowed.contains(&"root-small-agent".to_owned()),
         "the excluded rung's agent is not among what is offered"
     );
+}
+
+/// The agents a person is offered for a repair of `alpha`, whose only rung lies below the repair
+/// floor, in a run that probed `agents` and recorded `case_fold`. `writes`: `alpha` has an output
+/// artifact.
+fn offered_for_a_repair(agents: &[&str], writes: bool, case_fold: bool) -> Vec<String> {
+    let mut run = Run::started("repair-offer");
+    let candidate = run.queue_candidate(ALPHA);
+    let mut plan = scaffold::plan();
+    if !writes {
+        plan.artifacts.clear();
+        plan.tasks
+            .iter_mut()
+            .for_each(|task| task.artifacts_out.clear());
+    }
+    let mut started = run.emitter.fold().started().expect("started").clone();
+    started.path_policy.case_fold = case_fold;
+    started.probed_agents = agents.iter().map(|agent| (*agent).to_owned()).collect();
+    for chain in &mut started.chains {
+        chain.tiers = vec![Tier::Small];
+        let bindings = chain
+            .bindings
+            .as_mut()
+            .expect("the fixture binds each rung");
+        bindings.truncate(1);
+        bindings[0].tier = Tier::Small;
+    }
+    started.registry_digest = TaskRegistry::originals_with_agents(
+        &plan,
+        &started.registry_record(),
+        &started.probed_agents,
+    )
+    .expect("the record derives a registry")
+    .digest();
+    let inputs = FrozenInputs {
+        plan,
+        normalized_plan_digest: started.normalized_plan_digest.clone(),
+    };
+    let start = TopologyEvent::now(TopologyEventBody::RunStarted {
+        data: Box::new(started),
+    });
+    let fold = TopologyFold::replay(inputs, &[start]).expect("the start folds");
+
+    let rejected = merge_rejected(
+        &fold,
+        &crate::engine::topology::seams::RealIds,
+        &candidate,
+        crate::topology::events::CommitSha("f".repeat(40)),
+        SequenceId(0),
+        crate::topology::events::RejectionDisposition::Conflict {
+            paths: region(&["shared.txt"]),
+        },
+        region(&["shared.txt"]),
+    )
+    .expect("the rejection builds");
+    let SpawnAdmission::HumanBinding { options, .. } = rejected.repair.admission else {
+        panic!("no rung survives, so a person names the agent");
+    };
+    options
+}
+
+#[test]
+fn a_repair_offers_antigravity_only_where_its_worker_could_do_it_or_nothing_else_is_there() {
+    let both = ["antigravity", "claude-code"];
+    for (agents, writes, case_fold, able) in [
+        (&both[..], false, false, !cfg!(windows)),
+        (&both[..], true, false, false),
+        (&both[..], false, true, false),
+        (&both[..], true, true, false),
+        (&both[..1], true, true, true),
+    ] {
+        let expected = if able { agents } else { &agents[1..] };
+        assert_eq!(
+            offered_for_a_repair(agents, writes, case_fold),
+            expected,
+            "{agents:?} probed, writes an artifact: {writes}, case_fold: {case_fold}"
+        );
+    }
 }
 
 #[test]
