@@ -399,9 +399,12 @@ impl Coordinator<'_> {
 
     pub(super) fn finish(&mut self) -> Result<Progress, UpstrokeError> {
         self.cancel_all();
+        // The process may end before the next pipeline returns, so nothing kept waits for it.
+        if crate::agent::proc::stop::requested() {
+            self.record_charges();
+        }
         while !self.live.is_empty() {
             self.receive_one();
-            // The process may end before the last pipeline returns, so nothing kept waits for it.
             if crate::agent::proc::stop::requested() {
                 self.record_charges();
             }
@@ -576,6 +579,7 @@ impl crate::workspace_manager::EffectHooks for Coordinator<'_> {
     }
 
     fn registry_pause(&mut self, pause: std::time::Duration) -> Result<(), UpstrokeError> {
+        self.heed_stop();
         if self.interrupt.is_none() {
             self.wakes = self.wakes.wrapping_add(1);
             let token = self.wakes;
@@ -583,6 +587,7 @@ impl crate::workspace_manager::EffectHooks for Coordinator<'_> {
                 Ok(()) => self.answer_until_woken(token),
                 Err(refusal) => Err(refusal),
             };
+            self.heed_stop();
             if let Err(error) = waited {
                 self.fail(error);
             }

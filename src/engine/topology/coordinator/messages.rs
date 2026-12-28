@@ -79,6 +79,7 @@ impl Coordinator<'_> {
         origin: Origin,
         message: ToCoordinator,
     ) -> Result<(), UpstrokeError> {
+        self.heed_stop();
         match message {
             ToCoordinator::Wake { .. } => Ok(()),
             message if message.completes() => {
