@@ -773,13 +773,9 @@ pub(super) fn run_a_schema_4_resume_proves_its_owner_and_commit_records_before_i
     }
 }
 
-/// The log lies in the checkout, so it can be exchanged after the reading a
-/// resume compared. The steps here are those of `engine::resume::resume_from`,
-/// with the exchange between the reading and the first of them. Left out are
-/// its checks for links, for a private folder in the checkout and of the ignore
-/// file that stands there: none of them opens the log. The recovery opens the
-/// log only with the first line that the commit record names, so it refuses the
-/// other one as it stands: it appends nothing and cuts no torn tail.
+/// Routes the resume once, exchanges the log, and takes the later steps of
+/// `engine::resume::resume_from` without its exclusion checks. The digest of the
+/// first line refuses the exchanged log, and its bytes stay identical.
 pub(super) fn run_a_schema_4_resume_refuses_a_log_exchanged_after_its_first_reading() {
     use crate::engine::topology::entry::{prepare_resume, route_resume};
 

@@ -24,6 +24,19 @@ use super::{
     funnel, funnel_lending, remove_tree_once_handles_close, tolerant_registry_access,
 };
 
+/// Refuses a checkout argument that Git could read as an option. `-` alone is no option.
+fn refuse_an_option(commit: &str) -> Result<(), UpstrokeError> {
+    if commit.len() > 1 && commit.starts_with('-') {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "checkout argument `{commit}` begins with `-`. Pass a commit ID, a revision name \
+                 or Git's `-` selector for the previous checkout"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl WorkspaceManager {
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the path and the commit.
     pub(crate) const WORKTREE_ADD_ARGV: [&str; 4] = ["worktree", "add", "--detach", "--quiet"];
@@ -62,19 +75,18 @@ impl WorkspaceManager {
     /// A slot refusal, [`Refusal::AddWithoutIntent`], the containment refusals,
     /// [`UpstrokeError::Io`] for intent metadata errors other than `NotFound`,
     /// a Git error for a destination that could not be made or was not an empty
-    /// directory, or [`UpstrokeError::RegistryRefused`]. Also a commit that begins
-    /// with `-` (`Refusal::NotAnObjectId`).
+    /// directory, or [`UpstrokeError::RegistryRefused`].
+    ///
+    /// Worktree add accepts Git's `-` shorthand for the previous checkout.
+    /// Upstroke refuses other dash-leading arguments with
+    /// [`UpstrokeError::Refused`] before checking the slot or its intent.
     pub fn add_worktree(
         &self,
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         commit: &str,
     ) -> Result<PathBuf, UpstrokeError> {
-        // It can come from the run's log, which a repository can commit. A branch name is allowed
-        // here, so only what Git would take for an option is refused.
-        if commit.starts_with('-') {
-            ObjectId::new(commit.to_owned())?;
-        }
+        refuse_an_option(commit)?;
         let path = self.slot_target(slot)?;
         #[cfg(windows)]
         refuse_git_dir_over_budget(&path, crate::runner::host::GitdirRule::Windows)?;

@@ -192,30 +192,43 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
-- `upstroke run` and `upstroke resume` no longer overwrite what they find at
-  `.upstroke/.gitignore`, except an empty file. A repository could commit a link there, or at
-  `.upstroke`, and have a file of yours replaced by a single `*`. Both now refuse a link there,
-  and a file without `*` or one they can't read. They also refuse a link at `.upstroke`, at
-  `.upstroke/runs` or among the run folders there or directly in one of them, in the folder they
-  were started in and at the checkout's root, and a resume refuses one in the run's own folder:
-  through it upstroke could write or remove files elsewhere, or lose its lock on the checkout, so
-  that a second `run` there was not refused. This version doesn't resume a run through such a
-  link, nor one whose run folder isn't where it was when the run started. Both also stop at a run
-  folder they can't list, a finished run's included; before, such a folder could be passed over. A
-  resume also refuses a run whose private folder lies in the checkout, or in another Git checkout
-  at `~/.upstroke/runs` or where a link there leads (but not one that holds `~/.upstroke` too). It
-  refuses a commit id in the log that Git could take for an option to write a file, and a pin or
-  candidate ref in the log that isn't the run's own, and it clears a leftover ref lock only for
-  the run's own refs. It still runs the gate commands its log records, with the runner recorded
-  there, so resume only runs you started. `run` looks for none of this, so a run can start that
-  can't be resumed. Both also stop if the folder they were started in leads out of the checkout
-  through a link, which can happen on Windows. `run` also refuses a plan, settings file or project
-  manifest that leads to that lock's file. On Linux and macOS it also refuses one if an error,
-  such as a failed disk read, leaves open whether reading it would open that file. A manifest that
-  isn't there stops nothing, as before. For users of the library: `candidate_diff`,
-  `changed_paths`, `changed_paths_pausing`, `proposal_cherry_pick` and `repair_materialize` of
-  `WorkspaceManager` take a commit or tree only as its full, nonzero hexadecimal object id, and
-  refuse `HEAD`, branch names and shortened ids.
+- Live schema-4 startup attempts to write `*\n` when the checkout-root `.upstroke/.gitignore` is
+  missing or is a readable, empty regular file. A nonempty entry passes this check if it is a
+  readable regular UTF-8 file containing `*`. For a tracked ignore file, commit a suitable rule
+  before starting a fresh run.
+- `run` and `resume` refuse observed symbolic links at `.upstroke`, at `.upstroke/runs`, immediately
+  under `runs` or directly inside an enumerated run directory, at the starting directory and the Git
+  checkout root. Resume also walks the selected public directory recursively. The scan treats
+  `NotFound` as absence and refuses other inspection errors. Both commands also refuse a starting
+  directory outside the checkout Git reports.
+- A resume refuses a private run folder inside the current checkout. Resume checks the resolved
+  private run directory and its ancestors, stopping before the first one that also contains the
+  authorized private root. A non-directory `.git` entry, including a stale gitfile, counts as a
+  checkout marker. A `.git` directory counts when it contains a `HEAD` entry. The probe follows
+  `.git` links and treats `NotFound` as absence. A fresh run doesn't make this check.
+- Recovery compares the pin in each stale-clean verification start it processes with the name
+  generated for the run and sequence. It also checks the prepared candidate in each task's last
+  generation when it reaches candidate recovery. Any gate executed after recovery uses the command
+  and runner policy recorded for that run, so resume only runs you started.
+- Before re-reading captured inputs, fresh startup compares the plan, captured settings, pools file
+  and manifest paths with the worktree lease. Unix compares device and inode and refuses unexpected
+  input lookup errors. Windows compares canonical paths. A failed lookup of the lease pathname is an
+  I/O error on either platform.
+- For users of the library, a breaking change under SemVer: `candidate_diff`, `changed_paths`,
+  `changed_paths_pausing`, `proposal_cherry_pick` and `repair_materialize` of `WorkspaceManager`
+  require full, nonzero hexadecimal IDs in the repository's storage format. Resolve revision names,
+  abbreviations and expressions to full IDs first. For `changed_paths` and `changed_paths_pausing`,
+  pass a base ID and filter the returned paths where you previously passed a pathspec. For a
+  whole-index comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods
+  take one commit ID per call. `repair_materialize` checks the operand before resetting the slot.
+- For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
+  checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
+  intent checks. Recovery refuses a recorded `-` before writing a new intent.
+- For users of the library, also breaking: ref target reads, publishability checks, and ref
+  creation, compare-and-swap and deletion require names beginning with `refs/`. Ref writes skip
+  loose-lock reclamation for names outside the run namespace, except for integration create and
+  compare-and-swap on the exact generated integration branch. Eligible locks also have to pass the
+  content and packed-ref checks.
 - Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
   new run. A repository can commit such a run, and its resume wrote and deleted files where the
   run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that

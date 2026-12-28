@@ -43,12 +43,22 @@ use super::preflight::{
 use super::report::{
     ReportHeader, RunOutcome, RunReport, TaskRunStatus, build_report, last_reason,
 };
-use super::run_exclusion::{BEFORE_A_RUN, make_missing_run_exclusion, refuse_links_on_the_way};
+use super::run_exclusion::{make_missing_run_exclusion, refuse_links_on_the_way};
 
+/// Starts a run, or validates it in dry-run mode, with the built-in adapters.
+///
+/// # Errors
+///
+/// What [`run_harness`] refuses or fails with.
 pub fn run(opts: &RunOptions) -> Result<RunReport, UpstrokeError> {
     run_with(opts, &BuiltinAdapters)
 }
 
+/// Starts a run, or validates it in dry-run mode, with the caller's own adapters.
+///
+/// # Errors
+///
+/// What [`run_harness`] refuses or fails with.
 pub fn run_with(
     opts: &RunOptions,
     adapters: &dyn AdapterSource,
@@ -56,6 +66,13 @@ pub fn run_with(
     run_harness(opts, &Harness::new(adapters))
 }
 
+/// Starts a run, or validates it in dry-run mode, with the supplied harness.
+///
+/// # Errors
+///
+/// Fresh schema-4 startup can refuse the public layout, the starting directory's containment, the
+/// checkout-root ignore entry or the captured-input comparison with the worktree lease before
+/// creating a run. Validation, lock acquisition and execution errors are also returned.
 pub fn run_harness(opts: &RunOptions, harness: &Harness<'_>) -> Result<RunReport, UpstrokeError> {
     if opts.writes_topology() {
         let _contained = contain_write_command(&mut NoHooks)?;
@@ -73,9 +90,7 @@ pub fn run_harness(opts: &RunOptions, harness: &Harness<'_>) -> Result<RunReport
 }
 
 fn refuse_dirty_tree(workspace: &Workspace, repo_root: &Path) -> Result<(), UpstrokeError> {
-    make_missing_run_exclusion(workspace, repo_root, BEFORE_A_RUN, || {
-        workspace.ensure_run_exclusions()
-    })?;
+    make_missing_run_exclusion(workspace, repo_root, || workspace.ensure_run_exclusions())?;
     if !workspace.is_clean()? {
         return Err(UpstrokeError::Git {
             message: "working tree is not clean; commit or stash first (the engine refuses \

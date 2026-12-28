@@ -220,6 +220,16 @@ fn create_worktree(
     hooks: &mut dyn TopologyHooks,
     open: &OpenGeneration,
 ) -> Result<PathBuf, UpstrokeError> {
+    // Reserve Git's previous-checkout selector for direct library calls.
+    if open.base.0 == "-" {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "task `{}` generation `{}` records `-` as its base. Restore a trusted run record \
+                 with the recorded commit ID or start a new run",
+                open.key, open.generation.0
+            ),
+        });
+    }
     manager.write_intent(hooks.effects(), &open.slot)?;
     manager.add_worktree(hooks.effects(), &open.slot, &open.base.0)
 }

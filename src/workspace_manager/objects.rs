@@ -19,6 +19,10 @@ use super::{
     consult, funnel, point,
 };
 
+/// Stands outside the pick: `no_sampled_funnel_builds_its_argv_from_a_literal` counts the literals
+/// there.
+const PICKED: &str = "the `commit` of `proposal_cherry_pick`";
+
 impl WorkspaceManager {
     // -----------------------------------------------------------------------
     // Object creation funnels and sampled Git argv constants (R9 / R10 / R27)
@@ -480,8 +484,10 @@ impl WorkspaceManager {
     ///
     /// The containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
-    /// registration is not whole ([`Self::refused_if_pruned`]). Also a commit
-    /// that is no full object id (`Refusal::NotAnObjectId`).
+    /// registration is not whole ([`Self::refused_if_pruned`]). After the
+    /// registry and slot-name checks, `commit` must be one full, nonzero
+    /// hexadecimal object ID in the repository's storage format. Other spellings
+    /// return [`UpstrokeError::Refused`].
     pub fn proposal_cherry_pick(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -490,10 +496,7 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
-        // It can come from the run's log, which a repository can commit, and Git takes a value
-        // like `--output=<file>` for an option and writes that file, even after
-        // `--end-of-options` (tried on Git 2.43.0).
-        super::ObjectId::new(commit.to_owned())?;
+        self.refuse_unless_object_ids(&[(PICKED, commit)])?;
         funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::ProposalCherryPick),
@@ -601,8 +604,10 @@ impl WorkspaceManager {
     /// after the pick, Git reads the already-present change as a clean one and
     /// an empty head's change as an empty one (executed on Git 2.43.0 and
     /// 2.55.0), so the observation is checked as it is returned
-    /// ([`Self::answered_whole`]). Also a commit that is no full object id
-    /// (`Refusal::NotAnObjectId`).
+    /// ([`Self::answered_whole`]). After the registry and slot-name checks and
+    /// before the slot is reset, `commit` must be one full, nonzero hexadecimal
+    /// object ID in the repository's storage format. Other spellings return
+    /// [`UpstrokeError::Refused`].
     pub fn repair_materialize(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -611,10 +616,7 @@ impl WorkspaceManager {
     ) -> Result<Materialized, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
-        // It can come from the run's log, which a repository can commit, and Git takes a value
-        // like `--output=<file>` for an option and writes that file, even after
-        // `--end-of-options` (tried on Git 2.43.0).
-        super::ObjectId::new(commit.to_owned())?;
+        self.refuse_unless_object_ids(&[("the `commit` of `repair_materialize`", commit)])?;
         let observed = funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::RepairMaterialize),

@@ -1244,6 +1244,37 @@ fn a_task_worktree_is_detached_even_when_the_base_names_a_branch() {
     assert_eq!(after, before, "the add created and moved no branch ref");
 }
 
+/// Worktree add accepts Git's `-` shorthand for the previous checkout
+/// (`PR819-WORKTREE-PREVIOUS-CHECKOUT`).
+#[test]
+fn a_task_worktree_is_added_at_the_previous_checkout() {
+    let fixture = Fixture::created("previous-checkout");
+    let manager = &fixture.manager;
+    assert_eq!(
+        git(&fixture.base, &["rev-parse", "@{-1}"]),
+        fixture.side,
+        "the premise: `side` was checked out before `main`"
+    );
+    let slot = fixture.task("alpha", 1);
+    let before = manager.refs_under("refs/heads").expect("refs");
+    manager.write_intent(&mut NoHooks, &slot).expect("intent");
+    let path = manager
+        .add_worktree(&mut NoHooks, &slot, "-")
+        .expect("add at the previous checkout");
+
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), fixture.side);
+    assert_eq!(
+        git(&path, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+        "HEAD",
+        "and its HEAD is detached"
+    );
+    let after = manager.refs_under("refs/heads").expect("refs");
+    assert_eq!(
+        after, before,
+        "branch refs have the same names and targets after the add"
+    );
+}
+
 /// The one rule that picks the manifest's entry out of the index's records
 /// and out of the directory's ([`name_spelling`]): the exact spelling when it
 /// is listed, else the one that differs by ASCII case alone, else nothing —

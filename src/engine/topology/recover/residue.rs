@@ -145,14 +145,15 @@ pub(super) fn reclaim_stale_residue(
 
     let mut live_pin = None;
     for pinned in pinned_sequences(events_of(certified)) {
-        // The later lines of a log are not proven, so the pin has to be the one this run makes for
-        // that verification.
+        // The first-line digest does not authenticate later events, so the pin is compared with the
+        // name generated for this run and sequence.
         let own = crate::engine::topology::integrate::prepared_pin_ref(run_id, pinned.sequence);
         if pinned.pin != own {
             return Err(UpstrokeError::Refused {
                 message: format!(
-                    "the log names `{}` as the pin of verification {}, and this run's is `{}`",
-                    pinned.pin.0, pinned.sequence.0, own.0
+                    "verification `{}` records pin `{}`. Expected `{}`. Restore a trusted copy of \
+                     the run or start a new run",
+                    pinned.sequence.0, pinned.pin.0, own.0
                 ),
             });
         }

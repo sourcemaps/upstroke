@@ -257,12 +257,13 @@ pub fn owed_for(
         }
     }
 
-    // As for a pin in `reclaim_stale_residue`: nothing proves this line of the log.
+    // The first-line digest does not authenticate later events.
     if prepared.candidate.candidate_ref != names.candidate_ref {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "the log names `{}` as a candidate's ref, and this run's is `{}`",
-                prepared.candidate.candidate_ref.0, names.candidate_ref.0
+                "task `{key}` generation `{}` records candidate ref `{}`. Expected `{}`. Restore \
+                 a trusted copy of the run or start a new run",
+                generation.id.0, prepared.candidate.candidate_ref.0, names.candidate_ref.0
             ),
         });
     }

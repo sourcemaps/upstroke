@@ -868,9 +868,9 @@ fn a_lock_outside_the_run_namespace_is_left_for_git_to_refuse() {
     }
 }
 
-/// PR819-LOG-NAMED-REF-DELETES-A-LOCK-FILE: a run's log names its refs, and a repository can commit a
-/// log. A lock file goes only where the name is one of the run's own. Every other name is refused
-/// and costs no file: outside `refs/` by the engine, below it by Git.
+/// PR819-LOG-NAMED-REF-DELETES-A-LOCK-FILE: Foreign names are ineligible for lock reclamation. A valid
+/// foreign `refs/` name can still be updated by Git when its other conditions hold. The names here
+/// are refused, by the prefix check outside `refs/` and by Git below it, and each lock file stays.
 #[test]
 fn a_ref_name_that_is_not_the_runs_own_costs_no_lock_file() {
     let fixture = Fixture::created("ref-lock-other-name");
@@ -878,6 +878,7 @@ fn a_ref_name_that_is_not_the_runs_own_costs_no_lock_file() {
     let absolute = outside.to_str().expect("a path in UTF-8").to_owned();
     let out_of_the_run = run_ref("../../../../../../outside/victim");
     let backslash = run_ref("a\\victim");
+    let empty = run_ref("/victim");
     for (site, name) in [
         (RefSite::CreateIntegration, absolute.as_str()),
         (RefSite::CreateIntegration, "../../outside/victim"),
@@ -885,6 +886,7 @@ fn a_ref_name_that_is_not_the_runs_own_costs_no_lock_file() {
         (RefSite::CreateIntegration, out_of_the_run.as_str()),
         (RefSite::CreateCandidates, out_of_the_run.as_str()),
         (RefSite::CreateCandidates, backslash.as_str()),
+        (RefSite::CreateCandidates, empty.as_str()),
     ] {
         let lock = lock_of(&fixture, name);
         write_file(&lock, b"");
@@ -900,16 +902,15 @@ fn a_ref_name_that_is_not_the_runs_own_costs_no_lock_file() {
             );
         } else {
             assert!(
-                error.to_string().contains("it lies outside `refs/`"),
+                error.to_string().contains("must begin with `refs/`"),
                 "{name}: {error}"
             );
         }
     }
 }
 
-/// PR819-LOG-NAMED-PIN-DELETES-A-BRANCH: a run's log names its refs, and Git takes `HEAD` for one. With
-/// a detached `HEAD` nothing else stops a delete of it, and Git then sees no repository there. No ref
-/// function takes a name outside `refs/`.
+/// PR819-LOG-NAMED-PIN-DELETES-A-BRANCH: a read, a create, a swap and a delete of `HEAD` are refused by
+/// the prefix check, and the detached `HEAD` file stays as it was.
 #[test]
 fn a_ref_name_outside_refs_is_refused_and_head_stays() {
     let fixture = Fixture::created("ref-outside-refs");
@@ -961,15 +962,14 @@ fn a_ref_name_outside_refs_is_refused_and_head_stays() {
     for (call, answer) in calls {
         let refused = answer.expect_err(call).to_string();
         assert!(
-            refused.contains("refusing to touch `HEAD`: it lies outside `refs/`"),
+            refused.contains("ref name `HEAD` must begin with `refs/`. Pass a fully qualified"),
             "{call}: {refused}"
         );
     }
 }
 
-/// PR819-LOG-NAMED-COMMIT-ID-IS-A-GIT-OPTION: a commit id can come from a run's log, and a repository
-/// can commit a log. With `--output=<file>` in its place Git would empty that file. Each call that
-/// could write a file, or make a worktree, refuses such a value before Git sees it.
+/// PR819-LOG-NAMED-COMMIT-ID-IS-A-GIT-OPTION: Checks the refusal and the target state for
+/// option-shaped operands in the diff, pick and worktree-add APIs.
 #[test]
 fn a_recorded_commit_that_is_an_option_never_reaches_git() {
     type Call<'a> = Box<dyn Fn() -> Result<(), UpstrokeError> + 'a>;
@@ -987,22 +987,22 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
     let output = output.as_str();
     let calls: Vec<(&str, &str, Call<'_>)> = vec![
         (
-            "candidate_diff, the base",
+            "the `parent` of `candidate_diff`",
             output,
             Box::new(|| manager.candidate_diff(&slot, output, head).map(drop)),
         ),
         (
-            "candidate_diff, the commit",
+            "the `tree` of `candidate_diff`",
             output,
             Box::new(|| manager.candidate_diff(&slot, head, output).map(drop)),
         ),
         (
-            "changed_paths",
+            "the `base` of `changed_paths`",
             output,
             Box::new(|| manager.changed_paths(&slot, output).map(drop)),
         ),
         (
-            "proposal_cherry_pick",
+            "the `commit` of `proposal_cherry_pick`",
             output,
             Box::new(|| {
                 manager
@@ -1011,7 +1011,7 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
             }),
         ),
         (
-            "repair_materialize",
+            "the `commit` of `repair_materialize`",
             output,
             Box::new(|| {
                 manager
@@ -1031,10 +1031,15 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
     ];
     for (call, value, run) in calls {
         let refused = run().expect_err(call).to_string();
-        assert!(
-            refused.contains(&format!("refusing `{value}` as an object id")),
-            "{call}: {refused}"
-        );
+        let says = if call == "add_worktree" {
+            format!(
+                "checkout argument `{value}` begins with `-`. Pass a commit ID, a revision name or \
+                 Git's `-` selector for the previous checkout"
+            )
+        } else {
+            format!("refusing `{value}` as {call}: it is not a full hexadecimal object id")
+        };
+        assert!(refused.contains(&says), "{call}: {refused}");
         assert_eq!(
             fs::read_to_string(&notes).expect("the user's file"),
             "one\ntwo\n",
@@ -1044,88 +1049,215 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
     assert!(!manager.slot_path(&unmade).exists(), "no worktree was made");
 }
 
-/// These four methods are public, and Git itself takes `HEAD` for each of the values. They take a
-/// full object id only (PR819-PUBLIC-REVISION-COMPATIBILITY).
+/// PR819-PUBLIC-REVISION-COMPATIBILITY and PR819-OBJECT-ID-WRONG-FORMAT: Exercises `HEAD`, null
+/// IDs, opposite-width branch names and native-width IDs in SHA-1 and SHA-256 repositories.
 #[test]
 fn a_revision_is_taken_by_its_full_object_id_and_not_as_head() {
-    let fixture = Fixture::created("revision-by-full-id");
-    let manager = &fixture.manager;
-    let head = fixture.head.as_str();
-    let side = fixture.side.as_str();
-    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
-    let staging = Slot::Staging { sequence: 1 };
-    manager
-        .write_intent(&mut NoHooks, &staging)
-        .expect("the staging intent");
-    let staging_path = manager
-        .add_worktree(&mut NoHooks, &staging, head)
-        .expect("the staging worktree");
+    let fixtures = [
+        (Fixture::created("revision-sha1"), 64),
+        (Fixture::created_sha256("revision-sha256"), 40),
+    ]
+    .map(|(fixture, other_len)| {
+        let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+        let staging = Slot::Staging { sequence: 1 };
+        let manager = &fixture.manager;
+        manager
+            .write_intent(&mut NoHooks, &staging)
+            .expect("the staging intent");
+        manager
+            .add_worktree(&mut NoHooks, &staging, &fixture.head)
+            .expect("the staging worktree");
+        let other: String = "0123456789abcdef".chars().cycle().take(other_len).collect();
+        git(&fixture.base, &["branch", &other, &fixture.side]);
+        assert_eq!(
+            git(&fixture.base, &["rev-parse", "--verify", &other]),
+            fixture.side,
+            "the premise: Git resolves the other format's length as a branch"
+        );
+        (fixture, slot, staging, other)
+    });
 
-    let refusals = [
-        (
-            "candidate_diff, the base",
-            manager.candidate_diff(&slot, "HEAD", side).map(drop),
-        ),
-        (
-            "candidate_diff, the commit",
-            manager.candidate_diff(&slot, side, "HEAD").map(drop),
-        ),
-        (
-            "changed_paths",
-            manager.changed_paths(&slot, "HEAD").map(drop),
-        ),
-        (
-            "proposal_cherry_pick",
-            manager
-                .proposal_cherry_pick(&mut NoHooks, &staging, "HEAD")
-                .map(drop),
-        ),
-        (
-            "repair_materialize",
-            manager
-                .repair_materialize(&mut NoHooks, &slot, "HEAD")
-                .map(drop),
-        ),
-    ];
-    for (call, result) in refusals {
-        let refused = result.expect_err(call).to_string();
-        assert!(
-            refused.contains(
-                "refusing `HEAD` as an object id: it is not a full hexadecimal object id"
+    let mut wrong: Vec<String> = Vec::new();
+    for (fixture, slot, staging, other) in &fixtures {
+        let manager = &fixture.manager;
+        let side = fixture.side.as_str();
+        let null = "0".repeat(side.len());
+        for (value, why) in [
+            ("HEAD", "it is not a full hexadecimal object id"),
+            (
+                other.as_str(),
+                "its length does not match the repository's storage format",
             ),
-            "{call}: {refused}"
+            (
+                null.as_str(),
+                "it is the null object id, which names no object",
+            ),
+        ] {
+            let answers = [
+                (
+                    "the `parent` of `candidate_diff`",
+                    manager.candidate_diff(slot, value, side).map(drop),
+                ),
+                (
+                    "the `tree` of `candidate_diff`",
+                    manager.candidate_diff(slot, side, value).map(drop),
+                ),
+                (
+                    "the `base` of `changed_paths`",
+                    manager.changed_paths(slot, value).map(drop),
+                ),
+                (
+                    "the `base` of `changed_paths`",
+                    manager
+                        .changed_paths_pausing(&mut NoHooks, slot, value)
+                        .map(drop),
+                ),
+                (
+                    "the `commit` of `proposal_cherry_pick`",
+                    manager
+                        .proposal_cherry_pick(&mut NoHooks, staging, value)
+                        .map(drop),
+                ),
+                (
+                    "the `commit` of `repair_materialize`",
+                    manager
+                        .repair_materialize(&mut NoHooks, slot, value)
+                        .map(drop),
+                ),
+            ];
+            for (call, answer) in answers {
+                let says = format!("refusing `{value}` as {call}: {why}");
+                match answer {
+                    Err(refused @ UpstrokeError::Refused { .. })
+                        if refused.to_string().contains(&says) => {}
+                    other => wrong.push(format!("{call} at `{value}`: {other:?}")),
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused as they should be: {wrong:#?}"
+    );
+
+    for (fixture, slot, staging, _) in &fixtures {
+        let manager = &fixture.manager;
+        let side = fixture.side.as_str();
+        let diff = manager
+            .candidate_diff(slot, &fixture.head, side)
+            .expect("a diff between two full ids");
+        assert!(diff.contains("c.txt"), "{diff}");
+        for changed in [
+            manager.changed_paths(slot, &fixture.seed),
+            manager.changed_paths_pausing(&mut NoHooks, slot, &fixture.seed),
+        ] {
+            let changed = changed.expect("the changed paths since a full id");
+            let changed: Vec<&str> = changed
+                .prefixes()
+                .expect("decoded")
+                .iter()
+                .map(GitPath::as_str)
+                .collect();
+            assert_eq!(changed, ["b.txt"]);
+        }
+        let proposal = manager
+            .proposal_cherry_pick(&mut NoHooks, staging, side)
+            .expect("a cherry-pick of a full id");
+        let staged = manager.slot_path(staging);
+        assert_eq!(git(&staged, &["rev-parse", "HEAD"]), proposal);
+        assert_eq!(
+            manager
+                .repair_materialize(&mut NoHooks, slot, side)
+                .expect("a full id materialized"),
+            Materialized::Clean
         );
     }
-
-    let diff = manager
-        .candidate_diff(&slot, head, side)
-        .expect("a diff between two full ids");
-    assert!(diff.contains("c.txt"), "{diff}");
-    let changed = manager
-        .changed_paths(&slot, &fixture.seed)
-        .expect("the changed paths since a full id");
-    let changed: Vec<&str> = changed
-        .prefixes()
-        .expect("decoded")
-        .iter()
-        .map(GitPath::as_str)
-        .collect();
-    assert_eq!(changed, ["b.txt"]);
-    let proposal = manager
-        .proposal_cherry_pick(&mut NoHooks, &staging, side)
-        .expect("a cherry-pick of a full id");
-    assert_eq!(git(&staging_path, &["rev-parse", "HEAD"]), proposal);
-    assert_eq!(
-        manager
-            .repair_materialize(&mut NoHooks, &slot, side)
-            .expect("a full id materialized"),
-        Materialized::Clean
-    );
 }
 
-/// The two integration sites write the run's branch,
-/// `refs/heads/upstroke/run-<id>`, which lies outside the namespace, so a
-/// stale lock on it is reclaimed by that one name.
+/// Records the site and the phase of each hook.
+struct Phases(Vec<(EffectSiteId, HookPhase)>);
+
+impl EffectHooks for Phases {
+    fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+        self.0.push((site, phase));
+        Injection::Proceed
+    }
+
+    fn refusal_cause(&self) -> Option<String> {
+        None
+    }
+}
+
+/// PR819-OBJECT-ID-WRONG-FORMAT at a slot that is missing, and at one that is a directory link no
+/// registration names. The storage format is that of the manager's repository, so an ID of the
+/// other width is refused before the mutation hook. One of the repository's width reaches the
+/// registry check behind that hook.
+#[test]
+fn a_pick_at_a_missing_or_linked_slot_checks_the_width_before_the_registry() {
+    for linked in [false, true] {
+        let fixture = Fixture::created("pick-slot");
+        let manager = &fixture.manager;
+        let elsewhere = fixture.root.join("elsewhere");
+        create_dir(&elsewhere);
+        let other = "0123456789abcdef".repeat(4);
+        for (site, slot) in [
+            (
+                ObjectSite::ProposalCherryPick,
+                Slot::Staging { sequence: 1 },
+            ),
+            (ObjectSite::RepairMaterialize, fixture.task("alpha", 1)),
+        ] {
+            let path = manager.slot_path(&slot);
+            if linked {
+                create_dir(path.parent().expect("a parent"));
+                plant_directory_link(&elsewhere, &path);
+            }
+            let picked = |commit: &str| {
+                let mut hooks = Phases(Vec::new());
+                let answered = if site == ObjectSite::ProposalCherryPick {
+                    manager
+                        .proposal_cherry_pick(&mut hooks, &slot, commit)
+                        .map(drop)
+                } else {
+                    manager
+                        .repair_materialize(&mut hooks, &slot, commit)
+                        .map(drop)
+                };
+                (answered.expect_err("no slot").to_string(), hooks.0)
+            };
+
+            let (refused, phases) = picked(&other);
+            assert!(
+                refused.contains("its length does not match the repository's storage format"),
+                "{site:?}, linked {linked}: {refused}"
+            );
+            assert_eq!(phases, [], "{site:?}, linked {linked}: {refused}");
+
+            let (refused, phases) = picked(&fixture.side);
+            let says = if linked {
+                "on the chain is a symlink or reparse point"
+            } else {
+                "is not used: the check of its worktree registration failed"
+            };
+            assert!(
+                refused.contains(says),
+                "{site:?}, linked {linked}: {refused}"
+            );
+            let before = (EffectSiteId::Object(site), HookPhase::Before);
+            assert_eq!(phases, [before], "{site:?}, linked {linked}: {refused}");
+        }
+        assert!(
+            fs::read_dir(&elsewhere)
+                .expect("the folder")
+                .next()
+                .is_none(),
+            "linked {linked}: the folder behind the link is as it was"
+        );
+    }
+}
+
+/// The two integration sites can reclaim a stale lock on the run's branch,
+/// `refs/heads/upstroke/run-<id>`, which lies outside the namespace.
 #[test]
 fn the_integration_sites_reclaim_a_stale_lock_on_the_recorded_integration_ref() {
     let fixture = Fixture::created("ref-lock-integration");

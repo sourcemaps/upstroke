@@ -511,9 +511,8 @@ fn the_common_directory_is_the_inherited_one_at_the_checkout_else_the_git_direct
     }
 }
 
-/// PR819-INPUT-IDENTITY-ERROR-IGNORED: an input whose lookup fails can still be the checkout's lock
-/// file, and reading that file lets go of the lock. No file fails so on demand, so the lookup is
-/// handed in. One of the six errors that mean opening fails too stops nothing, as before.
+/// PR819-INPUT-IDENTITY-ERROR-IGNORED: Injects lookup failures and checks the Unix input-error
+/// policy.
 #[cfg(unix)]
 #[test]
 fn a_run_refuses_an_input_it_cannot_tell_from_the_checkouts_lease() {
@@ -539,11 +538,10 @@ fn a_run_refuses_an_input_it_cannot_tell_from_the_checkouts_lease() {
             .expect_err("an input nobody could identify")
             .to_string();
         let says = format!(
-            "`/checkout/go.mod` can't be looked at: {}. It could lead to `{}`, the lock file of \
-             this checkout, and reading that can let go of the lock this command holds. This \
-             command started no worker and made no run folder.",
-            std::io::Error::from_raw_os_error(errno),
-            lease.display()
+            "could not compare `/checkout/go.mod` with the worktree lease at `{}` ({}). Restore \
+             access to the input or use a different input file, then retry",
+            lease.display(),
+            std::io::Error::from_raw_os_error(errno)
         );
         assert!(refused.contains(&says), "{errno}: {refused}");
     }

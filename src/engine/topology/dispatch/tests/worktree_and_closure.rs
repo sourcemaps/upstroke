@@ -570,6 +570,45 @@ fn a_repairs_run_end_closure_holds_the_lineage_lease() {
     );
 }
 
+/// `add_worktree` accepts `-`, so a recorded base of that spelling is refused before the intent.
+#[test]
+fn a_recorded_base_that_is_gits_previous_checkout_is_refused_before_the_intent() {
+    let mut run = Run::started("recorded-previous");
+    let dispatched = run.dispatch(ALPHA, 0);
+    run.fixture
+        .manager
+        .remove_worktree(run.hooks.effects(), &dispatched.slot)
+        .expect("scrub");
+    let mut open = dispatched.open_generation();
+    open.base = CommitSha("-".to_owned());
+    let mark = run.mark();
+
+    let refused = verify_or_recreate(
+        &run.fixture.manager,
+        &mut run.hooks,
+        &open,
+        &dispatched.quiescence(),
+    )
+    .expect_err("the recorded base is refused");
+    assert!(
+        matches!(&refused, UpstrokeError::Refused { .. })
+            && refused
+                .to_string()
+                .contains(" records `-` as its base. Restore a trusted run record "),
+        "{refused}"
+    );
+    assert_eq!(
+        run.count_after(mark, INTENT, HookPhase::Before),
+        0,
+        "no intent write was begun"
+    );
+    assert!(
+        !run.fixture.manager.intent_path(&dispatched.slot).exists(),
+        "the refusal comes before a new intent"
+    );
+    assert!(!dispatched.worktree.exists(), "no worktree was made");
+}
+
 #[test]
 fn an_add_whose_intent_is_gone_is_refused_rather_than_leaking_a_worktree() {
     let mut run = Run::started("addwithoutintent");

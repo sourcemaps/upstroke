@@ -158,7 +158,7 @@ pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
         home_root.display()
     );
 
-    // A resume makes this file again when it locks the run, so it shows whether one got that far.
+    // Removed as a witness: a resume that locks the run makes this file again.
     let lock = rundir::public_dir(&repo, &report.run_id).join("run.lock");
     fs_remove_file(&lock).expect("the lock file the finished run left");
     let stands = || {
@@ -204,7 +204,7 @@ pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
         "a resume got past the comparison: {moved:?}"
     );
     assert_eq!(after.2, before.2, "the refs moved");
-    // A resume that read the settings before it compared the folder would end with their error.
+    // Loading the invalid TOML first would report a configuration error.
     let settings = repo.join("upstroke.toml");
     fs_write(&settings, "this is not TOML\n").expect("settings nobody can use");
     let refused = resume(&again)

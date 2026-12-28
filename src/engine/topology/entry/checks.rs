@@ -109,9 +109,8 @@ pub(super) fn confirm_unchanged(
     })
 }
 
-/// Refuses an input that is the lock file `lease`, and one that `find` can't identify, unless the
-/// error shows that reading it lets go of no lock. `find` is `found_by_opening`; a test hands in one
-/// that fails.
+/// Compares each input with the worktree lease using `find`. Returns a lease lookup error, and
+/// refuses a match or an input lookup error that [`permitted`] does not name.
 pub(super) fn refuse_the_lease_among<T: PartialEq>(
     inputs: &[PathBuf],
     lease: &Path,
@@ -124,16 +123,15 @@ pub(super) fn refuse_the_lease_among<T: PartialEq>(
     for input in inputs {
         let message = match find(input) {
             Ok(found) if found == held => format!(
-                "`{}` leads to `{}`, the lock file of this checkout. Reading it can let go of \
-                 the lock this command holds, and a repository can commit such a link. This \
-                 command started no worker and made no run folder.",
+                "input `{}` matches the worktree lease at `{}` under this platform's comparison. \
+                 Select a separate valid input file where supported, or replace the input alias \
+                 itself. Commit any tracked repair and retry from a clean checkout",
                 input.display(),
                 lease.display()
             ),
-            Err(error) if !reading_keeps_the_lock(&error) => format!(
-                "`{}` can't be looked at: {error}. It could lead to `{}`, the lock file of this \
-                 checkout, and reading that can let go of the lock this command holds. This \
-                 command started no worker and made no run folder.",
+            Err(error) if !permitted(&error) => format!(
+                "could not compare `{}` with the worktree lease at `{}` ({error}). Restore access \
+                 to the input or use a different input file, then retry",
                 input.display(),
                 lease.display()
             ),
@@ -144,13 +142,10 @@ pub(super) fn refuse_the_lease_among<T: PartialEq>(
     Ok(())
 }
 
-/// Whether `error`, from the lookup of an input, shows that reading that input lets go of no lock. On
-/// these errors opening the name fails too, so no file is closed: nothing is there, access is denied
-/// on the way (the lock file itself was just looked up), a file stands where a folder should, the
-/// links form a loop, or the name is too long or not valid. On any other error, such as that of a
-/// network folder that is gone, the input could still be the lock file.
+/// Whether the input check permits this lookup error. Closing another descriptor for the same file can
+/// release a POSIX process-owned lock.
 #[cfg(unix)]
-fn reading_keeps_the_lock(error: &std::io::Error) -> bool {
+fn permitted(error: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     let kind = error.kind();
     // Rust 1.85 has the last two kinds but doesn't let a program name them.
@@ -161,20 +156,20 @@ fn reading_keeps_the_lock(error: &std::io::Error) -> bool {
         || ["FilesystemLoop", "InvalidFilename"].contains(&format!("{kind:?}").as_str())
 }
 
-/// Windows ties a lock to its handle (`src/rundir/locks.rs`): closing another one lets go of nothing.
+/// Windows permits all input lookup errors.
 #[cfg(not(unix))]
-fn reading_keeps_the_lock(_: &std::io::Error) -> bool {
+fn permitted(_: &std::io::Error) -> bool {
     true
 }
 
-/// The file that opening `path` finds. The system lets go of a lock by the file, not by its name, and
-/// `canonicalize` gives up on some chains of links that `open` still follows.
+/// Looks up the file's device and inode.
 #[cfg(unix)]
 fn found_by_opening(path: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(path).map(|found| (found.dev(), found.ino()))
 }
 
+/// Looks up the canonical pathname.
 #[cfg(not(unix))]
 fn found_by_opening(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path)

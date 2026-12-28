@@ -341,6 +341,12 @@ fn a_run_refuses_a_committed_link_among_the_run_folders_and_removes_nothing_ther
     checkout_and_lease::a_run_refuses_a_committed_link_among_the_run_folders_and_removes_nothing_there();
 }
 
+#[cfg(windows)]
+#[test]
+fn a_run_refuses_a_junction_among_the_run_folders_and_keeps_its_target() {
+    checkout_and_lease::a_run_refuses_a_junction_among_the_run_folders_and_keeps_its_target();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes_nothing_there() {
@@ -376,13 +382,13 @@ fn a_start_folder_that_leads_out_of_the_checkout_is_refused() {
 }
 
 #[test]
-fn a_schema_4_resume_refuses_a_private_folder_in_another_checkout_and_changes_nothing() {
-    checkout_and_lease::a_schema_4_resume_refuses_a_private_folder_in_another_checkout_and_changes_nothing();
+fn a_schema_4_resume_refuses_private_checkout_markers_and_preserves_private_files() {
+    checkout_and_lease::a_schema_4_resume_refuses_private_checkout_markers_and_preserves_private_files();
 }
 
 #[test]
-fn only_what_git_could_take_for_a_checkout_counts_around_the_private_folder() {
-    checkout_and_lease::only_what_git_could_take_for_a_checkout_counts_around_the_private_folder();
+fn private_checkout_check_uses_git_markers() {
+    checkout_and_lease::private_checkout_check_uses_git_markers();
 }
 
 #[cfg(unix)]
