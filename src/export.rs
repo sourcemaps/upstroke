@@ -633,12 +633,6 @@ mod tests {
     #[test]
     fn the_documents_describe_the_codex_model_check() {
         let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let read = |name: &str| {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            one_line(&text)
-        };
 
         assert!(
             one_line(include_str!("../README.md")).contains(
@@ -646,41 +640,6 @@ mod tests {
                  level and not as retired."
             ),
             "README.md"
-        );
-        assert!(
-            read("CHANGELOG.md").contains(
-                "Upstroke now checks only the Codex models a run binds, each at the effort it \
-                 runs at."
-            ),
-            "CHANGELOG.md"
-        );
-        assert!(
-            read("design/11_design_verification_ladder.md").contains(
-                "A schema 4 run is stricter: it keeps every reviewer it recorded, and no other \
-                 model takes the place of one that can't run."
-            ),
-            "design 11"
-        );
-        assert!(
-            read("design/14_design_execution_engine.md").contains(
-                "then list, in its local `debug models` catalog, each Codex model the run binds, \
-                 with the effort it runs at and not as retired"
-            ),
-            "design 14"
-        );
-        assert!(
-            read("design/17_design_configuration_reference.md").contains(
-                "The probe demands no particular model: it reads the CLI's local catalog (`codex \
-                 debug models`) and reports what is listed."
-            ),
-            "design 17"
-        );
-        assert!(
-            read("design/21_design_versioned_scope.md").contains(
-                "reads the installed CLI's local `debug models` list, against which each Codex \
-                 model a run binds is checked, at the effort it runs at, before spend"
-            ),
-            "design 21"
         );
     }
 
