@@ -493,7 +493,9 @@ fn a_review_whose_start_a_signal_refuses_is_recorded_as_no_review() {
             "container verification",
             "sequential attempt",
             "host attempt, a failure of its own",
+            "host attempt, a failure of its own once cancelled",
             "container attempt, a failure of its own",
+            "container attempt, a failure of its own once cancelled",
         ],
     );
 }

@@ -611,12 +611,16 @@ pub(super) fn a_re_ask_refused_before_its_pipeline_is_cancelled_is_a_cancelled_o
 }
 
 /// Answers as the run's runner does, but a signal comes once a review is granted, and `refusing`,
-/// a runner of the product, is asked to start `program` for it.
+/// a runner of the product, is asked to start `program` for it. The coordinator is held until
+/// `go_on`: until `refusing` has returned or, with `cancelled_first`, only until the signal is
+/// stored, and then `refusing` is asked once the review's pipeline is cancelled.
 #[cfg(unix)]
 struct ASignalAtTheReview {
     inner: Arc<RecordingRunner>,
     refusing: Box<dyn Runner>,
     program: &'static str,
+    cancelled_first: bool,
+    go_on: std::sync::mpsc::Sender<()>,
 }
 
 #[cfg(unix)]
@@ -632,16 +636,59 @@ impl Runner for ASignalAtTheReview {
         crate::agent::proc::stop::alone::signal();
         let cancellation = call.into_parts().cancellation;
         Box::pin(async move {
+            use std::task::Poll;
+
+            if self.cancelled_first {
+                let _ = self.go_on.send(());
+                // Bounded by the process of this case.
+                std::future::poll_fn(|context| {
+                    if cancellation.register(context.waker()) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
             let mut request = request.clone();
             request.command = crate::runner::CommandSpec::new(self.program);
             let call = crate::runner::RunnerCall::new(cancellation);
-            self.refusing.run(&request, call).await
+            let ended = self.refusing.run(&request, call).await;
+            let _ = self.go_on.send(());
+            ended
         })
     }
 }
 
+/// Holds the coordinator between a review's grant and its next look at the signal.
+#[cfg(unix)]
+struct HeldAtTheReview(std::sync::mpsc::Receiver<()>);
+
+#[cfg(unix)]
+impl Quiescence for HeldAtTheReview {
+    fn granted(&mut self, invocation: &InvocationId) {
+        use crate::runner::invocation::SequenceRole;
+
+        let review = match invocation {
+            InvocationId::Attempt { role, .. } => matches!(role, AttemptRole::ReviewPass(_)),
+            InvocationId::Sequence { role, .. } => matches!(role, SequenceRole::ReviewPass(_)),
+            _ => false,
+        };
+        if review {
+            // Shorter than the bound of this case's process, so that the case says what failed.
+            let told = self.0.recv_timeout(BOUND / 2);
+            told.expect("the runner lets the coordinator go on");
+        }
+    }
+
+    fn quiescent(&mut self, view: &Quiescent<'_>) -> Release {
+        released(view, |_| true).unwrap_or(Release::Nothing)
+    }
+}
+
 /// The first review of an attempt or a verification had its slot when a signal came. The signal
-/// refuses its start, or the start fails for a reason of its own.
+/// refuses its start, or the start fails for a reason of its own. Such a failure is a review
+/// without a verdict, unless the pipeline was cancelled before the runner was asked.
 #[cfg(unix)]
 pub(super) fn a_review_beside_a_signal() {
     use crate::engine::topology::entry::container_runtime;
@@ -652,7 +699,8 @@ pub(super) fn a_review_beside_a_signal() {
     let Some(case) = crate::agent::proc::stop::alone::case() else {
         return;
     };
-    let its_own = case.ends_with("its own");
+    let its_own = case.contains("a failure of its own");
+    let cancelled_first = case.ends_with("once cancelled");
     let tasks = [WideTask::independent("alpha")];
     let (mut wide, recorded) = if case.contains("verification") {
         let wide = stale_at_width_one("signal-at-a-verification", 1, unlimited());
@@ -661,12 +709,14 @@ pub(super) fn a_review_beside_a_signal() {
         let runner = RecordingRunner::new().answering(wide_responder(&tasks, &[]));
         let plans = WidePlans::default();
         let wide = Wide::durable("signal-at-an-attempt", &tasks, 1, plans, runner);
-        (wide, vec![(Some(TaskKey(0)), usize::from(its_own))])
+        let reviews = usize::from(its_own && !cancelled_first);
+        (wide, vec![(Some(TaskKey(0)), reviews)])
     };
     let refusing: Box<dyn Runner> = if case.starts_with("container") {
         let identity = wide.env.identity(INC_1);
         let docker: Box<dyn ContainerRuntime> = if its_own {
-            // Another image was started from, and the signal refuses the cleanup alone.
+            // The container is created and reports another image than the recorded one, so it is
+            // refused before its start. The signal refuses the cleanup alone.
             let review = AttemptIdentities::new(TaskKey(0), GenerationId(0), AttemptNumber(1));
             let (key, run) = (&identity.repo_key, &identity.run_id);
             let name = container_name_for(key, run, INC_1, &review.review_pass(0, 0));
@@ -685,10 +735,14 @@ pub(super) fn a_review_beside_a_signal() {
     } else {
         Box::new(crate::runner::host::HostRunner::new())
     };
+    let (go_on, held) = std::sync::mpsc::channel();
+    let mut held = HeldAtTheReview(held);
     let runner = ASignalAtTheReview {
         inner: Arc::clone(&wide.env.runner),
         refusing,
         program: if its_own { "no-such-program" } else { "true" },
+        cancelled_first,
+        go_on,
     };
     let mut hooks = wide.env.hooks();
     let ended = if case.starts_with("sequential") {
@@ -698,6 +752,7 @@ pub(super) fn a_review_beside_a_signal() {
         let (seams, none) = (wide.env.seams(), BTreeMap::new());
         let pipelines = wide.env.pipelines_over(Arc::new(runner));
         let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, none);
+        coordinator.observer = Some(&mut held);
         let ended = coordinator.drive(&crate::agent::proc::stop::listen(|| {}));
         coordinator.join();
         format!("{ended:?}")
