@@ -130,7 +130,7 @@ pub(super) fn reclaim_stale_residue(
             message: "the proven prefix has no run".to_owned(),
         })?
         .run_id
-        .clone();
+        .as_str();
     let open = fold.transaction().map(|transaction| transaction.sequence);
     let live_staging = open.map(crate::engine::topology::integrate::staging_slot);
 
@@ -147,7 +147,7 @@ pub(super) fn reclaim_stale_residue(
     for pinned in pinned_sequences(events_of(certified)) {
         // The later lines of a log are not proven, so the pin has to be the one this run makes for
         // that verification.
-        let own = crate::engine::topology::integrate::prepared_pin_ref(&run_id, pinned.sequence);
+        let own = crate::engine::topology::integrate::prepared_pin_ref(run_id, pinned.sequence);
         if pinned.pin != own {
             return Err(UpstrokeError::Refused {
                 message: format!(
@@ -185,7 +185,7 @@ pub(super) fn reclaim_stale_residue(
         let next = fold.next_sequence().ok_or_else(|| UpstrokeError::Refused {
             message: "the proven prefix has no run".to_owned(),
         })?;
-        let orphan = crate::engine::topology::integrate::prepared_pin_ref(&run_id, next);
+        let orphan = crate::engine::topology::integrate::prepared_pin_ref(run_id, next);
         if let Some(found) = manager.direct_ref_target(orphan.as_str())? {
             manager.delete_ref_expected_old(
                 context.hooks.effects(),

@@ -1044,6 +1044,85 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
     assert!(!manager.slot_path(&unmade).exists(), "no worktree was made");
 }
 
+/// These four methods are public, and Git itself takes `HEAD` for each of the values. They take a
+/// full object id only (PR819-PUBLIC-REVISION-COMPATIBILITY).
+#[test]
+fn a_revision_is_taken_by_its_full_object_id_and_not_as_head() {
+    let fixture = Fixture::created("revision-by-full-id");
+    let manager = &fixture.manager;
+    let head = fixture.head.as_str();
+    let side = fixture.side.as_str();
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let staging = Slot::Staging { sequence: 1 };
+    manager
+        .write_intent(&mut NoHooks, &staging)
+        .expect("the staging intent");
+    let staging_path = manager
+        .add_worktree(&mut NoHooks, &staging, head)
+        .expect("the staging worktree");
+
+    let refusals = [
+        (
+            "candidate_diff, the base",
+            manager.candidate_diff(&slot, "HEAD", side).map(drop),
+        ),
+        (
+            "candidate_diff, the commit",
+            manager.candidate_diff(&slot, side, "HEAD").map(drop),
+        ),
+        (
+            "changed_paths",
+            manager.changed_paths(&slot, "HEAD").map(drop),
+        ),
+        (
+            "proposal_cherry_pick",
+            manager
+                .proposal_cherry_pick(&mut NoHooks, &staging, "HEAD")
+                .map(drop),
+        ),
+        (
+            "repair_materialize",
+            manager
+                .repair_materialize(&mut NoHooks, &slot, "HEAD")
+                .map(drop),
+        ),
+    ];
+    for (call, result) in refusals {
+        let refused = result.expect_err(call).to_string();
+        assert!(
+            refused.contains(
+                "refusing `HEAD` as an object id: it is not a full hexadecimal object id"
+            ),
+            "{call}: {refused}"
+        );
+    }
+
+    let diff = manager
+        .candidate_diff(&slot, head, side)
+        .expect("a diff between two full ids");
+    assert!(diff.contains("c.txt"), "{diff}");
+    let changed = manager
+        .changed_paths(&slot, &fixture.seed)
+        .expect("the changed paths since a full id");
+    let changed: Vec<&str> = changed
+        .prefixes()
+        .expect("decoded")
+        .iter()
+        .map(GitPath::as_str)
+        .collect();
+    assert_eq!(changed, ["b.txt"]);
+    let proposal = manager
+        .proposal_cherry_pick(&mut NoHooks, &staging, side)
+        .expect("a cherry-pick of a full id");
+    assert_eq!(git(&staging_path, &["rev-parse", "HEAD"]), proposal);
+    assert_eq!(
+        manager
+            .repair_materialize(&mut NoHooks, &slot, side)
+            .expect("a full id materialized"),
+        Materialized::Clean
+    );
+}
+
 /// The two integration sites write the run's branch,
 /// `refs/heads/upstroke/run-<id>`, which lies outside the namespace, so a
 /// stale lock on it is reclaimed by that one name.

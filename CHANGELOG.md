@@ -212,7 +212,10 @@
   through a link, which can happen on Windows. `run` also refuses a plan, settings file or project
   manifest that leads to that lock's file. On Linux and macOS it also refuses one if an error,
   such as a failed disk read, leaves open whether reading it would open that file. A manifest that
-  isn't there stops nothing, as before.
+  isn't there stops nothing, as before. For users of the library: `candidate_diff`,
+  `changed_paths`, `changed_paths_pausing`, `proposal_cherry_pick` and `repair_materialize` of
+  `WorkspaceManager` take a commit or tree only as its full, nonzero hexadecimal object id, and
+  refuse `HEAD`, branch names and shortened ids.
 - Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
   new run. A repository can commit such a run, and its resume wrote and deleted files where the
   run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that
