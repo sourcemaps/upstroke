@@ -348,6 +348,7 @@ mod tests {
                 config_root: root.path().to_path_buf(),
                 pools_path: Some(pools.clone()),
                 engine_limits: EngineLimits::Topology,
+                budget_usd: None,
             };
             analyzed += 1;
             let analysis = analyze(&options).unwrap_or_else(|error| panic!("{name}: {error}"));

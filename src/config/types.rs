@@ -5,6 +5,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -67,9 +68,60 @@ pub struct CompiledOverride {
     pub globs: GlobSet,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum StrategyMode {
+    #[default]
+    Conserve,
+    ValueMax,
+    Deadline,
+    /// An unrecognised mode string, echoed with a warning (never acted on).
+    Unknown(String),
+}
+
+impl StrategyMode {
+    pub const ACCEPTED: [&'static str; 3] = ["conserve", "value-max", "deadline"];
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "conserve" => Self::Conserve,
+            "value-max" => Self::ValueMax,
+            "deadline" => Self::Deadline,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Conserve => "conserve",
+            Self::ValueMax => "value-max",
+            Self::Deadline => "deadline",
+            Self::Unknown(other) => other.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown(_))
+    }
+}
+
+impl fmt::Display for StrategyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for StrategyMode {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Strategy {
-    pub mode: String,
+    pub mode: StrategyMode,
     pub spend_down_after: Option<f64>,
     pub from_config: bool,
 }

@@ -16,7 +16,7 @@ pub use self::types::{
     DEFAULT_GATE_TIMEOUT, DEFAULT_MAX_MERGE_REPAIRS, DEFAULT_MAX_PARALLEL,
     DEFAULT_REVIEW_PASS_TIMEOUT, DEFAULT_WAIT_ON_BLOCK, EngineLimits, FileSnapshot, GateConfig,
     KindChain, LAST_SEQUENTIAL_SCHEMA, MACHINE_SETTINGS, OnTaskFailure, Pin, RunnerMount,
-    RunnerSelection, SecondOpinion, Strategy,
+    RunnerSelection, SecondOpinion, Strategy, StrategyMode,
 };
 
 use std::collections::BTreeMap;

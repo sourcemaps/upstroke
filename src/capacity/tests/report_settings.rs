@@ -539,7 +539,7 @@ fn the_capacity_report_keeps_each_text_on_its_line_and_shows_its_controls() {
     view.estimates[0]
         .notes
         .push("late\nscope: other\u{1b}[9m".to_owned());
-    view.strategy = "new\nscope: other\u{1b}[1A".to_owned();
+    view.strategy = crate::config::StrategyMode::parse("new\nscope: other\u{1b}[1A");
 
     assert_each_text_stays_on_its_line(
         &view.render(),

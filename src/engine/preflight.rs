@@ -66,6 +66,7 @@ pub(super) fn validate_inputs(
         config_root: opts.repo_root.clone(),
         pools_path: opts.pools_path.clone(),
         engine_limits: limits,
+        budget_usd: None,
     };
     let inputs = validate::CapturedInputs::capture(&validate_opts);
     let analysis = validate::analyze_captured(&inputs, &validate_opts)?;

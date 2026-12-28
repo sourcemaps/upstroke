@@ -101,6 +101,29 @@ impl AgentAdapter for CopilotAdapter {
     }
 
     fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        super::adapter::reject_reserved_extra_args(
+            ADAPTER_ID,
+            &run.profile.name,
+            &run.profile.extra_args,
+            &[
+                "yolo",
+                "allow-all",
+                "allow-all-tools",
+                "allow-all-paths",
+                "allow-all-urls",
+                "allow-url",
+                "allow-tool",
+                "deny-tool",
+                "model",
+                "effort",
+                "resume",
+                "p",
+                "prompt",
+                "s",
+                "silent",
+                "no-ask-user",
+            ],
+        )?;
         cli().spec(&build_args(run))
     }
 

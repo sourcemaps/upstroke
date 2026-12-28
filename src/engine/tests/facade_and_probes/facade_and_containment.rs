@@ -417,6 +417,7 @@ pub(super) fn run_no_read_only_public_entry_point_establishes_containment() {
                     config_root: repo.clone(),
                     pools_path: Some(no_pools()),
                     engine_limits: config::EngineLimits::Fresh,
+                    budget_usd: None,
                 });
             }),
         ),

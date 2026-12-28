@@ -26,6 +26,7 @@ pub struct ValidateOptions {
     pub config_root: PathBuf,
     pub pools_path: Option<PathBuf>,
     pub engine_limits: config::EngineLimits,
+    pub budget_usd: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -45,6 +46,7 @@ pub struct Report {
     pub capacity: String,
     pub review: String,
     pub effort: String,
+    pub budgets: String,
     pub gates: Vec<String>,
     pub gates_from_config: bool,
 }
@@ -190,6 +192,10 @@ pub fn builtin_adapter(agent: &str) -> bool {
 /// which then carries the warnings gathered so far as `UpstrokeError::WithWarnings` when there
 /// are any.
 pub fn run(opts: &ValidateOptions) -> Result<Report, UpstrokeError> {
+    if let Some(limit) = opts.budget_usd {
+        config::check_budget("--budget", limit)
+            .map_err(|message| UpstrokeError::Refused { message })?;
+    }
     let analysis = analyze(opts)?;
     let mut warnings = analysis.warnings;
     gates::preview_resolution(&analysis.gates, &opts.config_root, &mut warnings);
@@ -222,6 +228,7 @@ pub fn run(opts: &ValidateOptions) -> Result<Report, UpstrokeError> {
         capacity: render::capacity_echo(&analysis.config, &gathered),
         review: render::review_echo(&reviews, analysis.config.review_cross_family),
         effort: render::effort_echo(&analysis.config),
+        budgets: render::budgets_echo(analysis.config.budgets, opts.budget_usd),
         gates: analysis.gates.into_iter().map(|gate| gate.name).collect(),
         gates_from_config: analysis.gates_from_config,
         plan: analysis.plan,
@@ -361,6 +368,7 @@ mod tests {
                 config_root,
                 engine_limits: config::EngineLimits::Topology,
                 pools_path: Some(pools),
+                budget_usd: None,
             },
             _scratch: scratch,
         }
@@ -1841,5 +1849,49 @@ mod tests {
         assert_eq!(plan.tasks.len(), 4);
         assert_eq!(plan.source.adapter, "markdown");
         assert_eq!(plan.tasks[2].min_tier, Some(crate::ir::Tier::Mid));
+    }
+
+    #[test]
+    fn report_renders_resolved_budgets_explicitly() {
+        assert_eq!(
+            render::budgets_echo(
+                config::Budgets {
+                    run_usd: None,
+                    task_usd: None,
+                },
+                None,
+            ),
+            "budgets: no budget caps (unlimited spend)"
+        );
+        assert_eq!(
+            render::budgets_echo(
+                config::Budgets {
+                    run_usd: Some(15.0),
+                    task_usd: None,
+                },
+                None,
+            ),
+            "budgets: run_usd=$15.00 [from config], task_usd=none (no task ceiling)"
+        );
+        assert_eq!(
+            render::budgets_echo(
+                config::Budgets {
+                    run_usd: None,
+                    task_usd: Some(2.5),
+                },
+                None,
+            ),
+            "budgets: run_usd=none (no run ceiling), task_usd=$2.50 [from config]"
+        );
+        assert_eq!(
+            render::budgets_echo(
+                config::Budgets {
+                    run_usd: Some(15.0),
+                    task_usd: Some(2.5),
+                },
+                Some(25.0),
+            ),
+            "budgets: run_usd=$25.00 [from --budget], task_usd=$2.50 [from config]"
+        );
     }
 }

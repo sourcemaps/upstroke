@@ -856,7 +856,12 @@ pub fn render_duration(duration: Duration) -> String {
     format!("{seconds}s")
 }
 
-pub fn strategy_preview(mode: &str, estimates: &[PoolEstimate]) -> Vec<String> {
+pub fn strategy_preview(
+    mode: &crate::config::StrategyMode,
+    estimates: &[PoolEstimate],
+) -> Vec<String> {
+    use crate::config::StrategyMode;
+
     let exhausted: Vec<&str> = estimates
         .iter()
         .filter(|e| e.remaining == Remaining::Exhausted)
@@ -868,16 +873,22 @@ pub fn strategy_preview(mode: &str, estimates: &[PoolEstimate]) -> Vec<String> {
 
     let mut lines = Vec::new();
     lines.push(match mode {
-        "value-max" => "value-max: prepaid capacity that expires unused has zero marginal cost, \
-                        so surplus near a reset would bias default tiers UP (spend-down), bounded \
-                        by each task's min/max and the pool reserve"
-            .to_owned(),
-        "deadline" => "deadline: wall-clock first — throughput within capacity, spilling to API \
-                       dollars where a $/hour ceiling justified it"
-            .to_owned(),
-        _ => "conserve: route down aggressively, escalate only on failure, and defer \
-              frontier-hungry tasks toward a window reset when a pool is projected to run dry"
-            .to_owned(),
+        StrategyMode::ValueMax => {
+            "value-max: prepaid capacity that expires unused has zero marginal cost, \
+             so surplus near a reset would bias default tiers UP (spend-down), bounded \
+             by each task's min/max and the pool reserve"
+                .to_owned()
+        }
+        StrategyMode::Deadline => {
+            "deadline: wall-clock first — throughput within capacity, spilling to API \
+             dollars where a $/hour ceiling justified it"
+                .to_owned()
+        }
+        StrategyMode::Conserve | StrategyMode::Unknown(_) => {
+            "conserve: route down aggressively, escalate only on failure, and defer \
+             frontier-hungry tasks toward a window reset when a pool is projected to run dry"
+                .to_owned()
+        }
     });
     if !exhausted.is_empty() {
         lines.push(format!(
@@ -917,7 +928,7 @@ pub struct CapacityReport {
     pub pools: Vec<Pool>,
     pub estimates: Vec<PoolEstimate>,
     pub agents: Vec<AgentStatus>,
-    pub strategy: String,
+    pub strategy: crate::config::StrategyMode,
     pub scope: Scope,
     pub gathered: Gathered,
     pub warnings: Vec<String>,

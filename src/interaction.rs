@@ -415,6 +415,9 @@ pub fn interpret(question: &Question, raw: &str) -> Answer {
     ) {
         return Answer::Declined;
     }
+    if is_decline_option(text) && question.options.iter().any(|opt| opt == text) {
+        return Answer::Declined;
+    }
     if let Ok(choice) = text.parse::<usize>() {
         if let Some(answer) = answer_for_option(question, choice) {
             return answer;
@@ -596,6 +599,15 @@ mod tests {
                 text: "use base64 cursors".to_owned()
             }
         );
+        for decline in DECLINE_OPTIONS {
+            let mut q = question();
+            q.options = vec!["retry on frontier".to_owned(), decline.to_owned()];
+            assert_eq!(
+                interpret(&q, decline),
+                Answer::Declined,
+                "pasting the offered decline option label into --text declines: {decline:?}"
+            );
+        }
     }
 
     /// PR #249's conformance review, finding 1: a schema-4 `HumanBinding`
