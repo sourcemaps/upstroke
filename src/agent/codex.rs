@@ -345,9 +345,15 @@ const TURNED_OFF: [&str; 10] = [
 ///
 /// # Errors
 ///
-/// Returns `UpstrokeError::Refused` when the checkout's path is not valid UTF-8, since Codex can
-/// only be told by that path, as text, to take no settings from the checkout.
+/// Returns `UpstrokeError::Refused` when a profile passes what this adapter decides, and when the
+/// checkout's path is not valid UTF-8, since Codex can only be told by that path, as text, to take
+/// no settings from the checkout.
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
+    if let Some(owned) = owned_argument(&run.profile.extra_args) {
+        return Err(UpstrokeError::Refused {
+            message: format!("Codex extra_args rejected `{owned}`. Remove that argument."),
+        });
+    }
     let mut args = vec!["exec".to_owned()];
     // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
     // session takes its sandbox from Codex's own configuration.
@@ -394,13 +400,63 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push("skills.include_instructions=false".to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
     // Of two `-c` settings of one key Codex takes the last, so these follow the profile's
-    // arguments. An `--enable` for one of the features there would still win; no caller passes one.
+    // arguments. An `--enable` for one of the features there would still win; it is refused above.
     for setting in TURNED_OFF {
         args.push("-c".to_owned());
         args.push(setting.to_owned());
     }
     args.push("-".to_owned());
     Ok(args)
+}
+
+/// The options and settings a profile may not pass, besides the settings in `TURNED_OFF`.
+const OWNED: &str = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
+    --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
+    --dangerously-bypass-approvals-and-sandbox --search --last -- model model_reasoning_effort \
+    sandbox_mode approval_policy approvals_reviewer default_permissions projects \
+    skills.include_instructions";
+/// The other options of `codex exec` whose value can be the next argument.
+const VALUED: &str = "-c --config --enable --disable -i --image -p --profile --add-dir -o \
+    --output-last-message --output-schema --color --local-provider --thread-source --env \
+    --remote --remote-auth-token-env --cyber-access-program";
+
+/// Names the first of a profile's arguments that it may not pass, never a value. One that is no
+/// option's value would be a command, a session or the prompt.
+fn owned_argument(args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        if arg == "-" || !arg.starts_with('-') {
+            return Some("positional argument".to_owned());
+        }
+        // A value is attached, after `=` or a short option's letter, or is the next argument.
+        let equals = arg.find('=').unwrap_or(arg.len());
+        let end = if arg.starts_with("--") { equals } else { 2 };
+        let (option, attached) = arg.split_at_checked(end).unwrap_or((arg, ""));
+        let open = attached.is_empty() && VALUED.split_whitespace().any(|known| known == option);
+        let next = args.next_if(|next| open && (*next == "-" || !next.starts_with('-')));
+        let value = next.unwrap_or(attached).trim_start_matches('=');
+        let name = match option {
+            "-c" | "--config" => value.to_owned(),
+            "--enable" | "--disable" => {
+                format!("features.{value}").replace("imagegenext", "image_generation")
+            }
+            _ => option.to_owned(),
+        };
+        if let Some(owned) = owned_name(&name) {
+            return Some(owned);
+        }
+    }
+    None
+}
+
+/// Names what `name` sets of the adapter's: a setting, or the table that holds one.
+fn owned_name(name: &str) -> Option<String> {
+    let dropped = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
+    let name = name.split('=').next()?.replace(dropped, "");
+    let turned_off = TURNED_OFF.iter().filter_map(|set| set.split('=').next());
+    let mut owned = OWNED.split_whitespace().chain(turned_off);
+    let owned = owned.find(|owned| owned.split('.').zip(name.split('.')).all(|(a, b)| a == b))?;
+    Some(owned.get(..name.len()).unwrap_or(owned).to_owned())
 }
 
 /// Codex loads a trusted repository's own settings folder, which can start programs outside the
@@ -1245,51 +1301,61 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     }
 
     #[test]
-    fn the_settings_that_turn_things_off_follow_a_profiles_own() {
-        let own = [
-            r#"web_search="live""#,
-            "features.image_generation=true",
-            "features.goals=true",
-            "features.token_budget=true",
-            "features.context_management=true",
-            "features.apps=true",
-            "features.connectors=true",
-            "features.plugins=true",
-            "features.memories=true",
-            "features.memory_tool=true",
-        ];
+    fn a_profile_cannot_pass_what_the_adapter_decides() {
+        let options = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
+            --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
+            --dangerously-bypass-approvals-and-sandbox --search --last --";
+        let features = "image_generation goals token_budget context_management apps connectors \
+            plugins memories memory_tool";
+        let keys = "model model_reasoning_effort sandbox_mode approval_policy approvals_reviewer \
+            default_permissions projects skills.include_instructions skills web_search features";
+        // Each case is what the refusal names and then the arguments, with `|` between them.
+        let mut refused = String::from(
+            "features.image_generation|--enable|imagegenext\n\
+             features.image_generation|--disable=imagegenext\n\
+             projects|-c|projects.\"/secret\".trust_level=\"trusted\"\n\
+             positional argument|resume\npositional argument|-\n\
+             positional argument|-i|a.png|secret\npositional argument|--color=never|secret",
+        );
+        for option in options.split_whitespace() {
+            refused += &format!("\n{option}|{option}|secret\n{option}|--oss|{option}=secret");
+        }
+        for short in ["-s", "-m", "-C", "-a"] {
+            refused += &format!("\n{short}|{short}secret");
+        }
+        for name in features.split_whitespace() {
+            for option in ["--enable|", "--enable=", "--disable|", "--disable="] {
+                refused += &format!("\nfeatures.{name}|{option}{name}");
+            }
+        }
+        let below = features.replace(' ', " features.");
+        for key in format!("{keys} features.{below}").split_whitespace() {
+            let quoted = key.replace('.', "\".\"");
+            for option in ["-c|", "-c", "-c=", "--config|", "--config="] {
+                refused += &format!("\n{key}|{option}{key}=secret");
+                refused += &format!("\n{key}|-i|a.png|{option}\t\"{quoted}\" = {{ secret = 1 }}");
+            }
+        }
+        let split = |args: &str| args.split('|').map(str::to_owned).collect::<Vec<_>>();
+        let unrelated = "-c|features.unified_exec=false|-cmodel_verbosity=\"low\"|--enable|\
+            unified_exec|-c|skills.config=[]|--output-schema|-|--ephemeral";
         for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
             for resume in [None, Some("019ff122-4d61")] {
                 let mut task = run(permissions, resume);
-                task.profile.extra_args = own
-                    .iter()
-                    .flat_map(|setting| ["-c".to_owned(), (*setting).to_owned()])
-                    .collect();
-                let args = build_args(&task).expect("valid fixture");
-                let settings: Vec<&str> = args
-                    .windows(2)
-                    .filter(|pair| pair[0] == "-c")
-                    .map(|pair| pair[1].as_str())
-                    .collect();
-                for (own, off) in own.into_iter().zip([
-                    r#"web_search="disabled""#,
-                    "features.image_generation=false",
-                    "features.goals=false",
-                    "features.token_budget=false",
-                    "features.context_management=false",
-                    "features.apps=false",
-                    "features.connectors=false",
-                    "features.plugins=false",
-                    "features.memories=false",
-                    "features.memory_tool=false",
-                ]) {
-                    let key = own.split('=').next();
-                    let named: Vec<&str> = settings
-                        .iter()
-                        .copied()
-                        .filter(|setting| setting.split('=').next() == key)
-                        .collect();
-                    assert_eq!(named, [own, off], "{permissions:?}, resuming {resume:?}");
+                let plain = build_args(&task).expect("no arguments").join("|");
+                let last = "skills.include_instructions=false";
+                task.profile.extra_args = split(unrelated);
+                let expected = plain.replace(last, &format!("{last}|{unrelated}"));
+                assert_eq!(build_args(&task).expect("unrelated"), split(&expected));
+                for case in refused.lines() {
+                    let (named, args) = case.split_once('|').expect("a case");
+                    task.profile.extra_args = split(args);
+                    let expected =
+                        format!("Codex extra_args rejected `{named}`. Remove that argument.");
+                    let Err(UpstrokeError::Refused { message }) = build_args(&task) else {
+                        panic!("passed: {args}");
+                    };
+                    assert_eq!(message, expected, "{args}");
                 }
             }
         }

@@ -263,6 +263,7 @@
   what the sandbox hides with `codex sandbox` alone;
   [design/20](design/20_design_safety_and_permissions.md) names what was read in Codex's source or
   not measured.
+- A library profile's Codex `extra_args` that would override the adapter's own are now refused.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
   run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
   run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
