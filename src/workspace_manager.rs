@@ -956,8 +956,7 @@ impl WorkspaceManager {
             _ => {
                 return Err(UpstrokeError::Git {
                     message: format!(
-                        "Git did not report `sha1` or `sha256` for `{}` (reported `{format}`). \
-                         Check the repository and Git installation",
+                        "Git did not report `sha1` or `sha256` for `{}` (reported `{format}`)",
                         self.base.display()
                     ),
                 });

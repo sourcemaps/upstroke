@@ -962,7 +962,7 @@ fn a_ref_name_outside_refs_is_refused_and_head_stays() {
     for (call, answer) in calls {
         let refused = answer.expect_err(call).to_string();
         assert!(
-            refused.contains("ref name `HEAD` must begin with `refs/`. Pass a fully qualified"),
+            refused.ends_with("ref name `HEAD` must begin with `refs/`"),
             "{call}: {refused}"
         );
     }
@@ -1033,8 +1033,8 @@ fn a_recorded_commit_that_is_an_option_never_reaches_git() {
         let refused = run().expect_err(call).to_string();
         let says = if call == "add_worktree" {
             format!(
-                "checkout argument `{value}` begins with `-`. Pass a commit ID, a revision name or \
-                 Git's `-` selector for the previous checkout"
+                "checkout argument `{value}` begins with `-`. Of such arguments, only `-` alone \
+                 passes this check"
             )
         } else {
             format!("refusing `{value}` as {call}: it is not a full hexadecimal object id")
@@ -1172,6 +1172,35 @@ fn a_revision_is_taken_by_its_full_object_id_and_not_as_head() {
             Materialized::Clean
         );
     }
+}
+
+/// PR819-CHANGED-PATHS-AMBIGUOUS-BASE: an untracked file in the slot has the base's full ID as its
+/// name. Both methods read the base as the revision.
+#[test]
+fn the_changed_paths_are_read_beside_a_file_named_like_the_base() {
+    let fixture = Fixture::created("base-file-name");
+    let manager = &fixture.manager;
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let path = manager.slot_path(&slot);
+    write_file(&path.join("staged.txt"), b"staged\n");
+    git(&path, &["add", "--", "staged.txt"]);
+    write_file(&path.join(&fixture.head), b"untracked\n");
+
+    let read = [
+        manager.changed_paths(&slot, &fixture.head),
+        manager.changed_paths_pausing(&mut NoHooks, &slot, &fixture.head),
+    ]
+    .map(|answer| {
+        let paths = answer.map_err(|error| error.to_string())?;
+        let paths = paths.prefixes().expect("decoded").iter();
+        Ok::<_, String>(
+            paths
+                .map(|path| path.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    });
+    let staged = || Ok(vec!["staged.txt".to_owned()]);
+    assert_eq!(read, [staged(), staged()]);
 }
 
 /// Records the site and the phase of each hook.

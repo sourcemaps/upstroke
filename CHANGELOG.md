@@ -222,7 +222,9 @@
   answer. A `PathSet::RepoWide` answer carries no paths and can cover changes anywhere in the
   repository. An exact pathspec result needs a separate path-limited comparison. For a whole-index
   comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods take one commit
-  ID per call. `repair_materialize` checks the operand before resetting the slot.
+  ID per call. `repair_materialize` checks the operand before resetting the slot. Each
+  `repair_materialize` pick starts with a slot reset to `HEAD`, so successive single-commit calls
+  cannot replace a range.
 - For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
   checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
   intent checks. Recovery refuses a recorded `-` before writing a new intent.

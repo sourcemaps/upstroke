@@ -279,9 +279,7 @@ impl WorkspaceManager {
     fn refuse_symbolic(&self, refname: &str) -> Result<(), UpstrokeError> {
         if !refname.starts_with("refs/") {
             return Err(UpstrokeError::Refused {
-                message: format!(
-                    "ref name `{refname}` must begin with `refs/`. Pass a fully qualified ref name"
-                ),
+                message: format!("ref name `{refname}` must begin with `refs/`"),
             });
         }
         let output = self.git(

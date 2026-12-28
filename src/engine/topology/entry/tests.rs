@@ -538,12 +538,11 @@ fn a_run_refuses_an_input_it_cannot_tell_from_the_checkouts_lease() {
             .expect_err("an input nobody could identify")
             .to_string();
         let says = format!(
-            "could not compare `/checkout/go.mod` with the worktree lease at `{}` ({}). Restore \
-             access to the input or use a different input file, then retry",
+            "could not compare `/checkout/go.mod` with the worktree lease at `{}` ({})",
             lease.display(),
             std::io::Error::from_raw_os_error(errno)
         );
-        assert!(refused.contains(&says), "{errno}: {refused}");
+        assert!(refused.ends_with(&says), "{errno}: {refused}");
     }
 }
 

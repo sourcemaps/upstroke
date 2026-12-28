@@ -131,8 +131,7 @@ pub(super) fn refuse_the_lease_among<T: PartialEq>(
                 lease.display()
             ),
             Err(error) if !permitted(&error) => format!(
-                "could not compare `{}` with the worktree lease at `{}` ({error}). Restore access \
-                 to the input or use a different input file, then retry",
+                "could not compare `{}` with the worktree lease at `{}` ({error})",
                 input.display(),
                 lease.display()
             ),

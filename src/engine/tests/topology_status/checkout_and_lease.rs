@@ -833,8 +833,7 @@ pub(super) fn a_start_folder_that_leads_out_of_the_checkout_is_refused() {
         assert_eq!(
             looked(&folder),
             Err(format!(
-                "starting directory `{}` compares outside Git's checkout at `{}`. Use a starting \
-                 directory within that checkout",
+                "starting directory `{}` compares outside Git's checkout at `{}`",
                 folder.display(),
                 workspace.root().display()
             ))
@@ -978,8 +977,7 @@ pub(super) fn private_checkout_check_uses_git_markers() {
             .join(".git");
         let says = |looked_up: &Path, error: &std::io::Error| {
             format!(
-                "could not inspect Git checkout marker `{}` ({error}). Check access to that path \
-                 and its parents, then retry",
+                "could not inspect Git checkout marker `{}` ({error})",
                 looked_up.display()
             )
         };
@@ -1283,8 +1281,7 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         assert!(
             refusal.contains("could not inspect `")
                 && refusal.ends_with(&format!(
-                    "runs` during startup ({}). Check the entry type and access to the path and \
-                     its parents, then retry",
+                    "runs` during startup ({})",
                     fs::symlink_metadata(rundir::runs_root(&repo)).expect_err("below a file")
                 )),
             "a file as the namespace: {refusal}"
@@ -1306,8 +1303,7 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
         let refusal = answered.expect_err("a run's folder that can't be looked at");
         assert!(
             refusal.ends_with(&format!(
-                "closed` during startup ({}). Check the entry type and access to the path and its \
-                 parents, then retry",
+                "closed` during startup ({})",
                 std::io::Error::from_raw_os_error(libc::EACCES)
             )),
             "a run's folder that can't be looked at: {refusal}"

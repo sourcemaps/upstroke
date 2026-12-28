@@ -159,8 +159,7 @@ fn is_checkout(place: &Path) -> Result<bool, UpstrokeError> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(UpstrokeError::Refused {
             message: format!(
-                "could not inspect Git checkout marker `{}` ({error}). Check access to that path \
-                 and its parents, then retry",
+                "could not inspect Git checkout marker `{}` ({error})",
                 looked_up.display()
             ),
         }),
@@ -219,8 +218,7 @@ fn entries_of(folder: &Path) -> Result<Vec<PathBuf>, UpstrokeError> {
 fn not_looked_at(path: &Path, error: &std::io::Error) -> UpstrokeError {
     UpstrokeError::Refused {
         message: format!(
-            "could not inspect `{}` during startup ({error}). Check the entry type and access to \
-             the path and its parents, then retry",
+            "could not inspect `{}` during startup ({error})",
             path.display()
         ),
     }
@@ -245,8 +243,7 @@ pub(super) fn make_missing_run_exclusion(
     if !lies_in(repo_root, workspace.root())? {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "starting directory `{}` compares outside Git's checkout at `{}`. Use a starting \
-                 directory within that checkout",
+                "starting directory `{}` compares outside Git's checkout at `{}`",
                 repo_root.display(),
                 workspace.root().display()
             ),

@@ -29,8 +29,8 @@ fn refuse_an_option(commit: &str) -> Result<(), UpstrokeError> {
     if commit.len() > 1 && commit.starts_with('-') {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "checkout argument `{commit}` begins with `-`. Pass a commit ID, a revision name \
-                 or Git's `-` selector for the previous checkout"
+                "checkout argument `{commit}` begins with `-`. Of such arguments, only `-` alone \
+                 passes this check"
             ),
         });
     }
