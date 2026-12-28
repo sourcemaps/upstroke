@@ -412,13 +412,14 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
 /// The options and settings a profile may not pass, besides the settings in `TURNED_OFF`.
 const OWNED: &str = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
     --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
-    --dangerously-bypass-approvals-and-sandbox --search --last -- model model_reasoning_effort \
-    sandbox_mode approval_policy approvals_reviewer default_permissions projects \
-    skills.include_instructions";
+    --dangerously-bypass-approvals-and-sandbox --search --last -- --trust \
+    --dangerously-bypass-hook-trust --worktree --remote --cloud --add-dir model \
+    model_reasoning_effort sandbox_mode approval_policy approvals_reviewer default_permissions \
+    projects skills.include_instructions sandbox_workspace_write";
 /// The other options of `codex exec` whose value can be the next argument.
-const VALUED: &str = "-c --config --enable --disable -i --image -p --profile --add-dir -o \
+const VALUED: &str = "-c --config --enable --disable -i --image -p --profile -o \
     --output-last-message --output-schema --color --local-provider --thread-source --env \
-    --remote --remote-auth-token-env --cyber-access-program";
+    --remote-auth-token-env --cyber-access-program";
 
 /// Names the first of a profile's arguments that it may not pass, never a value. One that is no
 /// option's value would be a command, a session or the prompt.
@@ -1304,11 +1305,13 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     fn a_profile_cannot_pass_what_the_adapter_decides() {
         let options = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
             --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
-            --dangerously-bypass-approvals-and-sandbox --search --last --";
+            --dangerously-bypass-approvals-and-sandbox --search --last -- --trust \
+            --dangerously-bypass-hook-trust --worktree --remote --cloud --add-dir";
         let features = "image_generation goals token_budget context_management apps connectors \
             plugins memories memory_tool";
         let keys = "model model_reasoning_effort sandbox_mode approval_policy approvals_reviewer \
-            default_permissions projects skills.include_instructions skills web_search features";
+            default_permissions projects skills.include_instructions skills web_search features \
+            sandbox_workspace_write";
         // Each case is what the refusal names and then the arguments, with `|` between them.
         let mut refused = String::from(
             "features.image_generation|--enable|imagegenext\n\
