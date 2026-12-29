@@ -607,9 +607,22 @@ impl Workspace {
         if fs::read_to_string(&ignore_path).is_ok_and(|c| c.contains('*')) {
             return Ok(());
         }
-        fs::write(&ignore_path, "*\n").map_err(|e| UpstrokeError::Git {
-            message: format!("writing {}: {e}", ignore_path.display()),
-        })
+        // Append, so that rules written here since the read above are kept.
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ignore_path)
+            .and_then(|mut file| {
+                let line: &[u8] = if file.metadata()?.len() == 0 {
+                    b"*\n"
+                } else {
+                    b"\n*\n"
+                };
+                file.write_all(line)
+            })
+            .map_err(|e| UpstrokeError::Git {
+                message: format!("writing {}: {e}", ignore_path.display()),
+            })
     }
 
     pub fn capture_candidate(&self) -> Result<CapturedCandidate, UpstrokeError> {

@@ -410,6 +410,11 @@ fn a_schema_4_resume_takes_no_candidate_ref_that_is_not_the_runs_own() {
 }
 
 #[test]
+fn rules_that_reach_the_ignore_file_after_the_check_are_kept() {
+    checkout_and_lease::rules_that_reach_the_ignore_file_after_the_check_are_kept();
+}
+
+#[test]
 fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file() {
     checkout_and_lease::only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_file();
 }

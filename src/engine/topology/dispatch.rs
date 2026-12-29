@@ -220,7 +220,6 @@ fn create_worktree(
     hooks: &mut dyn TopologyHooks,
     open: &OpenGeneration,
 ) -> Result<PathBuf, UpstrokeError> {
-    // Reserve Git's previous-checkout selector for direct library calls.
     if open.base.0 == "-" {
         return Err(UpstrokeError::Refused {
             message: format!(

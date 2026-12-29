@@ -347,8 +347,8 @@ fn a_run_refuses_these_links(below: Option<&str>, links: &[&str]) {
         assert!(
             refused.contains(&format!(
                 "{at}` is a symbolic link at Upstroke's public directory boundary. A repository \
-                 can commit links that redirect run file operations. Resume requires the public \
-                 folder to resolve to its recorded path. This command started no worker"
+                 can commit links that redirect run file operations. Resume compares the public \
+                 folder's path with the recorded one. This command started no worker"
             )),
             "{at}: {refused}"
         );
@@ -401,8 +401,8 @@ pub(super) fn a_schema_4_resume_started_below_the_root_refuses_a_link_at_the_roo
     assert!(
         refused.ends_with(
             "/.upstroke` is a symbolic link at Upstroke's public directory boundary. A repository \
-             can commit links that redirect run file operations. Resume requires the public folder \
-             to resolve to its recorded path. This command started no worker"
+             can commit links that redirect run file operations. Resume compares the public \
+             folder's path with the recorded one. This command started no worker"
         ),
         "{refused}"
     );
@@ -423,8 +423,8 @@ pub(super) fn a_schema_4_resume_refuses_a_link_in_the_runs_folder_and_writes_not
     let says = |link: &Path| {
         format!(
             "`{}` is a symbolic link at or inside the selected public run folder. A repository can \
-             commit links that redirect run file operations. Resume requires the public folder to \
-             resolve to its recorded path. This command started no worker",
+             commit links that redirect run file operations. Resume compares the public folder's \
+             path with the recorded one. This command started no worker",
             link.display()
         )
     };
@@ -578,8 +578,8 @@ pub(super) fn a_schema_4_resume_refuses_a_link_among_the_run_folders_and_removes
 fn refused_among_the_run_folders(link: &Path) -> String {
     format!(
         "`{}` is a symbolic link directly under `.upstroke/runs`. A repository can commit links \
-         that redirect run file operations. Resume requires the public folder to resolve to its \
-         recorded path. This command started no worker",
+         that redirect run file operations. Resume compares the public folder's path with the \
+         recorded one. This command started no worker",
         link.display()
     )
 }
@@ -636,8 +636,8 @@ pub(super) fn a_link_in_another_runs_folder_is_refused_before_the_checkout_is_le
     let refusal = |name: &str| {
         format!(
             "/.upstroke/runs/x/{name}` is a symbolic link directly inside a public run folder. \
-             A repository can commit links that redirect run file operations. Resume requires the \
-             public folder to resolve to its recorded path. This command started no worker"
+             A repository can commit links that redirect run file operations. Resume compares the \
+             public folder's path with the recorded one. This command started no worker"
         )
     };
     let put = |repo: &Path, name: &str| {
@@ -1183,6 +1183,23 @@ pub(super) fn a_schema_4_resume_takes_no_candidate_ref_that_is_not_the_runs_own(
         ["/data/candidate_ref", "/data/base_sha", "/data/commit_sha"],
         false,
         "` records candidate ref `refs/heads/planted`. ",
+    );
+}
+
+pub(super) fn rules_that_reach_the_ignore_file_after_the_check_are_kept() {
+    let (_tree, repo) = temp_engine_repo("topology-ignore-late");
+    let namespace = repo.join(".upstroke");
+    let exclusion = namespace.join(".gitignore");
+    fs_create_dir(&namespace).expect("the namespace");
+    let workspace = Workspace::open(&repo).expect("the workspace");
+    make_missing_run_exclusion(&workspace, &repo, || {
+        fs_write(&exclusion, "target/").expect("rules without a final newline");
+        workspace_ensure_run_exclusions(&workspace)
+    })
+    .expect("the ignore file");
+    assert_eq!(
+        fs::read_to_string(&exclusion).expect("the ignore file"),
+        "target/\n*\n"
     );
 }
 

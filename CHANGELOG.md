@@ -194,13 +194,13 @@
   the path's length, not the kind's.
 - Live schema-4 startup attempts to write `*\n` when the checkout-root `.upstroke/.gitignore` is
   missing or is a readable, empty regular file. A nonempty entry passes this check if it is a
-  readable regular UTF-8 file containing `*`.
+  readable regular UTF-8 file containing `*`. `Workspace::ensure_run_exclusions` now appends that
+  line instead of replacing a file's contents.
 - `run` and `resume` refuse observed symbolic links at `.upstroke`, at `.upstroke/runs`, immediately
-  under `runs` or directly inside an enumerated run directory, at the starting directory and the Git
-  checkout root. Resume also walks the selected public directory recursively. The scan treats
-  `NotFound` as absence and refuses other inspection errors. Resume requires the public folder to
-  resolve to its recorded path. A copy at a different resolved path fails that check. Both commands
-  also refuse a starting directory outside the checkout Git reports.
+  under `runs` or directly inside an enumerated run directory. Resume also walks the selected public
+  directory recursively. The scan treats `NotFound` as absence and refuses other inspection errors.
+  Resume compares the public folder's path with the recorded one. Both commands also refuse a
+  starting directory outside the checkout Git reports.
 - A resume refuses a private run folder inside the current checkout. Resume checks the resolved
   private run directory and its ancestors, stopping before the first one that also contains the
   authorized private root. A non-directory `.git` entry, including a stale gitfile, counts as a
@@ -222,9 +222,8 @@
   answer. A `PathSet::RepoWide` answer carries no paths and can cover changes anywhere in the
   repository. An exact pathspec result needs a separate path-limited comparison. For a whole-index
   comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods take one commit
-  ID per call. `repair_materialize` checks the operand before resetting the slot. Each
-  `repair_materialize` pick starts with a slot reset to `HEAD`, so successive single-commit calls
-  cannot replace a range.
+  ID per call. Each `repair_materialize` pick starts with a slot reset to `HEAD`, so successive
+  single-commit calls cannot replace a range.
 - For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
   checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
   intent checks. Recovery refuses a recorded `-` before writing a new intent.

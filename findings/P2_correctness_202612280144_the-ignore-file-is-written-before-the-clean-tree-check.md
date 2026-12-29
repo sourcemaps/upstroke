@@ -19,15 +19,13 @@ file, `.upstroke/.gitignore`, when it is missing or empty (`make_missing_run_exc
 that tracks this file, that order goes wrong in two ways.
 
 - The tracked file is exactly `*` and a newline. The user deletes it and does not stage that.
-  `upstroke run` writes the same bytes again. The checkout reads as clean, the run starts, and the
-  user's deletion is gone without a message.
-- The tracked file is empty. In a clean checkout `upstroke run` writes `*` into it and then refuses
-  to start, because its own write made the checkout dirty. The refusal says to commit or stash
-  first. After a stash the file is empty again and the next run stops in the same way.
+  `upstroke run` writes it again, and the deletion is gone without a message.
+- The tracked file is empty. `upstroke run` writes `*` into it and can then refuse to start because
+  of its own write.
 
 ## What the change that takes this up should do
 
 Ask whether the checkout is clean before upstroke writes there, or tell upstroke's own write from a
 change of the user's. Swapping the two calls is not enough: without the ignore file, upstroke's own
-folder makes the checkout dirty. Tests: both sequences above through `upstroke run`, each with the
+files can make the checkout dirty. Tests: both sequences above through `upstroke run`, each with the
 file as the user left it afterwards, and a first run in a repository that has no such folder.

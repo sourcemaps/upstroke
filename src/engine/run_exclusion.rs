@@ -12,10 +12,9 @@ use crate::error::UpstrokeError;
 use crate::rundir;
 use crate::workspace::Workspace;
 
-/// Why a link at or in a public folder is refused, and what a resume needs.
+/// Why a link at or in a public folder is refused, and what a resume compares.
 const A_LINK_STOPS: &str = "A repository can commit links that redirect run file operations. \
-     Resume requires the public folder to resolve to its recorded path. This command started no \
-     worker";
+     Resume compares the public folder's path with the recorded one. This command started no worker";
 
 /// Refuses a symbolic link at `.upstroke` or `.upstroke/runs` in `checkout`, at an entry immediately
 /// under `runs` or at a direct child of a real run directory there and, for a resume of `run`, at or

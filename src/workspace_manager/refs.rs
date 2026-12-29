@@ -275,7 +275,7 @@ impl WorkspaceManager {
             .collect())
     }
 
-    /// Refuse a name outside `refs/` before Git is consulted, then a symbolic ref without touching it.
+    /// Refuse a name outside `refs/`, or one Git reports as a symbolic ref, without touching it.
     fn refuse_symbolic(&self, refname: &str) -> Result<(), UpstrokeError> {
         if !refname.starts_with("refs/") {
             return Err(UpstrokeError::Refused {
@@ -333,11 +333,10 @@ impl WorkspaceManager {
     ///    while that lease is held, and this coordinator's own writes are
     ///    waited on. On Windows the coordinator's ambient kill-on-close job
     ///    ends its children with it (INV-18).
-    /// 2. **The name is the run's.** It has the exact run namespace prefix, `RUN_REF_ROOT/<run-id>/`,
+    /// 2. **The name fits the run.** It has the exact run namespace prefix, `RUN_REF_ROOT/<run-id>/`,
     ///    and no remaining component is empty, starts with a dot or contains a backslash; or an
     ///    integration create or compare-and-swap site uses the exact generated integration branch,
-    ///    `refs/heads/upstroke/run-<run-id>`. For any other name the lock is left where it is, and
-    ///    Git answers.
+    ///    `refs/heads/upstroke/run-<run-id>`. For any other name the lock is left where it is.
     /// 3. **The ref is not in `packed-refs`.** `git pack-refs --prune` is the
     ///    one Git command that takes another ref's lock: it packs, commits the
     ///    packed file, and only then locks each loose ref it deletes. A ref
