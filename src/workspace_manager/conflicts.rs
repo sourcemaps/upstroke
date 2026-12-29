@@ -265,7 +265,7 @@ impl WorkspaceManager {
             .unmerged_records(&path)
             .map_err(|error| self.refused_if_pruned(&path, error))?;
         let answer = match parsers::changed_path_records(&records) {
-            Ok(paths) => paths
+            Ok((paths, _)) => paths
                 .into_iter()
                 .map(|entry| entry.as_str().to_owned())
                 .collect(),

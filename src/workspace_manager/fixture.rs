@@ -754,6 +754,23 @@ pub(crate) fn append_line(path: &Path, line: &str) {
         .unwrap_or_else(|error| panic!("appending to {}: {error}", path.display()));
 }
 
+/// Write `bytes` as a new file at `path` with these Windows attributes, as a `git` of Cygwin
+/// writes a link.
+#[cfg(windows)]
+pub(crate) fn write_file_with_attributes(path: &Path, bytes: &[u8], attributes: u32) {
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(attributes)
+        .open(path)
+        .unwrap_or_else(|error| panic!("making {}: {error}", path.display()));
+    file.write_all(bytes)
+        .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+}
+
 /// A directory link at `link` naming `target`: the hand-made layout the
 /// linked-registry tests plant where a run's `worktrees` registry would be
 /// (R-C-REGISTRY). A topology module's test cannot make one.
