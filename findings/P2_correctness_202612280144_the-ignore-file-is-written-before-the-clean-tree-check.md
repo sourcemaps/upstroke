@@ -16,10 +16,12 @@ guard: a small pull request of its own that settles the order of the clean-tree 
 Read in the code at the reviewed commit, not run. `refuse_dirty_tree` first makes upstroke's ignore
 file, `.upstroke/.gitignore`, when it is missing or empty (`make_missing_run_exclusion` in
 `src/engine/run_exclusion.rs`). Only then does it ask whether the checkout is clean. In a repository
-that tracks this file, that order goes wrong in two ways.
+that tracks this file, that order goes wrong in three ways.
 
 - The tracked file is exactly `*` and a newline. The user deletes it and does not stage that.
   `upstroke run` writes it again, and the deletion is gone without a message.
+- The tracked file is exactly `*` and a newline. The user empties it and does not stage that.
+  `upstroke run` writes the same line into it, and the user's change is gone without a message.
 - The tracked file is empty. `upstroke run` writes `*` into it and can then refuse to start because
   of its own write.
 
@@ -27,5 +29,6 @@ that tracks this file, that order goes wrong in two ways.
 
 Ask whether the checkout is clean before upstroke writes there, or tell upstroke's own write from a
 change of the user's. Swapping the two calls is not enough: without the ignore file, upstroke's own
-files can make the checkout dirty. Tests: both sequences above through `upstroke run`, each with the
-file as the user left it afterwards, and a first run in a repository that has no such folder.
+files can make the checkout dirty. Tests: all three sequences above through `upstroke run`, each
+with the file as the user left it afterwards, and a first run in a repository that has no such
+folder.

@@ -65,6 +65,7 @@ pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
             journal.hooks().effects(),
             &staging,
             head.as_str(),
+            candidate.commit_sha.as_str(),
         )? {
             ProposalState::Conflict { paths } => Picked::Conflict { paths },
             ProposalState::Empty => Picked::Empty,

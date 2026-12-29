@@ -223,7 +223,8 @@
   repository. An exact pathspec result needs a separate path-limited comparison. For a whole-index
   comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods take one commit
   ID per call. Each `repair_materialize` pick starts with a slot reset to `HEAD`, so successive
-  single-commit calls cannot replace a range.
+  single-commit calls cannot replace a range. `proposal_state` and `proposal_state_pausing` take the
+  picked commit's full ID as a new last argument.
 - For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
   checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
   intent checks. Recovery refuses a recorded `-` before writing a new intent.

@@ -556,7 +556,7 @@ fn the_proposal_classifier_writes_no_index_while_reading_an_empty_pick() {
     let before = worktree_index(&path);
     let state = fixture
         .manager
-        .proposal_state(&staging, &head)
+        .proposal_state(&staging, &head, &fixture.side)
         .expect("the classifier reads the worktree");
     let after = worktree_index(&path);
 
@@ -577,6 +577,64 @@ fn the_proposal_classifier_writes_no_index_while_reading_an_empty_pick() {
          write",
         before.len()
     );
+}
+
+/// Git resolves a branch or a tag called `CHERRY_PICK_HEAD` by that name, also when no pick is
+/// in progress. A pick that stops before it starts stays unclassified beside one that is another
+/// object than the picked commit, as an annotated tag on that commit is, and the detail names
+/// both. An empty pick is still read as one beside each of them.
+#[test]
+fn a_cherry_pick_head_that_is_another_object_is_not_read_as_an_empty_pick() {
+    for case in ["branch", "tag", "annotated-tag"] {
+        let fixture = Fixture::created(&format!("pick-head-{case}"));
+        let (manager, picked) = (&fixture.manager, fixture.side.as_str());
+        let named = "CHERRY_PICK_HEAD";
+        let made = match case {
+            "branch" => vec!["branch", named, &fixture.seed],
+            "tag" => vec!["tag", named, &fixture.seed],
+            _ => vec!["tag", "-a", "-m", "a message", named, picked],
+        };
+        git(&fixture.base, &made);
+        let found = git(&fixture.base, &["rev-parse", named]);
+        let staging = Slot::Staging { sequence: 1 };
+        manager
+            .write_intent(&mut NoHooks, &staging)
+            .expect("the staging intent");
+        let path = manager
+            .add_worktree(&mut NoHooks, &staging, &fixture.head)
+            .expect("the staging worktree");
+
+        let lock = slot_git_dir(&fixture, &staging).join("index.lock");
+        write_file(&lock, b"");
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect_err("a held index stops the pick before it starts");
+        super::fixture::remove_file(&lock);
+        match manager.proposal_state(&staging, &fixture.head, picked) {
+            Ok(ProposalState::Unclassified { detail }) => assert!(
+                detail.contains(&found) && detail.contains(picked),
+                "{case}: the detail names {found} and {picked}: {detail}"
+            ),
+            other => panic!("{case}: no pick was in progress: {other:?}"),
+        }
+
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect("the pick applies the side change");
+        let head = git(&path, &["rev-parse", "HEAD"]);
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect_err("the same change a second time is an empty pick");
+        for picked in [picked.to_owned(), picked.to_uppercase()] {
+            assert_eq!(
+                manager
+                    .proposal_state(&staging, &head, &picked)
+                    .expect("the classifier reads the worktree"),
+                ProposalState::Empty,
+                "{case}: the empty pick of {picked}"
+            );
+        }
+    }
 }
 
 /// The manager's worktree-inspecting reads write no index either

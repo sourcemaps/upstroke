@@ -10234,10 +10234,11 @@ fn prune_entry_of(fixture: &Fixture, checkout: &Path) {
 /// `md_empty_head`) at the manager: the candidate changes `a.txt` on `seed`, the
 /// integration head is a commit of the empty tree on `seed`, the staging slot is
 /// added at the head and the proposal pick stops on a modify/delete conflict.
-/// Returns the staging slot, its checkout, its registration entry and the head.
+/// Returns the staging slot, its checkout, its registration entry, the head and
+/// the picked candidate.
 fn a_conflicted_staging_pick_on_an_empty_head(
     fixture: &Fixture,
-) -> (Slot, PathBuf, PathBuf, String) {
+) -> (Slot, PathBuf, PathBuf, String, String) {
     let base = &fixture.base;
     git(base, &["checkout", "-q", "-b", "candidate", &fixture.seed]);
     fs::write(base.join("a.txt"), "changed\n").expect("the candidate's change");
@@ -10273,7 +10274,7 @@ fn a_conflicted_staging_pick_on_an_empty_head(
         .proposal_cherry_pick(&mut NoHooks, &staging, &candidate)
         .expect_err("the pick stops on the modify/delete conflict");
     let entry = super::fixture::registration_of(&fixture.manager, &checkout);
-    (staging, checkout, entry, head)
+    (staging, checkout, entry, head, candidate)
 }
 
 /// T-C1-CLS-MGR (FUF-R1-1): with the staging entry's `index` deleted after the
@@ -10284,10 +10285,11 @@ fn a_conflicted_staging_pick_on_an_empty_head(
 #[test]
 fn a_staging_conflict_read_through_a_deleted_index_is_refused_not_classified_as_an_empty_pick() {
     let fixture = Fixture::created("f-cls-index");
-    let (staging, checkout, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, checkout, entry, head, picked) =
+        a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("index")).expect("a prune deletes the staging entry's index");
     let outcome = refused_naming(
-        fixture.manager.proposal_state(&staging, &head),
+        fixture.manager.proposal_state(&staging, &head, &picked),
         &[&checkout.display().to_string(), "index"],
     );
     report_cases(&[("index deleted after the pick".to_owned(), outcome)]);
@@ -10304,9 +10306,12 @@ fn a_staging_conflict_read_through_a_deleted_index_is_refused_not_classified_as_
 #[test]
 fn a_staging_conflict_read_with_its_gitdir_deleted_is_refused_though_git_reads_it_genuinely() {
     let fixture = Fixture::created("f-cls-gitdir");
-    let (staging, _, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, _, entry, head, picked) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("gitdir")).expect("a prune deletes the staging entry's gitdir");
-    let outcome = refused_naming(fixture.manager.proposal_state(&staging, &head), &["gitdir"]);
+    let outcome = refused_naming(
+        fixture.manager.proposal_state(&staging, &head, &picked),
+        &["gitdir"],
+    );
     report_cases(&[("gitdir deleted after the pick".to_owned(), outcome)]);
 }
 
@@ -10315,9 +10320,12 @@ fn a_staging_conflict_read_with_its_gitdir_deleted_is_refused_though_git_reads_i
 #[test]
 fn a_staging_classification_whose_head_is_deleted_is_a_registry_refusal_not_a_git_error() {
     let fixture = Fixture::created("f-cls-head");
-    let (staging, _, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, _, entry, head, picked) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("HEAD")).expect("a prune deletes the staging entry's HEAD");
-    let outcome = refused_naming(fixture.manager.proposal_state(&staging, &head), &["HEAD"]);
+    let outcome = refused_naming(
+        fixture.manager.proposal_state(&staging, &head, &picked),
+        &["HEAD"],
+    );
     report_cases(&[("HEAD deleted after the pick".to_owned(), outcome)]);
 }
 

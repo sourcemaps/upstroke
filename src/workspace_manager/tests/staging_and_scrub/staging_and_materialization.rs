@@ -65,7 +65,7 @@ pub(super) fn run_t_rr2_the_proposal_pick_neither_replays_nor_records_a_rerere_r
         matches!(
             fixture
                 .manager
-                .proposal_state(&slot, &recorded.main)
+                .proposal_state(&slot, &recorded.main, &recorded.side)
                 .expect("the state the pick left"),
             ProposalState::Conflict { .. }
         ),
@@ -86,8 +86,8 @@ pub(super) fn run_t_rr2_the_proposal_pick_neither_replays_nor_records_a_rerere_r
 
 pub(super) fn run_a_staging_conflict_in_a_whole_registration_is_classified_as_the_conflict() {
     let fixture = Fixture::created("f-cls-whole");
-    let (staging, _, _, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
-    match fixture.manager.proposal_state(&staging, &head) {
+    let (staging, _, _, head, picked) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    match fixture.manager.proposal_state(&staging, &head, &picked) {
         Ok(ProposalState::Conflict { paths }) => {
             assert!(format!("{paths:?}").contains("a.txt"), "{paths:?}");
         }

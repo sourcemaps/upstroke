@@ -53,6 +53,46 @@ fn an_already_present_candidate_settles_without_an_empty_commit() {
     run.replay_twice_equal();
 }
 
+/// A stale candidate's pick stops before it starts, and a tag called `CHERRY_PICK_HEAD` stands on
+/// another commit. The candidate is not already present: the pick's own error comes back, nothing
+/// is recorded, and neither the head nor the task moves.
+#[test]
+fn a_pick_that_never_started_is_not_already_present_beside_a_tag_on_another_commit() {
+    let mut run = Run::started("pick-never-started");
+    run.verify_gates.push(passing_gate());
+    run.verify_reviewers.push(passing_reviewer());
+    let first = run.queue_candidate_editing(ALPHA, "a.txt", "alpha\n");
+    let second = run.queue_candidate_editing(BETA, "b.txt", "beta\n");
+    published(integrate_through(&mut run, &first).expect("alpha is exact-base"));
+    let head = run.head().expect("the head moved");
+    git(&run.fixture.base, &["tag", "CHERRY_PICK_HEAD", &head]);
+    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+    run.arm(
+        site,
+        HookPhase::Before,
+        crate::topology::effects::Injection::Error,
+    );
+    let (recorded, state) = (run.emitter.durable_kinds(), run.task_state(BETA));
+
+    let error = integrate_through(&mut run, &second).expect_err("the pick never started");
+    assert!(
+        error.to_string().contains(&site.to_string()),
+        "the pick's own error: {error}"
+    );
+    assert_eq!(
+        run.emitter.durable_kinds(),
+        recorded,
+        "nothing is recorded for a pick that never started"
+    );
+    assert_eq!(
+        run.head().as_deref(),
+        Some(head.as_str()),
+        "the ref did not move"
+    );
+    assert_eq!(run.task_state(BETA), state, "the task did not move");
+    run.replay_twice_equal();
+}
+
 #[test]
 fn a_code_rejected_candidate_registers_a_repair() {
     let mut run = Run::started("code-rejected");
