@@ -11,7 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use self::pools::{
-    codex_tables_kept, operator_keys, pool_for_agent, settings_match, stable_content,
+    codex_tables_kept, has_codex_pool, operator_keys, pool_for_agent, settings_match,
+    stable_content,
 };
 use crate::agent::{AdapterSource, BuiltinAdapters, Discovery};
 use crate::capacity::Pool;
@@ -99,6 +100,10 @@ pub fn run_with<'a>(
     } = discovery::agent_reports(adapters, ids, existing_text);
 
     let content = render::pools_file(&agents);
+    // `write_pools` empties the file first, so a write that is cut off can lose the saved Codex
+    // pool. While the list is short, only `--force` takes that risk.
+    let leave_file =
+        !opts.force && short_codex_list.is_some() && existing_text.is_some_and(has_codex_pool);
     // The reason the list is short, where the new content would change a saved Codex table.
     let codex_change = short_codex_list
         .filter(|_| existing_text.is_some_and(|existing| !codex_tables_kept(existing, &content)));
@@ -124,8 +129,12 @@ pub fn run_with<'a>(
                     ),
                 });
             }
-            write_pools(&path, &content)?;
-            Wrote::Written
+            if leave_file {
+                Wrote::Unchanged
+            } else {
+                write_pools(&path, &content)?;
+                Wrote::Written
+            }
         }
     };
 
@@ -187,8 +196,6 @@ impl ConnectReport {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::pools::has_codex_pool;
     use super::pools::{OperatorKeys, default_pool_name};
     use super::*;
     #[cfg(unix)]
@@ -2249,14 +2256,26 @@ mod tests {
                     fs::write(&path, &text).expect("the first file again");
                     assert_eq!(connect(&["codex"], force), Wrote::Unchanged, "{case}");
                     assert_eq!(fs::read_to_string(&path).expect("the file"), text);
+                }
 
-                    let commented = text.replace("[pools.codex]", "# an old note\n[pools.codex]");
-                    fs::write(&path, &commented).expect("a changed comment above the table");
-                    assert_eq!(connect(&["codex"], force), Wrote::Written, "{case}");
+                let commented = text.replace("[pools.codex]", "# an old note\n[pools.codex]");
+                fs::write(&path, &commented).expect("a changed comment above the table");
+                assert_eq!(connect(&["codex"], false), Wrote::Unchanged, "{case}");
+                assert_eq!(fs::read_to_string(&path).expect("the file"), commented);
+                for (roster, force) in [(short, true), (Roster::Full, false)] {
+                    codex.roster(roster);
+                    fs::write(&path, &commented).expect("the same file again");
+                    assert_eq!(
+                        connect(&["codex"], force),
+                        Wrote::Written,
+                        "{case}, {roster:?}"
+                    );
                     holds_the_table(&["codex"]);
                     let renewed = fs::read_to_string(&path).expect("the renewed file");
                     assert!(!renewed.contains("an old note"), "{renewed}");
                 }
+
+                codex.roster(short);
                 for ids in [["claude-code", "codex"], ["codex", "copilot"]] {
                     fs::write(&path, &text).expect("the first file again");
                     assert_eq!(connect(&ids, false), Wrote::Refused, "{case}, {ids:?}");
@@ -2533,7 +2552,7 @@ mod tests {
         codex.roster(Roster::Full);
         let report = run_with(
             &ConnectOptions {
-                pools_path: Some(path),
+                pools_path: Some(path.clone()),
                 force: true,
             },
             &codex,
@@ -2542,6 +2561,23 @@ mod tests {
         .expect("a full list protects nothing");
         assert_eq!(report.outcome, Wrote::Written);
         assert!(!has_codex_pool(&report.content), "{}", report.content);
+
+        codex.roster(Roster::EarlierModelMissing);
+        fs::write(&path, "# no pools yet\n").expect("a file that holds no pool");
+        let report = run_with(
+            &ConnectOptions {
+                pools_path: Some(path),
+                force: false,
+            },
+            &codex,
+            ["codex"],
+        )
+        .expect("a short list protects no file without a Codex pool");
+        assert_eq!(report.outcome, Wrote::Written);
+        let [warning] = report.warnings.as_slice() else {
+            panic!("one warning in {:?}", report.warnings);
+        };
+        assert!(warning.contains("is short"), "{warning}");
     }
 
     /// The probe reads the full list, and then the second reading gives another one.
