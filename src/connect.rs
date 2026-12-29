@@ -1767,7 +1767,7 @@ mod tests {
         usage_provider = \"openai-cost\"\r\nusage_token_env = \"FIXTURE_COST_KEY\"\r\n";
 
     /// Runs `connect` where the saved file must be kept: the refusal gives the way on, and the file
-    /// has the bytes it had.
+    /// has the bytes it had. Returns the text of the refusal.
     #[cfg(unix)]
     fn assert_refused_and_kept(
         path: &Path,
@@ -1775,7 +1775,7 @@ mod tests {
         adapters: &dyn AdapterSource,
         ids: &[&str],
         case: &str,
-    ) {
+    ) -> String {
         let saved = fs::read(path).expect("the saved file");
         let error = run_with(
             &ConnectOptions {
@@ -1806,6 +1806,7 @@ mod tests {
             saved,
             "{case}, force {force}"
         );
+        message
     }
 
     #[cfg(unix)]
@@ -1910,6 +1911,22 @@ mod tests {
 
         fn parse(&self, _out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
             panic!("connect never parses an attempt")
+        }
+
+        /// The second reading of the list gives the names that the probe reported.
+        fn discover(
+            &self,
+            _runner: &dyn crate::runner::Runner,
+            caps: &Caps,
+        ) -> Result<Discovery, UpstrokeError> {
+            let mut discovery = Discovery::unknown();
+            discovery.models = caps
+                .models
+                .iter()
+                .flatten()
+                .map(|model| model.name.clone())
+                .collect();
+            Ok(discovery)
         }
     }
 
@@ -2525,5 +2542,100 @@ mod tests {
         .expect("a full list protects nothing");
         assert_eq!(report.outcome, Wrote::Written);
         assert!(!has_codex_pool(&report.content), "{}", report.content);
+    }
+
+    /// The probe reads the full list, and then the second reading gives another one.
+    #[cfg(unix)]
+    #[test]
+    fn a_short_second_reading_protects_the_codex_table() {
+        let tree = scratch("codex-second-reading");
+        let cli = tree.path().join("cli");
+        let codex = ConfiguredCodex::new(&cli);
+        let script = fs::read_to_string(cli.join("cli.sh")).expect("the stand-in CLI");
+        let changing = script.replace(
+            "'login status') ",
+            "'login status') cat \"$CODEX_FIXTURE/second.json\" > \"$CODEX_FIXTURE/models.json\"; ",
+        );
+        assert_ne!(changing, script);
+        fs::write(cli.join("cli.sh"), changing).expect("a CLI whose list changes after its probe");
+        let path = tree.path().join("pools.toml");
+        let list = |roster: Roster| {
+            codex.roster(roster);
+            fs::read_to_string(cli.join("models.json")).expect("the list")
+        };
+        let connect = |force: bool| {
+            codex.roster(Roster::Full);
+            run_with(
+                &ConnectOptions {
+                    pools_path: Some(path.clone()),
+                    force,
+                },
+                &codex,
+                ["codex"],
+            )
+            .expect("nothing protects the pools file")
+        };
+
+        let full = list(Roster::Full);
+        for (case, second, missing, warned) in [
+            (
+                "one catalogued model missing",
+                list(Roster::EarlierModelMissing),
+                "gpt-5.6-sol",
+                "does not advertise",
+            ),
+            (
+                "one catalogued name in other letters",
+                full.replace("\"gpt-6.2-sol\"", "\"GPT-6.2-SOL\""),
+                "gpt-6.2-sol",
+                "is short",
+            ),
+            (
+                "no catalogued model",
+                r#"{"models":[{"slug":"gpt-5.4"}]}"#.to_owned(),
+                "gpt-6-astra",
+                "is short",
+            ),
+            (
+                "an empty list",
+                r#"{"models":[]}"#.to_owned(),
+                "gpt-6-astra",
+                "is short",
+            ),
+        ] {
+            assert_ne!(second, full, "{case}");
+            fs::write(cli.join("second.json"), second).expect("the list of the second reading");
+            fs::write(&path, SAVED_CODEX_POOL).expect("saved Codex configuration");
+            let reason =
+                format!("the second reading of the Codex model list lacks model `{missing}`. ");
+            for force in [false, true] {
+                codex.roster(Roster::Full);
+                let refusal = assert_refused_and_kept(&path, force, &codex, &["codex"], case);
+                assert!(refusal.contains(&reason), "{case}: {refusal}");
+            }
+
+            fs::remove_file(&path).expect("no saved file");
+            let report = connect(false);
+            assert_eq!(report.outcome, Wrote::Written, "{case}");
+            assert!(has_codex_pool(&report.content), "{case}");
+            let [warning] = report.warnings.as_slice() else {
+                panic!("{case}: one warning in {:?}", report.warnings);
+            };
+            assert!(warning.contains(warned), "{case}: {warning}");
+            assert!(warning.contains(missing), "{case}: {warning}");
+        }
+
+        fs::write(cli.join("second.json"), &full).expect("the full list again");
+        fs::write(&path, SAVED_CODEX_POOL).expect("saved Codex configuration");
+        let report = connect(true);
+        assert_eq!(report.outcome, Wrote::Written);
+        assert!(has_codex_pool(&report.content), "{}", report.content);
+        assert_eq!(
+            report.warnings,
+            ["pool `codex`: profile is supported for Claude Code pools only; it was not carried"]
+        );
+        let written = fs::read_to_string(&path).expect("the rewritten file");
+        assert_eq!(written, report.content);
+        assert_ne!(written, SAVED_CODEX_POOL);
     }
 }

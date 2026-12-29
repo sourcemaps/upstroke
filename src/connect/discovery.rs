@@ -13,8 +13,9 @@ use crate::{catalog, util};
 pub(super) struct Discovered {
     pub(super) agents: Vec<AgentReport>,
     pub(super) warnings: Vec<String>,
-    /// The first reason why the model list that Codex reported is short. `None` when it is full,
-    /// when the probe failed, and when Codex was not asked.
+    /// The first reason why the model list that Codex reported is short: by the probe's reading, or,
+    /// when that one is full, by the names of the second reading. `None` when neither shows a
+    /// shortfall, when the probe failed, and when Codex was not asked.
     pub(super) short_codex_list: Option<String>,
 }
 
@@ -40,12 +41,17 @@ pub(super) fn agent_reports<'a>(
 
         let runner = crate::runner::host::HostRunner::new();
         let probed = adapter.probe(&runner);
-        // Judged by the probe alone: the list is as short when a later question to the CLI fails.
-        let shortfall = match &probed {
+        // Judged before the later questions: the list is as short when one of them fails.
+        let probe_shortfall = match &probed {
             Ok(caps) if id == codex::ADAPTER_ID => codex_shortfall(caps),
             _ => None,
         };
         let discovered = probed.and_then(|caps| adapter.discover(&runner, &caps));
+        // The probe's reason stays. A second reading that failed says nothing about the list.
+        let shortfall = probe_shortfall.or_else(|| match &discovered {
+            Ok(discovery) if id == codex::ADAPTER_ID => second_reading_shortfall(&discovery.models),
+            _ => None,
+        });
 
         let missing = discovered.as_ref().map_or_else(
             |_| Vec::new(),
@@ -121,5 +127,21 @@ fn codex_shortfall(caps: &Caps) -> Option<Shortfall> {
                 model: caps.models.is_some().then_some(model),
                 reason,
             })
+        })
+}
+
+/// The first catalogued Codex model whose exact name is not in `names`, the list that discovery
+/// read after the probe, or `None` when all are there.
+///
+/// That list holds names only, so a lost effort level or a retirement does not show here.
+/// [`catalog::missing_from`] cannot answer this: it folds names together, and it returns nothing
+/// for a list without any catalogued model.
+fn second_reading_shortfall(names: &[String]) -> Option<Shortfall> {
+    catalog::known_models(codex::ADAPTER_ID)
+        .into_iter()
+        .find(|model| !names.iter().any(|name| name == model))
+        .map(|model| Shortfall {
+            model: Some(model),
+            reason: format!("the second reading of the Codex model list lacks model `{model}`"),
         })
 }
