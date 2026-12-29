@@ -596,6 +596,7 @@ impl AgentAdapter for FakeAdapter {
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 

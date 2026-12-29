@@ -1,4 +1,7 @@
 use super::*;
+use crate::agent::ListedModel;
+use crate::ir::Effort;
+use crate::review::{PassBinding, ReviewPlan};
 
 #[test]
 fn the_creation_ledger_accounts_every_probe_process() {
@@ -424,4 +427,250 @@ fn the_granted_pairs_balance_answers_for_the_ledger_and_the_slots() {
             .is_empty(),
         "and the slot table is empty again"
     );
+}
+
+const PRIMARY: &str = "gpt-6.2-sol";
+const ALTERNATIVE: &str = "gpt-6.2-astra";
+const SECOND_OPINION: &str = "gpt-6.3-astra";
+
+/// The run record of the fixture with its rung on `rung_model` and with reviews on, by
+/// [`PRIMARY`], [`ALTERNATIVE`] and the second opinion given.
+fn reviewed_record(rung_model: &str, second_opinion: Option<&str>) -> RunStarted4 {
+    let codex = |model: &str| PassBinding::new(AGENT, model);
+    let mut reviewed = record(&agents(), crate::runner::policy::host_policy());
+    for chain in &mut reviewed.chains {
+        for rung in chain.bindings.iter_mut().flatten() {
+            rung.model = rung_model.to_owned();
+        }
+    }
+    reviewed.reviews = ReviewPlan {
+        enabled: Some(true),
+        alternative_available: Some(true),
+        primary: Some(codex(PRIMARY)),
+        alternative: Some(codex(ALTERNATIVE)),
+        second_opinion: vec![second_opinion.map(codex)],
+        ..ReviewPlan::default()
+    };
+    with_its_registry(reviewed)
+}
+
+/// The list that supports exactly what `reviewed_record(RUNG_MODEL, Some(SECOND_OPINION))` binds:
+/// the rung at `low`, the effort of tier `small`, and the reviewers at `high`.
+fn reviewed_models() -> Vec<ListedModel> {
+    vec![
+        listed(RUNG_MODEL, &[Effort::Low]),
+        listed(PRIMARY, &[Effort::High]),
+        listed(ALTERNATIVE, &[Effort::High]),
+        listed(SECOND_OPINION, &[Effort::High]),
+    ]
+}
+
+/// Creates a run from `record` where the Codex CLI lists `models` and the clock shows `clock`'s
+/// time, or returns the error the command ends with.
+fn create_listing(
+    fixture: &Fixture,
+    record: RunStarted4,
+    models: Vec<ListedModel>,
+    clock: Fixed,
+) -> Result<(), String> {
+    let mut probes = RecordingProbes::new(&host_digest());
+    probes.reported = vec![(AGENT.to_owned(), codex_caps(models))];
+    let refs = FakeRefs::empty();
+    let mut driver = Driver::new(fixture, &probes, &refs);
+    driver.record = Some(record);
+    driver.clock = clock;
+    driver
+        .run(&mut TestHooks::new())
+        .map(drop)
+        .map_err(|refused| refused.into_error().to_string())
+}
+
+/// Checks that creation from `record` over `models` ends with `expected` right after the probes,
+/// and that both halves of the run are gone.
+#[track_caller]
+fn assert_not_created(record: RunStarted4, models: Vec<ListedModel>, clock: Fixed, expected: &str) {
+    let fixture = Fixture::new("unsupported-binding");
+    let refusal = create_listing(&fixture, record, models, clock)
+        .expect_err("a run with a binding its CLI does not support was created");
+    assert!(
+        refusal.contains(&format!(
+            "stopped at {}: {expected} both halves were reclaimed",
+            Prefix::P3c.name()
+        )),
+        "expected: {expected}\nrefused with: {refusal}"
+    );
+    assert!(!fixture.public().exists(), "the public half is left behind");
+    assert!(
+        !fixture.private().exists(),
+        "the private half is left behind"
+    );
+}
+
+#[test]
+fn a_new_run_checks_each_role_at_its_own_effort() {
+    const ADVICE: &str = "No new work started. Pin a model that `codex debug models` lists with \
+                          this effort level, or upgrade the Codex CLI.";
+    const WITHOUT_ALTERNATIVE: &str = " To run without a reviewer from another model family, set \
+                                       `[routing] review = { cross_family = false }`; a model can \
+                                       then review its own work.";
+
+    let record = reviewed_record(RUNG_MODEL, Some(SECOND_OPINION));
+    let asked = record
+        .reviews
+        .passes_for(0, &PassBinding::new(AGENT, RUNG_MODEL));
+    assert_eq!(
+        asked
+            .iter()
+            .map(|pass| pass.binding.model.as_str())
+            .collect::<Vec<_>>(),
+        [PRIMARY, SECOND_OPINION],
+        "the one task of this record must not reach the alternative"
+    );
+
+    for (role, model, effort, more) in [
+        (
+            "the implementer of task `alpha` at tier `small`",
+            RUNG_MODEL,
+            Effort::Low,
+            "",
+        ),
+        ("the primary reviewer", PRIMARY, Effort::High, ""),
+        (
+            "the alternative reviewer",
+            ALTERNATIVE,
+            Effort::High,
+            WITHOUT_ALTERNATIVE,
+        ),
+        (
+            "the second opinion of task `alpha`",
+            SECOND_OPINION,
+            Effort::High,
+            "",
+        ),
+    ] {
+        let bound =
+            format!("cannot start this run: {role} is `codex/{model}` at effort `{effort}`");
+
+        let mut without_the_model = reviewed_models();
+        without_the_model.retain(|entry| entry.name != model);
+        assert_not_created(
+            record.clone(),
+            without_the_model,
+            Fixed::default(),
+            &format!("{bound}, and codex 1.0 does not list model `{model}`. {ADVICE}{more}"),
+        );
+
+        let mut without_the_effort = reviewed_models();
+        for entry in &mut without_the_effort {
+            if entry.name == model {
+                entry.efforts = Effort::ALL.into_iter().filter(|e| *e != effort).collect();
+            }
+        }
+        assert_not_created(
+            record.clone(),
+            without_the_effort,
+            Fixed::default(),
+            &format!(
+                "{bound}, and codex 1.0 lists model `{model}` without the effort level \
+                 `{effort}`. {ADVICE}{more}"
+            ),
+        );
+    }
+
+    let on_the_reviewers_model = reviewed_record(PRIMARY, None);
+    let asked = on_the_reviewers_model
+        .reviews
+        .passes_for(0, &PassBinding::new(AGENT, PRIMARY));
+    assert_eq!(
+        asked
+            .iter()
+            .map(|pass| pass.binding.model.as_str())
+            .collect::<Vec<_>>(),
+        [ALTERNATIVE],
+        "the task of this record must reach the alternative"
+    );
+    assert_not_created(
+        on_the_reviewers_model,
+        vec![listed(PRIMARY, &[Effort::Low, Effort::High])],
+        Fixed::default(),
+        &format!(
+            "cannot start this run: the alternative reviewer is `codex/{ALTERNATIVE}` at effort \
+             `high`, and codex 1.0 does not list model `{ALTERNATIVE}`. \
+             {ADVICE}{WITHOUT_ALTERNATIVE}"
+        ),
+    );
+}
+
+#[test]
+fn a_new_run_ignores_models_it_does_not_bind() {
+    let only_the_bound = reviewed_models();
+    let mut and_an_unusable_one = reviewed_models();
+    and_an_unusable_one.push(ListedModel {
+        retirement_at: Some("2020-01-01T00:00:00Z".to_owned()),
+        ..listed("gpt-6-astra", &[])
+    });
+    for models in [only_the_bound, and_an_unusable_one] {
+        let fixture = Fixture::new("unbound-models");
+        create_listing(
+            &fixture,
+            reviewed_record(RUNG_MODEL, Some(SECOND_OPINION)),
+            models,
+            Fixed::default(),
+        )
+        .expect("every model the record binds is supported");
+        assert!(committed_first_line(&fixture.public()).is_some());
+    }
+}
+
+#[test]
+fn a_new_run_refuses_a_retired_model_by_its_own_clock() {
+    const RETIREMENT: &str = "2031-05-06T07:08:09Z";
+    let showing = |now: &str| Fixed {
+        now: now.to_owned(),
+        ..Fixed::default()
+    };
+    let retiring = || {
+        vec![ListedModel {
+            retirement_at: Some(RETIREMENT.to_owned()),
+            ..listed(RUNG_MODEL, &[Effort::Low])
+        }]
+    };
+    let record = record(&agents(), crate::runner::policy::host_policy());
+
+    let fixture = Fixture::new("before-the-retirement");
+    create_listing(
+        &fixture,
+        record.clone(),
+        retiring(),
+        showing("2031-05-06T07:08:08Z"),
+    )
+    .expect("the model works until the second it retires");
+    assert!(committed_first_line(&fixture.public()).is_some());
+
+    assert_not_created(
+        record,
+        retiring(),
+        showing(RETIREMENT),
+        &format!(
+            "cannot start this run: the implementer of task `alpha` at tier `small` is \
+             `codex/{RUNG_MODEL}` at effort `low`, and model `{RUNG_MODEL}` was retired on \
+             {RETIREMENT}. No new work started. Pin a model that `codex debug models` lists with \
+             this effort level, or upgrade the Codex CLI."
+        ),
+    );
+}
+
+#[test]
+fn a_new_run_with_reviews_off_checks_no_reviewer() {
+    let mut record = reviewed_record(RUNG_MODEL, Some(SECOND_OPINION));
+    record.reviews.enabled = Some(false);
+    let fixture = Fixture::new("reviews-off");
+    create_listing(
+        &fixture,
+        with_its_registry(record),
+        bound_models(),
+        Fixed::default(),
+    )
+    .expect("the reviewers this record names never run");
+    assert!(committed_first_line(&fixture.public()).is_some());
 }

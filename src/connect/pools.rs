@@ -4,6 +4,10 @@
     clippy::disallowed_macros
 )]
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer};
+
 use super::render;
 use crate::agent::Discovery;
 use crate::capacity::{Pool, PoolKind, Source};
@@ -22,6 +26,96 @@ pub(super) fn has_codex_pool(text: &str) -> bool {
                         || pool.get("agent").and_then(toml::Value::as_str) == Some("codex"))
             })
         })
+}
+
+/// Whether `proposed` holds every Codex table of `existing` under the same name and with the same
+/// bytes, as [`table_bytes`] takes them.
+///
+/// Where one cannot tell, the answer is `false`: when `existing` is not valid TOML, when its
+/// `pools` or an entry there is not a table, and when a Codex table has no bytes of its own.
+pub(super) fn codex_tables_kept(existing: &str, proposed: &str) -> bool {
+    let Ok(document) = toml::from_str::<toml::Table>(existing) else {
+        return false;
+    };
+    let pools = match document.get("pools") {
+        None => return true,
+        Some(toml::Value::Table(pools)) if pools.values().all(toml::Value::is_table) => pools,
+        Some(_) => return false,
+    };
+    if !has_codex_pool(existing) {
+        return true;
+    }
+    let (saved, renewed) = (pool_tables(existing), pool_tables(proposed));
+    pools
+        .iter()
+        .filter(|(name, pool)| {
+            *name == "codex" || pool.get("agent").and_then(toml::Value::as_str) == Some("codex")
+        })
+        .all(|(name, _)| {
+            saved
+                .get(name)
+                .is_some_and(|bytes| renewed.get(name) == Some(bytes))
+        })
+}
+
+#[derive(Deserialize)]
+struct SpannedPools {
+    #[serde(default)]
+    pools: BTreeMap<String, SpannedPool>,
+}
+
+/// A pool with its place in the text, or `None` for one without a place of its own: a pool that is
+/// written in dotted keys, or that only a table inside it names.
+struct SpannedPool(Option<toml::Spanned<toml::Value>>);
+
+impl<'de> Deserialize<'de> for SpannedPool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // One pool without a place must not hide the places of the others.
+        Ok(Self(toml::Spanned::deserialize(deserializer).ok()))
+    }
+}
+
+/// The bytes of each pool of `text` that has bytes of its own, by the pool's name.
+fn pool_tables(text: &str) -> BTreeMap<String, &str> {
+    let Ok(document) = toml::from_str::<SpannedPools>(text) else {
+        return BTreeMap::new();
+    };
+    document
+        .pools
+        .into_iter()
+        .filter_map(|(name, SpannedPool(pool))| {
+            let bytes = table_bytes(text, &name, pool?)?;
+            Some((name, bytes))
+        })
+        .collect()
+}
+
+/// The bytes of the pool `name` in `text`: from the beginning of the line with its header to the
+/// end of the line with its last value, and on through the comment lines that follow directly.
+///
+/// `None` when these bytes do not parse by themselves to exactly this pool with exactly its
+/// settings, as for an inline table or for a pool with a table of its own further down.
+fn table_bytes<'text>(
+    text: &'text str,
+    name: &str,
+    pool: toml::Spanned<toml::Value>,
+) -> Option<&'text str> {
+    let span = pool.span();
+    let start = text
+        .get(..span.start)?
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let mut lines = text.get(span.end..)?.split_inclusive('\n');
+    let last_value_line = lines.next().map_or(0, str::len);
+    let comment_lines: usize = lines
+        .take_while(|line| line.trim_start().starts_with('#'))
+        .map(str::len)
+        .sum();
+    let bytes = text.get(start..span.end + last_value_line + comment_lines)?;
+
+    let pools = toml::Table::from_iter([(name.to_owned(), pool.into_inner())]);
+    let alone = toml::Table::from_iter([("pools".to_owned(), toml::Value::Table(pools))]);
+    (toml::from_str::<toml::Table>(bytes).ok()? == alone).then_some(bytes)
 }
 
 pub(super) fn settings_match(existing: &str, proposed: &str) -> bool {

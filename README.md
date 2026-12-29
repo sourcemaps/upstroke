@@ -44,6 +44,8 @@ directory (`~/.cargo/bin` unless you set another root), which must be on your `P
 Linux. A default run also needs the Codex CLI: its review plan names an alternative reviewer from
 another model family, which is probed before the run is created, unless
 `[routing] review = { cross_family = false }` ([design/17](design/17_design_configuration_reference.md), "Which CLIs a schema-4 run needs").
+The Codex CLI must also list that reviewer's model, with the review's effort level and not as
+retired. `codex debug models` shows the list; other Codex models may be missing from it.
 On Windows, Codex can review but not implement.
 
 To try `master` without compiling it, sign in to GitHub and open the latest
@@ -148,7 +150,8 @@ cmd = "cargo test"
   across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or
   Copilot — is reviewed by a model from another family; distinct or uncatalogued aliases under a
   different model name through another CLI are not detected. A fresh run is not created if
-  that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md)).
+  that alternative cannot be probed, or if it is a Codex model that the Codex CLI does not list
+  as usable at the review's effort ([design/17](design/17_design_configuration_reference.md)).
   With `[routing] review = { cross_family = false }` a model can
   review its own work, and the run warns, naming the tasks.
   A configured blast-radius second opinion is stricter: it needs both families, and both must pass.

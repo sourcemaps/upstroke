@@ -73,6 +73,10 @@ pub struct TopologyRun {
     approve_spend_over: Option<f64>,
     notifiers: Vec<&'static dyn Notifier>,
     exhausted_pools: BTreeMap<String, Option<String>>,
+    /// The questions whose delivered answer [`Self::ingest_answers`] refused, so that each is
+    /// warned of once and [`Self::admitted`] puts it last in a hard block. It belongs to this
+    /// process, as `warnings` does: it is not in the log, and no replay reads it.
+    refused_answers: BTreeSet<QuestionId>,
 }
 
 impl TopologyRun {
@@ -102,6 +106,7 @@ impl TopologyRun {
             approve_spend_over: None,
             notifiers: Vec::new(),
             exhausted_pools,
+            refused_answers: BTreeSet::new(),
         }
     }
 
@@ -289,12 +294,19 @@ impl TopologyRun {
     /// rung whose spend needs a person's approval first is [`Admitted::ApproveSpend`]
     /// ([`Self::spend_unapproved`]). Both drivers act on this, so neither can start that attempt
     /// unapproved.
+    ///
+    /// A hard block asks in this order and ends at the first answer it refuses, so the questions
+    /// whose answer this process has refused come last.
     pub(super) fn admitted(&self) -> Result<Admitted, UpstrokeError> {
-        let admitted = checkpoint(select(&self.handle.fold, &self.ceiling, &self.spend))?;
+        let mut admitted = checkpoint(select(&self.handle.fold, &self.ceiling, &self.spend))?;
         if let Some(key) = fresh_dispatch(&admitted) {
             if self.spend_unapproved(key)? {
                 return Ok(Admitted::ApproveSpend { key });
             }
+        }
+        if let Admitted::HardBlock { questions } = &mut admitted {
+            // The sort is stable, so each of the two groups keeps the order of the selection.
+            questions.sort_by_key(|id| self.refused_answers.contains(id));
         }
         Ok(admitted)
     }

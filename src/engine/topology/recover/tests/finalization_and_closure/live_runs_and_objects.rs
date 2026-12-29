@@ -44,6 +44,7 @@ pub(in super::super) fn with_live_run_hooked<R>(
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         },
     )];
     let (_recovered, handle) =

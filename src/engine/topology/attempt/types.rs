@@ -1,3 +1,4 @@
+use crate::agent::Caps;
 use crate::agent::proc::ProcessOutput;
 use crate::error::UpstrokeError;
 use crate::events::ReviewRecord;
@@ -79,6 +80,11 @@ pub trait AttemptPlans {
         &self,
         request: &VerificationRequest<'_>,
     ) -> Result<VerificationPlan, UpstrokeError>;
+
+    /// What the run's probes reported, by agent.
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        Vec::new()
+    }
 }
 
 pub trait ReviewInputPolicy {

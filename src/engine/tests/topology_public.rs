@@ -86,6 +86,7 @@ impl AgentAdapter for TopologyStub {
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 

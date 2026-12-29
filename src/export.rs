@@ -631,6 +631,19 @@ mod tests {
     }
 
     #[test]
+    fn the_documents_describe_the_codex_model_check() {
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(
+            one_line(include_str!("../README.md")).contains(
+                "The Codex CLI must also list that reviewer's model, with the review's effort \
+                 level and not as retired."
+            ),
+            "README.md"
+        );
+    }
+
+    #[test]
     fn windows_crash_containment_docs_match_shipped_job_ownership() {
         let readme = include_str!("../README.md");
         let design = include_str!("../design/15_design_event_log_resume_run_layout.md");

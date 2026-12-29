@@ -17,6 +17,18 @@ pub(super) const GEN: GenerationId = GenerationId(0);
 
 pub(super) const BETA: TaskKey = TaskKey(1);
 
+pub(super) const CODEX: &str = "codex";
+
+/// The four models that `Damage::codex_bindings` binds. None is `gpt-6-astra`, which a one-off
+/// binding for [`CODEX`] picks, so a list can lack any one of the five alone.
+pub(super) const CODEX_RUNG: &str = "gpt-5.6-sol";
+
+pub(super) const CODEX_PRIMARY: &str = "gpt-6.2-sol";
+
+pub(super) const CODEX_ALTERNATIVE: &str = "gpt-6.2-astra";
+
+pub(super) const CODEX_SECOND_OPINION: &str = "gpt-6.3-astra";
+
 pub(super) fn plan_with(two_tasks: bool) -> Plan {
     let mut plan = plan();
     if two_tasks {
@@ -173,13 +185,15 @@ pub(super) fn run_started(
         run_id: RUN_ID.to_owned(),
         incarnation: IncarnationId(CREATOR.to_owned()),
         runner,
-        probed_agents: if damage.integration_second_opinion {
-            vec![
-                AGENT.to_owned(),
-                crate::engine::topology::scaffold::REVIEW_AGENT.to_owned(),
-            ]
-        } else {
-            vec![AGENT.to_owned()]
+        probed_agents: {
+            let mut agents = vec![AGENT.to_owned()];
+            if damage.integration_second_opinion {
+                agents.push(crate::engine::topology::scaffold::REVIEW_AGENT.to_owned());
+            }
+            if damage.codex_bindings || damage.codex_probed {
+                agents.push(CODEX.to_owned());
+            }
+            agents
         },
         shell: if damage.host_gate.is_some() {
             ShellKind::Sh
@@ -225,7 +239,7 @@ pub(super) fn run_started(
 
         interaction_mode: "attached".to_owned(),
         chains: {
-            let first = if damage.small_only {
+            let mut first = if damage.small_only {
                 small_chain()
             } else if damage.deep_ladder {
                 deep_chain()
@@ -234,6 +248,12 @@ pub(super) fn run_started(
             } else {
                 chain()
             };
+            if damage.codex_bindings {
+                if let Some(rung) = first.bindings.iter_mut().flatten().next() {
+                    rung.agent = CODEX.to_owned();
+                    rung.model = CODEX_RUNG.to_owned();
+                }
+            }
             let mut chains = vec![first.clone()];
             if damage.two_tasks {
                 chains.push(ChainSummary {
@@ -265,6 +285,14 @@ pub(super) fn run_started(
             if damage.alternative_reviewer {
                 reviews.alternative = Some(PassBinding::new(AGENT, "claude-fable-5"));
                 reviews.alternative_available = Some(true);
+            }
+            if damage.codex_bindings {
+                reviews.primary = Some(PassBinding::new(CODEX, CODEX_PRIMARY));
+                reviews.alternative = Some(PassBinding::new(CODEX, CODEX_ALTERNATIVE));
+                reviews.alternative_available = Some(true);
+                if let Some(first) = reviews.second_opinion.first_mut() {
+                    *first = Some(PassBinding::new(CODEX, CODEX_SECOND_OPINION));
+                }
             }
             reviews
         },

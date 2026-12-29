@@ -124,6 +124,7 @@ pub(in super::super) fn run_the_retaining_incarnation_retries_in_place() {
             read_only_mode: true,
             acp: false,
             model_list: false,
+            models: None,
         },
     )];
     let harness = harness();

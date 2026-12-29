@@ -133,6 +133,7 @@ impl AgentAdapter for Stub {
             read_only_mode: false,
             acp: false,
             model_list: false,
+            models: None,
         })
     }
 

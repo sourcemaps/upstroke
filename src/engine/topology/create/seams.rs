@@ -244,6 +244,13 @@ pub trait Probes: sealed::Sealed {
     /// [`UpstrokeError`] when the adapter is not registered, its CLI does not
     /// answer, or an account the run would use for it is not signed in.
     fn agent(&self, agent: &str, through: &AgentProbe<'_>) -> Result<(), UpstrokeError>;
+
+    /// Each agent with the capabilities its probe reported, as an owned copy.
+    ///
+    /// None by default, so an implementation that reports nothing supports no Codex binding.
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        Vec::new()
+    }
 }
 
 /// The production [`Probes`]: both probes through the boundary they are handed.
@@ -381,6 +388,10 @@ impl Probes for RunnerProbes<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((agent.to_owned(), caps));
         Ok(())
+    }
+
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        self.probed_caps()
     }
 }
 

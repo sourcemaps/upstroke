@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use super::env::BoundaryLayout;
 use super::runtime::{ContainerRuntime, ImageInspection, RuntimeError, RuntimeOp};
+use crate::agent::Caps;
 use crate::config::{RunnerMount, RunnerSelection};
 use crate::error::UpstrokeError;
 use crate::topology::events::{
@@ -126,6 +127,14 @@ impl From<RebuildRefusal> for UpstrokeError {
 
 pub trait RunnerPreflight {
     fn certify(&self, policy: &RunnerPolicy) -> Result<(), UpstrokeError>;
+
+    /// Each agent with the capabilities its probe reported when [`Self::certify`] last passed, as
+    /// an owned copy.
+    ///
+    /// None by default, so an implementation that reports nothing supports no Codex binding.
+    fn reported_caps(&self) -> Vec<(String, Caps)> {
+        Vec::new()
+    }
 }
 
 pub const BOUNDARY_ROOT: &str = "/upstroke";

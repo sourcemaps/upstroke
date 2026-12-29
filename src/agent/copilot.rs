@@ -97,6 +97,7 @@ impl AgentAdapter for CopilotAdapter {
             read_only_mode: true,
             acp: has("--acp"),
             model_list: has("--list-models"),
+            models: None,
         })
     }
 

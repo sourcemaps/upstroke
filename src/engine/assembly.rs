@@ -265,6 +265,10 @@ impl AttemptPlans for FrozenPlans<'_> {
         })
     }
 
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        self.caps.to_vec()
+    }
+
     fn plan(&self, request: &PlanRequest<'_>) -> Result<AttemptPlan, UpstrokeError> {
         let entry = request.entry;
         let profile = implementer_profile(
@@ -374,6 +378,10 @@ impl AttemptPlans for SharedPlans {
         request: &super::topology::attempt::VerificationRequest<'_>,
     ) -> Result<super::topology::attempt::VerificationPlan, UpstrokeError> {
         self.frozen().verification(request)
+    }
+
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        self.frozen().reported_caps()
     }
 
     fn plan(&self, request: &PlanRequest<'_>) -> Result<AttemptPlan, UpstrokeError> {

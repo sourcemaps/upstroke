@@ -14,7 +14,8 @@ fn certified_resume(fixture: &Fixture) -> PreflightCertified {
         chain_to_census(fixture, &harness, &runtime, &incarnation).expect("the census completes");
     let rebuilt = RunnerRebuilt::rebuild(censused, &container_selection(), Some(&runtime))
         .expect("the recorded runner rebuilds by inspection");
-    PreflightCertified::certify(rebuilt, &AlwaysCertifies).expect("the pre-flight certifies")
+    PreflightCertified::certify(rebuilt, &AlwaysCertifies, &Frozen)
+        .expect("the pre-flight certifies")
 }
 
 fn with_emit_context<T>(fixture: &Fixture, body: impl FnOnce(&mut EmitContext<'_>) -> T) -> T {

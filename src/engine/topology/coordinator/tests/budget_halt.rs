@@ -175,6 +175,11 @@ fn a_declined_embedded_question_stops_a_running_sibling_attempt() {
 }
 
 #[test]
+fn an_answer_with_an_unsupported_binding_stops_no_other_work() {
+    halt_and_lineage_cancellation::an_answer_with_an_unsupported_binding_stops_no_other_work();
+}
+
+#[test]
 fn a_halt_answers_a_request_its_intake_still_buffers() {
     halt_and_lineage_cancellation::a_halt_answers_a_request_its_intake_still_buffers();
 }

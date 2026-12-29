@@ -14,7 +14,7 @@ use self::output::{parse_login_status, parse_output};
 use self::probe::{
     CONFIG_PROBE_SCHEMA_FILE, CONFIG_PROBE_UNKNOWN_KEY, ConfigProbeSurface, checked_help,
     checked_model_catalog, config_probe_args, parse_debug_models, validate_effort_config_probe,
-    validate_model_efforts, validate_probe_contract, validate_unknown_config_control,
+    validate_probe_contract, validate_unknown_config_control,
 };
 use super::bin::{self, Invocation};
 use super::proc::ProcessOutput;
@@ -25,6 +25,11 @@ use crate::runner::{CommandSpec, Runner};
 use crate::util;
 
 pub const ADAPTER_ID: &str = "codex";
+
+/// What the warnings of `connect` and `capacity` say about catalogued models Codex does not list.
+pub(crate) const UNLISTED_MODELS_ARE_REFUSED: &str = "A run that binds one of these models is \
+     refused before it starts work — pin a model that `codex debug models` lists, or upgrade the \
+     Codex CLI.";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -123,7 +128,6 @@ impl AgentAdapter for CodexAdapter {
         )?)?;
         let models = checked_model_catalog(&invocation.display(), &models)?;
         let parsed = parse_debug_models(&models)?;
-        validate_model_efforts(&version, &parsed)?;
 
         Ok(Caps {
             version,
@@ -133,6 +137,7 @@ impl AgentAdapter for CodexAdapter {
             read_only_mode: true,
             acp: false,
             model_list: true,
+            models: Some(parsed.into_listed()),
         })
     }
 
@@ -173,8 +178,8 @@ impl AgentAdapter for CodexAdapter {
             .map(|model| model.slug)
             .collect();
         Ok(discovery.with_note(
-            "model slugs and reasoning levels were confirmed against this CLI's local `debug \
-             models` catalog",
+            "model slugs and reasoning levels were only read from this CLI's local `debug models` \
+             catalog",
         ))
     }
 
@@ -398,7 +403,7 @@ pub(crate) use tests::fixture;
 #[cfg(test)]
 use self::probe::CONFIG_PROBE_RESUME_ID;
 #[cfg(test)]
-use super::AuthState;
+use super::{AuthState, ListedModel, check_binding};
 #[cfg(test)]
 use crate::capacity::PoolKind;
 #[cfg(test)]
@@ -429,17 +434,30 @@ mod tests {
             Astra63EffortMissing,
             EarlierModelMissing,
             EarlierEffortMissing,
+            ReviewerMissing,
+            ReviewerEffortMissing,
+            ReviewerRetired,
             UnrelatedFailure,
             Malformed,
             Absent,
         }
 
         impl Roster {
-            pub(crate) const UPGRADES: [Self; 4] = [
+            /// Short lists that hold `gpt-6-astra`, the independent reviewer, whole.
+            pub(crate) const WITH_THE_REVIEWER: [Self; 6] = [
                 Self::Earlier,
                 Self::AddedEffortMissing,
                 Self::Astra63Missing,
                 Self::Astra63EffortMissing,
+                Self::EarlierModelMissing,
+                Self::EarlierEffortMissing,
+            ];
+            /// Short lists by which `gpt-6-astra` cannot review at `high`, a frontier review's
+            /// default effort.
+            pub(crate) const WITHOUT_THE_REVIEWER: [Self; 3] = [
+                Self::ReviewerMissing,
+                Self::ReviewerEffortMissing,
+                Self::ReviewerRetired,
             ];
         }
 
@@ -514,23 +532,30 @@ esac
                         Roster::Earlier => ["gpt-6-astra", "gpt-5.6-sol"].contains(slug),
                         Roster::Astra63Missing => *slug != "gpt-6.3-astra",
                         Roster::EarlierModelMissing => *slug != "gpt-5.6-sol",
+                        Roster::ReviewerMissing => *slug != "gpt-6-astra",
                         _ => true,
                     })
                     .map(|slug| {
+                        let unlisted = match roster {
+                            Roster::AddedEffortMissing => Some(("gpt-6.2-astra", Effort::Max)),
+                            Roster::Astra63EffortMissing => Some(("gpt-6.3-astra", Effort::Max)),
+                            Roster::EarlierEffortMissing => Some(("gpt-5.6-sol", Effort::Max)),
+                            Roster::ReviewerEffortMissing => Some(("gpt-6-astra", Effort::High)),
+                            _ => None,
+                        };
                         let levels: Vec<_> = Effort::ALL
                             .into_iter()
-                            .filter(|effort| {
-                                !(*effort == Effort::Max
-                                    && match roster {
-                                        Roster::AddedEffortMissing => slug == "gpt-6.2-astra",
-                                        Roster::Astra63EffortMissing => slug == "gpt-6.3-astra",
-                                        Roster::EarlierEffortMissing => slug == "gpt-5.6-sol",
-                                        _ => false,
-                                    })
-                            })
+                            .filter(|effort| unlisted != Some((slug, *effort)))
                             .map(|effort| json!({"effort": effort.to_string()}))
                             .collect();
-                        json!({"slug": slug, "supported_reasoning_levels": levels})
+                        let mut model = json!({"slug": slug, "supported_reasoning_levels": levels});
+                        if matches!(roster, Roster::ReviewerRetired) && slug == "gpt-6-astra" {
+                            model["upgrade"] = json!({
+                                "model": "gpt-6.3-astra",
+                                "retirement_at": "2020-01-01T00:00:00Z",
+                            });
+                        }
+                        model
                     })
                     .collect();
                 let text = if matches!(roster, Roster::Malformed) {
@@ -965,41 +990,50 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         ] {
             assert!(known.contains(&slug), "`{slug}` is checked: {known:?}");
         }
+        let pairs: Vec<(&str, Effort)> = known
+            .iter()
+            .flat_map(|slug| Effort::ALL.map(|effort| (*slug, effort)))
+            .collect();
         let required: Vec<String> = Effort::ALL.into_iter().map(|e| e.to_string()).collect();
         let every: Vec<&str> = required.iter().map(String::as_str).collect();
+        let refused = |list: String| -> Vec<(&str, Effort)> {
+            let caps = CodexAdapter
+                .probe(&ListingRunner {
+                    list,
+                    cut_off: false,
+                })
+                .expect("the probe demands no named model");
+            let now = util::unix_seconds_now();
+            pairs
+                .iter()
+                .copied()
+                .filter(|(slug, effort)| {
+                    check_binding(ADAPTER_ID, Some(&caps), slug, *effort, now).is_err()
+                })
+                .collect()
+        };
 
         let complete = debug_models_json(&["low", "medium", "high", "xhigh", "max", "ultra"]);
-        let parsed = parse_debug_models(&complete).expect("realistic catalog");
-        validate_model_efforts("0.147.0", &parsed).expect("all Upstroke levels are present");
+        assert_eq!(refused(complete), [], "all Upstroke levels are present");
 
         for slug in &known {
-            let upgrade = !["gpt-6-astra", "gpt-5.6-sol"].contains(slug);
-            for missing in &every {
+            for missing in Effort::ALL {
                 let models: Vec<Value> = known
                     .iter()
                     .map(|listed| {
                         let levels: Vec<&str> = every
                             .iter()
                             .copied()
-                            .filter(|level| listed != slug || level != missing)
+                            .filter(|level| listed != slug || *level != missing.to_string())
                             .collect();
                         model_json(listed, &levels)
                     })
                     .collect();
-                let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
-                let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("a missing shared level must refuse");
                 assert_eq!(
-                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
-                    upgrade,
-                    "`{slug}` without level {missing}: {error}"
+                    refused(catalog_json(models)),
+                    [(*slug, missing)],
+                    "only `{slug}` at {missing} is refused"
                 );
-                let error = error.to_string();
-                assert!(
-                    error.contains(&format!("model `{slug}` does not advertise")),
-                    "{error}"
-                );
-                assert!(error.contains(&format!("level(s): {missing}.")), "{error}");
             }
 
             for stand_in in [None, Some(format!("{slug}-preview"))] {
@@ -1013,41 +1047,20 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                         }
                     })
                     .collect();
-                let parsed = parse_debug_models(&catalog_json(models)).expect("catalog");
-                let error = validate_model_efforts("0.147.0", &parsed)
-                    .expect_err("each catalogued model must be listed under its exact slug");
                 assert_eq!(
-                    matches!(error, UpstrokeError::CodexRosterUpgrade { .. }),
-                    upgrade,
-                    "`{slug}` with stand-in {stand_in:?}: {error}"
-                );
-                let error = error.to_string();
-                assert!(
-                    error.contains(&format!("known model `{slug}`")),
-                    "{stand_in:?}: {error}"
+                    refused(catalog_json(models)),
+                    Effort::ALL.map(|effort| (*slug, effort)),
+                    "only `{slug}` is refused with the stand-in {stand_in:?}"
                 );
             }
         }
 
-        let unrelated = serde_json::to_string(&json!({
-            "models": [{
-                "slug": "not-the-configured-model",
-                "supported_reasoning_levels": [
-                    { "effort": "low" },
-                    { "effort": "medium" },
-                    { "effort": "high" },
-                    { "effort": "xhigh" },
-                    { "effort": "max" },
-                ],
-            }]
-        }))
-        .expect("json");
-        let parsed = parse_debug_models(&unrelated).expect("catalog");
-        let error = validate_model_efforts("0.147.0", &parsed)
-            .expect_err("another slug cannot satisfy the configured model")
-            .to_string();
-        let first = known.first().expect("codex has catalogued models");
-        assert!(error.contains(&format!("known model `{first}`")), "{error}");
+        let unrelated = catalog_json(vec![model_json("not-the-configured-model", &every)]);
+        assert_eq!(
+            refused(unrelated),
+            pairs,
+            "another slug cannot satisfy a configured model"
+        );
     }
 
     #[test]
@@ -1706,6 +1719,125 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
     impl AdapterSource for ApiKeyCodex {
         fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
             (id == ADAPTER_ID).then_some(self)
+        }
+    }
+
+    struct ListingRunner {
+        list: String,
+        cut_off: bool,
+    }
+
+    impl crate::runner::contract::tests::InlineRunner for ListingRunner {
+        fn run_inline(
+            &self,
+            request: &crate::runner::RunnerRequest,
+        ) -> Result<ProcessOutput, crate::runner::RunnerError> {
+            if request.command.args == ["debug", "models"] {
+                let mut listed = output(0, &self.list, "");
+                listed.output_limited = self.cut_off;
+                return Ok(listed);
+            }
+            crate::runner::contract::tests::InlineRunner::run_inline(
+                &RecordingRunner::new(),
+                request,
+            )
+        }
+    }
+
+    const EVERY_LEVEL: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+    #[test]
+    fn the_probe_reports_every_listed_model_with_its_efforts_and_retirement() {
+        let upgraded = |slug: &str, upgrade: Value| {
+            let mut model = model_json(slug, &["high"]);
+            model["upgrade"] = upgrade;
+            model
+        };
+        let mut hidden = model_json("gpt-5.4-hidden", &["medium"]);
+        hidden["visibility"] = json!("hide");
+
+        let mut models: Vec<Value> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| model_json(slug, &EVERY_LEVEL))
+            .collect();
+        models.extend([
+            hidden,
+            model_json("GPT-5.4.Levels", &["low", "ultra", "high", "low"]),
+            upgraded(
+                "gpt-5.4-retired",
+                json!({
+                    "model": "gpt-6-astra",
+                    "retirement_at": "2026-12-01T02:00:00+02:00",
+                }),
+            ),
+            upgraded("gpt-5.4-no-time", json!({ "model": "gpt-6-astra" })),
+            upgraded("gpt-5.4-null", Value::Null),
+            upgraded("gpt-5.4-other-form", json!("gpt-6-astra")),
+            model_json("gpt-5.4-hidden", &[]),
+        ]);
+        let list = json!({ "models": models, "fetched_by": "an unknown field" }).to_string();
+
+        let entry = |name: &str, efforts: &[Effort], retirement_at: Option<&str>| ListedModel {
+            name: name.to_owned(),
+            efforts: efforts.to_vec(),
+            retirement_at: retirement_at.map(str::to_owned),
+        };
+        let mut expected: Vec<ListedModel> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| entry(slug, &Effort::ALL, None))
+            .collect();
+        expected.extend([
+            entry("gpt-5.4-hidden", &[Effort::Medium], None),
+            entry("GPT-5.4.Levels", &[Effort::Low, Effort::High], None),
+            entry(
+                "gpt-5.4-retired",
+                &[Effort::High],
+                Some("2026-12-01T02:00:00+02:00"),
+            ),
+            entry("gpt-5.4-no-time", &[Effort::High], None),
+            entry("gpt-5.4-null", &[Effort::High], None),
+            entry("gpt-5.4-other-form", &[Effort::High], None),
+            entry("gpt-5.4-hidden", &[], None),
+        ]);
+
+        let caps = CodexAdapter
+            .probe(&ListingRunner {
+                list,
+                cut_off: false,
+            })
+            .expect("a list that can be read passes the probe");
+        assert_eq!(caps.models, Some(expected));
+    }
+
+    #[test]
+    fn a_cut_off_or_malformed_model_list_is_no_evidence() {
+        let probe =
+            |list: String, cut_off: bool| CodexAdapter.probe(&ListingRunner { list, cut_off });
+        let whole = debug_models_json(&EVERY_LEVEL);
+        probe(whole.clone(), false).expect("the whole list passes the probe");
+
+        let error = probe(whole.clone(), true)
+            .expect_err("a list cut off at the size limit proves nothing about a missing model")
+            .to_string();
+        assert!(error.contains("debug models"), "{error}");
+        assert!(error.contains("output limit"), "{error}");
+
+        let half = whole
+            .get(..whole.len() / 2)
+            .expect("the list is ASCII")
+            .to_owned();
+        let mut nameless: Vec<Value> = catalog::known_models(ADAPTER_ID)
+            .into_iter()
+            .map(|slug| model_json(slug, &EVERY_LEVEL))
+            .collect();
+        nameless.push(json!({ "supported_reasoning_levels": [] }));
+        for (defect, list) in [
+            ("cut in the middle", half),
+            ("no `models`", json!({ "data": [] }).to_string()),
+            ("an entry without a name", catalog_json(nameless)),
+        ] {
+            let error = probe(list, false).expect_err(defect).to_string();
+            assert!(error.contains("unreadable catalog"), "{defect}: {error}");
         }
     }
 

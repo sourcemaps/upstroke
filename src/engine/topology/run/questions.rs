@@ -1,6 +1,42 @@
+use super::super::preflight::{RunBinding, first_unsupported};
 use super::*;
+use crate::topology::events::BindingOverride;
+
+/// An answer that chose a binding its agent cannot run, by what the run's probes reported. It is
+/// not recorded, so its question stays open.
+struct UnsupportedChoice {
+    /// The question, the binding and its effort, why they cannot be used, and what was not done.
+    refused: String,
+}
+
+impl UnsupportedChoice {
+    /// For the hard block, where the refusal ends the command. It claims nothing about the rest of
+    /// the run, whose resume is recorded by now, and asks for no other answer, since a question
+    /// takes only one.
+    fn refusal(&self) -> String {
+        format!(
+            "{} Restore support in the recorded runner and resume this run, or start a new run \
+             with supported bindings.",
+            self.refused
+        )
+    }
+
+    /// For an admission, which passes the answer over.
+    fn warning(&self) -> String {
+        format!(
+            "{} The run's other work goes on. A published answer cannot be replaced: restore \
+             support in the recorded runner and resume this run, or start a new run with \
+             supported bindings.",
+            self.refused
+        )
+    }
+}
 
 impl TopologyRun {
+    /// Record the first delivered answer to an open question, if there is one to record.
+    ///
+    /// An answer whose binding cannot run is passed over with one warning per command: a question
+    /// holds up its own lineage and no other work.
     pub(in crate::engine::topology) fn ingest_answers(
         &mut self,
         seams: &RunSeams<'_>,
@@ -15,21 +51,30 @@ impl TopologyRun {
             .open_questions()
             .map(|questions| questions.keys().cloned().collect())
             .unwrap_or_default();
-        for id in &open {
-            let asked = self.open_question(id)?;
+        for id in open {
+            let asked = self.open_question(&id)?;
             let answer = match seams.answers.poll(&asked.question)? {
                 Answer::Unanswered => continue,
                 answer => answer,
             };
-            let given = answer.clone();
-            let answer4 = self.answer_for(id, &asked, answer, seams)?;
-            return self
-                .ingest_answer(id, &asked, answer4, &given, seams, hooks)
-                .map(Some);
+            match self.interpret_answer(&id, &asked, &answer, seams)? {
+                Ok(answer4) => {
+                    return self
+                        .ingest_answer(&id, &asked, answer4, &answer, seams, hooks)
+                        .map(Some);
+                }
+                Err(unsupported) => {
+                    if self.refused_answers.insert(id) {
+                        self.warn(unsupported.warning());
+                    }
+                }
+            }
         }
         Ok(None)
     }
 
+    /// What the hard block records for `answer`. With no other work to go on with, it takes an
+    /// answer whose binding cannot run as an error.
     pub(super) fn answer_for(
         &self,
         id: &QuestionId,
@@ -37,11 +82,26 @@ impl TopologyRun {
         answer: Answer,
         seams: &RunSeams<'_>,
     ) -> Result<Answer4, UpstrokeError> {
+        self.interpret_answer(id, asked, &answer, seams)?
+            .map_err(|unsupported| UpstrokeError::Refused {
+                message: unsupported.refusal(),
+            })
+    }
+
+    /// What to record for `answer`, or the [`UnsupportedChoice`] it made, which each caller treats
+    /// in its own way. Every other refusal is the outer error.
+    fn interpret_answer(
+        &self,
+        id: &QuestionId,
+        asked: &OpenAsked,
+        answer: &Answer,
+        seams: &RunSeams<'_>,
+    ) -> Result<Result<Answer4, UnsupportedChoice>, UpstrokeError> {
         let text = match answer {
             Answer::Declined => {
-                return Ok(Answer4::Declined {
+                return Ok(Ok(Answer4::Declined {
                     decline_halts_run: seams.halts_run,
-                });
+                }));
             }
             Answer::Answered { text } => text,
             Answer::Unanswered => {
@@ -52,14 +112,14 @@ impl TopologyRun {
         };
         if asked.question.kind == QuestionKind::ApproveSpend {
             // A spend is approved only by its own option, never by words that name none.
-            return match chosen_index(&asked.question.options, &text) {
-                Some(0) => Ok(Answer4::Answered {
+            return match chosen_index(&asked.question.options, text) {
+                Some(0) => Ok(Ok(Answer4::Answered {
                     option_index: 0,
                     binding_override: None,
-                }),
-                Some(1) => Ok(Answer4::Declined {
+                })),
+                Some(1) => Ok(Ok(Answer4::Declined {
                     decline_halts_run: seams.halts_run,
-                }),
+                })),
                 _ => Err(UpstrokeError::Refused {
                     message: format!(
                         "question {} asks to approve the spend of task {}'s escalation onto the \
@@ -72,13 +132,13 @@ impl TopologyRun {
             };
         }
         let (Some(authorized), QuestionOrigin::Admission) = (&asked.binding, asked.origin) else {
-            return Ok(Answer4::Answered {
-                option_index: chosen_index(&asked.question.options, &text).unwrap_or(0),
+            return Ok(Ok(Answer4::Answered {
+                option_index: chosen_index(&asked.question.options, text).unwrap_or(0),
                 binding_override: None,
-            });
+            }));
         };
         let option_index =
-            chosen_index(&asked.question.options, &text).ok_or_else(|| UpstrokeError::Refused {
+            chosen_index(&asked.question.options, text).ok_or_else(|| UpstrokeError::Refused {
                 message: format!(
                     "question {} asks which agent runs task {}, and `{text}` is none of the {} \
                      it offers; a one-off binding activates only through an option the spawn \
@@ -110,16 +170,14 @@ impl TopologyRun {
                     asked.key.index()
                 ),
             })?;
-        Ok(Answer4::Answered {
-            option_index,
-            binding_override: Some(super::super::repair::one_off_binding(
-                entry,
-                asked.key,
-                id,
+        let one_off =
+            super::super::repair::one_off_binding(entry, asked.key, id, option_index, agent)?;
+        Ok(
+            refuse_unsupported_choice(id, entry, &one_off, seams).map(|()| Answer4::Answered {
                 option_index,
-                agent,
-            )?),
-        })
+                binding_override: Some(one_off),
+            }),
+        )
     }
 
     /// Append `question_answered` for `asked`, as `answer_for` read `given`. An `answered`
@@ -272,4 +330,28 @@ impl TopologyRun {
             options: crate::engine::coordinator::topology_question_options(kind),
         })
     }
+}
+
+/// `Ok` when, by what the run's probes reported, its agent can run `one_off`, which an answer to
+/// question `id` chose for the task of `entry`.
+fn refuse_unsupported_choice(
+    id: &QuestionId,
+    entry: &TaskEntry,
+    one_off: &BindingOverride,
+    seams: &RunSeams<'_>,
+) -> Result<(), UnsupportedChoice> {
+    let chosen = [RunBinding::chosen(entry.display_id.as_str(), one_off)];
+    let Some((bound, reason)) =
+        first_unsupported(&chosen, &seams.plans.reported_caps(), seams.clock)
+    else {
+        return Ok(());
+    };
+    Err(UnsupportedChoice {
+        refused: format!(
+            "question {id}: the chosen binding `{}` at effort `{}` cannot be used: {reason}. The \
+             answer was not recorded, and the task it is for was not started.",
+            bound.binding.describe(),
+            bound.effort
+        ),
+    })
 }

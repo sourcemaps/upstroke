@@ -118,6 +118,7 @@ impl AgentAdapter for AntigravityAdapter {
             read_only_mode: true,
             acp: advertises_subcommand(&help_text, "acp"),
             model_list: advertises_subcommand(&help_text, "models"),
+            models: None,
         })
     }
 

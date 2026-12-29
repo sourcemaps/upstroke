@@ -87,6 +87,8 @@ pub(in crate::engine::topology) struct WidePlans {
     pub(in crate::engine::topology) pool: Option<String>,
     pub(in crate::engine::topology) pools: Vec<(&'static str, Option<String>)>,
     pub(in crate::engine::topology) panic_verifying: bool,
+    /// What the run's probes reported, by agent.
+    pub(in crate::engine::topology) caps: Vec<(String, crate::agent::Caps)>,
 }
 
 impl WidePlans {
@@ -224,6 +226,10 @@ impl super::super::attempt::AttemptPlans for WidePlans {
             reviewers: self.reviewer_plans(self.verify_reviewers),
         })
     }
+
+    fn reported_caps(&self) -> Vec<(String, crate::agent::Caps)> {
+        self.caps.clone()
+    }
 }
 
 impl Default for WidePlans {
@@ -236,6 +242,7 @@ impl Default for WidePlans {
             pool: None,
             pools: Vec::new(),
             panic_verifying: false,
+            caps: Vec::new(),
         }
     }
 }

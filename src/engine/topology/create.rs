@@ -349,7 +349,8 @@ pub struct Request<'a> {
     pub probes: &'a dyn Probes,
     /// P8's ref funnel.
     pub refs: &'a dyn IntegrationRefs,
-    /// Where `run_started`'s timestamp comes from.
+    /// Where `run_started`'s timestamp comes from, and the time at which P4
+    /// judges whether a bound model is retired.
     pub clock: &'a dyn TimeSource,
     /// The run's runner — host or container, whichever P0's policy resolved to.
     ///

@@ -56,6 +56,12 @@ fn the_append_error_balance_reads_the_ledger_the_probes_used() {
     let refused = driver
         .run(&mut hooks)
         .expect_err("the append returned an error");
+    assert_eq!(
+        refused.reached,
+        Prefix::P5b,
+        "the creation stopped before the append whose error this test arms: {}",
+        refused.error
+    );
 
     let executed = driver.execution.requests().len();
     let ledger = driver.ledger.lock().unwrap_or_else(PoisonError::into_inner);

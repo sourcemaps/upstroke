@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- A Codex model that OpenAI retires no longer blocks runs that don't use it. Once the Codex CLI
+  stopped listing one of the models Upstroke knows, every run that needed Codex was refused,
+  whichever Codex model it used. Upstroke now checks only the Codex models a run binds, each at the
+  effort it runs at. That covers workers and reviewers, the alternative reviewer included. The check
+  comes before a new run is created, before a saved one goes on, and before an answer that picks
+  another agent is recorded. A model that `codex debug models` doesn't list, lists as retired or
+  lists without that effort is refused, and no other model takes its place. If a saved run names a
+  retired model, it can't go on: start a new run with models the CLI lists. If the model is missing
+  only because the Codex CLI is too old, upgrade the CLI and resume the run. `upstroke connect` still
+  compares the list with every Codex model Upstroke knows. While one is missing, retired or short of
+  an effort level, it doesn't change a saved Codex pool, even with `--force`. Use
+  `upstroke connect --pools <new-path>` to write what it finds to another file.
 - `upstroke validate --emit-json` no longer writes through a link at `plan.normalized.json`. A
   repository could commit one, and the command then replaced the content of the file it led to,
   inside the checkout or outside it, or made a new file where it led. The command now refuses a link
