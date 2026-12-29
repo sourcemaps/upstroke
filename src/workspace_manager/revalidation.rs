@@ -505,9 +505,11 @@ impl WorkspaceManager {
 
     /// Placement 1's error arm: a Git error of a command run in a slot's
     /// checkout is a registry refusal while the registration is not whole
-    /// ([`registration_whole`]). Every other error passes through. It is
-    /// applied to a function's error as the function returns, so a Git error
-    /// the function constructs itself is covered as a child's is.
+    /// ([`registration_whole`]), and so is one of the object format question
+    /// that is asked in the base repository before such a command. Every other
+    /// error passes through. It is applied to a function's error as the
+    /// function returns, so a Git error the function constructs itself is
+    /// covered as a child's is.
     pub(super) fn refused_if_pruned(&self, checkout: &Path, error: UpstrokeError) -> UpstrokeError {
         match error {
             UpstrokeError::Git { message } => match registration_whole(

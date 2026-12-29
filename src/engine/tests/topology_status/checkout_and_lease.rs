@@ -205,9 +205,10 @@ pub(super) fn a_run_refuses_a_committed_link_at_its_ignore_file_and_leaves_what_
 
         assert!(
             refused.contains(
-                "` is unusable (it is a link). A nonempty entry passes only if the entry itself is \
-                 a readable regular UTF-8 file containing `*`. A missing entry or an empty \
-                 readable regular file triggers a write attempt"
+                "` is unusable (it is a link). A missing entry, an empty readable regular file, or \
+                 an entry that is not found when its contents are read triggers a write attempt. \
+                 Any other entry passes only if the entry itself is a readable regular UTF-8 file \
+                 containing `*`"
             ),
             "{shape}: {refused}"
         );
@@ -278,9 +279,10 @@ pub(super) fn a_schema_4_resume_refuses_a_link_put_at_the_ignore_file_while_the_
         assert!(refused.contains("it is a link"), "{refused}");
         assert!(
             refused.contains(
-                "` is unusable (it is a link). A nonempty entry passes only if the entry itself is \
-                 a readable regular UTF-8 file containing `*`. A missing entry or an empty \
-                 readable regular file triggers a write attempt"
+                "` is unusable (it is a link). A missing entry, an empty readable regular file, or \
+                 an entry that is not found when its contents are read triggers a write attempt. \
+                 Any other entry passes only if the entry itself is a readable regular UTF-8 file \
+                 containing `*`"
             ),
             "{refused}"
         );
@@ -1254,9 +1256,10 @@ pub(super) fn only_a_missing_an_empty_or_a_starred_plain_file_can_be_the_ignore_
     assert_eq!(
         look("no star"),
         Err(format!(
-            "Upstroke's ignore file `{}` is unusable (it holds no `*`). A nonempty entry passes \
-             only if the entry itself is a readable regular UTF-8 file containing `*`. A missing \
-             entry or an empty readable regular file triggers a write attempt",
+            "Upstroke's ignore file `{}` is unusable (it holds no `*`). A missing entry, an empty \
+             readable regular file, or an entry that is not found when its contents are read \
+             triggers a write attempt. Any other entry passes only if the entry itself is a \
+             readable regular UTF-8 file containing `*`",
             path.display()
         ))
     );

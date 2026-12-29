@@ -14,16 +14,17 @@ guard: a small pull request of its own that settles the order of the clean-tree 
 ## Failure sequence
 
 Read in the code at the reviewed commit, not run. `refuse_dirty_tree` first makes upstroke's ignore
-file, `.upstroke/.gitignore`, when it is missing or empty (`make_missing_run_exclusion` in
-`src/engine/run_exclusion.rs`). Only then does it ask whether the checkout is clean. In a repository
-that tracks this file, that order goes wrong in three ways.
+file, `.upstroke/.gitignore`, when it is missing or empty, or when a look finds it and the read that
+follows answers that it isn't there (`make_missing_run_exclusion` in `src/engine/run_exclusion.rs`).
+Only then does it ask whether the checkout is clean. In a repository that tracks this file, that
+order goes wrong in three ways.
 
 - The tracked file is exactly `*` and a newline. The user deletes it and does not stage that.
   `upstroke run` writes it again, and the deletion is gone without a message.
 - The tracked file is exactly `*` and a newline. The user empties it and does not stage that.
   `upstroke run` writes the same line into it, and the user's change is gone without a message.
-- The tracked file is empty. `upstroke run` writes `*` into it and can then refuse to start because
-  of its own write.
+- The tracked file is empty, or it holds rules without a `*` and that read misses it. `upstroke run`
+  writes `*` into it and can then refuse to start because of its own write.
 
 ## What the change that takes this up should do
 

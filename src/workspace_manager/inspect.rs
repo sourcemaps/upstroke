@@ -480,7 +480,8 @@ impl WorkspaceManager {
     ) -> Result<PathSet, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
-        self.refuse_unless_object_ids(&[("the `base` of `changed_paths`", base)])?;
+        self.refuse_unless_object_ids(&[("the `base` of `changed_paths`", base)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         let output = self
             .git_ok(
                 &path,
@@ -544,7 +545,8 @@ impl WorkspaceManager {
         self.refuse_unless_object_ids(&[
             ("the `parent` of `candidate_diff`", parent),
             ("the `tree` of `candidate_diff`", tree),
-        ])?;
+        ])
+        .map_err(|error| self.refused_if_pruned(&path, error))?;
         let mut argv: Vec<OsString> = crate::workspace::REVIEW_DIFF_FLAGS
             .iter()
             .map(OsString::from)

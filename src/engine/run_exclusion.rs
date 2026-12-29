@@ -223,9 +223,10 @@ fn not_looked_at(path: &Path, error: &std::io::Error) -> UpstrokeError {
     }
 }
 
-/// Calls `make` if the checkout-root `.upstroke/.gitignore` is missing or is a readable, empty
-/// regular file. Production callers pass `Workspace::ensure_run_exclusions`. A nonempty file passes
-/// this check if it is regular, readable UTF-8 and contains `*` anywhere.
+/// Calls `make` if the checkout-root `.upstroke/.gitignore` is missing, is a readable, empty regular
+/// file, or is not found when its contents are read after a look found a regular file there.
+/// Production callers pass `Workspace::ensure_run_exclusions`. A nonempty file passes this check if it
+/// is regular, readable UTF-8 and contains `*` anywhere.
 ///
 /// `repo_root` is the starting directory. After the containment check, this helper scans the
 /// checkout root and the starting directory before inspecting the ignore entry.
@@ -261,9 +262,10 @@ pub(super) fn make_missing_run_exclusion(
     };
     Err(UpstrokeError::Refused {
         message: format!(
-            "Upstroke's ignore file `{}` is unusable ({why}). A nonempty entry passes only if the \
-             entry itself is a readable regular UTF-8 file containing `*`. A missing entry or an \
-             empty readable regular file triggers a write attempt",
+            "Upstroke's ignore file `{}` is unusable ({why}). A missing entry, an empty readable \
+             regular file, or an entry that is not found when its contents are read triggers a \
+             write attempt. Any other entry passes only if the entry itself is a readable regular \
+             UTF-8 file containing `*`",
             path.display()
         ),
     })

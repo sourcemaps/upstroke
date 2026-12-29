@@ -637,6 +637,63 @@ fn a_cherry_pick_head_that_is_another_object_is_not_read_as_an_empty_pick() {
     }
 }
 
+/// A light tag, a branch or another ref called `CHERRY_PICK_HEAD` on the picked commit itself
+/// resolves to the same object as a stopped pick's state. A pick that stops before it starts stays
+/// unclassified beside each of them, and the detail gives the ref's full name. An empty pick is
+/// still read as one beside each of them, and only for the commit that was picked.
+#[test]
+fn a_ref_on_the_picked_commit_itself_is_not_read_as_an_empty_pick() {
+    for (case, namespace) in ["tags/", "heads/", "remotes/", ""].iter().enumerate() {
+        let full = format!("refs/{namespace}CHERRY_PICK_HEAD");
+        let fixture = Fixture::created(&format!("pick-head-on-the-commit-{case}"));
+        let (manager, picked) = (&fixture.manager, fixture.side.as_str());
+        git(&fixture.base, &["update-ref", &full, picked]);
+        let staging = Slot::Staging { sequence: 1 };
+        manager
+            .write_intent(&mut NoHooks, &staging)
+            .expect("the staging intent");
+        let path = manager
+            .add_worktree(&mut NoHooks, &staging, &fixture.head)
+            .expect("the staging worktree");
+
+        let lock = slot_git_dir(&fixture, &staging).join("index.lock");
+        write_file(&lock, b"");
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect_err("a held index stops the pick before it starts");
+        super::fixture::remove_file(&lock);
+        assert_eq!(
+            git(&path, &["rev-parse", "CHERRY_PICK_HEAD"]),
+            picked,
+            "{full}: Git resolves the name to the picked commit"
+        );
+        match manager.proposal_state(&staging, &fixture.head, picked) {
+            Ok(ProposalState::Unclassified { detail }) => {
+                assert!(detail.contains(&full), "{full}: the detail: {detail}");
+            }
+            other => panic!("{full}: no pick was in progress: {other:?}"),
+        }
+
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect("the pick applies the side change");
+        let head = git(&path, &["rev-parse", "HEAD"]);
+        manager
+            .proposal_cherry_pick(&mut NoHooks, &staging, picked)
+            .expect_err("the same change a second time is an empty pick");
+        for (asked, empty) in [(picked, true), (fixture.seed.as_str(), false)] {
+            let state = manager
+                .proposal_state(&staging, &head, asked)
+                .expect("the classifier reads the worktree");
+            assert_eq!(
+                state == ProposalState::Empty,
+                empty,
+                "{full}: an empty pick beside it, asked about {asked}: {state:?}"
+            );
+        }
+    }
+}
+
 /// The manager's worktree-inspecting reads write no index either
 /// (`PR5-CONF-002`, swept).
 ///

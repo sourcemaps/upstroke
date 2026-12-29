@@ -896,6 +896,54 @@ pub(crate) fn run_kill_child(test: &str, env: &[(&str, &OsStr)]) -> std::process
     command.status().expect("spawn the kill child")
 }
 
+/// The environment name that gives a child of [`assert_passes_with_a_failing_format_question`] the
+/// path of the file that makes the question fail while it exists.
+#[cfg(unix)]
+pub(crate) const FORMAT_QUESTION_FAILS: &str = "UPSTROKE_TEST_FORMAT_QUESTION_FAILS";
+
+/// Runs the ignored test `test` in a process of its own and asserts that it passed. A stand-in `git`
+/// comes first on that process's `PATH`. While the file named by [`FORMAT_QUESTION_FAILS`] exists,
+/// it answers `rev-parse --show-object-format=storage` with exit 128. It hands every other call to
+/// the real Git.
+#[cfg(unix)]
+#[track_caller]
+pub(crate) fn assert_passes_with_a_failing_format_question(test: &str, bound: std::time::Duration) {
+    let tree = scratch("format-question-git");
+    let bin = tree.path().join("bin");
+    create_dir(&bin);
+    let inherited = std::env::var_os("PATH").expect("a PATH");
+    let real = std::env::split_paths(&inherited)
+        .map(|directory| directory.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("a git on PATH");
+    crate::runner::container::write_program_in_its_own_process(
+        &bin.join("git"),
+        "#!/bin/sh\n\
+         if [ -e \"$UPSTROKE_TEST_FORMAT_QUESTION_FAILS\" ]; then\n\
+         case \" $* \" in *\" rev-parse --show-object-format=storage \"*)\n\
+         echo 'the stand-in gives no object format' >&2; exit 128 ;;\n\
+         esac\n\
+         fi\n\
+         exec \"$UPSTROKE_TEST_REAL_GIT\" \"$@\"\n",
+    );
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited)))
+        .expect("a PATH with the stand-in first");
+    let fails = tree.path().join("fails");
+    let ended = crate::agent::proc::test_support::run_test_isolated(
+        test,
+        &[
+            ("PATH", path.as_os_str()),
+            ("UPSTROKE_TEST_REAL_GIT", real.as_os_str()),
+            (FORMAT_QUESTION_FAILS, fails.as_os_str()),
+        ],
+        bound,
+    );
+    assert!(
+        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
+        "{ended}"
+    );
+}
+
 /// Run this test binary with `--list --format=terse`, passing `current_exe()`
 /// directly as an OS path without UTF-8 conversion. On Unix, sets an ASCII
 /// `argv[0]` so libtest's `std::env::args()` succeeds even when `current_exe()`

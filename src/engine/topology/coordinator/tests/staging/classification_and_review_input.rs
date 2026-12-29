@@ -328,6 +328,145 @@ pub(super) fn a_verification_whose_staging_entry_is_pruned_before_its_diff_ends_
     });
 }
 
+/// Gamma's candidate is stale, Git refuses the repository's `merge.conflictStyle`, and a light tag
+/// called `CHERRY_PICK_HEAD` stands on the candidate. The pick stops before it starts. The step ends
+/// with the pick's own error, and gamma is neither verified nor merged. Once the setting is gone, the
+/// next resume merges gamma with its change.
+pub(super) fn a_pick_that_never_started_beside_a_tag_on_its_candidate_is_picked_again_on_resume() {
+    bounded("f-pick-never-started", move || {
+        let tasks = f_stale_tasks();
+        let mut wide = f_gamma_queued(
+            "f-pick-never-started",
+            &tasks,
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+        );
+        let candidate = wide
+            .env
+            .durable_events()
+            .into_iter()
+            .find_map(|event| match event.body {
+                TopologyEventBody::TaskCandidateCreated { data }
+                    if data.candidate.key == TaskKey(2) =>
+                {
+                    Some(data.candidate.commit_sha)
+                }
+                _ => None,
+            })
+            .expect("gamma's candidate");
+        crate::workspace_manager::fixture::git(
+            &wide.env.fixture.base,
+            &["tag", "CHERRY_PICK_HEAD", candidate.as_str()],
+        );
+        crate::workspace_manager::fixture::git(
+            &wide.env.fixture.base,
+            &["config", "merge.conflictStyle", "neither"],
+        );
+        let mut hooks = FHooks::over(&wide);
+        let seams = wide.env.seams();
+        let error = f_step_to_error(&mut wide.run, &seams, &mut hooks)
+            .expect_err("gamma's pick never started");
+        drop(hooks);
+        assert!(
+            error.to_string().contains("merge.conflictstyle"),
+            "the pick's own error: {error}"
+        );
+        let events = wide.env.durable_events();
+        assert!(
+            f_verification_started_of_gamma(&events).is_empty()
+                && !events.iter().any(|event| task_merged_of_gamma(&event.body)),
+            "gamma is neither verified nor merged: {:?}",
+            kinds_of(&events)
+        );
+
+        crate::workspace_manager::fixture::git(
+            &wide.env.fixture.base,
+            &["config", "--unset", "merge.conflictStyle"],
+        );
+        let resumed = f_finish(wide, "inc-3", &tasks);
+        let events = resumed.env.durable_events();
+        assert!(
+            events.iter().any(|event| task_merged_of_gamma(&event.body)),
+            "the next resume merges gamma: {:?}",
+            kinds_of(&events)
+        );
+        let merged = crate::workspace_manager::fixture::git(
+            &resumed.env.fixture.base,
+            &[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &resumed.env.head(&resumed.run),
+            ],
+        );
+        assert!(
+            merged.lines().any(|name| name == tasks[2].writes),
+            "with its change: {merged}"
+        );
+    });
+}
+
+/// Right after gamma's verification is recorded, the staging checkout's entry is pruned and the
+/// object-format question of the diff's ID check starts to fail. The step ends as a registry refusal
+/// and records nothing more, and the next resume verifies gamma again.
+#[cfg(unix)]
+pub(super) fn a_format_question_failing_over_a_pruned_staging_entry_ends_resumably() {
+    let Some(fails) = std::env::var_os(crate::workspace_manager::fixture::FORMAT_QUESTION_FAILS)
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    bounded("f-format-question", move || {
+        let tasks = f_stale_tasks();
+        let mut wide = f_gamma_queued(
+            "f-format-question",
+            &tasks,
+            RecordingRunner::new().answering(wide_responder(&tasks, &[])),
+        );
+        f_keep_the_store(&wide);
+        let root = wide.env.fixture.manager.execution_root().to_path_buf();
+        let base = wide.env.fixture.base.clone();
+        let marker = fails.clone();
+        let mut hooks = FHooks::over(&wide);
+        hooks.on_fold.push((
+            |body| {
+                matches!(
+                    body,
+                    TopologyEventBody::MergeVerificationStarted { data } if data.candidate.key == TaskKey(2)
+                )
+            },
+            Box::new(move || {
+                f_prune_whole(&base, &f_only_checkout_under(&root.join("merge")));
+                crate::workspace_manager::fixture::write_file(&marker, b"");
+            }),
+        ));
+        let seams = wide.env.seams();
+        let result = f_step_to_error(&mut wide.run, &seams, &mut hooks);
+        drop(hooks);
+        crate::workspace_manager::fixture::remove_file(&fails);
+        f_registry_refused(
+            result,
+            &[
+                "merge",
+                "worktree registration failed",
+                "--show-object-format",
+            ],
+            &wide,
+        );
+        let events = wide.env.durable_events();
+        let refused = f_verification_started_of_gamma(&events)
+            .last()
+            .copied()
+            .expect("gamma's verification started");
+        assert_eq!(
+            kinds_of(&events).last(),
+            Some(&"merge_verification_started"),
+            "nothing after merge_verification_started"
+        );
+        let resumed = f_finish(wide, "inc-3", &tasks);
+        f_interrupted_and_verified_again(&resumed, refused);
+    });
+}
+
 fn f_removing(name: &'static str) -> FCheckoutAct {
     Box::new(move |checkout| {
         crate::workspace_manager::fixture::remove_file(&f_entry_of(checkout).join(name));

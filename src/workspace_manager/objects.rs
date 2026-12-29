@@ -496,7 +496,8 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
-        self.refuse_unless_object_ids(&[(PICKED, commit)])?;
+        self.refuse_unless_object_ids(&[(PICKED, commit)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::ProposalCherryPick),
@@ -616,7 +617,8 @@ impl WorkspaceManager {
     ) -> Result<Materialized, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
-        self.refuse_unless_object_ids(&[("the `commit` of `repair_materialize`", commit)])?;
+        self.refuse_unless_object_ids(&[("the `commit` of `repair_materialize`", commit)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         let observed = funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::RepairMaterialize),

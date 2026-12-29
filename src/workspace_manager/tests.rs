@@ -10389,6 +10389,68 @@ fn a_candidate_diff_in_a_slot_whose_registration_is_not_whole_is_a_registry_refu
     report_cases(&cases);
 }
 
+/// Each of the four methods that take object IDs asks Git for the storage format first. When that
+/// question fails, a method answers with a registry refusal in a slot whose entry was pruned, and
+/// with the question's own Git error in a slot whose registration is whole.
+#[cfg(unix)]
+#[test]
+fn a_failing_format_question_in_a_slot_whose_registration_is_not_whole_is_a_registry_refusal() {
+    super::fixture::assert_passes_with_a_failing_format_question(
+        "workspace_manager::tests::format_question_child",
+        WITNESS_BOUND,
+    );
+}
+
+/// The child of
+/// [`a_failing_format_question_in_a_slot_whose_registration_is_not_whole_is_a_registry_refusal`].
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn format_question_child() {
+    const QUESTION: &str = "--show-object-format=storage";
+    let Some(fails) = std::env::var_os(super::fixture::FORMAT_QUESTION_FAILS) else {
+        return;
+    };
+    let fixture = Fixture::created("format-question");
+    let whole = fixture.add_task(&mut NoHooks, "whole", 1);
+    let pruned = fixture.add_task(&mut NoHooks, "pruned", 1);
+    prune_entry_of(&fixture, &fixture.manager.slot_path(&pruned));
+    write_file(Path::new(&fails), b"");
+    let (manager, id) = (&fixture.manager, fixture.seed.as_str());
+    let answers = |slot: &Slot| {
+        [
+            ("changed_paths", manager.changed_paths(slot, id).map(drop)),
+            (
+                "candidate_diff",
+                manager.candidate_diff(slot, id, id).map(drop),
+            ),
+            (
+                "proposal_cherry_pick",
+                manager
+                    .proposal_cherry_pick(&mut NoHooks, slot, id)
+                    .map(drop),
+            ),
+            (
+                "repair_materialize",
+                manager.repair_materialize(&mut NoHooks, slot, id).map(drop),
+            ),
+        ]
+    };
+    let mut cases = Vec::new();
+    for (method, answer) in answers(&pruned) {
+        let outcome = refused_naming(answer, &[QUESTION, "gitdir"]);
+        cases.push((format!("{method}, entry pruned"), outcome));
+    }
+    for (method, answer) in answers(&whole) {
+        let outcome = match answer {
+            Err(UpstrokeError::Git { message }) if message.contains(QUESTION) => Ok(()),
+            other => Err(format!("expected the question's Git error, got {other:?}")),
+        };
+        cases.push((format!("{method}, registration whole"), outcome));
+    }
+    report_cases(&cases);
+}
+
 /// T-C1-P1-OWNERR (M-C1b's witness): a materialization whose source is no
 /// object, in a slot whose `gitdir` alone is removed. `read-tree` and
 /// `diff-files` succeed and the pick, run through `git` rather than `git_ok`,
