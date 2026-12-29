@@ -329,7 +329,7 @@ impl SubstitutionCase {
                     })
                 }),
             P::RemoveWorktree => manager.remove_worktree(hooks, slot_of()),
-            P::CandidateStage => manager.candidate_stage(hooks, slot_of(), &[]),
+            P::CandidateStage => manager.candidate_stage(hooks, slot_of(), &[]).map(drop),
             P::CandidateWriteTree => manager.candidate_write_tree(hooks, slot_of()).map(drop),
             P::ProposalCherryPick => manager
                 .proposal_cherry_pick(hooks, slot_of(), side)
@@ -896,7 +896,7 @@ pub(super) fn slot_primitive_calls(fixture: &Fixture) -> Vec<(&'static str, Slot
         ),
         (
             "candidate_stage",
-            Box::new(move |slot| manager.candidate_stage(&mut NoHooks, slot, &[])),
+            Box::new(move |slot| manager.candidate_stage(&mut NoHooks, slot, &[]).map(drop)),
         ),
         (
             "candidate_write_tree",

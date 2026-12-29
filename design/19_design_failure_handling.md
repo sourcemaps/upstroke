@@ -36,9 +36,7 @@ the drive. For example, a line can survive without the work it names when:
   command staged in the worker's checkout shortly before the cut.
 
 These are examples, not a complete list. Simulated power cuts were tested on ext4 only, and they do
-not reach the drive's own cache. On Git for Windows, a user's
-`core.unsetEnvVars=GIT_CONFIG_PARAMETERS` also keeps the setting from the Git command that writes a
-new worktree's `HEAD`; the engine refuses a worktree whose `HEAD` a power cut left empty.
+not reach the drive's own cache. The engine refuses a worktree whose `HEAD` a power cut left empty.
 
 Pipe setup failures identify the affected stream and native operation. If
 supervision fails and cleanup also fails, the original typed failure remains

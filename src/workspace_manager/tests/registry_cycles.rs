@@ -870,7 +870,7 @@ fn the_final_sweeps_removal_waits_through_the_hooks_it_is_handed() {
 }
 
 /// The switch set (§2.2, §5.2, §5.3), pinned in both builders: every Git
-/// child the manager starts carries the seven command-scope switches and the
+/// child the manager starts carries the nine command-scope switches and the
 /// four bindings, with the replacement pair, before its own arguments.
 #[test]
 fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
@@ -883,6 +883,8 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
         "rerere.enabled=false",
         "worktree.useRelativePaths=false",
         "core.fsync=committed,reference",
+        "core.unsetEnvVars=PERL5LIB",
+        "fetch.bundleURI=",
     ] {
         assert!(
             ENGINE_GIT_SWITCHES
@@ -941,6 +943,39 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
             ("GIT_TEST_FSYNC", "1"),
         ]
     );
+}
+
+/// Whether a command with these changes to its environment goes without the
+/// variables by which Git for Windows starts a program the environment names.
+fn goes_without_program_variables(envs: &[(&OsStr, Option<&OsStr>)]) -> bool {
+    ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"]
+        .iter()
+        .all(|name| envs.contains(&(OsStr::new(name), None)))
+}
+
+/// The manager's own commands, at the managed base and in a slot.
+#[test]
+fn a_command_of_the_manager_goes_without_the_variables_that_name_a_program() {
+    let fixture = Fixture::created("program-variables");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let checkout = fixture.manager.slot_path(&slot);
+    for cwd in [fixture.manager.base(), checkout.as_path()] {
+        let command = fixture.manager.command(cwd, &[OsString::from("status")]);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(goes_without_program_variables(&envs), "{envs:?}");
+    }
+}
+
+/// The manager's reads, at the managed base and in a work tree.
+#[test]
+fn a_read_of_the_manager_goes_without_the_variables_that_name_a_program() {
+    let fixture = Fixture::created("program-variables-read");
+    let base = fixture.manager.base();
+    for at in [ReadAt::Base, ReadAt::WorkTree { checkout: base }] {
+        let command = read_only_command(at, base, &["status"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(goes_without_program_variables(&envs), "{envs:?}");
+    }
 }
 
 /// `ENGINE-GIT-WRITES-NOT-DURABLE`: an engine command syncs the object it

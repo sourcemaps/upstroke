@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::error::UpstrokeError;
 use crate::topology::paths::PathSet;
 
+use super::conflicts::INDEX_AGAINST_HEAD_ARGV;
 use super::{
     Again, EffectHooks, InstanceTag, NoHooks, ObjectId, Quiescence, ReadAt, Refusal, RegistryHold,
     Slot, SlotInstance, SnapshotObject, VerifyFailure, Whole, WorkspaceManager, WorktreeRecord,
@@ -440,6 +441,10 @@ impl WorkspaceManager {
     /// `-M` is passed explicitly rather than left to configuration, so the
     /// records do not depend on the operator's `diff.renames`, and the status
     /// field is what tells a two-endpoint record from a one-endpoint one.
+    /// `--ignore-submodules=none` is passed for the same reason: a gitmodules
+    /// file's `ignore = all`, or `diff.ignoreSubmodules`, would otherwise leave
+    /// a submodule's change out of the records while the review diff
+    /// ([`crate::workspace::REVIEW_DIFF_FLAGS`]) shows it.
     ///
     /// `git diff --cached <base>` rather than the passage's `diff-tree base
     /// tree`: this primitive is asked what a worktree's *index* holds, which is
@@ -486,6 +491,7 @@ impl WorkspaceManager {
                     OsString::from("--cached"),
                     OsString::from("--name-status"),
                     OsString::from("-M"),
+                    OsString::from("--ignore-submodules=none"),
                     OsString::from("-z"),
                     OsString::from(base),
                 ],
@@ -1085,7 +1091,8 @@ pub(super) fn head_commit(
     ))
 }
 
-/// Whether anything in the working tree is not yet in the index.
+/// Whether anything in the working tree is not yet in the index. Of a
+/// repository the index records, only its commit counts.
 pub(super) fn worktree_has_unstaged_changes(
     checkout: &Path,
     worktree: &Path,
@@ -1094,6 +1101,14 @@ pub(super) fn worktree_has_unstaged_changes(
     // detects renames by default and then emits `R  <new>\0<old>\0`, so the
     // *old path* arrives as a bare field whose second byte is a path character
     // and would be read as an unstaged status.
+    // Without `--ignore-submodules=dirty` Git starts a child inside every
+    // repository the index records, and that child obeys the repository's own
+    // configuration, which can name a program (measured on Git 2.43.0, 2.50.1,
+    // 2.54.0 and 2.55.0). With it Git starts nothing there and only looks up
+    // the repository's commit, for which it still reads that repository's
+    // `HEAD`, a ref and its `config`. That is all the answer needs: `git add
+    // -A` can stage a commit made there, but no file's content. `all` reads the
+    // same files and would hide that commit.
     let output = read_only_git_ok(
         ReadAt::WorkTree { checkout },
         worktree,
@@ -1103,14 +1118,12 @@ pub(super) fn worktree_has_unstaged_changes(
             "-z",
             "--no-renames",
             "--untracked-files=all",
+            "--ignore-submodules=dirty",
         ],
     )?;
     for entry in output.split(|byte| *byte == 0) {
-        if entry.len() < 2 {
-            continue;
-        }
-        let worktree_status = entry[1];
-        if worktree_status != b' ' {
+        // The empty field after the last NUL has no status.
+        if entry.get(1).is_some_and(|status| *status != b' ') {
             return Ok(true);
         }
     }
@@ -1125,7 +1138,7 @@ pub(super) fn index_differs_from_head(
     let output = read_only_git(
         ReadAt::WorkTree { checkout },
         worktree,
-        &["diff", "--cached", "--quiet"],
+        &INDEX_AGAINST_HEAD_ARGV,
     )?;
     Ok(!output.status.success())
 }

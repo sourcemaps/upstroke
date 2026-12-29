@@ -13,8 +13,10 @@ use crate::runner::{InvocationId, Runner};
 use crate::topology::events::{
     AttemptInterrupted4, AttemptNumber, AttemptStarted4, TopologyEventBody,
 };
+use crate::workspace::{RepositoryAnswer, WayTo, Workspace};
 use crate::workspace_manager::{
-    DeclaredResolution, ObjectId, ResolutionKind, ResolutionManifest, Slot, WorkspaceManager,
+    DeclaredResolution, ManifestName, ObjectId, ResolutionKind, ResolutionManifest, Slot,
+    WorkspaceManager,
 };
 
 use super::dispatch::{self, Dispatched, EventEmitter};
@@ -437,50 +439,207 @@ impl AttemptContext<'_> {
     }
 }
 
+/// The tree of the base the worktree started from: what a capture carries that
+/// stages nothing, or only the declared resolutions and the changes under a
+/// directory the manifest displaced before it is refused.
+fn base_tree(manager: &WorkspaceManager, site: AttemptSite<'_>) -> Result<String, UpstrokeError> {
+    manager
+        .commit_tree_sha(site.base.as_str())?
+        .ok_or_else(|| UpstrokeError::Git {
+            message: format!(
+                "the recorded base {} has no tree; a capture that stages nothing, or only the \
+                 declared resolutions and the changes under a directory the manifest displaced \
+                 before it is refused, cannot name the tree the worktree started from",
+                site.base
+            ),
+        })
+}
+
+/// The capture of a worktree refused with `refusal`: the base's tree, the
+/// site's parent, nothing unresolved.
+fn refused_capture(
+    manager: &WorkspaceManager,
+    site: AttemptSite<'_>,
+    refusal: String,
+) -> Result<Capture, UpstrokeError> {
+    Ok(Capture {
+        tree: base_tree(manager, site)?,
+        parent: site.base.0.clone(),
+        unresolved: Vec::new(),
+        refused: Some(refusal),
+    })
+}
+
+/// The refusal of a declaration the engine cannot stage because the way to its
+/// path in `worktree` leads through a link; `None` for every other.
+///
+/// Git stages nothing behind a symbolic link, so a path declared `resolved`
+/// there goes back to the worker, while one declared `deleted` only leaves the
+/// index. On Windows Git goes through a junction, and both go back: what is
+/// staged behind one is a file outside the worktree, and a path taken out of
+/// the index there comes back with the `add -A`.
+fn refused_behind_a_link(
+    worktree: &Workspace,
+    resolution: &DeclaredResolution,
+) -> Result<Option<String>, UpstrokeError> {
+    use crate::workspace_manager::{DELETED_KEYWORD, RESOLVED_KEYWORD};
+
+    let keyword = match resolution.kind {
+        ResolutionKind::Resolved => RESOLVED_KEYWORD,
+        ResolutionKind::Deleted if cfg!(windows) => DELETED_KEYWORD,
+        ResolutionKind::Deleted => return Ok(None),
+    };
+    let path = &resolution.path;
+    let WayTo::Link(link) = worktree.way_to(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(if cfg!(windows) {
+        format!(
+            "{path} (declared `{keyword}`, but `{link}` is a link, and Upstroke takes no \
+             declaration for a path behind a link on Windows: put a real folder back)"
+        )
+    } else {
+        format!(
+            "{path} (declared `{keyword}`, but `{link}` is a link, and Git stages nothing behind \
+             a link: put a real folder back and write the file there, or declare the path \
+             `{DELETED_KEYWORD}`)"
+        )
+    }))
+}
+
+/// What the worker's manifest resolves in the site's worktree
+/// ([`plan_resolutions`]), a declaration whose path lies behind a link refused
+/// ([`refused_behind_a_link`]).
+///
+/// What the manifest governs: the index's unmerged entries, and the entries a
+/// previous capture of this generation resolved (a retained retry revising
+/// one). When the index holds neither, the manifest is not read, and whatever
+/// the file says has no effect on this capture — nor on a later one: the
+/// staging removes the worker's manifest whether or not it was read
+/// (`candidate_stage`), so that a declaration is applied once, by the capture
+/// of the attempt that wrote it.
+fn planned_resolutions(
+    manager: &WorkspaceManager,
+    site: AttemptSite<'_>,
+    worktree: &Workspace,
+) -> Result<ResolutionPlan, UpstrokeError> {
+    let unmerged = manager.unresolved_conflicts(site.slot)?;
+    let resolved = manager.resolved_conflicts(site.slot)?;
+    if unmerged.is_empty() && resolved.is_empty() {
+        return Ok(ResolutionPlan::default());
+    }
+    let manifest = manager.resolution_manifest(site.slot)?;
+    let mut plan = plan_resolutions(&unmerged, &resolved, &manifest);
+    let mut staged = Vec::new();
+    for resolution in std::mem::take(&mut plan.staged) {
+        match refused_behind_a_link(worktree, &resolution)? {
+            Some(refusal) => plan.refused.push(refusal),
+            None => staged.push(resolution),
+        }
+    }
+    plan.staged = staged;
+    Ok(plan)
+}
+
 fn capture_tree(
     manager: &WorkspaceManager,
     hooks: &mut dyn TopologyHooks,
     site: AttemptSite<'_>,
 ) -> Result<Capture, UpstrokeError> {
-    // What the manifest governs: the index's unmerged entries, and the
-    // entries a previous capture of this generation resolved (a retained
-    // retry revising one). When the index holds neither, the manifest is
-    // not read, and whatever the file says has no effect on this capture
-    // — nor on a later one: the staging removes the worker's manifest
-    // whether or not it was read (`candidate_stage`), so that a
-    // declaration is applied once, by the capture of the attempt that
-    // wrote it. A refused manifest outlives its capture (a refusal stages
-    // nothing), as does one whose capture fails before that removal; a
-    // further capture of this worktree would read either again, and the
-    // driver makes none — a refusal is not resumable and a capture error
-    // interrupts the attempt, and either closes the generation
-    // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
-    let unmerged = manager.unresolved_conflicts(site.slot)?;
-    let resolved = manager.resolved_conflicts(site.slot)?;
-    let resolutions = if unmerged.is_empty() && resolved.is_empty() {
-        Vec::new()
-    } else {
-        let manifest = manager.resolution_manifest(site.slot)?;
-        let plan = plan_resolutions(&unmerged, &resolved, &manifest);
-        if !plan.refused.is_empty() {
-            let tree = manager
-                .commit_tree_sha(site.base.as_str())?
-                .ok_or_else(|| UpstrokeError::Git {
-                    message: format!(
-                        "the recorded base {} has no tree; an unresolved capture cannot \
-                             name the tree the worktree started from",
-                        site.base
-                    ),
-                })?;
-            return Ok(Capture {
-                tree,
-                parent: site.base.0.clone(),
-                unresolved: plan.refused,
-            });
-        }
-        plan.staged
+    // Before any Git runs there, the worktree's `.git` file must still name
+    // this run's registration, which is read from files alone. Git obeys the
+    // configuration of whatever repository that file names. The questions below
+    // run no filter, but one can read an ignore file from the index, and for a
+    // blob that is missing there Git starts the program a remote names.
+    super::dispatch::read_in_whole_checkout(manager, site.worktree, "the capture", Ok(()))?;
+    // What a capture asks Git first is whether a Git repository stands in the
+    // worktree (`Workspace::repository_problem`). The question comes before
+    // every other Git command because the staging's `git add -A` starts Git
+    // inside each repository it meets there, which obeys that repository's own
+    // configuration, on the host and after the worker is gone; the reads that
+    // open the worktree and the question's own enter no nested repository. A
+    // hit stages nothing and reads no manifest.
+    let (worktree, answer) = super::dispatch::read_in_whole_checkout(
+        manager,
+        site.worktree,
+        "the capture's read of the repositories in its worktree",
+        Workspace::open_work_tree(site.worktree, manager.base()).and_then(|worktree| {
+            let answer = worktree.repository_problem()?;
+            Ok((worktree, answer))
+        }),
+    )?;
+    let held = match answer {
+        RepositoryAnswer::Problem(refusal) => return refused_capture(manager, site, refusal),
+        RepositoryAnswer::Held(held) => held,
     };
-    manager.candidate_stage(hooks.effects(), site.slot, &resolutions)?;
+    // Then whether a path the staging would read is under a filter
+    // (`Workspace::filter_problem`), because the `git add -A` runs any clean
+    // filter that covers a path. A path the worker declared deleted is only
+    // removed, and the staging leaves the manifest itself out, so the
+    // conflicts and the manifest are read first, and what holds the manifest's
+    // name. A read that fails leaves nothing out, and its error, like a
+    // refusal of what the manifest says, is the answer only when no path is
+    // under a filter. The staging changes the index both answers were read
+    // from, so it asks again (`candidate_stage`), and a hit there is refused
+    // the same way with at most the declared resolutions staged, and the
+    // changes under a directory the manifest displaced.
+    //
+    // Four captures leave a manifest standing: one refused before anything is
+    // staged, for a repository before the manifest is looked for or for a path
+    // under a filter after it was read; one whose manifest is refused, which
+    // stages nothing either; one the staging refuses after a declared
+    // resolution, which stages at most those and the changes under a directory
+    // the manifest displaced; and one that fails before the manifest's
+    // removal. A further capture of this worktree would read the manifest
+    // again, and the driver makes none — no refusal is resumable and a
+    // capture error interrupts the attempt, and each closes the generation
+    // (`RESOLUTION_MANIFEST`'s doc, `design/26` §26.4).
+    let plan = planned_resolutions(manager, site, &worktree);
+    let deleted: Vec<&str> = plan
+        .iter()
+        .flat_map(|plan| &plan.staged)
+        .filter(|resolution| resolution.kind == ResolutionKind::Deleted)
+        .map(|resolution| resolution.path.as_str())
+        .collect();
+    let name = manager.manifest_name(site.worktree);
+    // With a declared deletion the staging asks about the untracked files
+    // itself, after the deletions and before its first `git add`: a deleted
+    // ignore or attributes file can have decided about them, and nothing before
+    // that question reads one. A tracked file is asked about here all the same,
+    // because each deletion writes the index, and Git can then read it again.
+    let deletions_come_first =
+        !deleted.is_empty() && plan.as_ref().is_ok_and(|plan| plan.refused.is_empty());
+    let held = if deletions_come_first {
+        held.recorded_only()
+    } else {
+        held
+    };
+    if let Some(refusal) = super::dispatch::read_in_whole_checkout(
+        manager,
+        site.worktree,
+        "the capture's read of the filters in its worktree",
+        worktree.filter_problem(
+            &held,
+            name.as_ref().unwrap_or(&ManifestName::Absent),
+            &deleted,
+        ),
+    )? {
+        return refused_capture(manager, site, refusal);
+    }
+    let plan = plan?;
+    name?;
+    if !plan.refused.is_empty() {
+        return Ok(Capture {
+            tree: base_tree(manager, site)?,
+            parent: site.base.0.clone(),
+            unresolved: plan.refused,
+            refused: None,
+        });
+    }
+    let resolutions = plan.staged;
+    if let Some(refusal) = manager.candidate_stage(hooks.effects(), site.slot, &resolutions)? {
+        return refused_capture(manager, site, refusal);
+    }
     if !resolutions.is_empty() {
         let left = manager.unresolved_conflicts(site.slot)?;
         if !left.is_empty() {
@@ -499,6 +658,7 @@ fn capture_tree(
         tree,
         parent: site.base.0.clone(),
         unresolved: Vec::new(),
+        refused: None,
     })
 }
 
@@ -562,6 +722,24 @@ impl Assessor<'_> {
         } else {
             crate::engine::attempt::evaluate_outcome(&outcome, &run.worker)
         };
+        // A worktree the capture refused staged nothing, or only the declared
+        // resolutions and the changes under a directory the manifest
+        // displaced, and the capture carries the base's tree, so its diff is
+        // empty and says nothing: the refusal is reported in place of no
+        // failure or of the empty diff, the worker's own end stands, and
+        // neither the diff's verdicts nor the review-input read is asked of
+        // it.
+        if let Some(refusal) = &capture.refused {
+            if failure
+                .as_ref()
+                .is_none_or(|failure| failure.kind == crate::ladder::FailureKind::EmptyDiff)
+            {
+                failure = Some(crate::engine::classify::review_input_failure(
+                    refusal.clone(),
+                ));
+            }
+            return Ok(Assessment { outcome, failure });
+        }
         if failure.is_none() {
             failure = crate::engine::classify::diff_failure(
                 &outcome.diff,

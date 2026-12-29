@@ -1412,8 +1412,10 @@ pub(super) fn question_context(
                  frozen for this run, splitting the task requires skipping it and starting a \
                  new run from a revised plan."
             } else {
-                "The patch hides changed content (for example a binary, suppressed diff, or \
-                 submodule target). Make every changed byte reviewable before retrying."
+                "Either the patch hides changed content (for example a binary, suppressed diff, \
+                 or submodule target), or Upstroke refused the worktree the attempt left. Remove \
+                 that cause before retrying, or say in your answer how the next attempt must \
+                 avoid it."
             }
         );
     } else {

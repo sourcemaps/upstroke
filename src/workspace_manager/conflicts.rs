@@ -24,6 +24,19 @@ use super::{
     Slot, WorkspaceManager, decode_changed_paths, name_spelling, parsers,
 };
 
+/// `git diff --cached --quiet`: whether the index differs from `HEAD`. The two
+/// flags keep out the external diff and the text conversion the configuration
+/// can name. A newer Git starts them to answer `--quiet` and answers by what
+/// they print, and either can be a script a task has changed (measured on Git
+/// 2.50.1 and 2.55.0; 2.43.0 starts none).
+pub(super) const INDEX_AGAINST_HEAD_ARGV: [&str; 5] = [
+    "diff",
+    "--cached",
+    "--quiet",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+
 impl WorkspaceManager {
     /// What a failed `Object.ProposalCherryPick` left in its staging worktree,
     /// read after the fact.
@@ -35,10 +48,10 @@ impl WorkspaceManager {
     /// and the two are opposite dispositions (`DESIGN.md` §26.3), so the
     /// worktree is inspected rather than the message parsed:
     ///
-    /// * unmerged index entries (`git diff-files --name-status
-    ///   --diff-filter=U`, NUL-delimited and decoded byte-safely) are a
-    ///   conflict, and their paths are what the repair lineage takes a lease
-    ///   on;
+    /// * unmerged index entries (`git diff-files --ignore-submodules=all
+    ///   --name-status --diff-filter=U`, NUL-delimited and decoded byte-safely)
+    ///   are a conflict, and their paths are what the repair lineage takes a
+    ///   lease on;
     ///
     /// **`diff-files` rather than the porcelain `git diff`, so that the
     /// paragraph above is true.** Porcelain `git diff` against the working
@@ -118,15 +131,7 @@ impl WorkspaceManager {
     /// because a deleted index reads as an empty one and a conflict then reads
     /// as an empty pick.
     fn read_proposal_state(&self, path: &Path, head: &str) -> Result<ProposalState, UpstrokeError> {
-        let unmerged = self.git_ok(
-            path,
-            &[
-                OsString::from("diff-files"),
-                OsString::from("--name-status"),
-                OsString::from("--diff-filter=U"),
-                OsString::from("-z"),
-            ],
-        )?;
+        let unmerged = self.unmerged_records(path)?;
         let paths = decode_changed_paths(&unmerged);
         let conflicted = paths.prefixes().is_none_or(|prefixes| !prefixes.is_empty());
         if conflicted {
@@ -156,14 +161,7 @@ impl WorkspaceManager {
             });
         }
         let index_clean = self
-            .git(
-                path,
-                &[
-                    OsString::from("diff"),
-                    OsString::from("--cached"),
-                    OsString::from("--quiet"),
-                ],
-            )?
+            .git(path, &INDEX_AGAINST_HEAD_ARGV.map(OsString::from))?
             .status
             .success();
         if !index_clean {
@@ -184,11 +182,7 @@ impl WorkspaceManager {
     /// index with `HEAD` and never consults the working tree, so no refresh
     /// applies to it ([`Self::proposal_state`] records the measurement).
     pub(super) fn staged_against_head(&self, cwd: &Path) -> Result<bool, UpstrokeError> {
-        let argv = [
-            OsString::from("diff"),
-            OsString::from("--cached"),
-            OsString::from("--quiet"),
-        ];
+        let argv = INDEX_AGAINST_HEAD_ARGV.map(OsString::from);
         let output = self.git(cwd, &argv)?;
         match output.status.code() {
             Some(0) => Ok(false),
@@ -204,8 +198,19 @@ impl WorkspaceManager {
     }
 
     /// The index's unmerged entries as `--name-status --diff-filter=U -z`
-    /// records: the read [`Self::proposal_state`] makes, shared so that the two
-    /// conflict readers cannot disagree about what an unmerged entry is.
+    /// records, read with `--ignore-submodules=all` and shared by
+    /// [`Self::proposal_state`], [`Self::unresolved_conflicts`] and
+    /// [`Self::repair_materialize`] so that the three cannot disagree about
+    /// what an unmerged entry is.
+    ///
+    /// Without the flag, `diff-files` starts Git inside every repository the
+    /// index records, to ask whether it has changed, and that Git obeys the
+    /// repository's own configuration (measured on Git 2.43.0 and 2.55.0). The
+    /// flag hides no conflict: it governs only that question about a recorded
+    /// repository's content, and `diff-files` lists an unmerged entry from the
+    /// index's stages apart from it, so a conflicted path is still listed, a
+    /// conflict over a recorded repository itself included (measured on the
+    /// same two).
     ///
     /// `diff-files` rather than the porcelain `git diff`, for the reason
     /// [`Self::proposal_state`] records: porcelain `diff` refreshes the index
@@ -215,6 +220,7 @@ impl WorkspaceManager {
             cwd,
             &[
                 OsString::from("diff-files"),
+                OsString::from("--ignore-submodules=all"),
                 OsString::from("--name-status"),
                 OsString::from("--diff-filter=U"),
                 OsString::from("-z"),
@@ -498,7 +504,7 @@ impl WorkspaceManager {
     /// A declared resolution's `git add`, which [`Self::candidate_stage`] runs
     /// before this read, writes a deleted `index` again, so the check cannot
     /// see a deletion that landed before it (R-REWRITE-index).
-    pub(super) fn manifest_name(&self, path: &Path) -> Result<ManifestName, UpstrokeError> {
+    pub(crate) fn manifest_name(&self, path: &Path) -> Result<ManifestName, UpstrokeError> {
         let name = self.read_manifest_name(path)?;
         self.answered_whole(path, "the read of the resolution manifest's name", name)
     }

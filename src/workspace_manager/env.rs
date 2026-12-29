@@ -28,6 +28,9 @@ use crate::error::UpstrokeError;
 use super::containment::strip_verbatim;
 use super::refusal::{NotAbsolute, Refusal};
 
+mod configured_hooks;
+pub(crate) use self::configured_hooks::{configuration_names_filter, configured_hook_switches};
+
 /// The environment pair that makes Git read the objects the repository holds.
 ///
 /// `git replace A B` installs `refs/replace/A`, and from then on Git reads `B`
@@ -482,10 +485,19 @@ pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 ///   an engine command writes before it returns, and so before any event the
 ///   engine appends after it. Git's own default syncs neither a ref nor,
 ///   outside Windows, a loose object (`ENGINE-GIT-WRITES-NOT-DURABLE`).
+/// - `core.unsetEnvVars=PERL5LIB`: Git for Windows takes the variables this
+///   setting lists out of its environment before it starts its first program.
+///   A user's list can name `GIT_CONFIG_PARAMETERS`, which carries every switch
+///   here, or a variable of [`ENGINE_GIT_ENVIRONMENT`]. The last value read
+///   replaces the list, and `PERL5LIB` is Git for Windows' own default. An
+///   empty value would take nothing out. Git on other systems ignores the key.
+/// - `fetch.bundleURI=` (empty, which is off): a Git that does not know
+///   `GIT_NO_LAZY_FETCH` still starts a `git fetch` for a missing object, and
+///   that reads a user's value before it asks for a transport.
 ///
 /// Command scope outranks every configuration file, and Git hands each value
 /// to every Git child through `GIT_CONFIG_PARAMETERS`.
-pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
+pub(super) const ENGINE_GIT_SWITCHES: [&str; 18] = [
     "-c",
     "maintenance.auto=false",
     "-c",
@@ -500,7 +512,48 @@ pub(super) const ENGINE_GIT_SWITCHES: [&str; 14] = [
     "worktree.useRelativePaths=false",
     "-c",
     "core.fsync=committed,reference",
+    "-c",
+    "core.unsetEnvVars=PERL5LIB",
+    "-c",
+    "fetch.bundleURI=",
 ];
+
+/// The `-c` switches that keep the hooks Git's configuration names from
+/// running, one for each event a command of the engine can reach. Git 2.54 and
+/// later take hooks from the configuration (`hook.<name>.command`,
+/// `hook.<name>.event`), and `core.hooksPath` has no say over those.
+///
+/// From Git 2.55 on, `hook.<event>.enabled=false` switches every configured
+/// hook of that event off, whatever its name. Git 2.54 takes the setting and
+/// does nothing with it, so there a hook is off by its name alone
+/// ([`configured_program_switches`](super::configured_program_switches)), and
+/// one whose name the engine did not read still runs: a hook that is
+/// configured between the read of the names and the command, and a hook that
+/// only the configuration of a worktree names while `git worktree add` is
+/// making that worktree. Before 2.54 Git runs no configured hook and reads
+/// these keys like any other. Measured on Git 2.43.0, 2.54.0 and 2.55.0.
+pub(super) const HOOK_EVENTS_SWITCHED_OFF: [&str; 10] = [
+    "-c",
+    "hook.post-checkout.enabled=false",
+    "-c",
+    "hook.post-index-change.enabled=false",
+    "-c",
+    "hook.reference-transaction.enabled=false",
+    "-c",
+    "hook.prepare-commit-msg.enabled=false",
+    "-c",
+    "hook.post-commit.enabled=false",
+];
+
+/// The variables by which Git for Windows starts a program that the
+/// environment names: `GIT_ASK_YESNO`, which it asks when it cannot delete or
+/// rename a file, and `GIT_STRACE_COMMANDS`, which puts `strace.exe` around
+/// every program it starts. The first can be a script a task has changed. No
+/// Git child of the engine is given them. Where Git would ask, it then takes
+/// "no", because the engine gives it no terminal, and the command fails as it
+/// does for anybody who never set the variable. Git on other systems reads
+/// neither.
+pub(crate) const PROGRAM_VARIABLES: [&str; 2] = ["GIT_ASK_YESNO", "GIT_STRACE_COMMANDS"];
 
 /// The environment bindings every Git child the manager starts is given, in
 /// both builders, after [`NO_REPLACEMENT_OBJECTS`] (the follow-up C record,

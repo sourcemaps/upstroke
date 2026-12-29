@@ -165,7 +165,10 @@ pub(crate) enum Primitive {
 ///   (`WorkspaceManager::command`, `WorkspaceManager::revalidate_hooks_path`);
 ///   measured on git 2.43, a `post-checkout` hook in the repository does not
 ///   run under it, and a `core.hooksPath` the repository's own config sets is
-///   overridden by the command line's.
+///   overridden by the command line's. Git 2.54 and later also take hooks from
+///   the configuration, and each command that can reach one switches them off
+///   (`WorkspaceManager::program_switches`), with the limit
+///   `HOOK_EVENTS_SWITCHED_OFF` states for Git 2.54.
 /// * A repository's own *content* cannot plant one: measured on git 2.43,
 ///   `git worktree add` of a commit whose tree carries a top-level `.git`
 ///   symlink fails with `error: invalid path '.git'`, exit `128`, and checks

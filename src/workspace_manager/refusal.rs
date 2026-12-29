@@ -76,10 +76,12 @@ pub enum Refusal {
     },
 
     /// Every Git command runs with `core.hooksPath` at `hooks-none`, an
-    /// empty directory, so that no repository hook runs inside an engine
-    /// worktree; an entry in it is a hook Git would run, and a directory that
-    /// is real and link-free but holds one is exactly what a check for the
-    /// directory alone does not see.
+    /// empty directory, so that no hook of a hooks directory runs inside an
+    /// engine worktree; an entry in it is a hook Git would run, and a directory
+    /// that is real and link-free but holds one is exactly what a check for the
+    /// directory alone does not see. The hooks Git's configuration names stand
+    /// in no directory: those are switched off on the command line
+    /// (`WorkspaceManager::program_switches`).
     #[error(
         "refusing to run Git: {} carries `{}`, and every command runs hook-free with \
          `core.hooksPath` at an empty directory",
