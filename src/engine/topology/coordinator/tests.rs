@@ -506,6 +506,70 @@ fn four() -> [WideTask; 4] {
     ]
 }
 
+/// The registry entry of the first merge repair of `root`, as the next task of `run`.
+fn first_repair_of(run: &TopologyRun, root: TaskKey) -> crate::topology::registry::TaskEntry {
+    use crate::topology::registry::{Lineage, Origin, TaskEntry, repair_display_id};
+    let registry = run.fold().registry().expect("a started run has a registry");
+    let parent = registry.get(root).expect("the root is registered");
+    TaskEntry {
+        key: TaskKey(u32::try_from(registry.len()).expect("a small registry")),
+        display_id: crate::ir::TaskId::from(repair_display_id(1, &parent.display_id).as_str()),
+        origin: Origin::MergeRepair,
+        deps: Vec::new(),
+        display_deps: Vec::new(),
+        lineage: Some(Lineage {
+            root,
+            parent: root,
+            index: 1,
+        }),
+        ..parent.clone()
+    }
+}
+
+/// The question of [`repair_awaiting_codex`]. It sorts before the one of [`sibling_parked_on`].
+const AGENT_CHOICE: &str = "agent-choice";
+
+/// The `task_spawned` of a merge repair of `root` that waits for a person to name its agent and
+/// offers Codex alone.
+///
+/// It is planted because no rejection in the scaffold gives it: the scaffold's tasks keep a rung
+/// at the floor of a repair, so a repair of theirs is runnable, and its run probed no Codex.
+fn repair_awaiting_codex(run: &TopologyRun, root: TaskKey) -> TopologyEventBody {
+    use crate::topology::events::{FrozenQuestion, FrozenSpawn, SpawnAdmission, TaskSpawned};
+    use crate::topology::registry::{Admission, FrozenLadder};
+    let mut entry = first_repair_of(run, root);
+    let key = entry.key;
+    let options = vec![crate::agent::codex::ADAPTER_ID.to_owned()];
+    entry.ladder = FrozenLadder {
+        tiers: Vec::new(),
+        rungs: Vec::new(),
+        floor: Some(crate::ir::Tier::Mid),
+        ceiling: None,
+        admission: Admission::HumanBinding {
+            options: options.clone(),
+        },
+        ..entry.ladder
+    };
+    TopologyEventBody::TaskSpawned {
+        data: Box::new(TaskSpawned {
+            spawn: FrozenSpawn {
+                key,
+                entry,
+                admission: SpawnAdmission::HumanBinding {
+                    options: options.clone(),
+                    question: FrozenQuestion {
+                        id: crate::ir::QuestionId(AGENT_CHOICE.to_owned()),
+                        key,
+                        kind: crate::ir::QuestionKind::Unblock,
+                        context: "no rung of the repair is left; name its agent".to_owned(),
+                        options,
+                    },
+                },
+            },
+        }),
+    }
+}
+
 fn sibling_parked_on(
     run: &TopologyRun,
     root: TaskKey,
@@ -516,23 +580,12 @@ fn sibling_parked_on(
         LeaseDisposition, LeaseGrant, SettlementTransition, SpawnAdmission, TaskDispatched,
         TaskSpawned,
     };
-    use crate::topology::registry::{Lineage, Origin, repair_display_id};
-    let fold = run.fold();
-    let registry = fold.registry().expect("a started run has a registry");
-    let key = TaskKey(u32::try_from(registry.len()).expect("a small registry"));
-    let parent = registry.get(root).expect("the root is registered").clone();
-    let mut entry = parent.clone();
-    entry.key = key;
-    entry.display_id = crate::ir::TaskId::from(repair_display_id(1, &parent.display_id).as_str());
-    entry.origin = Origin::MergeRepair;
-    entry.deps = Vec::new();
-    entry.display_deps = Vec::new();
-    entry.lineage = Some(Lineage {
-        root,
-        parent: root,
-        index: 1,
-    });
-    let binding = fold.rung_binding(root, 0).expect("the root's first rung");
+    let entry = first_repair_of(run, root);
+    let key = entry.key;
+    let binding = run
+        .fold()
+        .rung_binding(root, 0)
+        .expect("the root's first rung");
     vec![
         TopologyEventBody::TaskSpawned {
             data: Box::new(TaskSpawned {

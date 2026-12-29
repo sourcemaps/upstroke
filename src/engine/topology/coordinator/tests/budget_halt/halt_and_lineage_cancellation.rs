@@ -309,6 +309,268 @@ pub(super) fn a_declined_embedded_question_stops_a_running_sibling_attempt() {
     replay_equals_live(&wide);
 }
 
+/// Which read of the answers finds the decline of `sibling`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclineFoundBy {
+    Poll,
+    Resolve,
+}
+
+/// A person's answers once `published`: Codex for [`AGENT_CHOICE`], which `poll` and `resolve` both
+/// find, as the reader of published answers does, and a decline of `sibling`, which only one of
+/// them finds. Each read of a published answer is noted by its question.
+struct PickingCodex {
+    published: std::sync::atomic::AtomicBool,
+    decline: DeclineFoundBy,
+    polled: std::sync::Mutex<Vec<String>>,
+    resolved: std::sync::Mutex<Vec<String>>,
+}
+
+impl PickingCodex {
+    fn declining_by(decline: DeclineFoundBy) -> Self {
+        Self {
+            published: std::sync::atomic::AtomicBool::new(false),
+            decline,
+            polled: std::sync::Mutex::new(Vec::new()),
+            resolved: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn note(reads: &std::sync::Mutex<Vec<String>>, question: &crate::ir::Question) {
+        reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(question.id.as_str().to_owned());
+    }
+
+    fn noted(reads: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn codex() -> crate::ir::Answer {
+        crate::ir::Answer::Answered {
+            text: crate::agent::codex::ADAPTER_ID.to_owned(),
+        }
+    }
+}
+
+impl crate::interaction::AnswerSource for PickingCodex {
+    fn id(&self) -> &'static str {
+        "picking-codex"
+    }
+
+    fn poll(&self, question: &crate::ir::Question) -> Result<crate::ir::Answer, UpstrokeError> {
+        if !self.published.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(crate::ir::Answer::Unanswered);
+        }
+        Self::note(&self.polled, question);
+        Ok(match (question.id.as_str(), self.decline) {
+            (AGENT_CHOICE, _) => Self::codex(),
+            (_, DeclineFoundBy::Poll) => crate::ir::Answer::Declined,
+            (_, DeclineFoundBy::Resolve) => crate::ir::Answer::Unanswered,
+        })
+    }
+
+    fn resolve(&self, question: &crate::ir::Question) -> Result<crate::ir::Answer, UpstrokeError> {
+        Self::note(&self.resolved, question);
+        match (question.id.as_str(), self.decline) {
+            (AGENT_CHOICE, _) => Ok(Self::codex()),
+            (_, DeclineFoundBy::Resolve) => Ok(crate::ir::Answer::Declined),
+            (other, DeclineFoundBy::Poll) => Err(UpstrokeError::Refused {
+                message: format!("the hard block asked `{other}`, whose decline `poll` delivers"),
+            }),
+        }
+    }
+}
+
+pub(super) fn an_answer_with_an_unsupported_binding_stops_no_other_work() {
+    for decline in [DeclineFoundBy::Poll, DeclineFoundBy::Resolve] {
+        bounded("the run with a refused answer", move || {
+            refused_answer_beside_other_work(decline);
+        });
+    }
+}
+
+fn refused_answer_beside_other_work(decline: DeclineFoundBy) {
+    use crate::topology::events::Answer4;
+    let tasks = three();
+    let (alpha, beta, gamma) = (TaskKey(0), TaskKey(1), TaskKey(2));
+    // It lists a model, and not the one a one-off binding picks for Codex.
+    let listing = crate::agent::Caps {
+        version: "1.0".to_owned(),
+        json_output: true,
+        session_resume: true,
+        cost_reporting: false,
+        read_only_mode: true,
+        acp: false,
+        model_list: true,
+        models: Some(vec![crate::agent::ListedModel {
+            name: "gpt-5.6-sol".to_owned(),
+            efforts: crate::ir::Effort::ALL.to_vec(),
+            retirement_at: None,
+        }]),
+    };
+    let mut wide = Wide::started_with(
+        &format!("coordinator-refused-answer-{decline:?}"),
+        &tasks,
+        2,
+        WidePlans {
+            caps: vec![(crate::agent::codex::ADAPTER_ID.to_owned(), listing)],
+            ..WidePlans::default()
+        },
+        holding(&tasks, &[]),
+    );
+    let answers = std::sync::Arc::new(PickingCodex::declining_by(decline));
+    // The run asks this source while the script publishes into it and the test reads its notes.
+    let asked = std::sync::Arc::clone(&answers);
+    wide.env.answers = asked;
+
+    let runner = std::sync::Arc::clone(&wide.env.runner);
+    let mut spawned = false;
+    let mut sibling: Option<VecDeque<TopologyEventBody>> = None;
+    let mut running_after_the_first_look = None;
+    let mut scheduler = Scheduler::scripted(
+        &runner,
+        Box::new(|view: &Quiescent<'_>| {
+            if running_after_the_first_look.is_some() {
+                return None;
+            }
+            let gamma_runs = view
+                .invoking
+                .iter()
+                .any(|invocation| worker(invocation) == Some(gamma));
+            let events = view.run.events();
+            if count(events, "task_merged") < 2 {
+                return released(view, |invocation| worker(invocation) != Some(gamma));
+            }
+            if !spawned {
+                spawned = true;
+                return Some(Release::Append(Box::new(repair_awaiting_codex(
+                    view.run, alpha,
+                ))));
+            }
+            let parking = sibling.get_or_insert_with(|| {
+                let source = events
+                    .iter()
+                    .find_map(|event| match &event.body {
+                        TopologyEventBody::TaskCandidateCreated { data }
+                            if data.candidate.key == beta =>
+                        {
+                            Some(data.candidate.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("beta merged, so it had a candidate");
+                sibling_parked_on(view.run, beta, source).into()
+            });
+            if let Some(event) = parking.pop_front() {
+                return Some(Release::Append(Box::new(event)));
+            }
+            if !answers
+                .published
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                assert!(gamma_runs, "gamma's worker is held when the answers appear");
+                assert!(view.injector.inject(ToCoordinator::Wake { token: 0 }));
+                return Some(Release::Injected);
+            }
+            running_after_the_first_look =
+                Some(gamma_runs && !PickingCodex::noted(&answers.polled).is_empty());
+            None
+        }),
+    );
+    let refusal = drive(&mut wide, Some(&mut scheduler))
+        .expect_err("the hard block finds the refused answer again")
+        .to_string();
+    drop(scheduler);
+
+    assert_eq!(
+        running_after_the_first_look,
+        Some(true),
+        "{decline:?}: the answers were read while gamma's worker ran, and left it running"
+    );
+    let endings = wide.env.runner.endings();
+    let gammas = AttemptIdentities::new(gamma, GenerationId(0), AttemptNumber(1)).worker();
+    assert!(
+        endings.iter().any(|(ended, _)| *ended == gammas)
+            && endings.iter().all(|(_, ending)| {
+                *ending == crate::engine::topology::scaffold::Ending::Completed
+            }),
+        "{decline:?}: no process was cancelled: {endings:?}"
+    );
+    let events = wide.env.durable_events();
+    assert!(
+        events.iter().any(|event| matches!(&event.body,
+            TopologyEventBody::TaskMerged { data } if data.satisfies.contains(&gamma))),
+        "{decline:?}: gamma merged: {:?}",
+        kinds_of(&events)
+    );
+
+    let answered: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::QuestionAnswered { data } => {
+                Some((data.question.as_str(), &data.answer))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [(
+            "sibling",
+            &Answer4::Declined {
+                decline_halts_run: false
+            }
+        )],
+        "{decline:?}: the decline is recorded and the refused answer is not"
+    );
+    let open: Vec<&str> = wide
+        .run
+        .fold()
+        .open_questions()
+        .expect("a started run")
+        .keys()
+        .map(crate::ir::QuestionId::as_str)
+        .collect();
+    assert_eq!(open, [AGENT_CHOICE], "{decline:?}");
+
+    let asked_last: &[&str] = match decline {
+        DeclineFoundBy::Poll => &[AGENT_CHOICE],
+        DeclineFoundBy::Resolve => &["sibling", AGENT_CHOICE],
+    };
+    assert_eq!(
+        PickingCodex::noted(&answers.resolved),
+        asked_last,
+        "{decline:?}: the hard block asks the question of the refused answer last"
+    );
+    let polls = PickingCodex::noted(&answers.polled)
+        .iter()
+        .filter(|question| *question == AGENT_CHOICE)
+        .count();
+    assert!(polls > 1, "{decline:?}: the refused answer was read again");
+    let unlisted = "codex 1.0 does not list model `gpt-6-astra`";
+    let warned: Vec<&String> = wide
+        .run
+        .warnings()
+        .iter()
+        .filter(|warning| warning.contains(AGENT_CHOICE))
+        .collect();
+    let [warning] = warned.as_slice() else {
+        panic!("{decline:?}: {polls} reads give one warning: {warned:?}");
+    };
+    assert!(warning.contains(unlisted), "{decline:?}: {warning}");
+    assert!(
+        refusal.contains(AGENT_CHOICE) && refusal.contains(unlisted),
+        "{decline:?}: {refusal}"
+    );
+    assert!(wide.run.invocations_balance(), "{:?}", wide.run.warnings());
+    replay_equals_live(&wide);
+}
+
 pub(super) fn a_halt_answers_a_request_its_intake_still_buffers() {
     bounded("the halted run", || {
         let tasks = [

@@ -458,10 +458,26 @@ fn an_answer_that_picks_an_unsupported_binding_is_not_recorded() {
 
 /// One run is resumed for each case in turn, so each resume checks the same answer again. The last
 /// resume finds the support restored.
+///
+/// The polled answer is published once into the run directory, where the hard block reads it too.
 fn unsupported_binding_answer_is_not_recorded(delivery: AnswerDelivery) {
     let (fixture, question) =
         repair_that_codex_may_run(&format!("unsupported-binding-{delivery:?}"));
     let repair = question.key;
+    let published = delivery == AnswerDelivery::Polled;
+    if published {
+        let paths = crate::rundir::RunPaths::with_private_root(
+            &fixture.repo_root,
+            &fixture.started.run_id,
+            &fixture.private_root,
+        );
+        paths.create().expect("the run directories are creatable");
+        publish_answer_file(&paths.answers(), &question.id, CODEX);
+    }
+    let codex_lists = |model| DriveSeams {
+        answers_from_run_dir: published,
+        ..picking_codex(delivery, model)
+    };
     let cases = [
         (
             ListedModel {
@@ -491,7 +507,17 @@ fn unsupported_binding_answer_is_not_recorded(delivery: AnswerDelivery) {
     for (model, reason) in cases {
         let mut expected = durable_kinds(&fixture);
         expected.push("run_resumed".to_owned());
-        let driven = drive(&fixture, &picking_codex(delivery, model), 1);
+        let seams = codex_lists(model);
+        let runner = driven_runner(&seams);
+        let mut warned = Vec::new();
+        let driven = drive_observing(&fixture, &seams, 1, &runner, &mut |_, run| {
+            warned = run
+                .warnings()
+                .iter()
+                .filter(|warning| warning.contains(question.id.as_str()))
+                .cloned()
+                .collect();
+        });
         let Some(Err(error)) = driven.progress.first() else {
             panic!(
                 "{delivery:?}: the answer went through although {reason}: {:?}",
@@ -509,15 +535,28 @@ fn unsupported_binding_answer_is_not_recorded(delivery: AnswerDelivery) {
             ),
             "{delivery:?}"
         );
+        let warning = format!(
+            "question {}: the chosen binding `{CODEX}/{CODEX_ONE_OFF}` at effort `high` cannot be \
+             used: {reason}. The answer was not recorded, and the task it is for was not started. \
+             The run's other work goes on. A published answer cannot be replaced: restore support \
+             in the recorded runner and resume this run, or start a new run with supported \
+             bindings.",
+            question.id
+        );
+        assert_eq!(
+            warned,
+            if published { vec![warning] } else { Vec::new() },
+            "{delivery:?}: only an answer that is polled is warned of"
+        );
         assert_eq!(
             durable_kinds(&fixture),
             expected,
             "{delivery:?}: {reason}: the log holds more than the record of the resume"
         );
+        let runs = runner.runs();
         assert!(
-            driven.runs.is_empty(),
-            "{delivery:?}: {reason}: a process ran: {:?}",
-            driven.runs
+            runs.is_empty(),
+            "{delivery:?}: {reason}: a process ran: {runs:?}"
         );
         let fold = replayed(&fixture);
         assert!(
@@ -528,7 +567,7 @@ fn unsupported_binding_answer_is_not_recorded(delivery: AnswerDelivery) {
         assert_eq!(fold.task_state(repair), Some(TaskState::AwaitingInput));
     }
 
-    let driven = drive(&fixture, &picking_codex(delivery, supported_one_off()), 1);
+    let driven = drive(&fixture, &codex_lists(supported_one_off()), 1);
     assert!(
         matches!(
             driven.progress.first(),
