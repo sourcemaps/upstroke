@@ -322,13 +322,43 @@ fn refuse_edit_profile(profile: &WorkerProfile) -> UpstrokeError {
     }
 }
 
+/// What every attempt turns off, unless an administrator's configuration turns it back on. Reaching
+/// outside the sandbox: Codex's web tool, its image generation, which writes into the user's Codex
+/// folder, its apps, and its plugins, which can bring an MCP server of their own. Its goals: Codex
+/// can take up a goal the model set when the session is resumed. Its memories: notes from the
+/// user's own sessions. Account history and notes tools reach outside the sandbox. Both switches
+/// are needed because `context_management` can enable `token_budget` with notes. The list leaves
+/// alone the MCP servers in the user's own Codex configuration.
+///
+/// `connectors` and `memory_tool` are older names of `apps` and `memories`. Codex applies the names
+/// in alphabetical order, so a user's older name would win. `imagegenext`, the older name of
+/// `image_generation`, needs no entry: Codex skips it once the current name is set.
+const TURNED_OFF: [&str; 10] = [
+    r#"web_search="disabled""#,
+    "features.image_generation=false",
+    "features.goals=false",
+    "features.token_budget=false",
+    "features.context_management=false",
+    "features.apps=false",
+    "features.connectors=false",
+    "features.plugins=false",
+    "features.memories=false",
+    "features.memory_tool=false",
+];
+
 /// Returns the arguments `codex` runs `run` with; the prompt goes on stdin.
 ///
 /// # Errors
 ///
-/// Returns `UpstrokeError::Refused` when the checkout's path is not valid UTF-8, since Codex can
-/// only be told by that path, as text, to take no settings from the checkout.
+/// Returns `UpstrokeError::Refused` when a profile passes what this adapter decides, and when the
+/// checkout's path is not valid UTF-8, since Codex can only be told by that path, as text, to take
+/// no settings from the checkout.
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
+    if let Some(owned) = owned_argument(&run.profile.extra_args) {
+        return Err(UpstrokeError::Refused {
+            message: format!("Codex extra_args rejected `{owned}`. Remove that argument."),
+        });
+    }
     let mut args = vec!["exec".to_owned()];
     // `--sandbox` belongs to `exec` and is refused after `resume`; without it a resumed
     // session takes its sandbox from Codex's own configuration.
@@ -349,13 +379,90 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     args.push(untrusted_checkout(&run.workspace)?);
     args.push("-c".to_owned());
     args.push(r#"approval_policy="never""#.to_owned());
+    // Where an administrator does not allow `never`, a command may be able to ask to leave the
+    // sandbox. Unless a hook or an administrator's automatic reviewer answers first, `user` sends
+    // the question to a person; `codex exec` has none and refuses. That reviewer could agree.
+    args.push("-c".to_owned());
+    args.push(r#"approvals_reviewer="user""#.to_owned());
+    // When a rule of the user's or the repository's allows a command, Codex can run it outside the
+    // sandbox named above. This leaves out all rules of both, those that forbid a command included.
+    args.push("--ignore-rules".to_owned());
+    // Where an administrator lists the allowed permission profiles, Codex does not count
+    // `--sandbox` as a choice and can take a wider profile. This names the sandbox's own profile
+    // too. The user's `[sandbox_workspace_write]` settings apply only without such a list, and
+    // Codex no longer names their `writable_roots` to the model as workspace roots.
+    args.push("-c".to_owned());
+    args.push(
+        match run.profile.permissions {
+            PermissionMode::Edit => r#"default_permissions=":workspace""#,
+            PermissionMode::ReadOnly => r#"default_permissions=":read-only""#,
+        }
+        .to_owned(),
+    );
     // Codex lists the skills of an untrusted repository too, and tells the model to use one that
     // fits; this setting turns the whole list off, the user's own skills included.
     args.push("-c".to_owned());
     args.push("skills.include_instructions=false".to_owned());
     args.extend(run.profile.extra_args.iter().cloned());
+    // Of two `-c` settings of one key Codex takes the last, so these follow the profile's
+    // arguments. An `--enable` for one of the features there would still win; it is refused above.
+    for setting in TURNED_OFF {
+        args.push("-c".to_owned());
+        args.push(setting.to_owned());
+    }
     args.push("-".to_owned());
     Ok(args)
+}
+
+/// The options and settings a profile may not pass, besides the settings in `TURNED_OFF`.
+const OWNED: &str = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
+    --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
+    --dangerously-bypass-approvals-and-sandbox --search --last -- --trust \
+    --dangerously-bypass-hook-trust --worktree --remote --cloud --add-dir model \
+    model_reasoning_effort sandbox_mode approval_policy approvals_reviewer default_permissions \
+    projects skills.include_instructions sandbox_workspace_write";
+/// The other options of `codex exec` whose value can be the next argument.
+const VALUED: &str = "-c --config --enable --disable -i --image -p --profile -o \
+    --output-last-message --output-schema --color --local-provider --thread-source --env \
+    --remote-auth-token-env --cyber-access-program";
+
+/// Names the first of a profile's arguments that it may not pass, never a value. One that is no
+/// option's value would be a command, a session or the prompt.
+fn owned_argument(args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = args.next() {
+        if arg == "-" || !arg.starts_with('-') {
+            return Some("positional argument".to_owned());
+        }
+        // A value is attached, after `=` or a short option's letter, or is the next argument.
+        let equals = arg.find('=').unwrap_or(arg.len());
+        let end = if arg.starts_with("--") { equals } else { 2 };
+        let (option, attached) = arg.split_at_checked(end).unwrap_or((arg, ""));
+        let open = attached.is_empty() && VALUED.split_whitespace().any(|known| known == option);
+        let next = args.next_if(|next| open && (*next == "-" || !next.starts_with('-')));
+        let value = next.unwrap_or(attached).trim_start_matches('=');
+        let name = match option {
+            "-c" | "--config" => value.to_owned(),
+            "--enable" | "--disable" => {
+                format!("features.{value}").replace("imagegenext", "image_generation")
+            }
+            _ => option.to_owned(),
+        };
+        if let Some(owned) = owned_name(&name) {
+            return Some(owned);
+        }
+    }
+    None
+}
+
+/// Names what `name` sets of the adapter's: a setting, or the table that holds one.
+fn owned_name(name: &str) -> Option<String> {
+    let dropped = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
+    let name = name.split('=').next()?.replace(dropped, "");
+    let turned_off = TURNED_OFF.iter().filter_map(|set| set.split('=').next());
+    let mut owned = OWNED.split_whitespace().chain(turned_off);
+    let owned = owned.find(|owned| owned.split('.').zip(name.split('.')).all(|(a, b)| a == b))?;
+    Some(owned.get(..name.len()).unwrap_or(owned).to_owned())
 }
 
 /// Codex loads a trusted repository's own settings folder, which can start programs outside the
@@ -1118,7 +1225,7 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 (label, build_args(&task).expect("valid fixture"))
             })
             .collect();
-        let tail = [
+        let before = [
             "--json",
             "--model",
             "gpt-5.6-sol",
@@ -1129,43 +1236,145 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
             "-c",
             r#"approval_policy="never""#,
             "-c",
+            r#"approvals_reviewer="user""#,
+            "--ignore-rules",
+        ];
+        let edit = ["-c", r#"default_permissions=":workspace""#];
+        let read_only = ["-c", r#"default_permissions=":read-only""#];
+        let after = [
+            "-c",
             "skills.include_instructions=false",
             "-c",
             r#"model_verbosity="low""#,
+            "-c",
+            r#"web_search="disabled""#,
+            "-c",
+            "features.image_generation=false",
+            "-c",
+            "features.goals=false",
+            "-c",
+            "features.token_budget=false",
+            "-c",
+            "features.context_management=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.connectors=false",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "features.memories=false",
+            "-c",
+            "features.memory_tool=false",
             "-",
         ];
-        let list = |head: &[&str]| -> Vec<String> {
-            head.iter()
-                .chain(&tail)
-                .map(|arg| (*arg).to_owned())
+        let list = |head: &[&str], profile: &[&str]| -> Vec<String> {
+            [head, &before, profile, &after]
+                .concat()
+                .into_iter()
+                .map(str::to_owned)
                 .collect()
         };
         let expected = vec![
             (
                 "fresh Edit",
-                list(&["exec", "--sandbox", "workspace-write"]),
+                list(&["exec", "--sandbox", "workspace-write"], &edit),
             ),
-            ("fresh ReadOnly", list(&["exec", "--sandbox", "read-only"])),
+            (
+                "fresh ReadOnly",
+                list(&["exec", "--sandbox", "read-only"], &read_only),
+            ),
             (
                 "resumed Edit",
-                list(&[
-                    "exec",
-                    "--sandbox",
-                    "workspace-write",
-                    "resume",
-                    "019ff122-4d61",
-                ]),
+                list(
+                    &[
+                        "exec",
+                        "--sandbox",
+                        "workspace-write",
+                        "resume",
+                        "019ff122-4d61",
+                    ],
+                    &edit,
+                ),
             ),
             (
                 "resumed ReadOnly",
-                list(&["exec", "--sandbox", "read-only", "resume", "019ff122-4d61"]),
+                list(
+                    &["exec", "--sandbox", "read-only", "resume", "019ff122-4d61"],
+                    &read_only,
+                ),
             ),
         ];
         assert_eq!(
             named, expected,
-            "every attempt must name its own sandbox, checkout and approval policy, and list no \
-             skills"
+            "every attempt must name its own sandbox and Codex's profile for it, its checkout, \
+             approval policy and approvals reviewer, take no command rules of the user's, list no \
+             skills, and turn off the web tool, image generation, goals, the account's history and \
+             notes tools, the account's apps, the plugins and the memories"
         );
+    }
+
+    #[test]
+    fn a_profile_cannot_pass_what_the_adapter_decides() {
+        let options = "--sandbox -s --model -m --json --experimental-json --ignore-rules --cd -C \
+            --ask-for-approval -a --full-auto --approve-for-me --not-so-yolo --yolo \
+            --dangerously-bypass-approvals-and-sandbox --search --last -- --trust \
+            --dangerously-bypass-hook-trust --worktree --remote --cloud --add-dir";
+        let features = "image_generation goals token_budget context_management apps connectors \
+            plugins memories memory_tool";
+        let keys = "model model_reasoning_effort sandbox_mode approval_policy approvals_reviewer \
+            default_permissions projects skills.include_instructions skills web_search features \
+            sandbox_workspace_write";
+        // Each case is what the refusal names and then the arguments, with `|` between them.
+        let mut refused = String::from(
+            "features.image_generation|--enable|imagegenext\n\
+             features.image_generation|--disable=imagegenext\n\
+             projects|-c|projects.\"/secret\".trust_level=\"trusted\"\n\
+             positional argument|resume\npositional argument|-\n\
+             positional argument|-i|a.png|secret\npositional argument|--color=never|secret",
+        );
+        for option in options.split_whitespace() {
+            refused += &format!("\n{option}|{option}|secret\n{option}|--oss|{option}=secret");
+        }
+        for short in ["-s", "-m", "-C", "-a"] {
+            refused += &format!("\n{short}|{short}secret");
+        }
+        for name in features.split_whitespace() {
+            for option in ["--enable|", "--enable=", "--disable|", "--disable="] {
+                refused += &format!("\nfeatures.{name}|{option}{name}");
+            }
+        }
+        let below = features.replace(' ', " features.");
+        for key in format!("{keys} features.{below}").split_whitespace() {
+            let quoted = key.replace('.', "\".\"");
+            for option in ["-c|", "-c", "-c=", "--config|", "--config="] {
+                refused += &format!("\n{key}|{option}{key}=secret");
+                refused += &format!("\n{key}|-i|a.png|{option}\t\"{quoted}\" = {{ secret = 1 }}");
+            }
+        }
+        let split = |args: &str| args.split('|').map(str::to_owned).collect::<Vec<_>>();
+        let unrelated = "-c|features.unified_exec=false|-cmodel_verbosity=\"low\"|--enable|\
+            unified_exec|-c|skills.config=[]|--output-schema|-|--ephemeral";
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            for resume in [None, Some("019ff122-4d61")] {
+                let mut task = run(permissions, resume);
+                let plain = build_args(&task).expect("no arguments").join("|");
+                let last = "skills.include_instructions=false";
+                task.profile.extra_args = split(unrelated);
+                let expected = plain.replace(last, &format!("{last}|{unrelated}"));
+                assert_eq!(build_args(&task).expect("unrelated"), split(&expected));
+                for case in refused.lines() {
+                    let (named, args) = case.split_once('|').expect("a case");
+                    task.profile.extra_args = split(args);
+                    let expected =
+                        format!("Codex extra_args rejected `{named}`. Remove that argument.");
+                    let Err(UpstrokeError::Refused { message }) = build_args(&task) else {
+                        panic!("passed: {args}");
+                    };
+                    assert_eq!(message, expected, "{args}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1251,7 +1460,32 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
                 "-c",
                 r#"approval_policy="never""#,
                 "-c",
+                r#"approvals_reviewer="user""#,
+                "--ignore-rules",
+                "-c",
+                r#"default_permissions=":workspace""#,
+                "-c",
                 "skills.include_instructions=false",
+                "-c",
+                r#"web_search="disabled""#,
+                "-c",
+                "features.image_generation=false",
+                "-c",
+                "features.goals=false",
+                "-c",
+                "features.token_budget=false",
+                "-c",
+                "features.context_management=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.connectors=false",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.memories=false",
+                "-c",
+                "features.memory_tool=false",
                 "-",
             ]);
             let args = build_args(&task).expect("valid fixture");
@@ -1427,6 +1661,24 @@ exec sh "$CODEX_FIXTURE/cli.sh" "$@"
         let outcome = parse_output(&output(0, stdout, ""));
         assert_eq!(outcome.status, OutcomeStatus::Completed);
         assert_eq!(outcome.detail.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_notice_about_an_older_switch_name_changes_no_outcome() {
+        let notices = r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].connectors` is deprecated. Use `[features].apps` instead."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"`[features].memory_tool` is deprecated. Use `[features].memories` instead."}}"#;
+        let message = r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"ok"}}"#;
+        let outcome = parse_output(&output(0, &format!("{notices}\n{message}"), ""));
+        assert_eq!(outcome.status, OutcomeStatus::Completed);
+        assert_eq!(outcome.detail.as_deref(), Some("ok"));
+
+        let failure = r#"{"type":"error","message":"the file could not be written"}"#;
+        let outcome = parse_output(&output(1, &format!("{notices}\n{failure}"), ""));
+        assert_eq!(outcome.status, OutcomeStatus::AgentError);
+        assert_eq!(
+            outcome.detail.as_deref(),
+            Some("the file could not be written")
+        );
     }
 
     const API_KEY_LOGIN: &str = "Logged in using an API key - sk-***\n";
