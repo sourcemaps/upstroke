@@ -74,9 +74,9 @@ where its substance now lives. New citations use `§N`.
 Until 2026-09-03 the repository also carried `decisions/`, `proposals/` and
 `acceptance/`. They were retired so that the design is the one place a rule
 lives; every conclusion they reached that still binds is in the sections above,
-in `CODING_STANDARDS.md`, `MAINTAINING.md`, `CONTRIBUTING.md` or the table
-below. The full texts remain in the repository history before that date and in
-the private companion repository.
+in `CODING_STANDARDS.md`, `MAINTAINING.md`, `CONTRIBUTING.md`, or where the
+table below points. The full texts remain in the repository history before that
+date and in the private companion repository.
 Strategy, proposals and operator tooling live there too; the v0.5 portfolio
 proposal is outside the engine's contract.
 This table is not complete: it lists the records a reader may still look for. The
@@ -84,11 +84,11 @@ others are in the Git history.
 
 | Record | Substance now in |
 |---|---|
-| 2026-08-11 design council | §21 (learned routing parked; the council is manual, ≤3 family seats) |
-| 2026-08-11 self-hosting v0.2 | §21 (v0.2 development runs through upstroke) |
+| 2026-08-11 design council | §21 (learned routing parked) |
+| 2026-08-11 self-hosting v0.2 | `upstroke.toml` (self-hosting config for this repository); §23.1 (audit record) |
 | 2026-08-11 gate config across a resume | §15 (gates are taken from the record, warning on drift) |
 | 2026-08-20 review invalidation scope; 2026-08-23 retire App attestation | `MAINTAINING.md` |
-| 2026-08-25 `CommandSpec.program` stays `String` | §8 (the field carries a bare CLI name; `CODING_STANDARDS.md` §8 governs it the moment a path-valued input exists) |
-| 2026-08-26 durable retry feedback | §15 (`FailureRecord.detail` carries the retry brief onto the durable record) |
-| 2026-08-30 readiness lint placement | `standards/02_standards_automated_baseline.md` (a per-site `#[expect]` recorded in `effects/allowlist.toml` may stand where a module-level allow did) |
-| 2026-08-30 test scratch-tree ownership | §15 (run-directory deletion authority is token-carried: `rundir::PrivateHalfProof` and the `cfg(test)`-only scratch-tree token) |
+| 2026-08-25 `CommandSpec.program` stays `String` | `standards/08_standards_filesystems_persistence_paths.md` (the field carries a bare CLI name as a `String`; that standard governs it the moment a path-valued input exists) |
+| 2026-08-26 durable retry feedback | `src/events/records.rs`, `src/engine/classify.rs`, `src/engine/topology/run/types.rs` (`FailureRecord.detail` carries retry feedback on the durable record) |
+| 2026-08-30 readiness lint placement | `standards/02_standards_automated_baseline.md` (a per-site `#[expect]` of a governed lint may stand below module level only when `effects/allowlist.toml` records the lint and exact count) |
+| 2026-08-30 test scratch-tree ownership | §15 (test-only scratch-tree ownership token) and `standards/08_standards_filesystems_persistence_paths.md` (run-scoped recursive deletion is token-carried: `rundir::PrivateHalfProof` and the `cfg(test)`-only scratch-tree token) |
