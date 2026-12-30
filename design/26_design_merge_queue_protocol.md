@@ -667,9 +667,12 @@ If the open was reopening an existing log, the write command refuses resumably: 
 nothing derived from the log, the run and its log stay, and the next open repeats the stable-prefix
 barrier. If it was creating a fresh run's log, the error comes before the commit record, which is
 the creator's deletion boundary, so the creation refuses and the creator reclaims the husk it can
-prove its own, both halves (`BothHalvesRemoved`), the new log going with the public half. No run
-directory is left, and the next creation starts from scratch: its open creates the log and syncs
-its directory again.
+prove its own, both halves (`BothHalvesRemoved`), the new log going with the public half. Where
+the canonical path of the public directory is not Unicode text, or holds U+FFFD, the creator
+cannot prove the husk its own, so it keeps and reports both halves (`Retained`) and removes only
+the execution root it claimed; a creation whose public directory does not resolve is refused at
+P0 and leaves nothing. Where the husk was reclaimed no run directory is left, and the next
+creation starts from scratch: its open creates the log and syncs its directory again.
 
 **The bijection check** (`check_bijection`) takes an inventory, a hook harness, the entries as a
 bare slice, and a host, and returns every way the following fails; an empty answer is the claim

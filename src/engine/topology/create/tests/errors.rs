@@ -858,3 +858,138 @@ fn the_p1_staging_label_names_the_residue_the_stat_finds() {
         assert!(sentence.contains(reached.name()), "{tag}: {sentence}");
     }
 }
+
+/// A public directory that does not resolve is refused at P0, before anything
+/// names a private half (`PR787-AMBIGUOUS-OWNER-PATH`).
+///
+/// Run creation recorded the public path as it was spelled whenever the
+/// filesystem could not resolve it, and a spelling that passes through links
+/// can be pointed at another directory later, whose canonical path it then
+/// is. So a creation whose public directory has no canonical path stops right
+/// after making it: the bare directory goes with the abort, and no marker,
+/// owner record or commit record ever holds the spelling.
+///
+/// **Linux only, because the failure is real there and needs no fault seam.**
+/// The shape is the one `rundir`'s
+/// `a_public_directory_whose_canonical_path_cannot_be_resolved_yields_no_proof`
+/// builds: a short spelling that leads, through links, to a directory whose
+/// canonical path is longer than `PATH_MAX`, 4096 bytes. The kernel follows
+/// the links one at a time, so the spelling opens and creates; only
+/// `fs::canonicalize`, which builds the whole path, is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_public_directory_that_does_not_resolve_is_refused_before_anything_names_a_private_half() {
+    use crate::workspace_manager::fixture::link_directory;
+
+    // Each directory of the two chains is made on its own, through the P0
+    // funnel, whose body is `fs::create_dir_all`: on a path whose parent
+    // exists that is one `mkdir`. Every path handed to a system call here stays
+    // under 4096 bytes; only the canonical path the links lead to does not.
+    let make = |dir: &Path| {
+        create_public_dir(dir, &mut NoRunDirHooks)
+            .unwrap_or_else(|error| panic!("the fixture makes {}: {error}", dir.display()));
+    };
+    let name = "d".repeat(200);
+
+    let mut fixture = Fixture::new("p0-unresolved");
+    // The links lead to absolute paths built from the root resolved once here:
+    // a relative TMPDIR makes the scratch root relative, and a relative link
+    // target is read from the link's own directory.
+    let root = std::fs::canonicalize(&fixture.root).expect("the scratch root resolves");
+    let mut deepest = root.clone();
+    for _ in 0..12 {
+        deepest.push(&name);
+        make(&deepest);
+    }
+    let hop = root.join("hop");
+    link_directory(&deepest, &hop);
+    let mut deeper = hop.clone();
+    for _ in 0..12 {
+        deeper.push(&name);
+        make(&deeper);
+    }
+    let hop2 = root.join("hop2");
+    link_directory(&deeper, &hop2);
+    let repo = fixture.root.join("long-repo");
+    link_directory(&hop2, &repo);
+    fixture.repo = repo;
+
+    // The fixture's own control: the repository, and so every run directory
+    // under it, has no canonical path, while its short spelling is a directory.
+    let unresolved = std::fs::canonicalize(&fixture.repo);
+    assert!(
+        unresolved.is_err(),
+        "the linked repository canonicalizes ({unresolved:?}), so this fixture cannot show what \
+         creation does with a public directory that does not"
+    );
+    assert!(
+        fixture.repo.is_dir(),
+        "the linked repository cannot be reached through its short spelling, so a refusal would \
+         say nothing about a path that merely does not resolve"
+    );
+
+    let probes = RecordingProbes::new(&host_digest());
+    let refs = FakeRefs::empty();
+    let mut hooks = TestHooks::new();
+    let mut driver = Driver::new(&fixture, &probes, &refs);
+    let refused = driver.run(&mut hooks).expect_err(
+        "a creation whose public directory has no canonical path went on, so its records hold the \
+         spelling, which another directory can come to be",
+    );
+
+    assert_eq!(
+        refused.reached,
+        Prefix::P0,
+        "the refusal came at another prefix, so either the spelling was recorded before it or the \
+         public directory was never made"
+    );
+    assert!(
+        matches!(
+            *refused.disposition,
+            Disposition::PublicHalfRemoved(UnboundShape::Bare)
+        ),
+        "the abort did not reclaim the bare public directory it made, so the refusal leaves a \
+         husk behind: {:?}",
+        refused.disposition
+    );
+    assert!(
+        !hooks.observed(
+            EffectSiteId::RunDir(RunDirSite::StageMarker),
+            HookPhase::Before
+        ),
+        "a marker was staged for a public directory that does not resolve, so something named a \
+         private half before the refusal"
+    );
+    let absent = |path: &Path| {
+        matches!(
+            std::fs::symlink_metadata(path),
+            Err(ref gone) if gone.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+    let public = fixture.public();
+    let runs = public
+        .parent()
+        .expect("the public directory has a parent")
+        .to_path_buf();
+    assert!(
+        runs.is_dir(),
+        "the runs directory P0 made cannot be read through the short spelling, so the absence \
+         below may be that failure rather than the public directory's"
+    );
+    assert!(
+        absent(&public),
+        "the public directory is still there, so the refusal left a husk a census must step \
+         around"
+    );
+    assert!(
+        absent(&fixture.private()),
+        "a private directory exists for a run refused before P3a, so it was made past the \
+         refusal and nothing locates it"
+    );
+    let error = refused.error.to_string();
+    assert!(
+        error.contains(&public.display().to_string()),
+        "the refusal does not name the public directory that does not resolve, so the operator \
+         cannot tell which path to repair: {error}"
+    );
+}
