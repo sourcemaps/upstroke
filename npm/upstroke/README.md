@@ -79,8 +79,8 @@ For an unattended run, use one of these:
 
 - `tmux` or `screen` (Linux and macOS).
 - Linux: `setsid upstroke run plan.md --budget 15 > ../run.log 2>&1 < /dev/null &`. Keep the log
-  file outside the repository: a new file there makes the run refuse to start. macOS has no
-  `setsid`.
+  file outside the repository: a new file there that Git does not ignore makes the run refuse to
+  start. macOS has no `setsid`.
 - macOS: a `launchd` job.
 - The native binary itself under `nohup`: the one in the platform package, or one installed with
   Cargo or from the releases page (see [Install](#install)).
