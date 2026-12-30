@@ -74,6 +74,8 @@ Node.js resets ignored `SIGHUP`, `SIGINT` and `SIGQUIT` to their defaults when i
 it starts the native binary. So `nohup upstroke ...` through this launcher does not survive a closed
 terminal or a lost SSH connection, and `Ctrl-C` ends a background job in a script that ignores
 those signals. The attempt that was running ends; `upstroke resume <run-id>` continues the run.
+Started directly, without the npm launcher, the engine keeps an ignored signal ignored, so a
+background job in such a script survives `Ctrl-C`.
 
 For an unattended run, use one of these:
 
