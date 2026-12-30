@@ -63,9 +63,20 @@ impl WorkspaceManager {
     /// the index with `HEAD` and never consults the working tree, so no
     /// refresh applies to it; the regression test hashes the index across the
     /// whole call and so covers both.
-    /// * no unmerged entry, `HEAD` still at `head`, `CHERRY_PICK_HEAD` present
-    ///   and the index equal to `HEAD` is the empty pick — measured on git
-    ///   2.43, "The previous cherry-pick is now empty", exit 1;
+    /// * no unmerged entry, `HEAD` still at `head`, this checkout's own
+    ///   `CHERRY_PICK_HEAD` at exactly `picked` and the index equal to `HEAD` is
+    ///   the empty pick — measured on git 2.43, "The previous cherry-pick is now
+    ///   empty", exit 1. `picked` is the full object ID that
+    ///   [`Self::proposal_cherry_pick`] was given. Git resolves a branch, a tag
+    ///   or another ref called `CHERRY_PICK_HEAD` by that name too, also when no
+    ///   pick is in progress. So what `rev-parse --verify` prints is compared,
+    ///   unpeeled, and then the full name Git gives for it
+    ///   (`--symbolic-full-name`). `core.warnAmbiguousRefs` is off for that
+    ///   question: with it on, Git prints no name while such a ref stands beside
+    ///   the checkout's own. Any other object, and any name but
+    ///   `CHERRY_PICK_HEAD` itself, is not the empty pick. A command that writes
+    ///   that state file itself into the staging checkout's own Git folder is
+    ///   not told apart;
     /// * anything else is reported as [`ProposalState::Unclassified`] with
     ///   what was seen, so the caller can surface the pick's own error;
     /// * an answer read while the staging checkout's worktree registration is
@@ -83,8 +94,13 @@ impl WorkspaceManager {
     /// [`UpstrokeError::RegistryRefused`] instead while the staging checkout's
     /// worktree registration is not whole; and that refusal for an answer read
     /// while it is not whole.
-    pub fn proposal_state(&self, slot: &Slot, head: &str) -> Result<ProposalState, UpstrokeError> {
-        self.proposal_state_pausing(&mut NoHooks, slot, head)
+    pub fn proposal_state(
+        &self,
+        slot: &Slot,
+        head: &str,
+        picked: &str,
+    ) -> Result<ProposalState, UpstrokeError> {
+        self.proposal_state_pausing(&mut NoHooks, slot, head, picked)
     }
 
     /// [`Self::proposal_state`], its revalidation's registry list waiting out its pauses through `hooks`
@@ -99,11 +115,12 @@ impl WorkspaceManager {
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         head: &str,
+        picked: &str,
     ) -> Result<ProposalState, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
         let state = self
-            .read_proposal_state(&path, head)
+            .read_proposal_state(&path, head, picked)
             .map_err(|error| self.refused_if_pruned(&path, error))?;
         self.answered_whole(
             &path,
@@ -112,12 +129,17 @@ impl WorkspaceManager {
         )
     }
 
-    /// [`Self::proposal_state`]'s reads, in their order and unchanged:
-    /// unmerged entries, `HEAD`, `CHERRY_PICK_HEAD`, the index against `HEAD`.
-    /// Closure 1's check follows them ([`Self::proposal_state_pausing`]),
-    /// because a deleted index reads as an empty one and a conflict then reads
-    /// as an empty pick.
-    fn read_proposal_state(&self, path: &Path, head: &str) -> Result<ProposalState, UpstrokeError> {
+    /// [`Self::proposal_state`]'s reads, in their order: unmerged entries,
+    /// `HEAD`, `CHERRY_PICK_HEAD` against `picked`, its full name, the index
+    /// against `HEAD`. Closure 1's check follows them
+    /// ([`Self::proposal_state_pausing`]), because a deleted index reads as an
+    /// empty one and a conflict then reads as an empty pick.
+    fn read_proposal_state(
+        &self,
+        path: &Path,
+        head: &str,
+        picked: &str,
+    ) -> Result<ProposalState, UpstrokeError> {
         let unmerged = self.git_ok(
             path,
             &[
@@ -138,21 +160,49 @@ impl WorkspaceManager {
                 detail: format!("no unmerged entry, and HEAD is {at} where the head was {head}"),
             });
         }
-        let picking = self
-            .git(
-                path,
-                &[
-                    OsString::from("rev-parse"),
-                    OsString::from("--verify"),
-                    OsString::from("--quiet"),
-                    OsString::from("CHERRY_PICK_HEAD"),
-                ],
-            )?
-            .status
-            .success();
-        if !picking {
+        let picking = self.git(
+            path,
+            &[
+                OsString::from("rev-parse"),
+                OsString::from("--verify"),
+                OsString::from("--quiet"),
+                OsString::from("CHERRY_PICK_HEAD"),
+            ],
+        )?;
+        if !picking.status.success() {
             return Ok(ProposalState::Unclassified {
                 detail: "no unmerged entry and no CHERRY_PICK_HEAD".to_owned(),
+            });
+        }
+        let picking = String::from_utf8_lossy(&picking.stdout);
+        let picking = picking.trim();
+        if !picking.eq_ignore_ascii_case(picked) {
+            return Ok(ProposalState::Unclassified {
+                detail: format!(
+                    "no unmerged entry, and CHERRY_PICK_HEAD is {picking} where the picked commit \
+                     was {picked}"
+                ),
+            });
+        }
+        let named = self.git(
+            path,
+            &[
+                OsString::from("-c"),
+                OsString::from("core.warnAmbiguousRefs=false"),
+                OsString::from("rev-parse"),
+                OsString::from("--verify"),
+                OsString::from("--quiet"),
+                OsString::from("--symbolic-full-name"),
+                OsString::from("CHERRY_PICK_HEAD"),
+            ],
+        )?;
+        let name = String::from_utf8_lossy(&named.stdout);
+        let name = name.trim();
+        if !named.status.success() || name != "CHERRY_PICK_HEAD" {
+            return Ok(ProposalState::Unclassified {
+                detail: format!(
+                    "no unmerged entry, and Git's full name for CHERRY_PICK_HEAD is `{name}`"
+                ),
             });
         }
         let index_clean = self

@@ -936,13 +936,13 @@ pub(super) fn slot_primitive_calls(fixture: &Fixture) -> Vec<(&'static str, Slot
         ),
         (
             "proposal_state",
-            Box::new(move |slot| manager.proposal_state(slot, head).map(drop)),
+            Box::new(move |slot| manager.proposal_state(slot, head, &fixture.side).map(drop)),
         ),
         (
             "proposal_state_pausing",
             Box::new(move |slot| {
                 manager
-                    .proposal_state_pausing(&mut NoHooks, slot, head)
+                    .proposal_state_pausing(&mut NoHooks, slot, head, &fixture.side)
                     .map(drop)
             }),
         ),

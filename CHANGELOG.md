@@ -204,6 +204,47 @@
   so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
   of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
   the path's length, not the kind's.
+- Live schema-4 startup attempts to write `*\n` when the checkout-root `.upstroke/.gitignore` is
+  missing or is a readable, empty regular file. A nonempty entry passes this check if it is a
+  readable regular UTF-8 file containing `*`. `Workspace::ensure_run_exclusions` now appends that
+  line instead of replacing a file's contents.
+- `run` and `resume` refuse observed symbolic links at `.upstroke`, at `.upstroke/runs`, immediately
+  under `runs` or directly inside an enumerated run directory. Resume also walks the selected public
+  directory recursively. The scan treats `NotFound` as absence and refuses other inspection errors.
+  Resume compares the public folder's path with the recorded one. Both commands also refuse a
+  starting directory outside the checkout Git reports.
+- A resume refuses a private run folder inside the current checkout. Resume checks the resolved
+  private run directory and its ancestors, stopping before the first one that also contains the
+  authorized private root. A non-directory `.git` entry, including a stale gitfile, counts as a
+  checkout marker. A `.git` directory counts when it contains a `HEAD` entry. The probe follows
+  `.git` links and treats `NotFound` as absence. A fresh run doesn't make this check.
+- Recovery compares the pin in each stale-clean verification start it processes with the name
+  generated for the run and sequence. It also checks the prepared candidate in each task's last
+  generation when it reaches candidate recovery. Any gate executed after recovery uses the command
+  and runner policy recorded for that run, so resume only runs you started.
+- Before re-reading captured inputs, fresh startup compares the plan, captured settings, pools file
+  and manifest paths with the worktree lease. Unix compares device and inode and refuses unexpected
+  input lookup errors. Windows compares canonical paths. A failed lookup of the lease pathname is an
+  I/O error on either platform.
+- For users of the library, a breaking change under SemVer: `candidate_diff`, `changed_paths`,
+  `changed_paths_pausing`, `proposal_cherry_pick` and `repair_materialize` of `WorkspaceManager`
+  require full, nonzero hexadecimal IDs in the repository's storage format. Resolve revision names,
+  abbreviations and expressions to full IDs first. For `changed_paths` and `changed_paths_pausing`,
+  pass a base ID. Where you previously passed a pathspec, filter the paths of a `PathSet::Prefixes`
+  answer. A `PathSet::RepoWide` answer carries no paths and can cover changes anywhere in the
+  repository. An exact pathspec result needs a separate path-limited comparison. For a whole-index
+  comparison against `HEAD`, pass the full ID of the slot's `HEAD`. The pick methods take one commit
+  ID per call. Each `repair_materialize` pick starts with a slot reset to `HEAD`, so successive
+  single-commit calls cannot replace a range. `proposal_state` and `proposal_state_pausing` take the
+  picked commit's full ID as a new last argument.
+- For users of the library, also breaking: `add_worktree` passes `-` to Git to select a previous
+  checkout when one resolves. Other dash-leading checkout arguments are refused before slot and
+  intent checks. Recovery refuses a recorded `-` before writing a new intent.
+- For users of the library, also breaking: ref target reads, publishability checks, and ref
+  creation, compare-and-swap and deletion require names beginning with `refs/`. Ref writes skip
+  loose-lock reclamation for names outside the run namespace, except for integration create and
+  compare-and-swap on the exact generated integration branch. Eligible locks also have to pass the
+  content and packed-ref checks.
 - Resume refuses an initially observed schema 1–3 log before taking locks or writing files. Start a
   new run. A repository can commit such a run, and its resume wrote and deleted files where the
   run's log and links led. `status` and `export-decisions` still read such a run; the `resume` that

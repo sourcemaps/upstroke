@@ -458,7 +458,9 @@ impl WorkspaceManager {
     /// The containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
     /// registration is not whole; and that refusal for an answer read while it
-    /// is not whole.
+    /// is not whole. After the registry and slot-name checks, `base` must be a
+    /// full, nonzero hexadecimal object ID in the repository's storage format.
+    /// Other spellings, a pathspec among them, return [`UpstrokeError::Refused`].
     pub fn changed_paths(&self, slot: &Slot, base: &str) -> Result<PathSet, UpstrokeError> {
         self.changed_paths_pausing(&mut NoHooks, slot, base)
     }
@@ -478,6 +480,8 @@ impl WorkspaceManager {
     ) -> Result<PathSet, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        self.refuse_unless_object_ids(&[("the `base` of `changed_paths`", base)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         let output = self
             .git_ok(
                 &path,
@@ -488,6 +492,7 @@ impl WorkspaceManager {
                     OsString::from("-M"),
                     OsString::from("-z"),
                     OsString::from(base),
+                    OsString::from("--"),
                 ],
             )
             .map_err(|error| self.refused_if_pruned(&path, error))?;
@@ -525,7 +530,10 @@ impl WorkspaceManager {
     /// The containment refusals, a Git error, or a diff whose bytes are not
     /// UTF-8 — which is not a diff any reviewer can be shown; either Git error
     /// is [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
-    /// registration is not whole.
+    /// registration is not whole. After the registry and slot-name checks,
+    /// `parent` and `tree` must be full, nonzero hexadecimal object IDs in the
+    /// repository's storage format. Other spellings return
+    /// [`UpstrokeError::Refused`].
     pub fn candidate_diff(
         &self,
         slot: &Slot,
@@ -534,6 +542,11 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate()?;
         let path = self.slot_target(slot)?;
+        self.refuse_unless_object_ids(&[
+            ("the `parent` of `candidate_diff`", parent),
+            ("the `tree` of `candidate_diff`", tree),
+        ])
+        .map_err(|error| self.refused_if_pruned(&path, error))?;
         let mut argv: Vec<OsString> = crate::workspace::REVIEW_DIFF_FLAGS
             .iter()
             .map(OsString::from)

@@ -28,6 +28,9 @@ use super::preflight::{
     preflight_with_recorded, validate_inputs,
 };
 use super::report::{RunReport, last_reason};
+use super::run_exclusion::{
+    make_missing_run_exclusion, refuse_a_private_folder_in_the_checkout, refuse_links_on_the_way,
+};
 use super::topology::recover::RootDerived;
 use crate::topology::effects::EventSite;
 
@@ -65,6 +68,10 @@ pub fn resume_with(
 /// given and there is no usable home folder. Otherwise what stops the resume itself: an unknown or
 /// finished run, a changed plan or configuration, a lock another process holds, or a failure of
 /// Git, an agent or the file system.
+///
+/// Schema-4 resume can refuse the public or private layout, the checkout-root ignore entry, or
+/// recorded recovery operands. Some checks run after lock acquisition, and recorded-operand refusals
+/// can occur after recovery has written to the log.
 pub fn resume_harness(
     opts: &ResumeOptions,
     harness: &Harness<'_>,
@@ -100,10 +107,16 @@ fn resume_from(
 ) -> Result<RunReport, UpstrokeError> {
     if let Some(root) = root {
         let _contained = contain_write_command(&mut NoHooks)?;
+        refuse_links_on_the_way(&opts.repo_root, Some(root.run_id()))?;
+        // Keep the recorded path for the checkout-containment check after `verify`.
+        let private_dir = root.private_dir().to_path_buf();
         let prepared = super::topology::entry::prepare_resume(opts, harness, root)?;
         let verified = prepared.verify(opts)?;
         let workspace = Workspace::open(&opts.repo_root)?;
-        workspace.ensure_run_exclusions()?;
+        refuse_a_private_folder_in_the_checkout(&workspace, &private_dir)?;
+        make_missing_run_exclusion(&workspace, &opts.repo_root, || {
+            workspace.ensure_run_exclusions()
+        })?;
         let repository = workspace.recorded_objects_scope(Some(verified.private_root()))?;
         return verified.run(opts, harness, repository);
     }

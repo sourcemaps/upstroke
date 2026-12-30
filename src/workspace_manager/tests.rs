@@ -10234,10 +10234,11 @@ fn prune_entry_of(fixture: &Fixture, checkout: &Path) {
 /// `md_empty_head`) at the manager: the candidate changes `a.txt` on `seed`, the
 /// integration head is a commit of the empty tree on `seed`, the staging slot is
 /// added at the head and the proposal pick stops on a modify/delete conflict.
-/// Returns the staging slot, its checkout, its registration entry and the head.
+/// Returns the staging slot, its checkout, its registration entry, the head and
+/// the picked candidate.
 fn a_conflicted_staging_pick_on_an_empty_head(
     fixture: &Fixture,
-) -> (Slot, PathBuf, PathBuf, String) {
+) -> (Slot, PathBuf, PathBuf, String, String) {
     let base = &fixture.base;
     git(base, &["checkout", "-q", "-b", "candidate", &fixture.seed]);
     fs::write(base.join("a.txt"), "changed\n").expect("the candidate's change");
@@ -10273,7 +10274,7 @@ fn a_conflicted_staging_pick_on_an_empty_head(
         .proposal_cherry_pick(&mut NoHooks, &staging, &candidate)
         .expect_err("the pick stops on the modify/delete conflict");
     let entry = super::fixture::registration_of(&fixture.manager, &checkout);
-    (staging, checkout, entry, head)
+    (staging, checkout, entry, head, candidate)
 }
 
 /// T-C1-CLS-MGR (FUF-R1-1): with the staging entry's `index` deleted after the
@@ -10284,10 +10285,11 @@ fn a_conflicted_staging_pick_on_an_empty_head(
 #[test]
 fn a_staging_conflict_read_through_a_deleted_index_is_refused_not_classified_as_an_empty_pick() {
     let fixture = Fixture::created("f-cls-index");
-    let (staging, checkout, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, checkout, entry, head, picked) =
+        a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("index")).expect("a prune deletes the staging entry's index");
     let outcome = refused_naming(
-        fixture.manager.proposal_state(&staging, &head),
+        fixture.manager.proposal_state(&staging, &head, &picked),
         &[&checkout.display().to_string(), "index"],
     );
     report_cases(&[("index deleted after the pick".to_owned(), outcome)]);
@@ -10304,9 +10306,12 @@ fn a_staging_conflict_read_through_a_deleted_index_is_refused_not_classified_as_
 #[test]
 fn a_staging_conflict_read_with_its_gitdir_deleted_is_refused_though_git_reads_it_genuinely() {
     let fixture = Fixture::created("f-cls-gitdir");
-    let (staging, _, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, _, entry, head, picked) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("gitdir")).expect("a prune deletes the staging entry's gitdir");
-    let outcome = refused_naming(fixture.manager.proposal_state(&staging, &head), &["gitdir"]);
+    let outcome = refused_naming(
+        fixture.manager.proposal_state(&staging, &head, &picked),
+        &["gitdir"],
+    );
     report_cases(&[("gitdir deleted after the pick".to_owned(), outcome)]);
 }
 
@@ -10315,9 +10320,12 @@ fn a_staging_conflict_read_with_its_gitdir_deleted_is_refused_though_git_reads_i
 #[test]
 fn a_staging_classification_whose_head_is_deleted_is_a_registry_refusal_not_a_git_error() {
     let fixture = Fixture::created("f-cls-head");
-    let (staging, _, entry, head) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
+    let (staging, _, entry, head, picked) = a_conflicted_staging_pick_on_an_empty_head(&fixture);
     fs::remove_file(entry.join("HEAD")).expect("a prune deletes the staging entry's HEAD");
-    let outcome = refused_naming(fixture.manager.proposal_state(&staging, &head), &["HEAD"]);
+    let outcome = refused_naming(
+        fixture.manager.proposal_state(&staging, &head, &picked),
+        &["HEAD"],
+    );
     report_cases(&[("HEAD deleted after the pick".to_owned(), outcome)]);
 }
 
@@ -10377,6 +10385,68 @@ fn a_candidate_diff_in_a_slot_whose_registration_is_not_whole_is_a_registry_refu
             &[name],
         );
         cases.push((format!("{name} removed"), outcome));
+    }
+    report_cases(&cases);
+}
+
+/// Each of the four methods that take object IDs asks Git for the storage format first. When that
+/// question fails, a method answers with a registry refusal in a slot whose entry was pruned, and
+/// with the question's own Git error in a slot whose registration is whole.
+#[cfg(unix)]
+#[test]
+fn a_failing_format_question_in_a_slot_whose_registration_is_not_whole_is_a_registry_refusal() {
+    super::fixture::assert_passes_with_a_failing_format_question(
+        "workspace_manager::tests::format_question_child",
+        WITNESS_BOUND,
+    );
+}
+
+/// The child of
+/// [`a_failing_format_question_in_a_slot_whose_registration_is_not_whole_is_a_registry_refusal`].
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn format_question_child() {
+    const QUESTION: &str = "--show-object-format=storage";
+    let Some(fails) = std::env::var_os(super::fixture::FORMAT_QUESTION_FAILS) else {
+        return;
+    };
+    let fixture = Fixture::created("format-question");
+    let whole = fixture.add_task(&mut NoHooks, "whole", 1);
+    let pruned = fixture.add_task(&mut NoHooks, "pruned", 1);
+    prune_entry_of(&fixture, &fixture.manager.slot_path(&pruned));
+    write_file(Path::new(&fails), b"");
+    let (manager, id) = (&fixture.manager, fixture.seed.as_str());
+    let answers = |slot: &Slot| {
+        [
+            ("changed_paths", manager.changed_paths(slot, id).map(drop)),
+            (
+                "candidate_diff",
+                manager.candidate_diff(slot, id, id).map(drop),
+            ),
+            (
+                "proposal_cherry_pick",
+                manager
+                    .proposal_cherry_pick(&mut NoHooks, slot, id)
+                    .map(drop),
+            ),
+            (
+                "repair_materialize",
+                manager.repair_materialize(&mut NoHooks, slot, id).map(drop),
+            ),
+        ]
+    };
+    let mut cases = Vec::new();
+    for (method, answer) in answers(&pruned) {
+        let outcome = refused_naming(answer, &[QUESTION, "gitdir"]);
+        cases.push((format!("{method}, entry pruned"), outcome));
+    }
+    for (method, answer) in answers(&whole) {
+        let outcome = match answer {
+            Err(UpstrokeError::Git { message }) if message.contains(QUESTION) => Ok(()),
+            other => Err(format!("expected the question's Git error, got {other:?}")),
+        };
+        cases.push((format!("{method}, registration whole"), outcome));
     }
     report_cases(&cases);
 }

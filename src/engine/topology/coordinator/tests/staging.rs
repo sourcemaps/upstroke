@@ -91,6 +91,27 @@ fn a_verification_whose_staging_entry_is_pruned_before_its_diff_ends_resumably_a
 }
 
 #[test]
+fn a_pick_that_never_started_beside_a_tag_on_its_candidate_is_picked_again_on_resume() {
+    classification_and_review_input::a_pick_that_never_started_beside_a_tag_on_its_candidate_is_picked_again_on_resume();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_format_question_failing_over_a_pruned_staging_entry_ends_resumably() {
+    crate::workspace_manager::fixture::assert_passes_with_a_failing_format_question(
+        "engine::topology::coordinator::tests::staging::format_question_child",
+        Duration::from_secs(300),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn format_question_child() {
+    classification_and_review_input::a_format_question_failing_over_a_pruned_staging_entry_ends_resumably();
+}
+
+#[test]
 fn a_review_input_read_failing_in_a_staging_checkout_whose_registration_is_not_whole_is_refused_at_width_three()
  {
     classification_and_review_input::a_review_input_read_failing_in_a_staging_checkout_whose_registration_is_not_whole_is_refused_at_width_three();

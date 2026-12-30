@@ -25,13 +25,16 @@ impl WorkspaceManager {
     /// `Ref.*` creation, zero-old and `--no-deref`.
     ///
     /// `ref_rules`: "all refs direct, created zero-old with `--no-deref`, moved
-    /// or deleted only expected-old; symbolic refs refused".
+    /// or deleted only expected-old; symbolic refs refused". A loose lock at an
+    /// eligible name is considered for reclamation first
+    /// ([`Self::reclaim_own_ref_lock`]).
     ///
     /// # Errors
     ///
     /// [`Refusal::SymbolicRef`]; [`Refusal::MalformedObjectId`] or
     /// [`Refusal::NullNew`] for `new`; or a Git error — including the zero-old
-    /// failure when the ref already exists.
+    /// failure when the ref already exists. A ref name outside `refs/`
+    /// returns `UpstrokeError::Refused` before Git is consulted.
     pub fn create_ref_zero_old(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -50,7 +53,7 @@ impl WorkspaceManager {
 
     /// `Ref.CompareAndSwapIntegration`: expected-old, `--no-deref`.
     ///
-    /// A lock file a killed engine write of this ref left is reclaimed first
+    /// A loose lock at an eligible name is considered for reclamation first
     /// ([`Self::reclaim_own_ref_lock`]), and a swap that followed such a
     /// reclaim is held to `packed-refs` afterwards: if the file now carries the
     /// ref at anything but `new`, a `pack-refs` committed during the reclaim
@@ -75,7 +78,8 @@ impl WorkspaceManager {
     /// [`Refusal::RefLockOnPackedRef`] or [`Refusal::RefRepackedDuringReclaim`]
     /// around a lock file; [`UpstrokeError::RegistryRefused`], or the error of
     /// a wait `hooks` ended, from the re-check's list; or a Git error when the
-    /// old value does not match.
+    /// old value does not match. A ref name outside `refs/`
+    /// returns `UpstrokeError::Refused` before Git is consulted.
     pub fn compare_and_swap_ref(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -98,12 +102,15 @@ impl WorkspaceManager {
         })
     }
 
-    /// `Ref.Delete*` / pin pruning: expected-old, `--no-deref`.
+    /// `Ref.Delete*` / pin pruning: expected-old, `--no-deref`. A loose lock at
+    /// an eligible name is considered for reclamation first
+    /// ([`Self::reclaim_own_ref_lock`]).
     ///
     /// # Errors
     ///
     /// [`Refusal::SymbolicRef`] or a Git error when the old value does not
-    /// match.
+    /// match. A ref name outside `refs/`
+    /// returns `UpstrokeError::Refused` before Git is consulted.
     pub fn delete_ref_expected_old(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -125,7 +132,8 @@ impl WorkspaceManager {
     ///
     /// # Errors
     ///
-    /// [`Refusal::SymbolicRef`] or [`Refusal::CheckedOutRef`].
+    /// [`Refusal::SymbolicRef`] or [`Refusal::CheckedOutRef`]. A ref name outside `refs/`
+    /// returns `UpstrokeError::Refused` before Git is consulted.
     pub fn assert_publishable(&self, refname: &str) -> Result<(), UpstrokeError> {
         self.assert_publishable_pausing(&mut NoHooks, refname)
     }
@@ -170,7 +178,8 @@ impl WorkspaceManager {
     ///
     /// # Errors
     ///
-    /// [`Refusal::SymbolicRef`], or a Git error.
+    /// [`Refusal::SymbolicRef`], or a Git error. A ref name outside `refs/`
+    /// returns `UpstrokeError::Refused` before Git is consulted.
     pub fn direct_ref_target(&self, refname: &str) -> Result<Option<String>, UpstrokeError> {
         self.refuse_symbolic(refname)?;
         let output = self.git(
@@ -266,8 +275,13 @@ impl WorkspaceManager {
             .collect())
     }
 
-    /// Refuse a symbolic ref without touching it.
+    /// Refuse a name outside `refs/`, or one Git reports as a symbolic ref, without touching it.
     fn refuse_symbolic(&self, refname: &str) -> Result<(), UpstrokeError> {
+        if !refname.starts_with("refs/") {
+            return Err(UpstrokeError::Refused {
+                message: format!("ref name `{refname}` must begin with `refs/`"),
+            });
+        }
         let output = self.git(
             &self.base,
             &[
@@ -287,7 +301,8 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// `RUN_REF_ROOT/<run-id>/`: the prefix every ref of this run lives under.
+    /// Run-namespace prefix `RUN_REF_ROOT/<run-id>/`. The integration branch uses
+    /// `refs/heads/upstroke/run-<run-id>`.
     fn run_ref_namespace(&self) -> String {
         format!("{RUN_REF_ROOT}/{}/", self.run_id)
     }
@@ -318,15 +333,10 @@ impl WorkspaceManager {
     ///    while that lease is held, and this coordinator's own writes are
     ///    waited on. On Windows the coordinator's ambient kill-on-close job
     ///    ends its children with it (INV-18).
-    /// 2. **The ref is the run's own.** The two integration sites write the
-    ///    ref `run_started` recorded as the run's integration ref, which
-    ///    `DESIGN.md` §26 treats as the run's: a head the log did not put
-    ///    there is foreign integration state and is refused, never adopted.
-    ///    Every other Ref site writes under the run's namespace,
-    ///    `RUN_REF_ROOT/<run-id>/`, which nothing but this engine writes
-    ///    (`refuse_unexpected_refs`), and a name offered to one of those sites
-    ///    from outside it is left exactly as it was before this function
-    ///    existed, Git refusing on it as before.
+    /// 2. **The name fits the run.** It has the exact run namespace prefix, `RUN_REF_ROOT/<run-id>/`,
+    ///    and no remaining component is empty, starts with a dot or contains a backslash; or an
+    ///    integration create or compare-and-swap site uses the exact generated integration branch,
+    ///    `refs/heads/upstroke/run-<run-id>`. For any other name the lock is left where it is.
     /// 3. **The ref is not in `packed-refs`.** `git pack-refs --prune` is the
     ///    one Git command that takes another ref's lock: it packs, commits the
     ///    packed file, and only then locks each loose ref it deletes. A ref
@@ -355,19 +365,25 @@ impl WorkspaceManager {
         refname: &str,
         new: Option<&str>,
     ) -> Result<Option<PathBuf>, UpstrokeError> {
+        let namespace = self.run_ref_namespace();
+        let own = refname.strip_prefix(&namespace).is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains('\\'))
+        });
+        let integration = matches!(
+            site,
+            RefSite::CreateIntegration | RefSite::CompareAndSwapIntegration
+        );
+        let branch = format!("refs/heads/upstroke/run-{}", self.run_id);
+        if !(own || (integration && refname == branch)) {
+            return Ok(None);
+        }
         let lock = self.ref_lock_path(refname);
         let content = match read_prefix(&lock, REF_LOCK_READ_BOUND) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(UpstrokeError::Io { path: lock, source }),
         };
-        let integration = matches!(
-            site,
-            RefSite::CreateIntegration | RefSite::CompareAndSwapIntegration
-        );
-        if !integration && !refname.starts_with(&self.run_ref_namespace()) {
-            return Ok(None);
-        }
         let named = content.strip_suffix(b"\n").unwrap_or(&content);
         let ours = named.is_empty() || new.is_some_and(|new| new.as_bytes() == named);
         if !ours {

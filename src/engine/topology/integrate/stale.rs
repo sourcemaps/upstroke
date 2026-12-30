@@ -37,7 +37,7 @@ enum Picked {
     Clean { proposal: CommitSha },
     Conflict { paths: PathSet },
     Empty,
-    Unclassified { detail: String },
+    Unclassified { error: UpstrokeError },
 }
 
 pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
@@ -57,18 +57,19 @@ pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
         &staging,
         candidate.commit_sha.as_str(),
     );
-    let classified = match &picked {
+    let classified = match picked {
         Ok(proposal) => Picked::Clean {
-            proposal: CommitSha(proposal.clone()),
+            proposal: CommitSha(proposal),
         },
-        Err(_) => match manager.proposal_state_pausing(
+        Err(error) => match manager.proposal_state_pausing(
             journal.hooks().effects(),
             &staging,
             head.as_str(),
+            candidate.commit_sha.as_str(),
         )? {
             ProposalState::Conflict { paths } => Picked::Conflict { paths },
             ProposalState::Empty => Picked::Empty,
-            ProposalState::Unclassified { detail } => Picked::Unclassified { detail },
+            ProposalState::Unclassified { .. } => Picked::Unclassified { error },
         },
     };
 
@@ -100,7 +101,7 @@ pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
             request,
             &staging,
             &head,
-            &head.clone(),
+            &head,
             None,
             VerificationBasis::AlreadyPresent,
             PreparedDisposition::AlreadyPresent,
@@ -110,8 +111,10 @@ pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
                 journal.fold(),
                 journal.ids(),
                 candidate,
-                head.clone(),
+                head,
                 request.sequence,
+                // Two owners: the disposition records the conflict's paths and the repair's lease
+                // takes them.
                 RejectionDisposition::Conflict {
                     paths: paths.clone(),
                 },
@@ -126,15 +129,9 @@ pub(super) fn integrate_stale<J: IntegrationJournal + Verification>(
             reclaim_staging(journal, manager, &staging, None)?;
             Ok(Terminal::Rejected { sequence, key })
         }
-        Picked::Unclassified { detail } => {
+        Picked::Unclassified { error } => {
             reclaim_staging(journal, manager, &staging, None)?;
-            Err(picked.err().unwrap_or_else(|| {
-                refused(&format!(
-                    "the proposal cherry-pick of candidate {} left an unclassifiable staging \
-                     state: {detail}",
-                    candidate.commit_sha
-                ))
-            }))
+            Err(error)
         }
     }
 }

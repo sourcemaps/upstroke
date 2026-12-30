@@ -19,6 +19,10 @@ use super::{
     consult, funnel, point,
 };
 
+/// Stands outside the pick: `no_sampled_funnel_builds_its_argv_from_a_literal` counts the literals
+/// there.
+const PICKED: &str = "the `commit` of `proposal_cherry_pick`";
+
 impl WorkspaceManager {
     // -----------------------------------------------------------------------
     // Object creation funnels and sampled Git argv constants (R9 / R10 / R27)
@@ -480,7 +484,10 @@ impl WorkspaceManager {
     ///
     /// The containment refusals or a Git error, which is
     /// [`UpstrokeError::RegistryRefused`] instead while the slot's worktree
-    /// registration is not whole ([`Self::refused_if_pruned`]).
+    /// registration is not whole ([`Self::refused_if_pruned`]). After the
+    /// registry and slot-name checks, `commit` must be one full, nonzero
+    /// hexadecimal object ID in the repository's storage format. Other spellings
+    /// return [`UpstrokeError::Refused`].
     pub fn proposal_cherry_pick(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -489,6 +496,8 @@ impl WorkspaceManager {
     ) -> Result<String, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        self.refuse_unless_object_ids(&[(PICKED, commit)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::ProposalCherryPick),
@@ -596,7 +605,10 @@ impl WorkspaceManager {
     /// after the pick, Git reads the already-present change as a clean one and
     /// an empty head's change as an empty one (executed on Git 2.43.0 and
     /// 2.55.0), so the observation is checked as it is returned
-    /// ([`Self::answered_whole`]).
+    /// ([`Self::answered_whole`]). After the registry and slot-name checks and
+    /// before the slot is reset, `commit` must be one full, nonzero hexadecimal
+    /// object ID in the repository's storage format. Other spellings return
+    /// [`UpstrokeError::Refused`].
     pub fn repair_materialize(
         &self,
         hooks: &mut dyn EffectHooks,
@@ -605,6 +617,8 @@ impl WorkspaceManager {
     ) -> Result<Materialized, UpstrokeError> {
         self.revalidate_pausing(hooks)?;
         let path = self.slot_target(slot)?;
+        self.refuse_unless_object_ids(&[("the `commit` of `repair_materialize`", commit)])
+            .map_err(|error| self.refused_if_pruned(&path, error))?;
         let observed = funnel(
             hooks,
             EffectSiteId::Object(ObjectSite::RepairMaterialize),

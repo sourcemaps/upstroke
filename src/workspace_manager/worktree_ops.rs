@@ -24,6 +24,19 @@ use super::{
     funnel, funnel_lending, remove_tree_once_handles_close, tolerant_registry_access,
 };
 
+/// Refuses a checkout argument that Git could read as an option. `-` alone is no option.
+fn refuse_an_option(commit: &str) -> Result<(), UpstrokeError> {
+    if commit.len() > 1 && commit.starts_with('-') {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "checkout argument `{commit}` begins with `-`. Of such arguments, only `-` alone \
+                 passes this check"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl WorkspaceManager {
     /// See [`Self::CANDIDATE_STAGE_ARGV`]. Takes the path and the commit.
     pub(crate) const WORKTREE_ADD_ARGV: [&str; 4] = ["worktree", "add", "--detach", "--quiet"];
@@ -63,12 +76,17 @@ impl WorkspaceManager {
     /// [`UpstrokeError::Io`] for intent metadata errors other than `NotFound`,
     /// a Git error for a destination that could not be made or was not an empty
     /// directory, or [`UpstrokeError::RegistryRefused`].
+    ///
+    /// Worktree add accepts Git's `-` shorthand for the previous checkout.
+    /// Upstroke refuses other dash-leading arguments with
+    /// [`UpstrokeError::Refused`] before checking the slot or its intent.
     pub fn add_worktree(
         &self,
         hooks: &mut dyn EffectHooks,
         slot: &Slot,
         commit: &str,
     ) -> Result<PathBuf, UpstrokeError> {
+        refuse_an_option(commit)?;
         let path = self.slot_target(slot)?;
         #[cfg(windows)]
         refuse_git_dir_over_budget(&path, crate::runner::host::GitdirRule::Windows)?;

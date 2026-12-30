@@ -257,6 +257,16 @@ pub fn owed_for(
         }
     }
 
+    // The first-line digest does not authenticate later events.
+    if prepared.candidate.candidate_ref != names.candidate_ref {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "task `{key}` generation `{}` records candidate ref `{}`. Expected `{}`",
+                generation.id.0, prepared.candidate.candidate_ref.0, names.candidate_ref.0
+            ),
+        });
+    }
+
     let unfinished = generation.class == GenerationClass::Promoting || pin.is_some();
     Ok(CandidateRecovery {
         promotion: unfinished.then(|| PromotingCandidate {

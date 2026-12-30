@@ -88,7 +88,10 @@ pub(super) fn gate_summary(gate: &ShellGate) -> GateSummary {
 pub(super) fn confirm_unchanged(
     validate_opts: &ValidateOptions,
     captured: &CapturedInputs,
+    worktree_git_dir: &Path,
 ) -> Result<(), UpstrokeError> {
+    let lease = crate::rundir::worktree_lock_file(worktree_git_dir);
+    refuse_the_lease_among(&captured.paths(), &lease, found_by_opening)?;
     if CapturedInputs::capture(validate_opts) == *captured {
         return Ok(());
     }
@@ -104,6 +107,72 @@ pub(super) fn confirm_unchanged(
                 .join(", ")
         ),
     })
+}
+
+/// Compares each input with the worktree lease using `find`. Returns a lease lookup error, and
+/// refuses a match or an input lookup error that [`permitted`] does not name.
+pub(super) fn refuse_the_lease_among<T: PartialEq>(
+    inputs: &[PathBuf],
+    lease: &Path,
+    find: impl Fn(&Path) -> std::io::Result<T>,
+) -> Result<(), UpstrokeError> {
+    let held = find(lease).map_err(|source| UpstrokeError::Io {
+        path: lease.to_path_buf(),
+        source,
+    })?;
+    for input in inputs {
+        let message = match find(input) {
+            Ok(found) if found == held => format!(
+                "input `{}` matches the worktree lease at `{}` under this platform's comparison. \
+                 On Unix, reading it can release the lock this command holds. The input and lease \
+                 must compare as distinct on this platform. This command started no worker and \
+                 made no run folder",
+                input.display(),
+                lease.display()
+            ),
+            Err(error) if !permitted(&error) => format!(
+                "could not compare `{}` with the worktree lease at `{}` ({error})",
+                input.display(),
+                lease.display()
+            ),
+            Ok(_) | Err(_) => continue,
+        };
+        return Err(UpstrokeError::Refused { message });
+    }
+    Ok(())
+}
+
+/// Whether the input check permits this lookup error. Closing another descriptor for the same file can
+/// release a POSIX process-owned lock.
+#[cfg(unix)]
+fn permitted(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    let kind = error.kind();
+    // Rust 1.85 has the last two kinds but doesn't let a program name them.
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(libc::EILSEQ)
+        || ["FilesystemLoop", "InvalidFilename"].contains(&format!("{kind:?}").as_str())
+}
+
+/// Windows permits all input lookup errors.
+#[cfg(not(unix))]
+fn permitted(_: &std::io::Error) -> bool {
+    true
+}
+
+/// Looks up the file's device and inode.
+#[cfg(unix)]
+fn found_by_opening(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).map(|found| (found.dev(), found.ino()))
+}
+
+/// Looks up the canonical pathname.
+#[cfg(not(unix))]
+fn found_by_opening(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 pub(in crate::engine::topology) fn frozen_inputs(

@@ -158,6 +158,18 @@ pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
         home_root.display()
     );
 
+    // Removed as a witness: a resume that locks the run makes this file again.
+    let lock = rundir::public_dir(&repo, &report.run_id).join("run.lock");
+    fs_remove_file(&lock).expect("the lock file the finished run left");
+    let stands = || {
+        (
+            snapshot_under(&repo, true, "the checkout"),
+            private_snapshot(&private),
+            every_ref(&repo),
+        )
+    };
+    let before = stands();
+
     let mut again = resume_options(&repo, &report.run_id);
     again.private_root = None;
     for (name, refused) in [
@@ -183,6 +195,26 @@ pub(super) fn run_a_schema_4_run_recorded_outside_todays_home_is_not_resumed() {
             "`engine::{name}`: the folder is refused before the run is read: {message}"
         );
     }
+
+    let after = stands();
+    let mut moved = moved_entries(&before.0, &after.0);
+    moved.extend(moved_entries(&before.1, &after.1));
+    assert!(
+        moved.is_empty(),
+        "a resume got past the comparison: {moved:?}"
+    );
+    assert_eq!(after.2, before.2, "the refs moved");
+    // Loading the invalid TOML first would report a configuration error.
+    let settings = repo.join("upstroke.toml");
+    fs_write(&settings, "this is not TOML\n").expect("settings nobody can use");
+    let refused = resume(&again)
+        .expect_err("another folder is refused")
+        .to_string();
+    assert!(
+        refused.contains("A resume goes on only in the folder today's home folder gives."),
+        "the settings were read first: {refused}"
+    );
+    fs_remove_file(&settings).expect("the settings, removed");
 
     again.private_root = Some(private);
     let refused = resume(&again).expect_err("a finished run has nothing to continue");

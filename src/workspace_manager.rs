@@ -931,6 +931,45 @@ impl WorkspaceManager {
         })?;
         Ok(text.trim().to_owned())
     }
+
+    /// Checks hexadecimal spelling and rejects zero before asking Git for the storage format of the
+    /// manager's own repository. Then checks the operand widths. Each operand comes with the words
+    /// its refusal names it by.
+    fn refuse_unless_object_ids(&self, operands: &[(&str, &str)]) -> Result<(), UpstrokeError> {
+        let refused = |role: &str, value: &str, why: &str| UpstrokeError::Refused {
+            message: format!("refusing `{value}` as {role}: {why}"),
+        };
+        for (role, value) in operands {
+            if !is_object_id(value) {
+                let why = "it is not a full hexadecimal object id";
+                return Err(refused(role, value, why));
+            }
+            if is_null_object_id(value) {
+                let why = "it is the null object id, which names no object";
+                return Err(refused(role, value, why));
+            }
+        }
+        let format = self.git_line(&self.base, &["rev-parse", "--show-object-format=storage"])?;
+        let width = match format.as_str() {
+            "sha1" => 40,
+            "sha256" => 64,
+            _ => {
+                return Err(UpstrokeError::Git {
+                    message: format!(
+                        "Git did not report `sha1` or `sha256` for `{}` (reported `{format}`)",
+                        self.base.display()
+                    ),
+                });
+            }
+        };
+        match operands.iter().find(|(_, value)| value.len() != width) {
+            Some((role, value)) => {
+                let why = "its length does not match the repository's storage format";
+                Err(refused(role, value, why))
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
