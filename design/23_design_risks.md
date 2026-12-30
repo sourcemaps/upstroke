@@ -17,9 +17,9 @@ consequences that other documents rely on:
 - **An org-shared pool cannot be estimated from one seat.** Every §13 source except provider
   endpoints is local to the seat, so against an org-level pool each instance estimates a
   shared resource from a fraction of the evidence. `Remaining::AtMost` stays correct but
-  degrades toward vacuous; the planned answer, not built yet, is a pool flag — an org-shared pool returns
-  `Unknown` with a note naming why — not a better estimator. Provider endpoints are the
-  only org-level signal and remain a hint, never a floor.
+  degrades toward vacuous; the planned answer, not built yet, is a pool flag — an org-shared
+  pool returns `Unknown` with a note naming why — not a better estimator. Provider endpoints
+  are the only org-level signal and remain a hint, never a floor.
 - **Two features already serve a team without being built for it.** Repo-level
   `upstroke.toml` is policy distribution (a required second opinion on `src/auth/**` is
   committed to git and reviewable in a PR), and `reserve` reads as headroom for colleagues
@@ -33,13 +33,13 @@ consequences that other documents rely on:
   `fix`, spike → `design`, acceptance criteria → `acceptance`, component → `path_hints`,
   blocked-by → `depends_on`), so backlog import is translation, not authoring: an importer
   under §9's posture, never HTTP of our own. Writeback is a `Notifier` over the event log.
-  Refinement is to be measured by two numbers. **Question volume** counts
-  `question_raised` per story: a badly refined story parks on a recorded question naming
-  what refinement failed to settle. **Conviction rate** is the share of those questions
-  ruled `design_defect`, each citing the checklist item refinement skipped (§5). None of
-  this is built: not the import, not the writeback, not the two numbers. A
-  discovery is not a demerit (`48f2af7a:reviews/2026-09-14-o3-attribution-record.md`), so
-  the rate cannot be gamed by punishing it.
+  Refinement is to be measured by two numbers. **Question volume** counts the questions a
+  run opened per story: a badly refined story parks on a recorded question naming what
+  refinement failed to settle. **Conviction rate** is the share of those questions ruled
+  `design_defect`, each citing the checklist item or precedent refinement skipped (§5). None
+  of this is built: not the import, not the writeback, not the two numbers. A discovery is
+  not a demerit (`48f2af7a:reviews/2026-09-14-o3-attribution-record.md`), so the rate cannot
+  be gamed by punishing it.
 - **Sequencing.** Prove the loop unattended (§21's acceptance run), use it on real work
   until it would survive a stranger's scrutiny, then build what real teams ask for. One
   cheap early check: confirm against real enterprise terms whether agent CLIs may run under
