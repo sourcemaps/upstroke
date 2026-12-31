@@ -188,17 +188,17 @@ Other open findings, as facts and not as causes:
   records that `measure_budget` includes the launch delay in the budget the kill ladder is cut
   from, while each sample's clock starts after the spawn.
 - `CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES`
-  (`findings/P1_liveness_202609031117_intermittent-kill-settle-and-residue-failures.md:37-48`)
+  (`9bdb7b74:findings/P1_liveness_202609031117_intermittent-kill-settle-and-residue-failures.md:37-48`)
   lists this test among four kill samplers that it records as not members of it.
 - `PR249-KILL-SAMPLER-WINDOWS-WRAPPER`
-  (`findings/P2_correctness_202609090020_pr5s-census-sampler-kills-gits-launcher-on-windows.md:70-72`)
+  (`9bdb7b74:findings/P2_correctness_202609090020_pr5s-census-sampler-kills-gits-launcher-on-windows.md:70-72`)
   records this test failing on a Windows guest, in its `Worktree.Add` sample.
 - `CI-FLAKE-WINDOWS-SAMPLER-FSCK-TORN-REFLOG`
   (`c1931863:findings/P3_correctness_202611212300_the-kill-sampler-refused-a-torn-reflog-on-hosted-windows.md:14-24`)
   records this test failing on a hosted Windows runner at its refusals assertion, after `fsck`
   reported an invalid reflog entry.
 - `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL`
-  (`findings/P2_correctness_202609131201_the-recover-sampler-cold-probe-sibling.md:42-46`) records
+  (`9bdb7b74:findings/P2_correctness_202609131201_the-recover-sampler-cold-probe-sibling.md:42-46`) records
   the recovery sampler, a different test in a different module, and names this test beside it.
 - `CI-FLAKE-CHERRY-PICK-SAMPLER-NO-PICK-UNDER-WAY`
   (`c1931863:findings/P3_correctness_202611120400_the-cherry-pick-sampler-interrupted-no-pick-under-way-on-macos.md:18-49`)

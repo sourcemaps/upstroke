@@ -13,7 +13,7 @@ guard: lab#3 or its successor — the owner of findings-sweep-schedule.py
 
 ## Failure sequence
 
-**The site is `~/findings-sweep/findings-sweep-schedule.py`, which is not in this repository**, so this row carries no `location:` — the same shape as `PR5D-TOOLBOX-DISCARDS-CLIPPY-OUTPUT`, and recorded in `~/findings-sweep/TRIAGE-NOTES.md` for the same reason. It is filed here because this directory is what the sweep's owner reads.
+**The site is `~/findings-sweep/findings-sweep-schedule.py`, which is not in this repository**, so this row carries no `location:` — the same shape as `PR5D-TOOLBOX-DISCARDS-CLIPPY-OUTPUT` (closed: `9bdb7b74:findings/P2_correctness_202608260903_the-build-wrapper-discards-every-diagnostic.md`), and recorded in `~/findings-sweep/TRIAGE-NOTES.md` for the same reason. It is filed here because this directory is what the sweep's owner reads.
 
 The handoff tells an implementer who discovers a further required module to **stop and widen the reservation before writing**, as a one-line frontmatter commit. That instruction does not stop the collision it is written to stop.
 
