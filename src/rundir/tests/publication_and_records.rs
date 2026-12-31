@@ -981,6 +981,146 @@ fn a_report_staging_record_failure_stops_before_directory_creation() {
         );
     }
 }
+/// `RunDir.WriteQuestionPayload` checks the name where the file is written,
+/// not only where `interaction::write_question` makes it
+/// (`PR7-STD-QUESTION-PAYLOAD-COMPONENT`). Each name here is one
+/// `util::filename_component` would change: it climbs out of the questions
+/// directory, descends into a directory inside it, is absolute, is only dots,
+/// is empty, holds a character outside the set, or is too long. Each is
+/// refused as `Refused`, quoting the name, before the funnel reaches its site,
+/// and nothing appears anywhere in the scratch tree.
+///
+/// Every outcome is collected before any is asserted, so a name that is
+/// accepted cannot hide another that is accepted too.
+#[test]
+fn a_question_payload_name_that_is_not_one_plain_component_is_refused_and_writes_nothing() {
+    let tree = scratch("question-payload-refused-names");
+    let root = tree.path();
+    let questions = root.join("questions");
+    create_dir(&questions.join("nested")).expect("the questions directory and its subdirectory");
+    let names = [
+        "../escaped".to_owned(),
+        "nested/inside".to_owned(),
+        root.join("absolute").to_string_lossy().into_owned(),
+        "..".to_owned(),
+        ".".to_owned(),
+        String::new(),
+        "a b".to_owned(),
+        "a".repeat(65),
+    ];
+    let before = relative_paths_under(root);
+    let outcomes: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let mut hooks = HarnessHooks::default();
+            let payload = serde_json::json!({ "name": name });
+            let result = write_question_payload(&questions, name, &payload, &mut hooks);
+            let seen = {
+                let harness = hooks
+                    .harness()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (harness.coverage().to_vec(), harness.reached().to_vec())
+            };
+            (name, result, seen)
+        })
+        .collect();
+    let accepted: Vec<&String> = outcomes
+        .iter()
+        .filter(|(_, result, _)| result.is_ok())
+        .map(|(name, _, _)| *name)
+        .collect();
+    assert_eq!(
+        accepted,
+        Vec::<&String>::new(),
+        "no name that is not one plain component is accepted for a question payload"
+    );
+    for (name, result, (observed, reached)) in &outcomes {
+        let quoted = format!("{name:?}");
+        match result {
+            Err(UpstrokeError::Refused { message }) => assert!(
+                message.contains(&quoted),
+                "{quoted}: the refusal quotes the name it refused: {message}"
+            ),
+            other => panic!("{quoted}: refused with `UpstrokeError::Refused`, not {other:?}"),
+        }
+        assert!(
+            observed.is_empty() && reached.is_empty(),
+            "{quoted}: refused before the funnel reached any site: {observed:?} {reached:?}"
+        );
+    }
+    assert_eq!(
+        relative_paths_under(root),
+        before,
+        "no file or directory appeared anywhere in the tree for any of {names:?}"
+    );
+}
+/// The other side of the refusal: every name `util::filename_component`
+/// makes is still accepted, and the file lands at `{name}.json` under the
+/// questions directory holding the payload written. Two of these raw ids
+/// make the same name, so each write carries its own payload, and a file
+/// an earlier name left cannot answer for a later one.
+#[test]
+fn every_name_filename_component_makes_is_accepted_for_a_question_payload() {
+    let tree = scratch("question-payload-accepted-names");
+    let root = tree.path();
+    let questions = root.join("questions");
+    create_dir(&questions).expect("the questions directory");
+    let long = "b".repeat(80);
+    for raw in ["q-1", "lint fast", "..", "", long.as_str(), "a/b"] {
+        let name = util::filename_component(raw);
+        let payload = serde_json::json!({ "raw": raw, "name": name });
+        let mut hooks = HarnessHooks::default();
+        write_question_payload(&questions, &name, &payload, &mut hooks).unwrap_or_else(|error| {
+            panic!("{raw:?} made {name:?}, which is accepted for a question payload: {error}")
+        });
+        let site = EffectSiteId::RunDir(RunDirSite::WriteQuestionPayload);
+        assert!(
+            {
+                let harness = hooks
+                    .harness()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                harness.observed(site, HookPhase::Before)
+                    && harness.observed(site, HookPhase::After)
+            },
+            "{raw:?} made {name:?}: the write went through `{site}`"
+        );
+        let path = questions.join(format!("{name}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{raw:?} made {name:?}: {}: {error}", path.display()));
+        let read: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("{raw:?} made {name:?}: parsed: {error}"));
+        assert_eq!(
+            read,
+            payload,
+            "{raw:?} made {name:?}: {} holds the payload written for it",
+            path.display()
+        );
+    }
+}
+/// Every file and directory below `root`, as paths relative to it, sorted.
+/// A directory is listed as well as descended into, so a directory that
+/// appears is a difference, not only a file.
+fn relative_paths_under(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries =
+            fs::read_dir(&dir).unwrap_or_else(|error| panic!("listing {}: {error}", dir.display()));
+        for entry in entries {
+            let entry =
+                entry.unwrap_or_else(|error| panic!("an entry of {}: {error}", dir.display()));
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(path.clone());
+            }
+            out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
 /// Whether `path` is a staged report of this protocol's: `report.json`
 /// inside a staging directory of this round's shape directly under `public`.
 pub(super) fn is_staged_report(path: &Path, public: &Path) -> bool {
