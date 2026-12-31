@@ -93,6 +93,8 @@ h1 br{display:none}
 section{padding:4rem 0;border-top:1px solid var(--line)}
 section:first-of-type{border-top:0}
 section>h2{margin-bottom:1.75rem;max-width:20em}
+.ended{background:var(--stop-bg);color:var(--ink);border-bottom:3px solid var(--stop);padding:1.125rem 0}
+.ended p{max-width:62rem;margin:0}
 .lead{max-width:46rem;margin-bottom:1.75rem}
 .split{display:grid;gap:2rem 4rem}
 .split>*{min-width:0}
@@ -240,6 +242,9 @@ body>footer p{margin:0 auto 0 0}
 <a class="skip" href="#main">Skip to the text</a>
 
 <main id="main">
+<div class="ended"><div class="page">
+  <p><strong>Upstroke is paused and has known security problems that aren’t fixed.</strong> Use it only on repositories and plans that you trust completely; that includes starting, resuming or answering a run in a checkout that came from someone else. By default, agents and checks run with your user’s rights, and you can’t count on any sandbox or container to hold them back. Keep Upstroke’s settings folder writable only by you. Don’t keep the only copy of anything in a checkout while a run works there: the clean-up throws uncommitted files away.</p>
+</div></div>
 <div class="top">
 <div class="page">
 <header>
@@ -257,8 +262,7 @@ body>footer p{margin:0 auto 0 0}
     <h1><span class="hide">Nothing passes on the agent’s word.</span><span aria-hidden="true"><svg viewBox="-12 -48 713.5 194" style="width:5.1370000000000005em"><path d="M0 89V-29L78 89V-29"/><path d="M40 9a40 40 0 1 1-.01 0Z" transform="translate(119.5)"/><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48" transform="translate(234.5)"/><path d="M0 -35V89M0 47A38 38 0 0 1 76 47V89" transform="translate(324)"/><path d="M0 9V89M0 -26v.01" transform="translate(446)"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(492)"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V94A38 38 0 0 1 42 132H16" transform="translate(609.5)"/></svg> <svg viewBox="-12 -48 619.5 194" style="width:4.46em"><path d="M0 9V132M40 9a40 40 0 1 1-.01 0Z"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V89" transform="translate(117)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(236.5)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(329.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(422.5)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(537.5)"/></svg> <br><svg viewBox="-12 -48 221.5 194" style="width:1.595em"><path d="M40 9a40 40 0 1 1-.01 0Z"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(121.5)"/></svg> <svg viewBox="-12 -48 311 194" style="width:2.239em"><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48"/><path d="M0 -35V89M0 47A38 38 0 0 1 76 47V89" transform="translate(89.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(207)"/></svg> <svg viewBox="-12 -48 662 194" style="width:4.766em"><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V89"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 9V94A38 38 0 0 1 42 132H16" transform="translate(121.5)"/><path d="M0 49H80A40 40 0 1 0 66 79.4" transform="translate(243)"/><path d="M0 9V89M0 47A38 38 0 0 1 76 47V89" transform="translate(364.5)"/><path d="M18 -21V61A28 28 0 0 0 46 89H50M-6 9H48" transform="translate(480)"/><path d="M4 -35L0 -12" transform="translate(549)"/><path d="M2 89H38A20.3 20.3 0 0 0 48.2 51.1L17 43.6A17.6 17.6 0 0 1 21.6 9H54" transform="translate(580)"/></svg> <svg viewBox="-12 -48 496.5 194" style="width:3.575em"><path d="M0 9V59A30 30 0 0 0 60 59V9M60 59A30 30 0 0 0 120 59V9"/><path d="M40 9a40 40 0 1 1-.01 0Z" transform="translate(160.5)"/><path d="M0 9V89M0 47A38 38 0 0 1 38 9H42" transform="translate(282)"/><path d="M40 9a40 40 0 1 1-.01 0ZM80 -35V89" transform="translate(353)"/><path d="M0 87v.01" transform="translate(472.5)"/></svg></span></h1>
     <p>upstroke is a command-line tool for people who already use Claude Code, Codex, GitHub Copilot or Antigravity. You write the plan. An agent does each task, and then your build, your tests and, by default, a model’s review decide.</p>
     <div class="go">
-      <a class="button" href="#install">Install it</a>
-      <a href="https://github.com/sourcemaps/upstroke">Read the code on GitHub</a>
+      <a class="button" href="https://github.com/sourcemaps/upstroke">Read the code on GitHub</a>
     </div>
   </div>
     <svg class="run wide" viewBox="0 0 1216 684" aria-hidden="true" focusable="false">
@@ -474,8 +478,8 @@ body>footer p{margin:0 auto 0 0}
 </section>
 
 <section id="install">
-  <h2>Install it and try a plan</h2>
-  <p class="lead">These steps install <code>master</code>, where v0.2 is in progress. <strong>v0.2 is not released.</strong> The only tagged release is <code>v0.1.0</code>, and much of this page does not hold for it. The <a href="#versions">version table</a> shows the differences.</p>
+  <h2>How it is installed and used</h2>
+  <p class="lead">These steps install <code>master</code>, where v0.2 is unfinished. <strong>v0.2 is not released, and development is paused.</strong> The only tagged release is <code>v0.1.0</code>, and much of this page does not hold for it. The <a href="#versions">version table</a> shows the differences.</p>
   <div class="split">
     <dl class="commands">
       <div><dt><code>cargo install --locked --path .</code></dt><dd>Run this in a checkout of <a href="https://github.com/sourcemaps/upstroke"><code>master</code></a>. It builds <code>upstroke</code> into Cargo’s <code>bin</code> directory, which must be on your <code>PATH</code>.</dd></div>
@@ -525,7 +529,7 @@ review = { cross_family = false }</code></pre></li>
         <li>A pass is not proof. Two runs of one task with identical settings ended differently: review rejected one, and the other stopped to ask a question. This is recorded in <a href="https://github.com/sourcemaps/upstroke/blob/master/design/23_design_risks.md">section 23.2 of the design</a>.</li>
         <li>The reviewer is not always a different model. The switch to another family does not happen if you set <code>cross_family = false</code>, and then a model can review its own work, with a warning. upstroke also cannot tell when two tools offer the same model under names it does not know.</li>
         <li>It does not repair a bad plan.</li>
-        <li>It is for repositories and plans you trust. Build and test commands run the agent’s code under your own account. For anything else, use a separate account or a virtual machine. <a href="https://github.com/sourcemaps/upstroke/blob/master/design/20_design_safety_and_permissions.md">Read the safety notes</a>.</li>
+        <li>It is for repositories and plans you trust. Build and test commands run the agent’s code under your own account. A separate account or a virtual machine can limit the damage, but it does not make anything else safe. <a href="https://github.com/sourcemaps/upstroke/blob/master/design/20_design_safety_and_permissions.md">Read the safety notes</a>.</li>
       </ul>
     </div>
     <div>
@@ -539,9 +543,9 @@ review = { cross_family = false }</code></pre></li>
     <div>
       <h3>Where it stands</h3>
       <ul>
-        <li><code>v0.1.0</code> is the only tagged release. v0.2 is in progress on <code>master</code>. <a href="#versions">Compare them</a>.</li>
+        <li><code>v0.1.0</code> is the only tagged release. Development is paused since 31 December 2026, with v0.2 unfinished on <code>master</code>. <a href="#versions">Compare them</a>.</li>
         <li>The runs shown here are from 10 August 2026, before the worktrees were added.</li>
-        <li>Bug reports and questions are welcome as <a href="https://github.com/sourcemaps/upstroke/issues">issues</a>. Outside code contributions are not being accepted at present.</li>
+        <li>Bug reports and questions are welcome as <a href="https://github.com/sourcemaps/upstroke/issues">issues</a>, but answers can take long while development is paused. Outside code contributions are not being accepted at present.</li>
       </ul>
     </div>
   </div>
