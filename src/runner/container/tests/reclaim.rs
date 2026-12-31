@@ -897,7 +897,7 @@ fn a_release_whose_cleanup_fails_still_attempts_every_remaining_step() {
             ContainerSite::Remove => (true, false, false),
             ContainerSite::UnmountGitView => (false, true, true),
             ContainerSite::RemoveIntent => (false, false, true),
-            _ => unreachable!("only the four release steps are armed"),
+            _ => panic!("only the four release steps are armed"),
         };
         assert_eq!(
             (container_left, view_left, intent_left),

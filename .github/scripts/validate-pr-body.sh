@@ -125,7 +125,7 @@ else
     fi
     case "$provenance" in
       pre_existing|introduced_by_feature|fix_regression|undetermined) ;;
-      *) error "$id has unsupported provenance: $provenance" ;;
+      *) error "$id has unsupported provenance: $provenance (allowed: pre_existing, introduced_by_feature, fix_regression, undetermined)" ;;
     esac
     # The eight categories. The list is duplicated in .github/scripts/validate-pr-branch.sh, which
     # matches a fix-P*/ branch name against it, in scripts/lane.sh, which reads a P3 branch's
@@ -134,7 +134,7 @@ else
     # All four move together.
     case "$category" in
       correctness|crash-consistency|security-trust|portability|liveness|performance|compatibility|docs-contract) ;;
-      *) error "$id has unsupported category: $category" ;;
+      *) error "$id has unsupported category: $category (allowed: correctness, crash-consistency, security-trust, portability, liveness, performance, compatibility, docs-contract)" ;;
     esac
     if [[ -z "${columns[6]}" ]]; then
       error "$id must record a first-bad/prior ID or an em dash when history is indeterminate"
@@ -144,7 +144,7 @@ else
     fi
     case "$disposition" in
       fixed|rejected|deferred|accepted-risk) ;;
-      *) error "$id has unsupported disposition: $disposition" ;;
+      *) error "$id has unsupported disposition: $disposition (allowed: fixed, rejected, deferred, accepted-risk)" ;;
     esac
   done
 

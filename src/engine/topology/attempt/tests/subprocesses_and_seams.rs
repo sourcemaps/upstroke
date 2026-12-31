@@ -433,6 +433,10 @@ pub(super) fn run_review_seam_rows_helper() {
             "the driver's assessment finds no review-input failure: {:?}",
             assessed.failure
         );
+        #[expect(
+            clippy::mem_forget,
+            reason = "parent test inspects the scratch tree after this child exits"
+        )]
         std::mem::forget(run);
         return;
     }

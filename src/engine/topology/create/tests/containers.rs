@@ -353,7 +353,7 @@ fn container_probe_kill_child() {
     };
     let mut warnings = Vec::new();
     let _ = create_run(checked, request, &mut hooks, &mut warnings);
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 fn intents(

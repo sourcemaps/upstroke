@@ -834,7 +834,7 @@ pub fn effective_remaining(raw: f64, pool: &Pool) -> f64 {
 
 pub fn parse_duration(raw: &str) -> Option<Duration> {
     let text = raw.trim();
-    let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
+    let (digits, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
     let value: u64 = digits.trim().parse().ok()?;
     let seconds = match unit {
         "s" | "S" => 1,

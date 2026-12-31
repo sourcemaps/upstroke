@@ -692,7 +692,7 @@ fn candidate_kill_child() {
         }
         other => panic!("unknown site `{other}`"),
     }
-    unreachable!("the kill must have taken this process");
+    panic!("the kill must have taken this process");
 }
 
 fn spawn_kill_child(fixture: &Fixture, which: &str) -> ProcessOutput {

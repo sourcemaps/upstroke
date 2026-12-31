@@ -1199,7 +1199,9 @@ pub(crate) fn parse_bytes(path: &Path, bytes: &[u8]) -> Result<ParsedLines, Upst
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |position| position + 1);
-    let (committed_bytes, trailing) = bytes.split_at(committed_end);
+    let (committed_bytes, trailing) = bytes
+        .split_at_checked(committed_end)
+        .unwrap_or((bytes, &[]));
     let torn_tail_warning = (!trailing.is_empty()).then(|| {
         format!(
             "{}: dropped an incomplete final line ({} trailing byte(s)) — the shape an \

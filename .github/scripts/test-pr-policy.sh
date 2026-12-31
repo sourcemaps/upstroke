@@ -31,13 +31,38 @@ expect_fail() {
   fi
 }
 
+expect_fail_containing() {
+  local name="$1"
+  local body="$2"
+  local needle="$3"
+  local err=""
+  if err="$(printf '%s\n' "$body" | "$BASH" "$validator" "$title" 2>&1)"; then
+    echo "expected failure: $name" >&2
+    exit 1
+  fi
+  if [[ "$err" != *"$needle"* ]]; then
+    echo "expected failure '$name' stderr to contain '$needle', got: $err" >&2
+    exit 1
+  fi
+}
+
 valid_none="$prefix$header"$'\n'"$separator"$'\n'"$none_row"
 valid_finding="$prefix$header"$'\n'"$separator"$'\n'"$finding_row"
 expect_pass 'empty canonical ledger' "$valid_none"
 expect_pass 'fully classified finding' "$valid_finding"
 
-expect_fail 'hyphenated provenance alias' "${valid_finding/pre_existing/pre-existing}"
-expect_fail 'unsupported category alias' "${valid_finding/crash-consistency/test-reliability}"
+expect_fail_containing \
+  'hyphenated provenance alias' \
+  "${valid_finding/pre_existing/pre-existing}" \
+  'allowed: pre_existing, introduced_by_feature, fix_regression, undetermined'
+expect_fail_containing \
+  'unsupported category alias' \
+  "${valid_finding/crash-consistency/test-reliability}" \
+  'allowed: correctness, crash-consistency, security-trust, portability, liveness, performance, compatibility, docs-contract'
+expect_fail_containing \
+  'unsupported disposition alias' \
+  "${valid_finding/| fixed |/| resolved |}" \
+  'allowed: fixed, rejected, deferred, accepted-risk'
 expect_fail 'short reviewed SHA' "${valid_finding/0123456789abcdef0123456789abcdef01234567/01234567}"
 expect_fail 'missing failure sequence' "${valid_finding/crash after settlement -> replay loses decision -> old rung runs again/—}"
 expect_fail 'malformed ledger header' "${valid_finding/Failure sequence/Failure mode}"

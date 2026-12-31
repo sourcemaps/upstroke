@@ -846,8 +846,8 @@ impl AgentAdapter for FakeAdapter {
                          contradict the API contract\"], \"needs_human\": true}\n```"
                 }
                 ReviewBehavior::Unparseable => "Looks fine to me, ship it.",
-                ReviewBehavior::RateLimited => unreachable!("handled above"),
-                ReviewBehavior::SpawnError => unreachable!("handled during command build"),
+                ReviewBehavior::RateLimited => panic!("handled above"),
+                ReviewBehavior::SpawnError => panic!("handled during command build"),
             };
             return Ok(fake_outcome(
                 OutcomeStatus::Completed,

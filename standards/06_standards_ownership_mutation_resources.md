@@ -29,4 +29,4 @@ is being brought up to them file by file; `standards/SWEEP.md` records which fil
 and states the one activation rule for unswept files (the lines a change introduces or modifies,
 and any function whose body it modifies).
 
-Enforced by: review; `standards/SWEEP.md` for the transitional clause.
+Enforced by: `[lints.clippy] mem_forget = "deny"` in `Cargo.toml`; `production_rc_and_rwlock_are_frozen_to_reviewed_sites` in `src/effects/tests.rs`; review for `Arc`, `Mutex`, `clone()`, and `standards/SWEEP.md` for the transitional clause.

@@ -140,7 +140,7 @@ pub(super) fn resume_refuses_by_inspection_before_any_spawn_when_runtime_image_i
 
     impl RunnerPreflight for NeverRuns {
         fn certify(&self, _policy: &RunnerPolicy) -> Result<(), UpstrokeError> {
-            unreachable!("an inspection refusal precedes every spawn");
+            panic!("an inspection refusal precedes every spawn");
         }
     }
 

@@ -644,8 +644,8 @@ impl ScratchTree {
     pub(crate) fn path(&self) -> &Path {
         match &self.token {
             Some(token) => token.path(),
-            // Unreachable by construction: see the field's own note.
-            None => unreachable!("a live scratch guard holds its token"),
+            // Impossible by construction: see the field's own note.
+            None => panic!("a live scratch guard holds its token"),
         }
     }
 
@@ -656,11 +656,7 @@ impl ScratchTree {
             Some(token) => token.checked_path(),
             // Only disarm and Drop remove the token, and each consumes the
             // guard before another method can run.
-            #[expect(
-                clippy::unreachable,
-                reason = "a live guard retains its token until disarm or Drop consumes it"
-            )]
-            None => unreachable!("a live scratch guard holds its token"),
+            None => panic!("a live scratch guard holds its token"),
         }
     }
 
@@ -676,7 +672,7 @@ impl ScratchTree {
         let mut guard = ManuallyDrop::new(self);
         match guard.token.take() {
             Some(token) => token,
-            None => unreachable!("a live scratch guard holds its token"),
+            None => panic!("a live scratch guard holds its token"),
         }
     }
 

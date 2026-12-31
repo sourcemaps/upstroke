@@ -17,12 +17,11 @@ use crate::rundir;
 
 const EXPORT_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Jsonl,
     Csv,
     // The command picks this one for CSV when stdout is a terminal; `--format` does not offer it.
-    #[value(skip)]
     CsvOnTerminal,
 }
 
@@ -92,7 +91,8 @@ mod snapshot;
 
 use format::{ExportUsage, Review, bad_join, invalid, key_text, tier, validate_timestamp};
 use schema_3::{
-    RunContext, Settlement, SettlementKind, build_row, settlements, unique_chains, unique_tasks,
+    AttemptStart, RunContext, Settlement, SettlementKind, build_row, settlements, unique_chains,
+    unique_tasks,
 };
 use schema_4::schema_4_rows;
 use snapshot::{begin_snapshot, finish_snapshot};
@@ -246,7 +246,13 @@ pub fn load(repo_root: &Path, wanted: &str) -> Result<Loaded, UpstrokeError> {
                     done.ts,
                 )?;
             }
-            rows.push(build_row(&context, event, task_plan, chain, settlement)?);
+            let start = AttemptStart {
+                ts: &event.ts,
+                attempt: *attempt,
+                rung: *rung,
+                data,
+            };
+            rows.push(build_row(&context, start, task_plan, chain, settlement)?);
         }
         for key in settlements.keys() {
             if !seen_starts.contains(key) {
@@ -1048,18 +1054,6 @@ mod tests {
                 assert_eq!(&parsed, field, "{column}");
             }
         }
-    }
-
-    #[test]
-    fn the_format_option_offers_jsonl_and_csv_only() {
-        use clap::ValueEnum as _;
-
-        let offered = Format::value_variants()
-            .iter()
-            .filter_map(Format::to_possible_value)
-            .map(|value| value.get_name().to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(offered, ["jsonl", "csv"]);
     }
 
     #[test]

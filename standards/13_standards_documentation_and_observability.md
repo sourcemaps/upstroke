@@ -18,9 +18,10 @@ Per-module mirrored notes under `docs/internals/` MUST NOT return:
 architectural and contract documentation lives in `DESIGN.md` / `design/`.
 
 Process output is product surface. `println!` and `eprintln!` are denied (`clippy::print_stdout`,
-`print_stderr`) outside the named output modules — the CLI binary and the terminal interaction
-module — each of which carries a crate-level `#![expect]` stating its contract; examples carry the
-same expectation.
+`print_stderr`) outside the named output modules — the CLI binary (`src/main.rs`, crate-level
+`#![expect]` for both), the terminal interaction module (`src/interaction.rs`, module-level
+`#![expect]` for `print_stderr`), and examples (`examples/probe.rs`, crate-level `#![expect]` for
+`print_stdout`).
 
 A change to behaviour, configuration, events, persisted data, CLI output or a supported platform
 updates the design (`design/`) and any user documentation in the same pull request. A code comment

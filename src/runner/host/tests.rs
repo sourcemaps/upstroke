@@ -2747,7 +2747,7 @@ fn windows_ambient_coordinator_helper() {
         credential_profile: None,
     };
     let _ = runner.run_blocking(&request);
-    unreachable!("the coordinator helper was supposed to die at CreatedSuspended");
+    panic!("the coordinator helper was supposed to die at CreatedSuspended");
 }
 
 #[cfg(windows)]

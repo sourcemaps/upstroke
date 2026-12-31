@@ -30,7 +30,7 @@ use upstroke::capacity_serve::{self, ServeOptions, Unreached};
 use upstroke::connect;
 use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
-use upstroke::export::{self, Format as ExportFormat};
+use upstroke::export;
 use upstroke::interaction::{InteractionMode, RealSleeper};
 use upstroke::planner::prepare;
 use upstroke::skill;
@@ -168,8 +168,8 @@ enum Command {
         #[arg(help = "Run id, or any unambiguous prefix of one")]
         run_id: String,
         #[arg(help = "Output encoding (default: jsonl)")]
-        #[arg(long, value_enum, default_value_t = ExportFormat::Jsonl)]
-        format: ExportFormat,
+        #[arg(long, value_enum, default_value_t = CliExportFormat::Jsonl)]
+        format: CliExportFormat,
     },
     #[command(about = "Answer a question a run is parked on (§12)")]
     Answer {
@@ -574,6 +574,21 @@ enum SkillCommand {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliExportFormat {
+    Jsonl,
+    Csv,
+}
+
+impl CliExportFormat {
+    const fn chosen(self) -> export::Format {
+        match self {
+            Self::Jsonl => export::Format::Jsonl,
+            Self::Csv => export::Format::Csv,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1147,7 +1162,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let loaded = export::load(&repo_root, &run_id)?;
             print_export_warnings(&mut std::io::stderr(), &loaded.warnings)?;
-            let format = match format {
+            let format = match format.chosen() {
                 export::Format::Csv if std::io::stdout().is_terminal() => {
                     export::Format::CsvOnTerminal
                 }

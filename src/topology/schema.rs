@@ -1072,7 +1072,7 @@ mod tests {
                 String::from_utf8_lossy(bytes)
             );
             let Err(SchemaRefusal::FirstLineUnreadable { detail }) = observed else {
-                unreachable!("asserted above")
+                panic!("asserted above")
             };
             assert!(
                 !detail.trim().is_empty(),

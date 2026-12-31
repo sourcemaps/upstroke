@@ -434,6 +434,10 @@ impl Armed {
 
     fn kept_until_the_process_exits(self) {
         #[cfg(unix)]
+        #[expect(
+            clippy::mem_forget,
+            reason = "keeps the dormant Unix reaper backstop alive until process exit when in-flight or unsettled containers remain"
+        )]
         std::mem::forget(self.dormant);
     }
 }

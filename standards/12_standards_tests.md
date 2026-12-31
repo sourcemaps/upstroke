@@ -68,5 +68,6 @@ Test code may trade abstraction for clarity but does not weaken production invar
 through private state when the public behaviour can be exercised.
 
 Enforced by: `cargo test --all-targets --all-features` locally and the `cargo-nextest` build-once
-archives across three platforms in CI; each instrument's own positive control; review for
-sufficiency, readiness and flake records.
+archives across three platforms in CI; `no_test_uses_bare_ignore_without_a_reason` and
+`every_production_region_that_stops_early_stops_at_a_module` in `src/effects/tests.rs`; each
+instrument's own positive control; review for sufficiency, readiness and flake records.

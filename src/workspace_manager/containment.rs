@@ -359,7 +359,13 @@ pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
         return path;
     };
     let mut rebuilt = match prefix.kind() {
-        Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", char::from(letter))),
+        Prefix::VerbatimDisk(letter) => {
+            let mut drive_buf = [0u8; 4];
+            let mut root = std::ffi::OsString::with_capacity(3);
+            root.push(char::from(letter).encode_utf8(&mut drive_buf));
+            root.push(":\\");
+            PathBuf::from(root)
+        }
         Prefix::VerbatimUNC(server, share) => {
             let mut unc = PathBuf::from("\\\\");
             unc.push(server);

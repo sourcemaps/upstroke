@@ -481,11 +481,13 @@ pub(super) const WORKFLOW_ENV: [(&str, &str); 2] = [
 
 pub(super) const WORKFLOW_PERMISSIONS: [(&str, &str); 1] = [("contents", "read")];
 
-pub(super) const OVERRIDING_REPO_FILES: [&str; 4] = [
+pub(super) const OVERRIDING_REPO_FILES: [&str; 6] = [
     "rust-toolchain.toml",
     "rust-toolchain",
     ".cargo/config.toml",
     ".cargo/config",
+    "rustfmt.toml",
+    ".rustfmt.toml",
 ];
 
 pub(super) const TOOLCHAIN_ACTION: &str = "dtolnay/rust-toolchain@";

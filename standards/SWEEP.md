@@ -49,9 +49,10 @@ numbers are fixed, because code and findings cite them. Other files join when th
 - row 50: `src/agent/proc/tests.rs`
 - row 51: `src/agent/proc.rs`
 - row 54: `src/config.rs`
+- row 57: `src/status.rs`
+- row 58: `src/status/render.rs`
 - row 59: `src/validate/render.rs`
 - row 60: `src/validate.rs`
-- row 57: `src/status.rs`
 - row 62: `src/connect.rs`
 - row 65: `src/plan/markdown/drafts.rs`
 - row 66: `src/plan/markdown/hints.rs`
@@ -89,7 +90,6 @@ The notes on each sweep, with what it deferred to other files, are in this file'
 | `src/rundir/names.rs` | `7724ed1` | 2026-09-04 |
 | `src/runner/host/environment.rs` | `b1e25b58` | 2026-09-06 |
 | `src/runner/host/naming.rs` | `7a95c651` | 2026-09-06 |
-| `src/status/render.rs` | candidate pending independent review | 2026-09-05 |
 | `src/topology/effects.rs` | `828e711e` | 2026-09-06 |
 | `src/topology/effects/bijection.rs` | `4a4a9bd3` | 2026-09-05 |
 | `src/topology/effects/export.rs` | `990b838e` | 2026-09-06 |

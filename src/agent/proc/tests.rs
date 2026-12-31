@@ -1182,6 +1182,10 @@ fn unix_reaper_reparent_helper() {
     }
     std::fs::write(&ready, forked.to_string()).expect("announce the pipe holder");
     thread::sleep(Duration::from_secs(120));
+    #[expect(
+        clippy::mem_forget,
+        reason = "subprocess helper simulates abrupt termination without running supervisor Drop"
+    )]
     std::mem::forget(supervisor);
 }
 
@@ -1535,6 +1539,10 @@ fn kill_tree_observes_the_windows_job_empty_before_it_returns() {
         "the direct child is not in the job that owns its tree"
     );
     if tree.job.contains(std::process::id()) != Some(false) {
+        #[expect(
+            clippy::mem_forget,
+            reason = "test avoids dropping the job handle when the current process is unexpectedly inside it so the panic reports the failure"
+        )]
         std::mem::forget(tree);
         let _ = std::fs::remove_dir_all(&scratch);
         panic!(
@@ -2879,6 +2887,10 @@ fn unix_reaper_container_helper() {
         return;
     }
     thread::sleep(Duration::from_secs(120));
+    #[expect(
+        clippy::mem_forget,
+        reason = "subprocess helper simulates abrupt termination without running supervisor Drop"
+    )]
     std::mem::forget(supervisor);
 }
 

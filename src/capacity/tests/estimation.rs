@@ -179,6 +179,10 @@ fn durations_round_trip_through_their_own_spellings() {
     ] {
         assert!(parse_duration(bad).is_none(), "should reject: {bad:?}");
     }
+    assert!(
+        parse_duration("1é").is_none(),
+        "multi-byte UTF-8 suffix must return None without panicking"
+    );
 }
 
 #[test]
