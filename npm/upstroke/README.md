@@ -80,9 +80,11 @@ background job in such a script survives `Ctrl-C`.
 For an unattended run, use one of these:
 
 - `tmux` or `screen` (Linux and macOS).
-- Linux: `setsid upstroke run plan.md --budget 15 > ../run.log 2>&1 < /dev/null &`. Keep the log
-  file outside the repository: a new file there that Git does not ignore makes the run refuse to
-  start. macOS has no `setsid`.
+- Linux: `log=$(mktemp /tmp/upstroke-XXXXXX) &&
+  { setsid upstroke run plan.md --budget 15 >> "$log" 2>&1 < /dev/null & echo "$log"; }`. This
+  creates a new log file in `/tmp` for each run and prints its path. Keep the log file outside the
+  repository: a new file there that Git does not ignore makes the run refuse to start. macOS has no
+  `setsid`.
 - macOS: a `launchd` job.
 - The native binary itself under `nohup`: the one in the platform package, or one installed with
   Cargo or from the releases page (see [Install](#install)).
