@@ -351,6 +351,7 @@ mod tests {
             gate_cmds: vec!["cargo test".to_owned()],
             resume_session: None,
             settings_path: None,
+            ordered_artifacts: Vec::new(),
         }
     }
 

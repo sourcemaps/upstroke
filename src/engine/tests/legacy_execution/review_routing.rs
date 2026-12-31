@@ -28,8 +28,11 @@ fn the_reviewer_is_read_only_and_bound_to_the_review_tier() {
 
     let implementer = allow_list("00-t1-1.json");
     assert!(
-        implementer.contains(&"Edit".to_owned()),
-        "implementer can edit"
+        implementer.iter().any(|rule| rule == "Edit(./**)")
+            && !implementer
+                .iter()
+                .any(|rule| ["Edit", "Write", "NotebookEdit"].contains(&rule.as_str())),
+        "the implementer can edit, and only in its checkout: {implementer:?}"
     );
 
     assert!(

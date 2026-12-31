@@ -113,6 +113,7 @@ pub(super) fn transparency_run(agent: &str, resume: Option<&str>) -> crate::agen
         gate_cmds: Vec::new(),
         resume_session: resume.map(str::to_owned),
         settings_path: None,
+        ordered_artifacts: Vec::new(),
     }
 }
 

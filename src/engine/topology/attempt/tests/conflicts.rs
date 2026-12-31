@@ -441,15 +441,7 @@ fn an_edit_only_worker_completes_a_conflict_repair_through_file_writes_alone() {
         .collect();
     assert_eq!(
         allow,
-        vec![
-            "Read",
-            "Glob",
-            "Grep",
-            "Edit",
-            "Write",
-            "NotebookEdit",
-            "Bash(cargo test)"
-        ],
+        vec!["Read", "Glob", "Grep", "Edit(./**)", "Bash(cargo test)"],
         "file tools and the gate, nothing else: no rule admits a git command"
     );
     assert!(allow.iter().all(|rule| !rule.contains("git")), "{allow:?}");
@@ -510,6 +502,139 @@ fn an_edit_only_worker_completes_a_conflict_repair_through_file_writes_alone() {
         "resolved by permitted file edit"
     );
     assert!(process.balances());
+}
+
+/// The worker's prompt orders its artifacts by path and its command line allows them by rule.
+/// Both come from the parsed plan here, so neither list can be empty or differ unseen.
+#[test]
+fn a_workers_command_names_the_artifact_files_its_prompt_orders() {
+    use crate::engine::assembly::{
+        ImplementerBinding, WorkerAssembly, WorkerSubject, implementer_profile,
+    };
+    use crate::plan::PlanAdapter as _;
+
+    let run = Run::started("ordered-artifacts");
+    let run_id = run
+        .paths
+        .public
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .expect("the run's public folder is named after the run");
+    let profile = implementer_profile(
+        ImplementerBinding {
+            tier: crate::ir::Tier::Mid,
+            agent: crate::agent::claude::ADAPTER_ID,
+            model: "claude-sonnet-5",
+            effort: crate::ir::Effort::Medium,
+        },
+        None,
+    );
+    let gates = vec!["cargo test".to_owned()];
+
+    let default_artifact = "## Design the codec\n\
+        <!-- upstroke: id=sketch kind=design -->\n\
+        Sketch it.\n";
+    let named_artifacts = "## Agree on the contract\n\
+        <!-- upstroke: id=agree out=wire-contract -->\n\
+        Agree on it.\n\
+        \n\
+        ## Describe the codec\n\
+        <!-- upstroke: id=describe depends=agree needs=wire-contract out=codec:notes,token-list -->\n\
+        Describe it.\n";
+    for (plan, task_id, needed, ordered_ids) in [
+        (
+            default_artifact,
+            "sketch",
+            Vec::new(),
+            vec!["conventions-brief"],
+        ),
+        (
+            named_artifacts,
+            "describe",
+            vec!["wire-contract"],
+            vec!["codec:notes", "token-list"],
+        ),
+    ] {
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(plan)
+            .expect("the plan parses");
+        assert_eq!(parsed.warnings, Vec::<String>::new(), "{task_id}");
+        let task = parsed
+            .plan
+            .tasks
+            .iter()
+            .find(|task| task.id.as_str() == task_id)
+            .expect("the plan's task");
+        let inputs: Vec<&str> = task.artifacts_in.iter().map(|id| id.as_str()).collect();
+        assert_eq!(inputs, needed, "{task_id}: the input the plan names");
+
+        let command = WorkerAssembly {
+            adapter: &crate::agent::claude::ClaudeCodeAdapter,
+            profile: &profile,
+            task: WorkerSubject {
+                title: &task.title,
+                body: &task.body,
+                acceptance: &task.acceptance,
+                artifacts_in: &task.artifacts_in,
+                artifacts_out: &task.artifacts_out,
+            },
+            gate_cmds: &gates,
+            paths: &run.paths,
+            stem: task_id,
+            attempt: 1,
+            retry: None,
+            workspace: &run.fixture.base,
+            resume_session: None,
+        }
+        .command()
+        .expect("the production worker command");
+
+        let prompt = String::from_utf8(command.stdin).expect("the prompt");
+        let mut lines = prompt.lines();
+        let mut prompted_ids = Vec::new();
+        let mut rules = Vec::new();
+        while let Some(line) = lines.next() {
+            if !line.starts_with("Before you finish, write artifact") {
+                continue;
+            }
+            prompted_ids.push(line.split('`').nth(1).expect("the artifact's id"));
+            let ordered = PathBuf::from(lines.next().expect("the ordered path"));
+            let file_name = ordered
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .expect("the ordered file's name");
+            rules.push(format!(
+                "Edit(//**/.upstroke/runs/{run_id}/artifacts/{file_name})"
+            ));
+        }
+        assert!(!rules.is_empty(), "{task_id}: no path ordered in {prompt}");
+        assert_eq!(
+            prompted_ids, ordered_ids,
+            "{task_id}: the prompt orders the artifacts the plan names"
+        );
+
+        let allowed: Vec<String> = command
+            .args
+            .iter()
+            .skip_while(|arg| *arg != "--allowedTools")
+            .skip(1)
+            .take_while(|arg| *arg != "--permission-mode")
+            .cloned()
+            .collect();
+        assert_eq!(
+            allowed, rules,
+            "{task_id}: one rule for each ordered file, in the prompt's order: {:?}",
+            command.args
+        );
+        for input in needed {
+            let file_name = format!("{input}.md");
+            assert!(
+                command.args.iter().all(|arg| !arg.contains(&file_name)),
+                "{task_id}: the input {file_name} is not allowed: {:?}",
+                command.args
+            );
+        }
+    }
 }
 
 /// The index spells a path; the manifest may spell it a little differently,
