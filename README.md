@@ -3,6 +3,14 @@
 [![CI](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml/badge.svg)](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/sourcemaps/upstroke.svg)](LICENSE)
 
+> [!WARNING]
+> **Upstroke is no longer developed and has known security problems that won't be fixed.** Use it
+> only on repositories and plans that you trust completely; that includes starting, resuming or
+> answering a run in a checkout that came from someone else. By default, agents and checks run with
+> your user's rights, and you can't count on any sandbox or container to hold them back. Keep
+> Upstroke's settings folder writable only by you. Don't keep the only copy of anything in a checkout
+> while a run works there: the clean-up throws uncommitted files away.
+
 `upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
 GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
 the run's gates (your build and test commands) and, by default, a model review.
@@ -33,9 +41,10 @@ test script; any other repository has no gates until you add them. A change veri
 older head is checked again on the combined tree before it lands.
 
 ## Status
-`v0.1.0`, the sequential conductor, is the only tagged release ([CHANGELOG](CHANGELOG.md)). This
-README describes `master`, where v0.2 is in progress and unreleased; capacity is tracked for the
-whole machine and reported, not acted on.
+Development ended on 31 December 2026. `v0.1.0`, the sequential conductor, is the only tagged
+release ([CHANGELOG](CHANGELOG.md)), and there will be no v0.2. This README describes `master`,
+which holds unfinished and unreleased work towards it; capacity is tracked for the whole machine and
+reported, not acted on.
 
 ## Install
 From a checkout of `master`, `cargo install --locked --path .` builds `upstroke` into Cargo's `bin`
@@ -47,12 +56,6 @@ another model family, which is probed before the run is created, unless
 The Codex CLI must also list that reviewer's model, with the review's effort level and not as
 retired. `codex debug models` shows the list; other Codex models may be missing from it.
 On Windows, Codex can review but not implement.
-
-To try `master` without compiling it, sign in to GitHub and open the latest
-[Nightly run](https://github.com/sourcemaps/upstroke/actions/workflows/nightly.yml): it packages the
-newest commit that passed CI, or links the run that already did. The archives are kept for five days.
-They are not releases: `upstroke --version` prints the version in `Cargo.toml`, so only the archive
-name and `SHA256SUMS` identify the commit.
 
 ## Quick start
 | Command | What it does |
@@ -117,6 +120,9 @@ cmd = "cargo test"
 ```
 
 ## Guarantees
+This is how the engine was built to work. None of it is protection against code or plans you don't
+trust, neither Codex's sandbox nor the container runner: the warning at the top comes first.
+
 - **Agents edit files; the engine owns git and never pushes.**
 - **The engine never calls a model API.** Models run only inside the vendors' own CLIs.
 - **A run makes no network request of its own.** One command does, and only when asked:
@@ -162,9 +168,10 @@ cmd = "cargo test"
   until the next `run` or `resume`.
 
 ## Security
-Host-run mode is for trusted repositories and plans, because gates run the candidate's own build
-and test code as your OS account. Use a dedicated OS account or VM for untrusted input
-([design/20](design/20_design_safety_and_permissions.md)).
+Use Upstroke only on repositories and plans that you trust completely, with either runner: it has
+known security problems that won't be fixed. Gates also run the candidate's own build and test code;
+on the host runner that happens as your OS account. A dedicated OS account or VM can limit the damage, but it doesn't
+make untrusted input safe ([design/20](design/20_design_safety_and_permissions.md)).
 
 ## Documentation
 - [DESIGN.md](DESIGN.md) and [`design/`](design/): the design, one section per file.
@@ -178,6 +185,6 @@ grant (Apache-2.0 §6): use "upstroke" to refer to this project, not to present 
 as the original.
 
 Outside contributions are not being accepted at present; [CONTRIBUTING.md](CONTRIBUTING.md) says
-why, and carries the workflow and the Contributor Licence Agreement. Bug reports and questions are
-welcome as issues. Rust changes follow the [coding standards](CODING_STANDARDS.md), and the design
-lives in [DESIGN.md](DESIGN.md).
+why, and carries the workflow and the Contributor Licence Agreement. Development has ended, so
+issues are closed as well. Rust changes followed the [coding standards](CODING_STANDARDS.md), and
+the design lives in [DESIGN.md](DESIGN.md).
