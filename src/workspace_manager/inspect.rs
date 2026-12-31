@@ -406,7 +406,9 @@ impl WorkspaceManager {
     ///
     /// # Errors
     ///
-    /// A Git error other than "no such object", which is the `false` answer.
+    /// [`UpstrokeError::Git`] when `git` could not be run. Every unsuccessful
+    /// exit of `git cat-file -e` is the `false` answer, whatever the reason
+    /// for it.
     pub fn object_exists(&self, object: &str) -> Result<bool, UpstrokeError> {
         object_exists(&self.base, object)
     }
