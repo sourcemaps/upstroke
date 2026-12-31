@@ -175,6 +175,22 @@ fn a_publication_begun_after_a_wait_answered_a_shutdown_moves_no_ref() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_registry_pause_heeds_a_requested_stop_before_answering_or_waking() {
+    crate::agent::proc::stop::alone::run(
+        "engine::topology::coordinator::tests::closures::a_registry_pause_beside_a_signal",
+        &["snapshot", "wake", "entry"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn a_registry_pause_beside_a_signal() {
+    registry_pause_witnesses::run_a_registry_pause_beside_a_signal();
+}
+
 #[test]
 fn a_finalizations_registry_wait_answers_on_the_coordinator() {
     coordinator_waits_and_timers::run_a_finalizations_registry_wait_answers_on_the_coordinator();

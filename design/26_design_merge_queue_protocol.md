@@ -801,9 +801,9 @@ spend is counted once, whatever is appended after it. If the record's own append
 no record carries stays unknown spend: what a reviewer process that had not returned cost; what one
 cost whose Runner ended in an error, even if it had already printed its price, because that error
 holds none of its output; and whatever a coordinator that died, or a log that failed an append,
-could not record. Ctrl-C, a termination signal and a hang-up are such a death, and not the shutdown
-named above: the signal monitor kills the agents and ends the process, so a price that an agent had
-already reported is not recorded either, unless the log already holds it. A ledger row whose spend
+could not record. On Unix, Ctrl-C, a termination signal and a hang-up are not such a death under
+the concurrent driver but a shutdown with a time limit, described after `attempt_charged` below.
+SIGKILL and a power cut are such a death, and so is Ctrl-C on Windows. A ledger row whose spend
 includes a record therefore states a lower bound.
 
 `attempt_charged` is the same record for an attempt. It names the attempt by its task key,
@@ -811,17 +811,40 @@ generation and number, and holds `cost_usd`, the price the attempt's worker repo
 the review passes the attempt was charged, in order, in the `Vec<ReviewRecord>` shape an attempt's
 own record carries them in. They are the passes that had returned and, last, a pass that was still
 running, if one of its processes had returned. That last pass is recorded as unavailable, with the
-price known so far. A price nobody reported is `null`, and so is a reported one that is negative
-or not finite. An `attempt_finished` or a `candidate_prepared` carries the same spend, so a process
-appends this record only for an attempt that ends with neither in the log: its own error or its
-pipeline's panic, a settlement that failed before its append, or its cancellation by a halt, a
-shutdown, an invocation left unresolved or any other error that ends the command. An attempt with
-neither a known worker's price nor a charged pass gets no record. The sequential driver, which runs
-where the adapter source cannot be shared between threads, appends the record before its step
-returns the attempt's error. The concurrent driver, which runs everywhere else and at every
-`max_parallel`, one included, appends its records as the command ends: once every pipeline has
-ended, after the record of an open verification's passes if there is one, in the order the attempts'
-completions arrived, and before a halt's closure settles anything.
+price known so far. A reviewer invocation cancelled before it starts, whether it was waiting for a
+slot or a signal refused its launch, adds neither a charge nor a review to `attempt_charged` or
+`merge_verification_charged`, and if an earlier invocation of that pass returned, the record keeps
+the pass once as unavailable at its known price so far. A price nobody reported is `null`, and so is
+a reported one that is negative or not finite. An `attempt_finished` or a `candidate_prepared`
+carries the same spend, so a process appends this record only for an attempt that ends with neither
+in the log: its own error or its pipeline's panic, a settlement that failed before its append, or
+its cancellation by a halt, a shutdown, an invocation left unresolved or any other error that ends
+the command. An attempt with neither a known worker's price nor a charged pass gets no record. The
+sequential driver, which runs where the adapter source cannot be shared between threads, appends the
+record before its step returns the attempt's error. The concurrent driver, which runs everywhere
+else and at every `max_parallel`, one included, appends its records as the command ends: once every
+pipeline has ended, after the record of an open verification's passes if there is one, in the order
+the attempts' completions arrived, and before a halt's closure settles anything.
+
+A signal that ends the process on Unix (SIGINT, SIGTERM, SIGHUP or SIGQUIT) is a shutdown for the
+concurrent driver, and the one case in which its records do not wait for every pipeline. The signal
+monitor asks the coordinator to shut down, then kills the agents, then waits until the records are
+written, and then ends the process by the same signal. The coordinator reads the signal before it
+acts on a message, so a worker, a gate or a reviewer that the monitor killed is never settled as a
+failure. After the signal is recorded, an agent, gate or reviewer can still start only if its launch
+already passed the process supervisor's admission check, and the monitor waits for such a launch to
+register or fail before killing the registered groups, even if five seconds elapse or a qualifying
+second signal arrives. A step that is under way ends, or stops before its next change to a worktree
+or a ref, and what it has already recorded stands. A halt whose closure has not begun is left to the
+next resume. The process may end before its last pipeline returns, so each record is appended as its
+completion arrives, and an attempt's record can stand before that of an open verification's passes;
+the fold takes both orders. The wait ends at most five seconds after the monitor saw the signal. It
+runs on the monitor's own thread, so a pipeline that does not return, a held lock or a full disk
+cannot extend it, and what is not in the log by then stays unknown spend. A second signal ends the
+wait at once, unless it comes in the first half second, when it is taken for a copy of the first,
+because a terminal or a wrapper can send one request twice. A coordinator at rest, waiting for an
+answer or for a limit to reset, has nothing to record, and the process ends at once. The sequential
+driver records nothing at a signal.
 
 The fold admits the record only for the attempt in flight in its task's open generation. It refuses
 one with neither a price nor a pass, one with a price, the worker's or a pass's, that is negative or
@@ -842,13 +865,12 @@ but not for what earlier processes of the same review pass reported; for what a 
 process cost whose Runner ended in an error, even if it had already printed its price, because that
 error holds none of its output; for a price nobody reported, or one that is negative or not finite,
 whether a record holds it as `null` or the attempt got no record; and for whatever a process that
-died, or a log that failed an append, could not record. (Ctrl-C, a termination signal and a hang-up
-are such a death, and not the shutdown named above: the signal monitor kills the agents and ends the
-process, so a price that an agent had already reported is not recorded either, unless the log
-already holds it.) It is so too for all that an attempt cost when a lineage failure closed its
-generation while it ran: the attempt is no longer in flight, and the fold admits no record for it.
-The report has a row for that attempt, with unknown spend. A total that includes unknown spend is
-therefore a lower bound.
+died, or a log that failed an append, could not record. (On Unix, Ctrl-C, a termination signal or a
+hang-up first lets the concurrent driver write its records, for at most five seconds. SIGKILL, a
+power cut and, on Windows, Ctrl-C do not.) It is so too for all that an attempt cost when a lineage
+failure closed its generation while it ran: the attempt is no longer in flight, and the fold admits
+no record for it. The report has a row for that attempt, with unknown spend. A total that includes
+unknown spend is therefore a lower bound.
 
 Each field is required, as every schema-4 payload field is: the unavailable terminal's `reviews` and
 the record's alike. Schema 4 has never shipped in a release and a run reaches this vocabulary only

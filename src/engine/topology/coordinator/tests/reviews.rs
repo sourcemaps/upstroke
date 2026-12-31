@@ -445,6 +445,64 @@ fn a_late_or_duplicate_completion_of_an_attempt_charges_nothing() {
 }
 
 #[test]
+fn a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resume() {
+    attempt_charges::a_shutdown_after_a_halt_records_the_charges_and_leaves_the_closure_to_a_resume(
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn finish_records_kept_charges_before_waiting_for_a_live_pipeline() {
+    crate::agent::proc::stop::alone::run(
+        "engine::topology::coordinator::tests::reviews::a_finish_with_a_kept_charge",
+        &["finish"],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn a_finish_with_a_kept_charge() {
+    retry_wait_shutdowns::a_finish_with_a_kept_charge();
+}
+
+#[test]
 fn a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded() {
     attempt_charges::a_failed_charge_append_ends_the_command_and_names_every_attempt_not_recorded();
+}
+
+#[test]
+fn a_shutdown_while_first_reviews_wait_for_a_slot_records_no_review() {
+    retry_wait_shutdowns::a_shutdown_while_first_reviews_wait_for_a_slot_records_no_review();
+}
+
+#[test]
+fn a_re_ask_refused_before_its_pipeline_is_cancelled_is_a_cancelled_one() {
+    retry_wait_shutdowns::a_re_ask_refused_before_its_pipeline_is_cancelled_is_a_cancelled_one();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_review_whose_start_a_signal_refuses_is_recorded_as_no_review() {
+    crate::agent::proc::stop::alone::run(
+        "engine::topology::coordinator::tests::reviews::a_review_beside_a_signal",
+        &[
+            "host attempt",
+            "host verification",
+            "container attempt",
+            "container verification",
+            "sequential attempt",
+            "host attempt, a failure of its own",
+            "host attempt, a failure of its own once cancelled",
+            "container attempt, a failure of its own",
+            "container attempt, a failure of its own once cancelled",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper"]
+fn a_review_beside_a_signal() {
+    retry_wait_shutdowns::a_review_beside_a_signal();
 }

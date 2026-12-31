@@ -364,8 +364,13 @@ impl HostRunner {
             }
             (None, None) => supervised(&mut NoHooks),
         };
+        // A signal's own kill, which this invocation's cancellation need not name.
+        let signalled = |output: &proc::ProcessOutput| {
+            let limited = output.timed_out || output.output_limited;
+            output.code.is_none() && !limited && proc::stop::requested()
+        };
         match outcome {
-            Ok(_) if stopped.get() => Err(RunnerError::cancelled(
+            Ok(output) if stopped.get() || signalled(&output) => Err(RunnerError::cancelled(
                 &request.invocation,
                 ProcessFate::Gone,
             )),

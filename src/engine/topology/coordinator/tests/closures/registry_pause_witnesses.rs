@@ -390,3 +390,89 @@ pub(super) fn run_a_publication_begun_after_a_wait_answered_a_shutdown_moves_no_
         wide.run.reopen();
     });
 }
+
+/// The signal comes before the pause (`entry`), or inside it: before a snapshot's request is read
+/// (`snapshot`), or before the wake (`wake`).
+#[cfg(unix)]
+pub(super) fn run_a_registry_pause_beside_a_signal() {
+    use crate::agent::proc::stop::alone;
+
+    let Some(case) = alone::case() else {
+        return;
+    };
+    bounded("a registry pause beside a signal", move || {
+        let mut wide = two_held("signal-beside-pause");
+        let mut hooks = wide.env.hooks();
+        let seams = wide.env.seams();
+        let pipelines = wide.env.pipelines();
+        let runner = Arc::clone(&wide.env.runner);
+        let (outbox, inbox) = mpsc::unbounded_channel();
+        let waker = outbox.clone();
+        let (reply, answer) = oneshot::channel();
+        // The pause is woken once the snapshot has its answer, or will never have one.
+        let answered = std::thread::spawn(move || {
+            let answer = answer.blocking_recv();
+            let _ = waker.send(ToCoordinator::Wake { token: 1 });
+            answer
+        });
+        let mut reply = Some(reply);
+        // Called on the coordinator's own thread, inside the pause.
+        let mut paused = Scheduler::scripted(
+            &runner,
+            Box::new(|_: &Quiescent<'_>| {
+                let reply = reply.take()?;
+                if case != "entry" {
+                    alone::signal();
+                }
+                if case == "snapshot" {
+                    let pipeline = PipelineId(1);
+                    let asked = outbox.send(ToCoordinator::SnapshotBegin { pipeline, reply });
+                    assert!(asked.is_ok());
+                }
+                Some(Release::Nothing)
+            }),
+        );
+        let none = BTreeMap::new();
+        let mut coordinator = coordinator_of(&mut wide.run, &seams, &mut hooks, &pipelines, none);
+        let alpha = crate::engine::topology::run::begin_dispatch(
+            &mut coordinator,
+            seams.manager,
+            TaskKey(0),
+            GenerationId(0),
+            false,
+        );
+        let open = Live {
+            identity: attempt_identity(0),
+            cancel: Cancellation::new(),
+            cancelled: false,
+            busy: Busy::Awaiting,
+            running: None,
+            job: Some(alpha.expect("alpha starts")),
+        };
+        coordinator.live.insert(PipelineId(1), open);
+        coordinator.inbox = inbox;
+        coordinator.observer = Some(&mut paused);
+        // Its wakes reach nobody: the test sends the one that counts.
+        coordinator.timer = Timer::starting(mpsc::unbounded_channel().0, |_| {}).expect("a timer");
+        if case == "entry" {
+            alone::signal();
+        }
+        let result = crate::workspace_manager::EffectHooks::registry_pause(
+            &mut coordinator,
+            Duration::from_millis(5),
+        );
+        let waits = coordinator.wakes;
+        drop(coordinator);
+        drop(paused);
+        drop(reply);
+        let answer = answered.join().expect("the waking thread ends");
+        assert!(
+            !matches!(answer, Ok(Ok(()))),
+            "a snapshot is granted after the signal"
+        );
+        let stopped = result.expect_err("a pause that a signal meets ends in an error");
+        assert!(stopped.to_string().contains("met a shutdown"), "{stopped}");
+        assert_eq!(waits, u64::from(case != "entry"), "no wait begins after it");
+        wide.run.reopen();
+    });
+}

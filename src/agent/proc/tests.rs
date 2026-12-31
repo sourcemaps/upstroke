@@ -3597,6 +3597,94 @@ fn a_lost_group_settles_unresolved_even_when_the_leader_reaps_cleanly() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stop_asks_every_listener_once_and_waits_until_none_owes() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    const SECOND: Duration = Duration::from_secs(1);
+    let listeners = stop::Listeners::new();
+    let asked = [0, 0].map(|none| Arc::new(AtomicU32::new(none)));
+    let asks = || asked.each_ref().map(|asked| asked.load(SeqCst));
+    let both = asked.each_ref().map(|asked| {
+        let asked = Arc::clone(asked);
+        listeners.listen(move || {
+            asked.fetch_add(1, SeqCst);
+        })
+    });
+    // How long a stop waits, by a clock that moves only while it rests.
+    let waited = |tick: &dyn Fn(Duration)| {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let stop = listeners.ask_with(|pause| {
+            now.set(now.get() + pause);
+            tick(now.get());
+            now.get()
+        });
+        stop.wait(&stop::Repeats::new());
+        now.get()
+    };
+    for (last, other) in [(0, 1), (1, 0)] {
+        both[other].owes(false);
+        let ended = waited(&|now| both[last].owes(now < SECOND));
+        assert_eq!(ended, SECOND, "the wait ends with the record of {last}");
+    }
+    assert_eq!(asks(), [2, 2], "each stop asks each listener once");
+
+    let [first, second] = both;
+    second.owes(true);
+    assert_eq!(waited(&|_| {}), Duration::from_millis(5_000), "the bound");
+    let gone = std::cell::Cell::new(Some(second));
+    let ended = waited(&|now| drop((now >= SECOND).then(|| gone.take())));
+    assert_eq!(ended, SECOND, "a listener that is gone owes no record");
+    first.owes(false);
+    assert_eq!(waited(&|_| {}), Duration::ZERO);
+    assert_eq!(asks(), [5, 4], "a listener that is gone is not asked");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeated_signal_ends_a_stops_wait_only_after_its_grace() {
+    let listeners = stop::Listeners::new();
+    let _owing = listeners.listen(|| {});
+    let repeats = stop::Repeats::new();
+    let now = std::cell::Cell::new(Duration::ZERO);
+    let clock = |pause| {
+        now.set(now.get() + pause);
+        repeats.came();
+        now.get()
+    };
+    listeners.ask_with(clock).wait(&repeats);
+    let waited = now.get();
+    assert!(
+        waited >= stop::REPEAT_GRACE && waited < stop::RECORD_BOUND,
+        "a repeat is the same request at first, and then ends the wait: {waited:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeat_inside_the_grace_stays_ignored_after_registration_delay() {
+    let ms = Duration::from_millis;
+    // Until 550 ms a spawn is under way, and at 700 ms the last record is written.
+    for (repeat, end) in [(5, 700), (520, 550), (600, 600)] {
+        let listeners = stop::Listeners::new();
+        let owing = listeners.listen(|| {});
+        let repeats = stop::Repeats::new();
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let stop = listeners.ask_with(|pause| {
+            now.set(now.get() + pause);
+            if now.get() == ms(repeat) {
+                repeats.came();
+            }
+            owing.owes(now.get() < ms(700));
+            now.get()
+        });
+        stop.registered(&repeats, || (now.get() >= ms(550)).then_some(()));
+        stop.wait(&repeats);
+        assert_eq!(now.get(), ms(end), "the repeat came at {repeat} ms");
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(in crate::agent::proc) mod container_reaper;
 #[cfg(all(test, unix))]

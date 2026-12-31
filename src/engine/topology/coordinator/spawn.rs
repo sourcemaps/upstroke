@@ -4,6 +4,7 @@ use super::*;
 impl Coordinator<'_> {
     pub(super) fn admit(&mut self) -> Result<(), UpstrokeError> {
         loop {
+            self.heed_stop();
             if self.interrupt.is_some() {
                 return Ok(());
             }
@@ -326,6 +327,19 @@ impl Coordinator<'_> {
                     "the verification of sequence {} was asked for inside another \
                      verification; one transaction is open at a time, so nothing was spawned",
                     request.sequence.0
+                ),
+            });
+        }
+        // Nothing has read the signal since the last `Before`, and a merge check's pipeline adds
+        // its snapshot before it asks the coordinator for anything.
+        self.heed_stop();
+        if let Some(interrupt) = &self.interrupt {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "the verification of sequence {} met {} before its pipeline was spawned, so \
+                     nothing was spawned",
+                    request.sequence.0,
+                    interrupt.describe()
                 ),
             });
         }
