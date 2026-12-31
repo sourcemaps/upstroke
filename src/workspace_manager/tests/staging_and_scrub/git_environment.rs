@@ -138,7 +138,7 @@ pub(super) fn run_the_neutral_git_config_preserves_the_target_of_a_planted_link(
 
 #[cfg(unix)]
 pub(super) fn run_neutral_git_config_planted_link_helper() {
-    let Some(named) = std::env::var_os(PLANTED_LINK_DIRECTORY) else {
+    let Some(named) = crate::util::test_ambient::env_var_os(PLANTED_LINK_DIRECTORY) else {
         return;
     };
     let directory = PathBuf::from(named);

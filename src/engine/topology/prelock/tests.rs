@@ -696,7 +696,7 @@ fn each_relative_repository_wide_name_refuses_the_pre_lock_checks_before_any_ins
 #[test]
 #[ignore = "subprocess helper"]
 fn relative_name_pre_lock_child() {
-    let Some(name) = std::env::var_os(RELATIVE_NAME) else {
+    let Some(name) = crate::util::test_ambient::env_var_os(RELATIVE_NAME) else {
         return;
     };
     let name = name.to_string_lossy().into_owned();
@@ -1026,7 +1026,8 @@ fn home_folder_case(case: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
         HOME_FOLDER_TREE,
         HOME_FOLDER_CASE,
     ];
-    let mut base: Vec<(OsString, OsString)> = std::env::vars_os()
+    let mut base: Vec<(OsString, OsString)> = crate::util::test_ambient::env_vars_os()
+        .into_iter()
         .filter(|(name, _)| {
             !name.as_encoded_bytes().starts_with(b"GIT_")
                 && !set_here
@@ -1181,8 +1182,8 @@ fn home_folder_child() {
     use crate::engine::{Harness, RunOptions};
 
     let (Some(root), Some(case)) = (
-        std::env::var_os(HOME_FOLDER_TREE),
-        std::env::var_os(HOME_FOLDER_CASE),
+        crate::util::test_ambient::env_var_os(HOME_FOLDER_TREE),
+        crate::util::test_ambient::env_var_os(HOME_FOLDER_CASE),
     ) else {
         return;
     };
@@ -1191,12 +1192,12 @@ fn home_folder_child() {
 
     let home = home_in(&case);
     assert_eq!(
-        std::env::var_os("HOME"),
+        crate::util::test_ambient::env_var_os("HOME"),
         home.map(std::ffi::OsString::from),
         "`{case}`: the premise is a process with HOME as the case sets it, or without HOME"
     );
     assert_eq!(
-        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        crate::util::test_ambient::env_var_os("USERPROFILE").map(PathBuf::from),
         profile_in(&case, &tree),
         "`{case}`: the premise is a process with USERPROFILE as the case sets it, or without \
          USERPROFILE"

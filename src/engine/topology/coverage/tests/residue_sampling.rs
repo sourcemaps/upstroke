@@ -409,7 +409,9 @@ pub(super) fn sampled_git_child_kills_of_the_remaining_residue_sites_are_classif
     }))
     .expect("the histogram serializes");
     crate::workspace_manager::fixture::write_file(
-        &sequential_histogram_path(std::env::var_os(OBSERVATIONS_ENV).as_deref()),
+        &sequential_histogram_path(
+            crate::util::test_ambient::env_var_os(OBSERVATIONS_ENV).as_deref(),
+        ),
         format!("{emitted}\n").as_bytes(),
     );
 }

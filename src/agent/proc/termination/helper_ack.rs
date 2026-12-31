@@ -129,7 +129,7 @@ enum Readiness {
 }
 
 pub(super) fn read_guard_ack(fd: libc::c_int, timeout: Duration) -> AckRead {
-    let started = std::time::Instant::now();
+    let started = crate::agent::proc::monotonic_now();
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
@@ -243,7 +243,7 @@ pub(in crate::agent::proc) enum ReadyWait {
 }
 
 pub(super) fn await_ready(fd: libc::c_int, ready: u8, budget: Duration) -> ReadyWait {
-    let started = std::time::Instant::now();
+    let started = crate::agent::proc::monotonic_now();
     match read_guard_ack(fd, budget) {
         AckRead::Byte(byte) if byte == ready => ReadyWait::Ready,
         AckRead::Byte(HELPER_ABORT) => {
@@ -292,7 +292,7 @@ pub(super) fn describe_ready_wait(
 }
 
 pub(super) fn acknowledged(fd: libc::c_int, expected: u8, timeout: Duration) -> bool {
-    let started = std::time::Instant::now();
+    let started = crate::agent::proc::monotonic_now();
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         match read_guard_ack(fd, remaining) {

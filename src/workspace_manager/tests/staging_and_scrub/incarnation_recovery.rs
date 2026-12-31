@@ -272,7 +272,7 @@ pub(super) fn run_p3_a_late_add_released_after_the_successors_walk_is_found_and_
     let real = real_git();
     let mut path = std::ffi::OsString::from(stub_dir.as_os_str());
     path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
+    path.push(crate::util::test_ambient::env_var_os("PATH").unwrap_or_default());
     let child = {
         let (root, hold, real, path) = (
             fixture.root.clone(),

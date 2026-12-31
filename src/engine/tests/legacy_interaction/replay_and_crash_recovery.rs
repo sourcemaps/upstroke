@@ -418,7 +418,7 @@ pub(super) fn run_killing_a_run_mid_attempt_leaves_a_resumable_record() {
 }
 
 pub(super) fn run_crash_child_dies_inside_an_attempt() {
-    let Ok(repo) = std::env::var("UPSTROKE_CRASH_REPO") else {
+    let Ok(repo) = crate::util::test_ambient::env_var("UPSTROKE_CRASH_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);

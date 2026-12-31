@@ -153,7 +153,7 @@ mod seams {
     /// itself.
     #[inline]
     pub(super) fn registry_now(_common_git_dir: &Path) -> std::time::Instant {
-        std::time::Instant::now()
+        crate::workspace_manager::monotonic_now()
     }
 
     /// Record that a registry access decided to attempt again, so that a test
@@ -602,7 +602,9 @@ pub(super) mod seams {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(common_git_dir)
-            .map_or_else(std::time::Instant::now, |(reading, _)| *reading)
+            .map_or_else(crate::workspace_manager::monotonic_now, |(reading, _)| {
+                *reading
+            })
     }
 
     /// While this guard lives, every registry access over its common git dir
@@ -626,7 +628,7 @@ pub(super) mod seams {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let held = table
                 .entry(common_git_dir.to_path_buf())
-                .or_insert((std::time::Instant::now(), 0));
+                .or_insert((crate::workspace_manager::monotonic_now(), 0));
             held.1 = held.1.saturating_add(1);
             Self {
                 common_git_dir: common_git_dir.to_path_buf(),

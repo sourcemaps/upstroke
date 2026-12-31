@@ -199,11 +199,11 @@ fn an_attached_client_is_settled_or_reported_unresolved_within_its_bound() {
     );
     assert!(!asked.get(), "and is never asked to stop");
 
-    let delayed = Instant::now() + Duration::from_millis(40);
+    let delayed = crate::util::test_ambient::instant_now() + Duration::from_millis(40);
     let asked = Cell::new(false);
     assert!(
         settle_client(
-            || Instant::now() >= delayed,
+            || crate::util::test_ambient::instant_now() >= delayed,
             || asked.set(true),
             grace,
             poll
@@ -213,7 +213,7 @@ fn an_attached_client_is_settled_or_reported_unresolved_within_its_bound() {
     assert!(!asked.get(), "without being stopped");
 
     let asked = Cell::new(false);
-    let began = Instant::now();
+    let began = crate::util::test_ambient::instant_now();
     assert!(
         settle_client(|| asked.get(), || asked.set(true), grace, poll),
         "a client that outlives its container ends when it is asked to stop, and is settled"
@@ -222,7 +222,7 @@ fn an_attached_client_is_settled_or_reported_unresolved_within_its_bound() {
     assert!(began.elapsed() < grace * 2 + Duration::from_secs(1));
 
     let asked = Cell::new(false);
-    let began = Instant::now();
+    let began = crate::util::test_ambient::instant_now();
     assert!(
         !settle_client(|| false, || asked.set(true), grace, poll),
         "a client that does not end even when asked is reported unresolved, not settled"

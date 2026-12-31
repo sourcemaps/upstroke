@@ -56,7 +56,7 @@ fn probe_fixture(parent: &Path, name: &str) -> Result<String, String> {
 }
 
 fn v1_role_probe(role: &str) {
-    let Some(dir) = std::env::var_os(ROLE_PROBE) else {
+    let Some(dir) = crate::util::test_ambient::env_var_os(ROLE_PROBE) else {
         return;
     };
     let dir = PathBuf::from(dir);
@@ -69,7 +69,7 @@ fn v1_role_probe(role: &str) {
     };
     note(
         "variable",
-        std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_none(),
+        crate::util::test_ambient::env_var_os("GIT_NO_REPLACE_OBJECTS").is_none(),
         "GIT_NO_REPLACE_OBJECTS is not in this role's environment".to_owned(),
     );
     if role == "gate" && spec.lines().any(|line| line == "worktree true") {
@@ -224,7 +224,7 @@ pub(super) fn run_v1_role_probe_gate() {
 }
 
 pub(super) fn run_v1_role_probe_reviewer() {
-    if std::env::var_os(ROLE_PROBE).is_none() {
+    if crate::util::test_ambient::env_var_os(ROLE_PROBE).is_none() {
         return;
     }
     v1_role_probe("reviewer");

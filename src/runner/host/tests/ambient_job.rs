@@ -209,8 +209,8 @@ fn the_production_containment_mint_propagates_a_join_refusal_and_mints_nothing()
 
 #[cfg(windows)]
 fn wait_until_gone(pid: u32, created: u64) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
+    let deadline = crate::util::test_ambient::instant_now() + Duration::from_secs(10);
+    while crate::util::test_ambient::instant_now() < deadline {
         if !proc::process_alive(pid, created) {
             return true;
         }

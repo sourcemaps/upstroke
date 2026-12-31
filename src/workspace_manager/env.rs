@@ -199,10 +199,14 @@ pub(super) const ALTERNATES_SEPARATOR: u8 = b':';
 ///
 /// [`Refusal::RelativeRepositoryWideName`], naming the first of the seven
 /// whose value refuses.
+pub(crate) fn inherited_common_dir() -> Option<OsString> {
+    crate::workspace_manager::env_var_os(COMMON_DIR)
+}
+
 pub(crate) fn refuse_relative_repository_wide_names() -> Result<(), Refusal> {
     refuse_relative_repository_wide_values(
-        REPOSITORY_WIDE_PATHS.map(|name| (name, std::env::var_os(name))),
-        std::env::var_os(ALTERNATE_OBJECT_DIRECTORIES).as_deref(),
+        REPOSITORY_WIDE_PATHS.map(|name| (name, crate::workspace_manager::env_var_os(name))),
+        crate::workspace_manager::env_var_os(ALTERNATE_OBJECT_DIRECTORIES).as_deref(),
     )
 }
 

@@ -113,7 +113,7 @@ fn exported_evidence() -> ResidueEvidence {
         &[
             &written(&repo_root().join(crate::effects::RESIDUE_HISTOGRAM_JSON)),
             &written(&sequential_histogram_path(
-                std::env::var_os(OBSERVATIONS_ENV).as_deref(),
+                crate::util::test_ambient::env_var_os(OBSERVATIONS_ENV).as_deref(),
             )),
         ],
     )
@@ -415,7 +415,7 @@ pub(super) fn a_recovery_proven_entrys_n_is_held_to_the_declarations() {
 /// declarations'. The name keeps the range ST-07 called "sequential"; the
 /// range is the inventory.
 pub(super) fn st07_the_sequential_range_is_a_bijection_over_the_exported_observations() {
-    let dir = std::env::var(OBSERVATIONS_ENV)
+    let dir = crate::util::test_ambient::env_var(OBSERVATIONS_ENV)
         .unwrap_or_else(|_| panic!("{OBSERVATIONS_ENV} names the directory a suite run exported"));
     let records = load_observations(Path::new(&dir)).expect("the export loads");
     assert!(
@@ -486,7 +486,7 @@ pub(super) fn st07_the_sequential_range_is_a_bijection_over_the_exported_observa
     let problems = check_frozen_n(registry.entries(), &declarations);
     assert!(problems.is_empty(), "{problems:#?}");
 
-    if let Ok(path) = std::env::var("UPSTROKE_ST07_SUMMARY") {
+    if let Ok(path) = crate::util::test_ambient::env_var("UPSTROKE_ST07_SUMMARY") {
         let summary = serde_json::json!({
             "records": records.len(),
             "funnel_executions": executions.len(),

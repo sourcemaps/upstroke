@@ -628,9 +628,10 @@ fn run_started(base_sha: CommitSha) -> RunStarted4 {
 #[test]
 #[ignore = "spawned as a subprocess by the T-CAND-OBJ kill tests"]
 fn candidate_kill_child() {
-    let base = PathBuf::from(std::env::var(ENV_BASE).expect("the base"));
-    let private = PathBuf::from(std::env::var(ENV_PRIVATE).expect("the private root"));
-    let which = std::env::var(ENV_SITE).expect("the site");
+    let base = PathBuf::from(crate::util::test_ambient::env_var(ENV_BASE).expect("the base"));
+    let private =
+        PathBuf::from(crate::util::test_ambient::env_var(ENV_PRIVATE).expect("the private root"));
+    let which = crate::util::test_ambient::env_var(ENV_SITE).expect("the site");
 
     let manager = WorkspaceManager::derive(&base, &private, RUN_ID, INCARNATION)
         .expect("the child derives the same manager");
@@ -705,7 +706,7 @@ fn spawn_kill_child(fixture: &Fixture, which: &str) -> ProcessOutput {
         .env(ENV_BASE, fixture.base.to_string_lossy().into_owned())
         .env(ENV_PRIVATE, fixture.private.to_string_lossy().into_owned())
         .env(ENV_SITE, which);
-    let spec = match std::env::var(crate::observations::OBSERVATIONS_ENV) {
+    let spec = match crate::util::test_ambient::env_var(crate::observations::OBSERVATIONS_ENV) {
         Ok(dir) => spec.env(crate::observations::OBSERVATIONS_ENV, dir),
         Err(_) => spec,
     };

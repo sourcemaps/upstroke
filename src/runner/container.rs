@@ -33,6 +33,14 @@ use crate::runner::Cancellation;
 use crate::topology::effects::ProcessSite;
 use crate::util;
 
+pub(in crate::runner::container) fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+pub(in crate::runner::container) fn env_var_os(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key)
+}
+
 use client::{
     ATTACHED_START_POLL, AttachedClient, CLIENT_GRACE, ClientRecord, ClientSettlement, NotStarted,
     await_started, combined_removal, delivery_verdict,

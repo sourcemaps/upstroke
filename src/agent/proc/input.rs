@@ -23,7 +23,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::Hold;
 use super::pipe_io::PollWrite;
@@ -187,7 +187,7 @@ impl Feeder {
 
     pub(super) fn collect(mut self, grace: Duration) -> Result<(), FeedError> {
         self.hold.end();
-        let started = Instant::now();
+        let started = crate::agent::proc::monotonic_now();
         loop {
             if self
                 .verdict
@@ -561,7 +561,7 @@ mod tests {
         cancel
             .send(feeder.worker.release_token())
             .expect("finite poll");
-        let started = std::time::Instant::now();
+        let started = crate::agent::proc::monotonic_now();
         while !feeder.worker.is_finished() {
             assert!(started.elapsed() < BOUND, "finite writer finished");
             std::thread::yield_now();

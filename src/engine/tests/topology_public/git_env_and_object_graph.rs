@@ -42,7 +42,9 @@ pub(super) fn run_a_schema_4_run_and_resume_read_the_recorded_graph_and_leave_ot
 
 #[cfg(unix)]
 pub(super) fn run_topology_object_graph_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("topology-object-graph");
@@ -147,10 +149,13 @@ pub(super) fn run_a_schema_4_run_under_a_relative_common_dir_completes_and_its_r
 
 #[cfg(unix)]
 pub(super) fn run_relative_common_dir_topology_helper() {
-    let Some(repo) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+    let Some(repo) = crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let private = PathBuf::from(std::env::var_os(INHERITED_RUN_PRIVATE).expect("the private root"));
+    let private = PathBuf::from(
+        crate::util::test_ambient::env_var_os(INHERITED_RUN_PRIVATE).expect("the private root"),
+    );
     let mut opts = options(&repo);
     opts.legacy_writer = false;
     opts.config_path = Some(repo.join("upstroke.toml"));
@@ -203,10 +208,11 @@ pub(super) fn run_a_relative_object_directory_refuses_a_schema_4_run_and_its_res
 
 #[cfg(unix)]
 pub(super) fn run_relative_object_directory_topology_helper() {
-    let Some(repo) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+    let Some(repo) = crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let run_id = std::env::var_os(INHERITED_RUN_ID)
+    let run_id = crate::util::test_ambient::env_var_os(INHERITED_RUN_ID)
         .and_then(|id| id.into_string().ok())
         .expect("the parked run's id");
     let names = |repo: &Path| {

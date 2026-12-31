@@ -141,10 +141,14 @@ pub(super) fn run_a_schema_4_run_integrates_where_git_has_no_committer_identity(
 
 #[cfg(unix)]
 pub(super) fn run_no_committer_identity_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
-    let marker = PathBuf::from(std::env::var_os(NO_IDENTITY_MARKER).expect("the marker"));
+    let marker = PathBuf::from(
+        crate::util::test_ambient::env_var_os(NO_IDENTITY_MARKER).expect("the marker"),
+    );
     fs_write(&marker, b"ran\n").expect("the marker");
     let (_tree, repo) = temp_engine_repo("no-identity");
     seed(

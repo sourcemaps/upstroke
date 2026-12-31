@@ -812,10 +812,11 @@ impl TopologyHooks for InformationalKillHooks {
 #[ignore = "spawned as a subprocess by the informational append kill witnesses"]
 fn informational_append_kill_child() {
     let path = PathBuf::from(
-        std::env::var(INFORMATIONAL_LOG_ENV).expect("the parent names the run's log"),
+        crate::util::test_ambient::env_var(INFORMATIONAL_LOG_ENV)
+            .expect("the parent names the run's log"),
     );
-    let coordinate =
-        std::env::var(INFORMATIONAL_COORDINATE_ENV).expect("the parent names the coordinate");
+    let coordinate = crate::util::test_ambient::env_var(INFORMATIONAL_COORDINATE_ENV)
+        .expect("the parent names the coordinate");
     let harness = Arc::new(Mutex::new(HookHarness::new()));
     let shape = if coordinate == "written-torn" {
         WrittenShape::Torn
@@ -919,8 +920,10 @@ const OPEN_LOG_POINT_ENV: &str = "UPSTROKE_TEST_OPEN_LOG_POINT";
 #[test]
 #[ignore = "spawned as a subprocess by the open-point kill witnesses"]
 fn open_log_kill_child() {
-    let path = PathBuf::from(std::env::var(OPEN_LOG_PATH_ENV).expect("the parent names the log"));
-    let point = match std::env::var(OPEN_LOG_POINT_ENV)
+    let path = PathBuf::from(
+        crate::util::test_ambient::env_var(OPEN_LOG_PATH_ENV).expect("the parent names the log"),
+    );
+    let point = match crate::util::test_ambient::env_var(OPEN_LOG_POINT_ENV)
         .expect("the parent names the point")
         .as_str()
     {

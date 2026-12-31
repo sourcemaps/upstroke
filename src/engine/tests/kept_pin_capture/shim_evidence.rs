@@ -87,7 +87,7 @@ impl GitShim {
     pub(in super::super) fn path(&self) -> std::ffi::OsString {
         let mut path = self.dir.clone().into_os_string();
         path.push(":");
-        path.push(std::env::var_os("PATH").expect("a PATH"));
+        path.push(crate::util::test_ambient::env_var_os("PATH").expect("a PATH"));
         path
     }
 

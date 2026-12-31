@@ -244,10 +244,10 @@ pub(super) fn a_schema_4_resume_under_another_effective_common_directory_refuses
 #[cfg(unix)]
 pub(super) fn common_dir_refused_resume_child() {
     let (Some(repo), Some(open), Some(finished), Some(other)) = (
-        std::env::var_os(COMMON_DIR_REPO).map(PathBuf::from),
-        std::env::var(COMMON_DIR_OPEN_RUN).ok(),
-        std::env::var(COMMON_DIR_FINISHED_RUN).ok(),
-        std::env::var_os("GIT_COMMON_DIR").map(PathBuf::from),
+        crate::util::test_ambient::env_var_os(COMMON_DIR_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(COMMON_DIR_OPEN_RUN).ok(),
+        crate::util::test_ambient::env_var(COMMON_DIR_FINISHED_RUN).ok(),
+        crate::util::test_ambient::env_var_os("GIT_COMMON_DIR").map(PathBuf::from),
     ) else {
         return;
     };
@@ -347,14 +347,14 @@ pub(super) fn common_dir_refused_resume_child() {
 #[cfg(unix)]
 pub(super) fn common_dir_admitted_resume_child() {
     let (Some(repo), Some(open), Some(finished)) = (
-        std::env::var_os(COMMON_DIR_REPO).map(PathBuf::from),
-        std::env::var(COMMON_DIR_OPEN_RUN).ok(),
-        std::env::var(COMMON_DIR_FINISHED_RUN).ok(),
+        crate::util::test_ambient::env_var_os(COMMON_DIR_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(COMMON_DIR_OPEN_RUN).ok(),
+        crate::util::test_ambient::env_var(COMMON_DIR_FINISHED_RUN).ok(),
     ) else {
         return;
     };
     assert!(
-        std::env::var_os("GIT_COMMON_DIR").is_some(),
+        crate::util::test_ambient::env_var_os("GIT_COMMON_DIR").is_some(),
         "the premise: this process's Git environment names a common directory"
     );
     assert_admitted_at_the_recorded_roots(&repo, &open, &finished);

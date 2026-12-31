@@ -17,10 +17,12 @@ fn resume_the_planted_run_in_this_child(
     hooks: &mut dyn TopologyHooks,
 ) -> Result<(Recovered, RunHandle), UpstrokeError> {
     let repo_root = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_REPO").expect("the parent names the repository"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_REPO")
+            .expect("the parent names the repository"),
     );
     let git_dir = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_GITDIR").expect("the parent names the git dir"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_GITDIR")
+            .expect("the parent names the git dir"),
     );
     let repo_key = RepoKey::v1(&std::fs::canonicalize(&git_dir).expect("the git dir exists"));
     let runtime = runtime_holding_the_record();
@@ -71,11 +73,13 @@ fn resume_the_planted_run_in_this_child(
 
 pub(in super::super) fn run_finalization_kill_child() {
     let cell: (EffectSiteId, HookPhase) = serde_json::from_str(
-        &std::env::var("UPSTROKE_TEST_KILL_SITE").expect("the parent names the cell"),
+        &crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SITE")
+            .expect("the parent names the cell"),
     )
     .expect("the cell the parent names parses");
     let report_path = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_REPORT").expect("the parent names the report"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_REPORT")
+            .expect("the parent names the report"),
     );
     let harness = harness();
     let mut hooks =
@@ -91,7 +95,8 @@ pub(in super::super) fn run_finalization_kill_child() {
 
 pub(in super::super) fn run_finalization_resume_child() {
     let report_path = PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_KILL_REPORT").expect("the parent names the report"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_KILL_REPORT")
+            .expect("the parent names the report"),
     );
     let harness = harness();
     let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness)).recording_durability();

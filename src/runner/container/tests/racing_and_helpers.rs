@@ -41,7 +41,7 @@ pub(in super::super) fn note_racing_performed(performed: RacingPerformed) {
 pub(in super::super) fn note_racing_attempt(failed: usize, pause: RacingPause) {
     RACING_SCHEDULE.with(|schedule| {
         if let Ok(mut schedule) = schedule.try_borrow_mut() {
-            schedule.push((failed, pause, std::time::Instant::now()));
+            schedule.push((failed, pause, crate::util::test_ambient::instant_now()));
         }
     });
     RACING_OBSERVER.with(|slot| {
@@ -231,7 +231,7 @@ pub(super) fn wait_until_terminated_within(
     budget: Duration,
     pause: Duration,
 ) -> Result<Liveness, StillRunningPastBudget> {
-    let started = Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let mut observations = 0_u32;
     loop {
         observations += 1;

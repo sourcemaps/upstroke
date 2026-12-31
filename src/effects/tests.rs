@@ -315,6 +315,11 @@ fn socket_denials_refuse_types_and_constructors() {
 }
 
 #[test]
+fn ambient_authority_denials_refuse_clock_env_and_randomness() {
+    denylist::ambient_authority_denials_refuse_clock_env_and_randomness();
+}
+
+#[test]
 fn the_topology_root_re_denies_every_lint_the_engine_facade_allows() {
     let denied = facade_fences::assert_topology_root_source_fence();
     let tree = scratch_dir("facade");

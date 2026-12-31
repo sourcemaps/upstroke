@@ -843,9 +843,10 @@ pub(super) fn capability_binding() -> serde_json::Value {
     let (exe_sha256, exe_bytes) = capability_current_exe();
     let mut variables = serde_json::Map::new();
     for name in CAPABILITY_CI_VARIABLES {
-        let value = std::env::var_os(name).map_or(serde_json::Value::Null, |value| {
-            serde_json::Value::String(value.to_string_lossy().into_owned())
-        });
+        let value = crate::util::test_ambient::env_var_os(name)
+            .map_or(serde_json::Value::Null, |value| {
+                serde_json::Value::String(value.to_string_lossy().into_owned())
+            });
         variables.insert(name.to_owned(), value);
     }
     let runner_os_agrees = variables

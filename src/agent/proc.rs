@@ -32,6 +32,10 @@ pub(crate) fn memoised_outcome<T>(memo: &Result<T, String>) -> Result<(), String
     }
 }
 
+pub(in crate::agent::proc) fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessOutput {
     pub code: Option<i32>,

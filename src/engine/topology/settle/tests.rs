@@ -677,8 +677,9 @@ fn append(log: &mut EventLog, hooks: &mut HarnessTopologyHooks, event: &Topology
 #[test]
 #[ignore = "spawned as a subprocess by the T-FAILED kill tests"]
 fn settlement_kill_child() {
-    let dir = PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
-    let which = std::env::var("UPSTROKE_TEST_KILL_SITE").expect("site");
+    let dir =
+        PathBuf::from(crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
+    let which = crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SITE").expect("site");
 
     let harness = Arc::new(Mutex::new(HookHarness::new()));
     let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
@@ -759,7 +760,7 @@ fn settlement_kill_child() {
 
 fn spawn_kill_child(dir: &Path, site: &str) -> ProcessOutput {
     let exe = std::env::current_exe().expect("test executable");
-    let mut base: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut base: Vec<(OsString, OsString)> = crate::util::test_ambient::env_vars_os();
     base.push((
         OsString::from("UPSTROKE_TEST_KILL_DIR"),
         dir.as_os_str().to_owned(),

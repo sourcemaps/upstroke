@@ -69,10 +69,10 @@ pub(super) fn run_pin_child(
     let test = format!("workspace_manager::tests::{test}");
     let stderr = fixture.root.join("pin-child.stderr");
     let (child, lines) = super::fixture::LinkedChild::spawn(&test, &env, &stderr);
-    let deadline = std::time::Instant::now() + super::fixture::LINK_BOUND;
+    let deadline = crate::util::test_ambient::instant_now() + super::fixture::LINK_BOUND;
     let mut said = Vec::new();
     let result = loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
         match lines.recv_timeout(left) {
             Ok(line) if line.contains("test result:") => break Some(line),
             Ok(line) => said.push(line),
@@ -127,7 +127,7 @@ impl PinChild {
             child.common.display()
         );
         assert_eq!(
-            std::env::var_os(COMMON_DIR).as_deref(),
+            crate::util::test_ambient::env_var_os(COMMON_DIR).as_deref(),
             Some(child.common.as_os_str()),
             "the child inherits the run's canonical common directory as its `GIT_COMMON_DIR`"
         );
@@ -201,7 +201,8 @@ impl PinChild {
 
 /// Pin variable `name`, as its parent set it.
 fn pin_variable(name: &str) -> OsString {
-    std::env::var_os(name).unwrap_or_else(|| panic!("{name} is set by the pin child's parent"))
+    crate::util::test_ambient::env_var_os(name)
+        .unwrap_or_else(|| panic!("{name} is set by the pin child's parent"))
 }
 
 /// The store is still a link, and still resolves to the pinned `target`.
@@ -470,8 +471,12 @@ pub(super) fn assert_exchanged_target_refused(handed: &PinChild) {
 #[cfg(unix)]
 pub(super) fn assert_linked_registry_reads(sequence: &OsStr) {
     let sequence = sequence.to_string_lossy().into_owned();
-    let root = PathBuf::from(std::env::var_os(F_LINKED_ROOT).expect("the scratch root"));
-    let below = PathBuf::from(std::env::var_os(F_LINKED_BASE).expect("the base below the root"));
+    let root = PathBuf::from(
+        crate::util::test_ambient::env_var_os(F_LINKED_ROOT).expect("the scratch root"),
+    );
+    let below = PathBuf::from(
+        crate::util::test_ambient::env_var_os(F_LINKED_BASE).expect("the base below the root"),
+    );
     let base = root.join(&below);
     let head = git(&base, &["rev-parse", "HEAD"]);
     let manager = WorkspaceManager::derive(
@@ -631,7 +636,9 @@ fn context_worker(
 #[cfg(unix)]
 pub(super) fn run_work_tree_context_sequence(sequence: &OsStr) {
     let sequence = sequence.to_string_lossy().into_owned();
-    let root = PathBuf::from(std::env::var_os(CONTEXT_ROOT).expect("the scratch root"));
+    let root = PathBuf::from(
+        crate::util::test_ambient::env_var_os(CONTEXT_ROOT).expect("the scratch root"),
+    );
     let private = root.join("private");
     let base = match sequence.as_str() {
         "D1" => root.join("A/work"),
@@ -646,7 +653,10 @@ pub(super) fn run_work_tree_context_sequence(sequence: &OsStr) {
     if matches!(sequence.as_str(), "D1" | "C4" | "C5") {
         assert_eq!(
             manager.common_git_dir(),
-            Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
+            Path::new(
+                &crate::util::test_ambient::env_var_os(CONTEXT_COMMON)
+                    .expect("the common directory")
+            ),
             "{sequence}: derive reads the common directory the inherited names select"
         );
     }
@@ -789,7 +799,9 @@ pub(super) fn assert_relative_common_dir_in_slot(root: &Path) {
     .expect("derive");
     assert_eq!(
         manager.common_git_dir(),
-        Path::new(&std::env::var_os(CONTEXT_COMMON).expect("the common directory")),
+        Path::new(
+            &crate::util::test_ambient::env_var_os(CONTEXT_COMMON).expect("the common directory")
+        ),
         "derive reads the common directory the relative value names at the base"
     );
     manager

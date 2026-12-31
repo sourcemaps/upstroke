@@ -53,7 +53,8 @@ const KILL_SITE_ENV: &str = "UPSTROKE_TEST_KILL_SITE";
 const KILL_DIR_ENV: &str = "UPSTROKE_TEST_KILL_DIR";
 
 fn kill_coordinate() -> (EffectSiteId, SubEffectPoint) {
-    let spec = std::env::var(KILL_SITE_ENV).expect("the parent named the coordinate");
+    let spec =
+        crate::util::test_ambient::env_var(KILL_SITE_ENV).expect("the parent named the coordinate");
     let (site, point) = spec
         .split_once('/')
         .expect("the coordinate is `<site>/<point>`");
@@ -189,7 +190,9 @@ fn the_process_funnel_fires_both_hook_phases_of_spawn_and_terminate_under_the_pr
 fn spawn_kill_child() {
     let (site, point) = kill_coordinate();
     assert_eq!(site, crate::runner::SPAWN_SITE);
-    let dir = PathBuf::from(std::env::var(KILL_DIR_ENV).expect("the parent named the directory"));
+    let dir = PathBuf::from(
+        crate::util::test_ambient::env_var(KILL_DIR_ENV).expect("the parent named the directory"),
+    );
     let harness = shared_harness();
     harness
         .lock()

@@ -214,10 +214,11 @@ pub(super) fn every_kill_point_of_the_process_funnel_kills_the_child_on_this_hos
                 "`{site}`/{point}: the grandchild's recorded creation time is 0, which no \
                  process has, so the gone-check below would pass without looking"
             );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let deadline =
+                crate::util::test_ambient::instant_now() + std::time::Duration::from_secs(20);
             while crate::agent::proc::process_alive(pid, created) {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    crate::util::test_ambient::instant_now() < deadline,
                     "`{site}`/{point}: the grandchild the dead child spawned is still \
                      alive (pid {pid})"
                 );

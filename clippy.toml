@@ -300,6 +300,19 @@ disallowed-methods = [
     { path = "upstroke::runner::container::runtime::ContainerRuntime::remove", reason = "UPSTROKE-EFFECT R26: Container.Remove" },
     { path = "upstroke::runner::container::GitView::materialize", reason = "UPSTROKE-EFFECT R19: the disposable Git view is Container.MountGitView" },
     { path = "upstroke::runner::container::GitView::discard", reason = "UPSTROKE-EFFECT R19: Container.UnmountGitView" },
+
+    # -- ambient authority: clock, environment, randomness ----------------
+    # CODING_STANDARDS.md §3 ("Ambient authority"): wall-clock time, monotonic
+    # time, process environment variables and host randomness are effects;
+    # production reads stay in allowlisted funnel modules or narrow per-site
+    # expectations, and decision logic receives values or injected capabilities.
+    { path = "std::time::SystemTime::now", reason = "UPSTROKE-EFFECT: ambient wall clock (CODING_STANDARDS.md §3); read in a funnel or pass an injected time source" },
+    { path = "std::time::Instant::now", reason = "UPSTROKE-EFFECT: ambient monotonic clock (CODING_STANDARDS.md §3); read in a funnel or pass an injected clock" },
+    { path = "std::env::var", reason = "UPSTROKE-EFFECT: ambient environment read (CODING_STANDARDS.md §3); read at an allowlisted funnel boundary and pass values down" },
+    { path = "std::env::var_os", reason = "UPSTROKE-EFFECT: ambient environment read (CODING_STANDARDS.md §3); read at an allowlisted funnel boundary and pass values down" },
+    { path = "std::env::vars", reason = "UPSTROKE-EFFECT: ambient environment snapshot (CODING_STANDARDS.md §3); capture at HostEnvironment::from_process or an allowlisted funnel" },
+    { path = "std::env::vars_os", reason = "UPSTROKE-EFFECT: ambient environment snapshot (CODING_STANDARDS.md §3); capture at HostEnvironment::from_process or an allowlisted funnel" },
+    { path = "std::hash::RandomState::new", reason = "UPSTROKE-EFFECT: ambient host randomness (CODING_STANDARDS.md §3); draw in src/ulid.rs or pass an injected entropy source" },
 ]
 
 disallowed-types = [

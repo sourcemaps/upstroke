@@ -34,7 +34,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::Watch;
 use super::pipe_io::PollRead;
@@ -324,7 +324,7 @@ impl Drain {
         mut wait: impl FnMut(),
     ) -> Result<CapturedBytes, DrainError> {
         let stream = self.stream;
-        let started = Instant::now();
+        let started = crate::agent::proc::monotonic_now();
         loop {
             let decided = self
                 .capture
@@ -402,7 +402,7 @@ mod tests {
     use std::io;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::super::{Hold, Watch};
     use super::{Captured, Drain, DrainError, INTERRUPTED_RETRIES, Stream, drain_limit_exceeded};
@@ -553,7 +553,7 @@ mod tests {
         super::super::worker::testing::JoinedReceiver::spawn(
             drain.worker.release_token(),
             move || {
-                let started = Instant::now();
+                let started = crate::agent::proc::monotonic_now();
                 let captured = drain.collect(grace);
                 (captured, started.elapsed())
             },
@@ -785,7 +785,7 @@ mod tests {
             cancel
                 .send(drain.worker.release_token())
                 .expect("finite poll");
-            let started = Instant::now();
+            let started = crate::agent::proc::monotonic_now();
             while !drain.worker.is_finished() {
                 assert!(started.elapsed() < BOUND, "finite reader finished");
                 thread::yield_now();
@@ -924,7 +924,7 @@ mod tests {
             .release_token()
             .store(true, super::Ordering::SeqCst);
         assert!(reader_stopped(&entered), "the released reader stopped");
-        let started = Instant::now();
+        let started = crate::agent::proc::monotonic_now();
         while !drain.worker.is_finished() {
             assert!(started.elapsed() < BOUND, "the reader published its result");
             thread::yield_now();

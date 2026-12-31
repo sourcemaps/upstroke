@@ -419,9 +419,10 @@ const KILL_HANDOFF: &str = "wide-fixture-root";
 fn closure_kill_child_at_width_three() {
     use crate::topology::effects::{InjectionMode, SubEffectPoint};
     let dir = std::path::PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_DIR").expect("the parent names the handoff"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR")
+            .expect("the parent names the handoff"),
     );
-    let shape = match std::env::var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
+    let shape = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SHAPE").as_deref() {
         Ok("torn") => crate::events::log::WrittenShape::Torn,
         Ok("complete") => crate::events::log::WrittenShape::Complete,
         other => panic!("the parent names the kill shape: {other:?}"),
@@ -766,7 +767,9 @@ const BOUNDARY_ROOT: &str = "UPSTROKE_TEST_R5_BOUNDARY_ROOT";
 #[test]
 #[ignore = "subprocess helper"]
 fn relative_name_derive_boundary_child() {
-    let Some(root) = std::env::var_os(BOUNDARY_ROOT).map(std::path::PathBuf::from) else {
+    let Some(root) =
+        crate::util::test_ambient::env_var_os(BOUNDARY_ROOT).map(std::path::PathBuf::from)
+    else {
         return;
     };
     let refused = crate::workspace_manager::WorkspaceManager::derive(

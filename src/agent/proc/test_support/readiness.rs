@@ -155,7 +155,9 @@ pub(crate) fn read_published(signal: &Path) -> std::io::Result<Vec<String>> {
 }
 
 pub(crate) fn await_signal(signal: &Path, producer: &mut Child, bound: Duration) -> Waited {
-    await_signal_by(signal, producer, bound, &mut || Instant::now())
+    await_signal_by(signal, producer, bound, &mut || {
+        crate::util::test_ambient::instant_now()
+    })
 }
 
 pub(crate) fn await_signal_by(
@@ -296,15 +298,16 @@ impl Producer {
     }
 
     pub(crate) fn await_line(&mut self, wanted: &str, bound: Duration) -> Waited {
-        let deadline = Instant::now() + bound;
+        let deadline = crate::util::test_ambient::instant_now() + bound;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining =
+                deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
             match self.framed.recv_timeout(remaining) {
                 Ok(Framed::Line(line)) => {
                     if line.trim() == wanted {
                         return Waited::Ready(vec![line.trim().to_owned()]);
                     }
-                    if Instant::now() >= deadline {
+                    if crate::util::test_ambient::instant_now() >= deadline {
                         return Waited::TimedOut(bound);
                     }
                 }

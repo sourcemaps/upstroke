@@ -888,7 +888,7 @@ impl CapabilityObserver {
     /// stdin, no leases, no stop predicate, no hooks.
     fn ask(&mut self, question: &CapabilityQuestion) -> CapabilityAsked {
         self.asked += 1;
-        let began = Instant::now();
+        let began = crate::util::test_ambient::instant_now();
         let outcome = crate::agent::proc::run_with_timeout_classified(
             crate::topology::effects::ProcessSite::Spawn,
             crate::topology::effects::ProcessSite::Terminate,
@@ -923,10 +923,10 @@ pub(super) fn capability_observe(
 
     // E0, by name only. DOCKER_HOST's value is classified here and dropped with this scope.
     let [host_name, context_name, config_name] = CAPABILITY_SELECTORS;
-    let host =
-        std::env::var_os(host_name).map(|value| capability_endpoint(&value.to_string_lossy()));
-    let context = std::env::var_os(context_name).is_some();
-    let config = std::env::var_os(config_name).is_some();
+    let host = crate::util::test_ambient::env_var_os(host_name)
+        .map(|value| capability_endpoint(&value.to_string_lossy()));
+    let context = crate::util::test_ambient::env_var_os(context_name).is_some();
+    let config = crate::util::test_ambient::env_var_os(config_name).is_some();
     let presence = |present: bool| if present { "present" } else { "absent" };
     let selectors = serde_json::json!({
         "DOCKER_HOST": presence(host.is_some()),

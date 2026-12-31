@@ -8,7 +8,7 @@
 )]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::capacity::protocol;
 
@@ -84,7 +84,7 @@ pub(super) fn read_bounded_line_with<S>(
     let mut deadline = if buf.is_empty() {
         None
     } else {
-        Some(Instant::now() + timeouts.line)
+        Some(crate::capacity_serve::monotonic_now() + timeouts.line)
     };
     let mut chunk = [0_u8; 8_192];
     let mut applied_timeout: Option<Duration> = None;
@@ -98,7 +98,7 @@ pub(super) fn read_bounded_line_with<S>(
                 timeouts.idle_poll_slice
             }
             Some(end) => {
-                let now = Instant::now();
+                let now = crate::capacity_serve::monotonic_now();
                 if now >= end {
                     return LineRead::CloseSilently;
                 }
@@ -123,7 +123,7 @@ pub(super) fn read_bounded_line_with<S>(
             }
             Ok(n) => {
                 if deadline.is_none() {
-                    deadline = Some(Instant::now() + timeouts.line);
+                    deadline = Some(crate::capacity_serve::monotonic_now() + timeouts.line);
                 }
                 let received = chunk.get(..n).unwrap_or_default();
                 match consume_into_line(received, &mut buf, pending) {
@@ -133,7 +133,8 @@ pub(super) fn read_bounded_line_with<S>(
                     }
                     ConsumeState::Overlong => return LineRead::Overlong(buf),
                     ConsumeState::NeedMore => {
-                        if deadline.is_some_and(|end| Instant::now() >= end) {
+                        if deadline.is_some_and(|end| crate::capacity_serve::monotonic_now() >= end)
+                        {
                             return LineRead::CloseSilently;
                         }
                     }
@@ -147,7 +148,7 @@ pub(super) fn read_bounded_line_with<S>(
                         | std::io::ErrorKind::Interrupted
                 ) =>
             {
-                if deadline.is_some_and(|end| Instant::now() >= end) {
+                if deadline.is_some_and(|end| crate::capacity_serve::monotonic_now() >= end) {
                     return LineRead::CloseSilently;
                 }
                 if shutting_down.load(Ordering::Acquire) {

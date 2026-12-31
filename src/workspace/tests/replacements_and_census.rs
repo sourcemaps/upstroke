@@ -39,7 +39,7 @@ fn replaced_parent_capture_helper() {
         REPLACEMENT_WITNESS, assert_replacement_controls_pinned, pin_replacement_refs_in,
     };
 
-    if env::var_os(REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(REPLACEMENT_WITNESS).is_none() {
         return;
     }
     assert_replacement_controls_pinned("legacy-capture");
@@ -100,7 +100,7 @@ fn replaced_tree_snapshot_helper() {
         REPLACEMENT_WITNESS, assert_replacement_controls_pinned, pin_replacement_refs_in,
     };
 
-    if env::var_os(REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(REPLACEMENT_WITNESS).is_none() {
         return;
     }
     assert_replacement_controls_pinned("legacy-snapshot");
@@ -151,7 +151,7 @@ fn replaced_tree_rollback_helper() {
         REPLACEMENT_WITNESS, assert_replacement_controls_pinned, pin_replacement_refs_in,
     };
 
-    if env::var_os(REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(REPLACEMENT_WITNESS).is_none() {
         return;
     }
     assert_replacement_controls_pinned("legacy-rollback");

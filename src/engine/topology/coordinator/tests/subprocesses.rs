@@ -84,7 +84,7 @@ const RUN_NOBODY: &str = "01KZP5NOSUCHRUN00000000001";
 const CONTAINER_CHILD: &str = "engine::topology::coordinator::tests::container_coordinator_child";
 
 pub(in super::super) fn child_env(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| panic!("the parent names `{key}`"))
+    crate::util::test_ambient::env_var(key).unwrap_or_else(|_| panic!("the parent names `{key}`"))
 }
 
 fn probe_request(
@@ -262,7 +262,9 @@ pub(in super::super) fn census_child(parent: &crate::engine::topology::scaffold:
         Err(error) => serde_json::json!({"census": "refused", "error": error.to_string()}),
     };
     parent.event(&serde_json::json!({"prelock_refused": refused, "report": report}));
-    if std::env::var_os("UPSTROKE_TEST_CHILD_USES_VOLUME").is_some() && censused.is_ok() {
+    if crate::util::test_ambient::env_var_os("UPSTROKE_TEST_CHILD_USES_VOLUME").is_some()
+        && censused.is_ok()
+    {
         let run_dir = crate::rundir::public_dir(&repo, RUN_FOREIGN);
         crate::workspace_manager::fixture::write_file(&run_dir.join("created"), b"\n");
         let run_lock = crate::rundir::RunLock::acquire(&run_dir).expect("its own run lock");
@@ -372,7 +374,7 @@ pub(in super::super) fn holds_nothing(
     run_dir: &std::path::Path,
     repo: &std::path::Path,
 ) -> Result<(), String> {
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while crate::rundir::observe_cleanup_hold(run_dir, &mut crate::rundir::NoHooks)
         && started.elapsed() < BOUND
     {
@@ -562,11 +564,14 @@ fn f_hosted_runner(
 }
 
 pub(in super::super) fn run_hosted_linked_registry_child() {
-    let Some(root) = std::env::var_os(F_HOSTED_ROOT).map(std::path::PathBuf::from) else {
+    let Some(root) =
+        crate::util::test_ambient::env_var_os(F_HOSTED_ROOT).map(std::path::PathBuf::from)
+    else {
         return;
     };
-    let below =
-        std::path::PathBuf::from(std::env::var_os(F_HOSTED_BASE).expect("the base below the root"));
+    let below = std::path::PathBuf::from(
+        crate::util::test_ambient::env_var_os(F_HOSTED_BASE).expect("the base below the root"),
+    );
     let tasks = f_hosted_tasks();
     let env = crate::engine::topology::scaffold::WideEnv::adopted_over(
         crate::workspace_manager::fixture::Fixture::adopt_based(root.clone(), &below),
@@ -582,7 +587,7 @@ pub(in super::super) fn run_hosted_linked_registry_child() {
         )
         .expect("the run resumes under the linked registry");
     let common = crate::workspace_manager::fixture::canonical(&root.join(&below).join(".git"));
-    let relative = std::env::var_os("GIT_COMMON_DIR")
+    let relative = crate::util::test_ambient::env_var_os("GIT_COMMON_DIR")
         .is_some_and(|value| std::path::Path::new(&value).is_relative());
     let runner = f_hosted_runner(&root, &common, relative);
     let host: std::sync::Arc<dyn crate::runner::Runner> = std::sync::Arc::new(runner);
@@ -730,7 +735,7 @@ pub(in super::super) fn run_hosted_linked_registry_child() {
 
 #[cfg(windows)]
 pub(in super::super) fn run_hosted_linked_registry_role_child() {
-    let Some(role) = std::env::var_os(F_HOSTED_ROLE) else {
+    let Some(role) = crate::util::test_ambient::env_var_os(F_HOSTED_ROLE) else {
         return;
     };
     let role = role.to_string_lossy().into_owned();
@@ -738,7 +743,7 @@ pub(in super::super) fn run_hosted_linked_registry_role_child() {
         &std::env::current_dir().expect("the role's directory"),
     );
     let log = std::path::PathBuf::from(
-        std::env::var_os("UPSTROKE_TEST_F_ROLE_LOG").expect("the roles' log"),
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_F_ROLE_LOG").expect("the roles' log"),
     );
     crate::workspace_manager::fixture::append_line(
         &log,
@@ -746,9 +751,10 @@ pub(in super::super) fn run_hosted_linked_registry_role_child() {
     );
     match role.as_str() {
         "--implement" => {
-            let task = std::env::var(F_HOSTED_TASK).expect("the worker's task");
+            let task =
+                crate::util::test_ambient::env_var(F_HOSTED_TASK).expect("the worker's task");
             let marker = std::path::PathBuf::from(
-                std::env::var_os("UPSTROKE_TEST_F_WORKER_MARKER")
+                crate::util::test_ambient::env_var_os("UPSTROKE_TEST_F_WORKER_MARKER")
                     .expect("the first attempt's marker"),
             );
             if task == "alpha" && !marker.exists() {
@@ -767,7 +773,8 @@ pub(in super::super) fn run_hosted_linked_registry_role_child() {
                 &["rev-parse", "--git-common-dir"],
             );
             let run = std::path::PathBuf::from(
-                std::env::var_os("UPSTROKE_TEST_F_RUN_COMMON").expect("the run's common directory"),
+                crate::util::test_ambient::env_var_os("UPSTROKE_TEST_F_RUN_COMMON")
+                    .expect("the run's common directory"),
             );
             assert_eq!(
                 crate::workspace_manager::fixture::canonical(&directory.join(named)),
@@ -953,7 +960,7 @@ pub(in super::super) fn hosted_child(parent: &crate::engine::topology::scaffold:
 }
 
 pub(in super::super) fn within(bound: Duration, what: &str, done: impl Fn() -> bool) {
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     while !done() {
         assert!(started.elapsed() < bound, "{what} within {bound:?}");
         crate::workspace_manager::fixture::rest_within(

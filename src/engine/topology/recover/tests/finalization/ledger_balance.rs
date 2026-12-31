@@ -71,7 +71,7 @@ fn fact_of(observed: &Ledger, row: Row) -> Fact {
 #[track_caller]
 fn assert_ledger(before: &Ledger, after: &Ledger, outcome: LedgerOutcome, tag: &str) {
     let record = ledger::record(before, after, outcome);
-    if let Ok(dir) = std::env::var("UPSTROKE_LEDGER_EXPORT") {
+    if let Ok(dir) = crate::util::test_ambient::env_var("UPSTROKE_LEDGER_EXPORT") {
         crate::workspace_manager::fixture::write_file(
             &PathBuf::from(dir).join(format!("{tag}.md")),
             record.render().as_bytes(),

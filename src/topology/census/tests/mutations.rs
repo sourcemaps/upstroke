@@ -1118,7 +1118,7 @@ fn the_census_summary_names_every_fault_row_and_serializes() {
         );
     }
     assert!(family_json.contains("\"plan_shape\": \"join\""));
-    if let Ok(path) = std::env::var("UPSTROKE_CENSUS_SUMMARY") {
+    if let Ok(path) = crate::util::test_ambient::env_var("UPSTROKE_CENSUS_SUMMARY") {
         crate::workspace_manager::fixture::write_file(
             std::path::Path::new(&path),
             format!("{family_json}\n").as_bytes(),

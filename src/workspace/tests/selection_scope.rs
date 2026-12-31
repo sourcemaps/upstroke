@@ -650,11 +650,15 @@ fn a_legacy_workspace_keeps_the_inherited_selection_at_its_checkout_and_its_snap
 #[test]
 #[ignore = "subprocess helper"]
 fn legacy_selection_helper() {
-    let Some(root) = env::var_os(SELECTION_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SELECTION_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let top = PathBuf::from(env::var_os(SELECTION_TOP).expect("today's top level"));
-    let worker_file = env::var(SELECTION_FILE).expect("the worker's file");
+    let top = PathBuf::from(
+        crate::util::test_ambient::env_var_os(SELECTION_TOP).expect("today's top level"),
+    );
+    let worker_file =
+        crate::util::test_ambient::env_var(SELECTION_FILE).expect("the worker's file");
     let ws = Workspace::open(&root).expect("open the started checkout");
     assert_eq!(
         ws.root(),
@@ -757,7 +761,8 @@ fn a_snapshot_add_never_writes_an_inherited_index() {
 #[test]
 #[ignore = "subprocess helper"]
 fn snapshot_index_helper() {
-    let Some(root) = env::var_os(SELECTION_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SELECTION_ROOT).map(PathBuf::from)
+    else {
         return;
     };
     let ws = Workspace::open(&root).expect("open the started checkout");
@@ -828,7 +833,8 @@ fn the_private_index_binding_survives_the_scope_at_the_checkout_and_in_a_snapsho
 #[test]
 #[ignore = "subprocess helper"]
 fn private_index_scope_helper() {
-    let Some(root) = env::var_os(SELECTION_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SELECTION_ROOT).map(PathBuf::from)
+    else {
         return;
     };
     let ws = Workspace::open(&root).expect("open the started checkout");
@@ -839,7 +845,9 @@ fn private_index_scope_helper() {
         .trim()
         .to_owned();
     let snapshot;
-    let subject = if env::var_os(SELECTION_MODE).is_some_and(|mode| mode == "snapshot") {
+    let subject = if crate::util::test_ambient::env_var_os(SELECTION_MODE)
+        .is_some_and(|mode| mode == "snapshot")
+    {
         snapshot = ws
             .gate_snapshot_for_candidate(&head, &tree)
             .expect("the gate snapshot");
@@ -991,13 +999,16 @@ fn paths_with_newlines_and_undecodable_bytes_are_untouched_by_the_scope() {
 #[test]
 #[ignore = "subprocess helper"]
 fn undecodable_scope_helper() {
-    let Some(root) = env::var_os(SELECTION_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SELECTION_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let top = PathBuf::from(env::var_os(SELECTION_TOP).expect("today's top level"));
+    let top = PathBuf::from(
+        crate::util::test_ambient::env_var_os(SELECTION_TOP).expect("today's top level"),
+    );
     let ws = Workspace::open(&root).expect("open the started checkout");
     assert_eq!(ws.root(), top.as_path(), "Workspace::open");
-    if env::var_os(SELECTION_MODE).is_some_and(|mode| mode == "refusal") {
+    if crate::util::test_ambient::env_var_os(SELECTION_MODE).is_some_and(|mode| mode == "refusal") {
         let private =
             env::temp_dir().join(format!("upstroke-newline-scope-{}", crate::ulid::ulid()));
         let refused = test_fixture::recorded_objects_scope(&ws, Some(&private))
@@ -1051,7 +1062,7 @@ fn write_capable_library_defaults_refuse_without_an_absolute_home() {
 #[test]
 #[ignore = "subprocess helper"]
 fn no_home_defaults_child() {
-    let Some(tree) = env::var_os(NO_HOME_TREE).map(PathBuf::from) else {
+    let Some(tree) = crate::util::test_ambient::env_var_os(NO_HOME_TREE).map(PathBuf::from) else {
         return;
     };
     let repo = tree.join("repo");
@@ -1134,10 +1145,11 @@ fn a_work_tree_the_engine_made_reads_the_runs_common_dir_under_a_relative_common
 #[test]
 #[ignore = "subprocess helper"]
 fn relative_common_work_tree_helper() {
-    let Some(root) = env::var_os(SELECTION_ROOT).map(PathBuf::from) else {
+    let Some(root) = crate::util::test_ambient::env_var_os(SELECTION_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let tree = env::var(SELECTION_TREE).expect("the staged tree");
+    let tree = crate::util::test_ambient::env_var(SELECTION_TREE).expect("the staged tree");
     let problem = Workspace::open_work_tree(&root.join("slots").join("one"), &root.join("managed"))
         .and_then(|slot| slot.review_input_problem_for_tree(&tree));
     assert!(

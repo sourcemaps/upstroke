@@ -3005,7 +3005,8 @@ mod tests {
     /// The options of the tree the parent named, with its pools file and its windows file.
     #[cfg(unix)]
     fn trapped_options() -> Options {
-        let tree = std::env::var_os("UPSTROKE_TEST_TREE").expect("the parent names the tree");
+        let tree = crate::util::test_ambient::env_var_os("UPSTROKE_TEST_TREE")
+            .expect("the parent names the tree");
         let root = std::path::PathBuf::from(tree);
         Options {
             repo_root: root.clone(),

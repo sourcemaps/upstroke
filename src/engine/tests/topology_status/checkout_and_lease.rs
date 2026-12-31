@@ -1610,10 +1610,14 @@ pub(super) fn a_fresh_schema_4_run_over_the_default_root_that_loses_the_worktree
 
 #[cfg(unix)]
 pub(super) fn default_root_lease_child() {
-    let Some(repo) = std::env::var_os(DEFAULT_ROOT_LEASE_REPO).map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os(DEFAULT_ROOT_LEASE_REPO).map(PathBuf::from)
+    else {
         return;
     };
-    let home = PathBuf::from(std::env::var_os("HOME").expect("the parent names the home"));
+    let home = PathBuf::from(
+        crate::util::test_ambient::env_var_os("HOME").expect("the parent names the home"),
+    );
     let root = rundir::default_private_root();
     assert_eq!(
         root,
@@ -1711,9 +1715,9 @@ fn engine_resume_is_refused(home: &Path, repo: &Path, run_id: &str, says: &str) 
 #[cfg(unix)]
 pub(super) fn engine_resume_child() {
     let (Some(repo), Ok(run_id), Ok(says)) = (
-        std::env::var_os(ENGINE_RESUME_REPO).map(PathBuf::from),
-        std::env::var(ENGINE_RESUME_RUN),
-        std::env::var(ENGINE_RESUME_SAYS),
+        crate::util::test_ambient::env_var_os(ENGINE_RESUME_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(ENGINE_RESUME_RUN),
+        crate::util::test_ambient::env_var(ENGINE_RESUME_SAYS),
     ) else {
         return;
     };

@@ -11,7 +11,7 @@ use std::path::Path;
 use super::super::{
     ALLOWLIST_TOML, DENIAL_CONTROL, DENIAL_FIXTURES, FROZEN_LEGACY_ALLOWLIST, TOPOLOGY_MODULES,
     USED_GOVERNED_LINTS, blank_comments, blank_comments_and_strings, governed_allows,
-    legacy_growth, normalize_lint, production_region, topology_modules_among,
+    legacy_growth, normalize_lint, production_code, production_region, topology_modules_among,
 };
 use super::fences::file_level_denies;
 use super::policy::{PACKET_PRIMITIVES, PACKET_TYPES};
@@ -731,6 +731,262 @@ pub(super) fn socket_denials_refuse_types_and_constructors() {
 
     #[cfg(windows)]
     win32_pipe_denials_refuse_their_paths(scratch);
+}
+
+struct AmbientRefusal {
+    tag: &'static str,
+    source: &'static str,
+    denied_path: &'static str,
+}
+
+const AMBIENT_FIXTURE_HEADER: &str = "#![forbid(clippy::disallowed_methods)]\n";
+
+const AMBIENT_AUTHORITY_REFUSALS: &[AmbientRefusal] = &[
+    AmbientRefusal {
+        tag: "system_time_now",
+        source: "pub fn go() { let _ = std::time::SystemTime::now(); }\n",
+        denied_path: "std::time::SystemTime::now",
+    },
+    AmbientRefusal {
+        tag: "instant_now",
+        source: "pub fn go() { let _ = std::time::Instant::now(); }\n",
+        denied_path: "std::time::Instant::now",
+    },
+    AmbientRefusal {
+        tag: "env_var",
+        source: "pub fn go() { let _ = std::env::var(\"PATH\"); }\n",
+        denied_path: "std::env::var",
+    },
+    AmbientRefusal {
+        tag: "env_var_os",
+        source: "pub fn go() { let _ = std::env::var_os(\"PATH\"); }\n",
+        denied_path: "std::env::var_os",
+    },
+    AmbientRefusal {
+        tag: "env_vars",
+        source: "pub fn go() { let _ = std::env::vars(); }\n",
+        denied_path: "std::env::vars",
+    },
+    AmbientRefusal {
+        tag: "env_vars_os",
+        source: "pub fn go() { let _ = std::env::vars_os(); }\n",
+        denied_path: "std::env::vars_os",
+    },
+    AmbientRefusal {
+        tag: "random_state_new",
+        source: "pub fn go() { let _ = std::hash::RandomState::new(); }\n",
+        denied_path: "std::hash::RandomState::new",
+    },
+];
+
+pub(super) fn ambient_authority_denials_refuse_clock_env_and_randomness() {
+    let tree = scratch_dir("ambient_denials");
+    let scratch = tree.path();
+
+    let control = format!(
+        "{AMBIENT_FIXTURE_HEADER}\
+         pub fn go(d: std::time::Duration) -> u64 {{ d.as_secs() }}\n"
+    );
+    let (ok, diagnostics) = lint_fixture(scratch, "control", &control);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the permitted Duration control did not compile clean, so no refusal below is \
+         evidence of anything:\n{diagnostics:#?}"
+    );
+
+    assert_eq!(AMBIENT_AUTHORITY_REFUSALS.len(), 7);
+    for case in AMBIENT_AUTHORITY_REFUSALS {
+        let source = format!("{AMBIENT_FIXTURE_HEADER}{}", case.source);
+        let (ok, diagnostics) = lint_fixture(scratch, case.tag, &source);
+        assert!(
+            !ok,
+            "the `{}` fixture compiled instead of failing under forbid: {diagnostics:#?}",
+            case.tag
+        );
+        let emitted: BTreeSet<&str> = diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+        assert_eq!(
+            emitted,
+            BTreeSet::from(["clippy::disallowed_methods"]),
+            "the `{}` fixture emitted {emitted:?}, not exactly \
+             {{\"clippy::disallowed_methods\"}}: {diagnostics:#?}",
+            case.tag
+        );
+        let expected = format!("`{}`", case.denied_path);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|(_, message)| message.contains(&expected)),
+            "the `{}` fixture was denied, but no diagnostic message named {expected}: \
+             {diagnostics:#?}",
+            case.tag
+        );
+    }
+
+    // Narrow production ambient-env helpers in `src/util.rs` are reachable only
+    // from their single declared boundary callers, never as general env backdoors.
+    // Use `production_code` (not `production_region`) so production code located
+    // after a `#[cfg(test)]` import is scanned, and count exact identifier sites
+    // so repeated calls inside an approved file cannot slip past.
+    let sources = scanned_sources();
+    for (helper, allowed_caller) in [
+        ("host_process_environment", "src/runner/host/environment.rs"),
+        (
+            "claude_oauth_token_env",
+            "src/engine/topology/preflight/sign_in.rs",
+        ),
+    ] {
+        let expected = BTreeMap::from([
+            ("src/util.rs".to_owned(), 1_usize),
+            (allowed_caller.to_owned(), 1_usize),
+        ]);
+        let counts = ambient_helper_ident_counts(&sources, helper);
+        assert_eq!(
+            counts, expected,
+            "production call-site counts of `{helper}` drifted outside `{allowed_caller}`"
+        );
+    }
+
+    // Negative controls (standards/12):
+    // 1. A call injected into `src/engine/options.rs` AFTER its line-11 `#[cfg(test)]`
+    //    import must be caught by `ambient_helper_ident_counts`.
+    let mut after_test_import = sources.clone();
+    let options_entry = after_test_import
+        .iter_mut()
+        .find(|(path, _)| path == "src/engine/options.rs")
+        .expect("src/engine/options.rs present in scanned_sources");
+    assert!(
+        options_entry.1.contains("#[cfg(test)]"),
+        "fixture precondition: src/engine/options.rs has an early #[cfg(test)] import"
+    );
+    options_entry.1 = options_entry.1.replacen(
+        "        Self {",
+        "        let _leak = crate::util::host_process_environment();\n        Self {",
+        1,
+    );
+    let leaked = ambient_helper_ident_counts(&after_test_import, "host_process_environment");
+    assert_eq!(
+        leaked.get("src/engine/options.rs"),
+        Some(&1),
+        "census must catch a production caller placed after a #[cfg(test)] import: {leaked:?}"
+    );
+
+    // 2. A second call injected into the already-approved boundary file must raise its count.
+    let mut duplicate_caller = sources.clone();
+    let env_entry = duplicate_caller
+        .iter_mut()
+        .find(|(path, _)| path == "src/runner/host/environment.rs")
+        .expect("src/runner/host/environment.rs present in scanned_sources");
+    env_entry.1 = env_entry.1.replacen(
+        "crate::util::host_process_environment()",
+        "{ let _ = crate::util::host_process_environment(); crate::util::host_process_environment() }",
+        1,
+    );
+    let doubled = ambient_helper_ident_counts(&duplicate_caller, "host_process_environment");
+    assert_eq!(
+        doubled.get("src/runner/host/environment.rs"),
+        Some(&2),
+        "census must catch a second call inside an approved file: {doubled:?}"
+    );
+
+    // 3. `src/ulid.rs` carries two statement-scoped `#[expect(clippy::disallowed_methods)]`
+    //    attributes; verify the exact two disallowed ambient calls in production code so
+    //    no extra call can hide under either expectation attribute.
+    let ulid_source = sources
+        .iter()
+        .find(|(path, _)| path == "src/ulid.rs")
+        .map(|(_, src)| src.as_str())
+        .expect("src/ulid.rs present in scanned_sources");
+    assert_eq!(
+        ulid_disallowed_call_sites(ulid_source),
+        vec!["SystemTime::now", "RandomState::new"],
+        "src/ulid.rs must contain exactly one SystemTime::now and one RandomState::new call in production code"
+    );
+    let mutated_ulid = ulid_source.replacen(
+        "SystemTime::now()",
+        "SystemTime::now().max(SystemTime::now())",
+        1,
+    );
+    assert_eq!(
+        ulid_disallowed_call_sites(&mutated_ulid),
+        vec!["SystemTime::now", "SystemTime::now", "RandomState::new"],
+        "mutation control: a third denied call inside the annotated expression must be detected"
+    );
+    let mutated_ulid_env =
+        format!("{ulid_source}\nfn sneak() {{ let _ = std::env::var(\"X\"); }}\n");
+    assert_eq!(
+        ulid_disallowed_call_sites(&mutated_ulid_env),
+        vec!["SystemTime::now", "RandomState::new", "env::var"],
+        "mutation control: an injected env::var call in src/ulid.rs must be detected"
+    );
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn count_ident(code: &str, needle: &str) -> usize {
+    let bytes = code.as_bytes();
+    let n = needle.len();
+    let mut count = 0;
+    let mut start = 0;
+    while let Some(pos) = code[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+        let after_ok = abs + n == bytes.len() || !is_ident_byte(bytes[abs + n]);
+        if before_ok && after_ok {
+            count += 1;
+        }
+        start = abs + n;
+    }
+    count
+}
+
+fn ambient_helper_ident_counts(
+    sources: &[(String, String)],
+    helper: &str,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for (path, source) in sources {
+        if path == "src/effects/tests/denylist.rs" {
+            continue;
+        }
+        let prod = blank_comments_and_strings(&production_code(source));
+        let n = count_ident(&prod, helper);
+        if n > 0 {
+            counts.insert(path.clone(), n);
+        }
+    }
+    counts
+}
+
+fn ulid_disallowed_call_sites(source: &str) -> Vec<&'static str> {
+    const NEEDLES: &[&str] = &[
+        "SystemTime::now",
+        "Instant::now",
+        "RandomState::new",
+        "env::var_os",
+        "env::vars_os",
+        "env::vars",
+        "env::var",
+    ];
+    let prod = blank_comments_and_strings(&production_code(source));
+    let bytes = prod.as_bytes();
+    let mut hits: Vec<(usize, &'static str)> = Vec::new();
+    for &needle in NEEDLES {
+        let n = needle.len();
+        let mut start = 0;
+        while let Some(pos) = prod[start..].find(needle) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+            let after_ok = abs + n == bytes.len() || !is_ident_byte(bytes[abs + n]);
+            if before_ok && after_ok {
+                hits.push((abs, needle));
+            }
+            start = abs + n;
+        }
+    }
+    hits.sort_by_key(|(pos, _)| *pos);
+    hits.into_iter().map(|(_, needle)| needle).collect()
 }
 
 /// The named-pipe transport's raw Win32 calls, each refused by its path. Run

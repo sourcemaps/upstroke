@@ -71,7 +71,7 @@ pub(crate) fn died_by_kill(status: &std::process::ExitStatus) -> bool {
 /// argument, and for why the measurement runs in a **probe slot of its
 /// own** rather than in the worktree the samples will kill in.
 pub(crate) fn time_git(cwd: &Path, args: &[String]) -> std::time::Duration {
-    let start = std::time::Instant::now();
+    let start = crate::util::test_ambient::instant_now();
     let output = git_out(cwd, &args.iter().map(String::as_str).collect::<Vec<_>>());
     let elapsed = start.elapsed();
     assert!(
@@ -122,7 +122,7 @@ impl KillableGitChild {
             if let Some(ran) = self.exited() {
                 return Some(ran);
             }
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if now >= deadline {
                 self.kill();
                 return None;
@@ -157,7 +157,9 @@ impl KillableGitChild {
             if let Some(ran) = self.exited() {
                 return Some(ran);
             }
-            if path.exists() || std::time::Instant::now() >= self.origin + Self::WATCH_LIMIT {
+            if path.exists()
+                || crate::util::test_ambient::instant_now() >= self.origin + Self::WATCH_LIMIT
+            {
                 self.kill();
                 return None;
             }

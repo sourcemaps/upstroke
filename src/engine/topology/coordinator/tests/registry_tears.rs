@@ -83,7 +83,7 @@ impl TearsAForeignRegistration {
         let (admin, common, watchdog) = (self.admin.clone(), self.common.clone(), self.watchdog);
         let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + watchdog;
+            let deadline = crate::util::test_ambient::instant_now() + watchdog;
             loop {
                 if crate::workspace_manager::contended_attempts(&common) > before {
                     crate::workspace_manager::fixture::write_file(
@@ -92,7 +92,8 @@ impl TearsAForeignRegistration {
                     );
                     return Ok(());
                 }
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let left =
+                    deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
                 if left.is_zero() {
                     return Err(format!(
                         "no registry access failed on the registration planted at {} within \
@@ -333,9 +334,10 @@ impl Plant {
         let (admin, runner, finishing) =
             (self.admin.clone(), Arc::clone(&self.runner), self.clone());
         let handle = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + BOUND;
+            let deadline = crate::util::test_ambient::instant_now() + BOUND;
             loop {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let left =
+                    deadline.saturating_duration_since(crate::util::test_ambient::instant_now());
                 let cancelled_now = !matches!(
                     cancelled.recv_timeout(left.min(every)),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)

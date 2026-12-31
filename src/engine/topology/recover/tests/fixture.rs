@@ -484,7 +484,7 @@ pub(super) fn event(body: TopologyEventBody) -> TopologyEvent {
 }
 
 pub(super) fn observation_export_env() -> Vec<(String, String)> {
-    std::env::var(crate::observations::OBSERVATIONS_ENV)
+    crate::util::test_ambient::env_var(crate::observations::OBSERVATIONS_ENV)
         .ok()
         .map(|dir| vec![(crate::observations::OBSERVATIONS_ENV.to_owned(), dir)])
         .unwrap_or_default()

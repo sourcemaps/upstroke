@@ -198,8 +198,9 @@ fn the_p8_report_promises_exactly_the_resume_action_the_resume_performs() {
 #[test]
 #[ignore = "spawned as a subprocess by kill_at_each_prefix_p0_to_p8_converges"]
 fn create_kill_child() {
-    let root = PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
-    let which = std::env::var("UPSTROKE_TEST_KILL_SITE").expect("site");
+    let root =
+        PathBuf::from(crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
+    let which = crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_SITE").expect("site");
     let fixture = Fixture::at(&root);
     drive_into_the_kill(&which, &fixture);
 }
@@ -207,7 +208,8 @@ fn create_kill_child() {
 #[test]
 #[ignore = "spawned as a subprocess by creator_versus_census_serialized_by_worktree_lock"]
 fn worktree_lock_child() {
-    let root = PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
+    let root =
+        PathBuf::from(crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
     let repo = root.join("repo");
     let git_dir = root.join("git-dir");
     let outcome = match crate::rundir::WorktreeLock::acquire_in(&repo, &git_dir) {
@@ -334,7 +336,8 @@ fn an_error_after_the_log_is_created_refuses_the_run_resumably_and_the_next_crea
 #[test]
 #[ignore = "spawned as a subprocess by a_kill_after_p3c_leaves_a_husk_the_census_keeps_with_its_root"]
 fn create_root_kill_child() {
-    let root = PathBuf::from(std::env::var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
+    let root =
+        PathBuf::from(crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR").expect("dir"));
     let fixture = Fixture::at(&root);
     let real = RealRoot {
         manager: fixture.manager(),

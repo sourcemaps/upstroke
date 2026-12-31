@@ -98,11 +98,11 @@ fn execution_prerequisites_ask_git_its_version_and_refuse_2_40() {
 fn git_2_40_prerequisites_helper() {
     use std::os::unix::fs::PermissionsExt;
 
-    if env::var_os("UPSTROKE_GIT_FLOOR_WITNESS").is_none() {
+    if crate::util::test_ambient::env_var_os("UPSTROKE_GIT_FLOOR_WITNESS").is_none() {
         return;
     }
     let (_tree, repo) = temp_repo("git-floor");
-    let path_env = env::var_os("PATH").expect("a PATH");
+    let path_env = crate::util::test_ambient::env_var_os("PATH").expect("a PATH");
     let real = env::split_paths(&path_env)
         .map(|dir| dir.join("git"))
         .find(|candidate| {
@@ -128,7 +128,11 @@ fn git_2_40_prerequisites_helper() {
     )
     .expect("the stub");
     test_fixture::set_mode(&stub, 0o755).expect("an executable stub");
-    let path = format!("{}:{}", bin.display(), env::var("PATH").expect("a PATH"));
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        crate::util::test_ambient::env_var("PATH").expect("a PATH")
+    );
     let status = wm_fixture::run_kill_child(
         "workspace::tests::commits_and_durability::git_2_40_prerequisites_child",
         &[
@@ -151,7 +155,7 @@ fn git_2_40_prerequisites_helper() {
 #[test]
 #[ignore = "subprocess helper"]
 fn git_2_40_prerequisites_child() {
-    let Some(repo) = env::var_os("UPSTROKE_GIT_FLOOR_REPO") else {
+    let Some(repo) = crate::util::test_ambient::env_var_os("UPSTROKE_GIT_FLOOR_REPO") else {
         return;
     };
     let refused = Workspace::open(Path::new(&repo))

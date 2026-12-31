@@ -383,7 +383,7 @@ impl HostEnvironment {
     #[must_use]
     pub fn from_process() -> Self {
         Self {
-            base: std::env::vars_os().collect(),
+            base: crate::util::host_process_environment(),
             case: KeyCase::current(),
             objects: ObjectGraph::Recorded,
         }

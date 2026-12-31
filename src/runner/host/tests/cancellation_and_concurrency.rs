@@ -37,9 +37,9 @@ pub(super) fn scratch_tree(tag: &str) -> crate::rundir::scratch_tree::ScratchTre
 }
 
 pub(super) fn wait_for_file(path: &Path, within: Duration) -> bool {
-    let deadline = std::time::Instant::now() + within;
+    let deadline = crate::util::test_ambient::instant_now() + within;
     while !path.exists() {
-        if std::time::Instant::now() >= deadline {
+        if crate::util::test_ambient::instant_now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -223,7 +223,7 @@ fn cancelling_a_running_invocation_terminates_it_and_reports_it_cancelled() {
             )
         });
         let started = wait_for_file(&ready, Duration::from_secs(60));
-        let cancelled_at = std::time::Instant::now();
+        let cancelled_at = crate::util::test_ambient::instant_now();
         cancellation.cancel();
         let outcome = driver.join().expect("the driving thread");
         assert!(started, "the child never announced itself");

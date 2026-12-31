@@ -116,7 +116,7 @@ fn f_hosted_linked_registry(sequence: &str, child: &str, completes: bool) {
         );
     }
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
+        &crate::util::test_ambient::env_var_os("PATH").unwrap_or_default(),
     )))
     .expect("a PATH that holds the scripts' directory");
     let marker = env.fixture.root.join("worker-wrote-nothing");
@@ -743,11 +743,14 @@ pub(super) fn run_no_request_child(
     };
     use crate::workspace_manager::{Slot, SnapshotName};
 
-    let Some(root) = std::env::var_os(F_HOSTED_ROOT).map(std::path::PathBuf::from) else {
+    let Some(root) =
+        crate::util::test_ambient::env_var_os(F_HOSTED_ROOT).map(std::path::PathBuf::from)
+    else {
         return;
     };
-    let below =
-        std::path::PathBuf::from(std::env::var_os(F_HOSTED_BASE).expect("the base below the root"));
+    let below = std::path::PathBuf::from(
+        crate::util::test_ambient::env_var_os(F_HOSTED_BASE).expect("the base below the root"),
+    );
     let tasks = f_hosted_tasks();
     let env = crate::engine::topology::scaffold::WideEnv::adopted_over(
         // The fixture takes an owned path. Keep the original to read the role log.
@@ -771,7 +774,7 @@ pub(super) fn run_no_request_child(
     crate::workspace_manager::fixture::create_dir(&obstructed);
     let common =
         std::fs::canonicalize(root.join(&below).join(".git")).expect("the run's common directory");
-    let relative = std::env::var_os("GIT_COMMON_DIR")
+    let relative = crate::util::test_ambient::env_var_os("GIT_COMMON_DIR")
         .is_some_and(|value| std::path::Path::new(&value).is_relative());
     let host = f_hosted_runner(&root, &common, relative);
     // The coordinator and its pipeline threads share the runner and adapters.

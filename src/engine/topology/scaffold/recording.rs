@@ -162,7 +162,7 @@ impl RecordingRunner {
         invocation: &InvocationId,
         within: Duration,
     ) -> bool {
-        let deadline = std::time::Instant::now() + within;
+        let deadline = crate::util::test_ambient::instant_now() + within;
         let mut control = self.control();
         loop {
             if control
@@ -172,7 +172,7 @@ impl RecordingRunner {
             {
                 return true;
             }
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if now >= deadline {
                 return false;
             }
@@ -255,7 +255,7 @@ impl RecordingRunner {
         invocation: &InvocationId,
         within: Duration,
     ) -> bool {
-        let deadline = std::time::Instant::now() + within;
+        let deadline = crate::util::test_ambient::instant_now() + within;
         let mut control = self.control();
         loop {
             if control.inside(invocation) {
@@ -271,7 +271,7 @@ impl RecordingRunner {
                     waker.wake();
                 }
             }
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if now >= deadline {
                 return false;
             }
@@ -304,11 +304,11 @@ impl RecordingRunner {
         count: usize,
         within: Duration,
     ) -> Vec<InvocationId> {
-        let deadline = std::time::Instant::now() + within;
+        let deadline = crate::util::test_ambient::instant_now() + within;
         let mut control = self.control();
         loop {
             let waiting = waiting_in(&control);
-            let now = std::time::Instant::now();
+            let now = crate::util::test_ambient::instant_now();
             if waiting.len() >= count || now >= deadline {
                 return waiting;
             }

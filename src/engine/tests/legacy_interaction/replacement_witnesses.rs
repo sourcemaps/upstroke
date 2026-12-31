@@ -19,7 +19,9 @@ pub(super) fn run_the_v1_conductor_runs_and_resumes_on_the_graph_its_own_workspa
 }
 
 pub(super) fn run_v1_object_graph_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-object-graph");
@@ -142,7 +144,9 @@ fn replace_head_with_a_sibling(repo: &Path) {
 }
 
 pub(super) fn run_replaced_head_refusal_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("replaced-head-refusal");

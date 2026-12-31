@@ -88,7 +88,8 @@ pub(super) fn a_legacy_run_under_an_inherited_selection_checks_its_review_input_
 
 #[cfg(unix)]
 pub(super) fn inherited_selection_run_helper() {
-    let Some(work) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+    let Some(work) = crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT).map(PathBuf::from)
+    else {
         return;
     };
     seed(&work, WORKER_ONLY_PLAN, Some(WORKER_ONLY_CONFIG));
@@ -153,10 +154,13 @@ pub(super) fn absolute_common_dir_run_helper() {
 
 #[cfg(unix)]
 fn gated_run_under_an_inherited_common_dir() {
-    let Some(repo) = std::env::var_os(INHERITED_RUN_ROOT).map(PathBuf::from) else {
+    let Some(repo) = crate::util::test_ambient::env_var_os(INHERITED_RUN_ROOT).map(PathBuf::from)
+    else {
         return;
     };
-    let private = PathBuf::from(std::env::var_os(INHERITED_RUN_PRIVATE).expect("the private root"));
+    let private = PathBuf::from(
+        crate::util::test_ambient::env_var_os(INHERITED_RUN_PRIVATE).expect("the private root"),
+    );
     let mut opts = options(&repo);
     opts.config_path = Some(repo.join("upstroke.toml"));
     opts.private_root = Some(private);

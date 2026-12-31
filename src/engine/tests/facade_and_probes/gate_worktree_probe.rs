@@ -14,7 +14,7 @@ pub(super) fn probe_git_past_another_registrations_write(
     command.arg("-C").arg(dir).args(args);
     probe_answer(past_another_registrations_write(
         dir,
-        std::time::Instant::now() + Duration::from_secs(10),
+        crate::util::test_ambient::instant_now() + Duration::from_secs(10),
         &mut || command.output(),
     ))
 }
@@ -28,7 +28,7 @@ fn past_another_registrations_write(
     loop {
         let output = run()?;
         let torn = anothers_empty_commondir_in(&output, dir);
-        let now = std::time::Instant::now();
+        let now = crate::util::test_ambient::instant_now();
         if !torn || now >= deadline {
             return Ok(output);
         }
@@ -98,7 +98,7 @@ pub(super) fn run_a_gates_worktree_setting_is_attempted_again_only_past_another_
         stdout: Vec::new(),
         stderr: stderr.as_bytes().to_vec(),
     };
-    let far = || std::time::Instant::now() + Duration::from_secs(60);
+    let far = || crate::util::test_ambient::instant_now() + Duration::from_secs(60);
     let attempt = |deadline: std::time::Instant,
                    script: Vec<std::process::Output>|
      -> (Result<std::process::Output, String>, usize) {
@@ -186,7 +186,10 @@ pub(super) fn run_a_gates_worktree_setting_is_attempted_again_only_past_another_
         );
     }
     assert_eq!(
-        attempt(std::time::Instant::now(), vec![torn.clone(), set.clone()]),
+        attempt(
+            crate::util::test_ambient::instant_now(),
+            vec![torn.clone(), set.clone()]
+        ),
         (Ok(torn), 1),
         "a deadline already past"
     );
@@ -289,7 +292,8 @@ pub(super) fn run_the_gate_role_sets_its_worktree_value_again_only_past_another_
 
 #[cfg(unix)]
 pub(super) fn run_the_gate_role_probe_cases_child() {
-    let Some(tree) = std::env::var_os(GATE_PROBE_TREE).map(PathBuf::from) else {
+    let Some(tree) = crate::util::test_ambient::env_var_os(GATE_PROBE_TREE).map(PathBuf::from)
+    else {
         return;
     };
     let other = "fatal: failed to read /r/.git/worktrees/upstroke-gates-2/commondir: Success";

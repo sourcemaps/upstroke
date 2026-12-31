@@ -196,8 +196,8 @@ fn assert_the_lease_is(held: bool, repo: &Path, git_dir: &Path, scratch: &Path, 
 
 pub(super) fn worktree_lease_contender() {
     let (Some(repo), Some(git_dir)) = (
-        std::env::var_os(CONTENDER_REPO).map(PathBuf::from),
-        std::env::var_os(CONTENDER_GIT_DIR).map(PathBuf::from),
+        crate::util::test_ambient::env_var_os(CONTENDER_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var_os(CONTENDER_GIT_DIR).map(PathBuf::from),
     ) else {
         return;
     };
@@ -362,13 +362,15 @@ pub(super) fn a_retained_schema_4_husk_resumed_over_the_default_root_creates_not
 #[cfg(unix)]
 pub(super) fn default_root_husk_resume_child() {
     let (Some(repo), Some(run_id), Some(creation_root)) = (
-        std::env::var_os(DEFAULT_ROOT_HUSK_REPO).map(PathBuf::from),
-        std::env::var(DEFAULT_ROOT_HUSK_RUN).ok(),
-        std::env::var_os(DEFAULT_ROOT_HUSK_CREATION_ROOT).map(PathBuf::from),
+        crate::util::test_ambient::env_var_os(DEFAULT_ROOT_HUSK_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(DEFAULT_ROOT_HUSK_RUN).ok(),
+        crate::util::test_ambient::env_var_os(DEFAULT_ROOT_HUSK_CREATION_ROOT).map(PathBuf::from),
     ) else {
         return;
     };
-    let home = PathBuf::from(std::env::var_os("HOME").expect("the parent names the home"));
+    let home = PathBuf::from(
+        crate::util::test_ambient::env_var_os("HOME").expect("the parent names the home"),
+    );
     let root = rundir::default_private_root();
     assert_eq!(
         root,

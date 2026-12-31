@@ -21,11 +21,15 @@ pub(super) fn run_a_gate_that_replaces_objects_in_its_own_fixture_passes_under_t
 }
 
 pub(super) fn run_v1_own_fixture_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-own-fixture");
-    let probe = PathBuf::from(std::env::var_os(ROLE_PROBE).expect("the probe's directory"));
+    let probe = PathBuf::from(
+        crate::util::test_ambient::env_var_os(ROLE_PROBE).expect("the probe's directory"),
+    );
     let (_tree, repo) = temp_engine_repo("v1o");
     seed(
         &repo,
@@ -86,11 +90,15 @@ fn shaped_engine_repo(repo: &Path) {
 }
 
 pub(super) fn run_v1_shapes_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-shapes");
-    let probe = PathBuf::from(std::env::var_os(ROLE_PROBE).expect("the probe's directory"));
+    let probe = PathBuf::from(
+        crate::util::test_ambient::env_var_os(ROLE_PROBE).expect("the probe's directory"),
+    );
     let tree = temp_engine_scratch("v1p");
     let root = tree.path();
     let init = |repo: &Path, args: &[&str]| {

@@ -288,14 +288,15 @@ const FIRED: &str = "fired-at";
 
 pub(super) fn run_finalization_kill_child_at_width_three() {
     let dir = PathBuf::from(
-        std::env::var("UPSTROKE_TEST_KILL_DIR").expect("the parent names the handoff"),
+        crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_DIR")
+            .expect("the parent names the handoff"),
     );
-    let halted = match std::env::var("UPSTROKE_TEST_KILL_OUTCOME").as_deref() {
+    let halted = match crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_OUTCOME").as_deref() {
         Ok("halted") => true,
         Ok("complete") => false,
         other => panic!("the parent names the outcome: {other:?}"),
     };
-    let cell: usize = std::env::var("UPSTROKE_TEST_KILL_CELL")
+    let cell: usize = crate::util::test_ambient::env_var("UPSTROKE_TEST_KILL_CELL")
         .expect("the parent names the cell")
         .parse()
         .expect("a cell index");

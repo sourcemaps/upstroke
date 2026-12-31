@@ -260,12 +260,14 @@ pub(super) fn a_schema_4_resume_over_the_default_root_whose_router_cannot_read_i
 #[cfg(unix)]
 pub(super) fn default_root_unread_resume_child() {
     let (Some(repo), Some(run_id)) = (
-        std::env::var_os(DEFAULT_ROOT_UNREAD_REPO).map(PathBuf::from),
-        std::env::var(DEFAULT_ROOT_UNREAD_RUN).ok(),
+        crate::util::test_ambient::env_var_os(DEFAULT_ROOT_UNREAD_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(DEFAULT_ROOT_UNREAD_RUN).ok(),
     ) else {
         return;
     };
-    let home = PathBuf::from(std::env::var_os("HOME").expect("the parent names the home"));
+    let home = PathBuf::from(
+        crate::util::test_ambient::env_var_os("HOME").expect("the parent names the home"),
+    );
     let root = rundir::default_private_root();
     assert_eq!(
         root,

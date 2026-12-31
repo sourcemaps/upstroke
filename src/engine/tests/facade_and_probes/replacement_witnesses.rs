@@ -100,11 +100,17 @@ pub(super) fn run_the_v1_conductor_keeps_every_role_on_the_recorded_graph_of_its
 }
 
 pub(super) fn run_v1_role_graph_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
-    let probe = PathBuf::from(std::env::var_os(ROLE_PROBE).expect("the probe's directory"));
-    let truthful = PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").expect("the challenge"));
+    let probe = PathBuf::from(
+        crate::util::test_ambient::env_var_os(ROLE_PROBE).expect("the probe's directory"),
+    );
+    let truthful = PathBuf::from(
+        crate::util::test_ambient::env_var_os("GIT_CONFIG_GLOBAL").expect("the challenge"),
+    );
     fs_create_dir_all(probe.join("fixtures")).expect("the fixtures' parent");
     fs_create_dir_all(probe.join("log")).expect("the records' directory");
 
@@ -243,11 +249,17 @@ pub(super) fn run_a_refused_an_interrupted_and_a_resumed_v1_run_leave_git_config
 }
 
 pub(super) fn run_v1_configuration_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
-    let probe = PathBuf::from(std::env::var_os(ROLE_PROBE).expect("the probe's directory"));
-    let truthful = PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").expect("the challenge"));
+    let probe = PathBuf::from(
+        crate::util::test_ambient::env_var_os(ROLE_PROBE).expect("the probe's directory"),
+    );
+    let truthful = PathBuf::from(
+        crate::util::test_ambient::env_var_os("GIT_CONFIG_GLOBAL").expect("the challenge"),
+    );
     let (_tree, repo) = temp_engine_repo("v1c");
     seed(
         &repo,
@@ -338,7 +350,7 @@ pub(super) fn run_v1_configuration_helper() {
 }
 
 pub(super) fn run_v1_interrupted_run_helper() {
-    let Some(repo) = std::env::var_os("UPSTROKE_V1_INTERRUPTED_REPO") else {
+    let Some(repo) = crate::util::test_ambient::env_var_os("UPSTROKE_V1_INTERRUPTED_REPO") else {
         return;
     };
     let repo = PathBuf::from(repo);
@@ -367,11 +379,15 @@ pub(super) fn run_sibling_v1_runs_in_one_repository_share_one_include_and_keep_t
 }
 
 pub(super) fn run_v1_siblings_helper() {
-    if std::env::var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS).is_none() {
+    if crate::util::test_ambient::env_var_os(crate::workspace_manager::fixture::REPLACEMENT_WITNESS)
+        .is_none()
+    {
         return;
     }
     crate::workspace_manager::fixture::assert_replacement_controls_pinned("v1-siblings");
-    let probe = PathBuf::from(std::env::var_os(ROLE_PROBE).expect("the probe's directory"));
+    let probe = PathBuf::from(
+        crate::util::test_ambient::env_var_os(ROLE_PROBE).expect("the probe's directory"),
+    );
     let (_tree, repo) = temp_engine_repo("v1s");
     seed(
         &repo,
@@ -464,7 +480,8 @@ pub(super) fn run_v1_siblings_helper() {
 }
 
 pub(super) fn run_v1_sibling_run_helper() {
-    let Some(checkout) = std::env::var_os("UPSTROKE_V1_SIBLING_CHECKOUT") else {
+    let Some(checkout) = crate::util::test_ambient::env_var_os("UPSTROKE_V1_SIBLING_CHECKOUT")
+    else {
         return;
     };
     let checkout = PathBuf::from(checkout);

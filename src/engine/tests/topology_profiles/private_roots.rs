@@ -274,7 +274,9 @@ pub(super) fn run_a_schema_4_run_goes_on_under_a_home_whose_private_folder_is_a_
 
 #[cfg(unix)]
 pub(super) fn run_linked_private_folder_child() {
-    let Some(repo) = std::env::var_os(LINKED_PRIVATE_FOLDER_REPO).map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os(LINKED_PRIVATE_FOLDER_REPO).map(PathBuf::from)
+    else {
         return;
     };
     let home_root = crate::engine::topology::prelock::home_private_root()
@@ -366,8 +368,8 @@ pub(super) fn run_a_callers_own_adapters_go_on_with_a_parked_run_under_todays_ho
 #[cfg(unix)]
 pub(super) fn run_own_adapters_resume_child() {
     let (Some(repo), Ok(run_id)) = (
-        std::env::var_os(OWN_ADAPTERS_REPO).map(PathBuf::from),
-        std::env::var(OWN_ADAPTERS_RUN),
+        crate::util::test_ambient::env_var_os(OWN_ADAPTERS_REPO).map(PathBuf::from),
+        crate::util::test_ambient::env_var(OWN_ADAPTERS_RUN),
     ) else {
         return;
     };
@@ -435,12 +437,13 @@ pub(super) fn run_a_schema_4_resume_with_an_empty_home_does_not_read_the_checkou
 
 #[cfg(unix)]
 pub(super) fn run_empty_home_resume_child() {
-    let Some(tree) = std::env::var_os(EMPTY_HOME_TREE).map(PathBuf::from) else {
+    let Some(tree) = crate::util::test_ambient::env_var_os(EMPTY_HOME_TREE).map(PathBuf::from)
+    else {
         return;
     };
     for name in ["HOME", "USERPROFILE"] {
         assert_eq!(
-            std::env::var_os(name),
+            crate::util::test_ambient::env_var_os(name),
             Some(std::ffi::OsString::new()),
             "the premise: {name} is set to the empty text"
         );
@@ -610,7 +613,9 @@ pub(super) fn run_a_schema_4_run_refuses_an_unspellable_default_private_root_bef
 
 #[cfg(unix)]
 pub(super) fn run_unspellable_default_root_child() {
-    let Some(repo) = std::env::var_os(UNSPELLABLE_HOME_REPO).map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os(UNSPELLABLE_HOME_REPO).map(PathBuf::from)
+    else {
         return;
     };
     let mut opts = options(&repo);

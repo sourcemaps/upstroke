@@ -1,8 +1,5 @@
-#![forbid(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    clippy::disallowed_macros
-)]
+#![deny(clippy::disallowed_methods)]
+#![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
 use sha2::{Digest, Sha256};
 use std::hash::{BuildHasher, RandomState};
@@ -31,13 +28,21 @@ pub fn incarnation_ulid() -> String {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "src/ulid.rs is the wall-clock ULID minting funnel (effects/allowlist.toml)"
+    )]
+    let now = SystemTime::now();
+    now.duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
 fn host_draw() -> [u8; 16] {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "src/ulid.rs is the host-randomness incarnation-ID funnel (effects/allowlist.toml)"
+    )]
     let state = RandomState::new();
     let first = state.hash_one(0_u8).to_be_bytes();
     let second = state.hash_one(1_u8).to_be_bytes();

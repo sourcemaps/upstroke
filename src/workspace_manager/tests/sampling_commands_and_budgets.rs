@@ -140,9 +140,9 @@ fn a_sampled_childs_own_children_die_with_its_kill() {
     );
     command.stdin(Stdio::piped());
     let mut child = SampledChild::spawn_command(command);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = crate::util::test_ambient::instant_now() + std::time::Duration::from_secs(60);
     let mut seen = started.exists();
-    while !seen && std::time::Instant::now() < deadline {
+    while !seen && crate::util::test_ambient::instant_now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
         seen = started.exists();
     }
@@ -499,7 +499,7 @@ pub(super) fn measure_budget(site: EffectSiteId, fixture: &Fixture) -> std::time
     let path = fixture.manager.slot_path(&probe);
     let elapsed = if site == EffectSiteId::Worktree(WorktreeSite::Add) {
         let (args, cwd) = sampled_command(site, fixture, &probe);
-        let start = std::time::Instant::now();
+        let start = crate::util::test_ambient::instant_now();
         let output = git_out(&cwd, &args.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(output.status.success(), "the probe must really run");
         start.elapsed()
@@ -510,7 +510,7 @@ pub(super) fn measure_budget(site: EffectSiteId, fixture: &Fixture) -> std::time
             .expect("probe worktree");
         populate_for_sampling(site, &path);
         let (args, cwd) = sampled_command(site, fixture, &probe);
-        let start = std::time::Instant::now();
+        let start = crate::util::test_ambient::instant_now();
         let output = git_out(&cwd, &args.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(
             output.status.success(),
@@ -681,7 +681,10 @@ pub(super) fn budget_from_var(
 /// The environment read itself, kept to one line so nothing but the read is
 /// untestable.
 pub(super) fn replayed_budget(site: EffectSiteId) -> Option<std::time::Duration> {
-    budget_from_var(std::env::var("UPSTROKE_RESIDUE_BUDGET_US"), site)
+    budget_from_var(
+        crate::util::test_ambient::env_var("UPSTROKE_RESIDUE_BUDGET_US"),
+        site,
+    )
 }
 
 /// How one sampled Git child ended.

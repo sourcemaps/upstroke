@@ -109,7 +109,9 @@ fn create_over_containers(
 #[ignore = "spawned by a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started"]
 fn fresh_p4_probe_child() {
     let parent = crate::engine::topology::scaffold::ParentSide::attach();
-    let root = PathBuf::from(std::env::var_os("UPSTROKE_TEST_FRESH_ROOT").expect("the root"));
+    let root = PathBuf::from(
+        crate::util::test_ambient::env_var_os("UPSTROKE_TEST_FRESH_ROOT").expect("the root"),
+    );
     let fixture = Fixture::at(&root);
     create_private_dir(&fixture.repo.join(".git"), &mut NoRunDirHooks)
         .expect("the checkout's git directory");
@@ -150,7 +152,7 @@ fn a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started() 
         host.journal(),
         child.stderr()
     );
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let running = loop {
         let running: Vec<String> = host
             .container_names()
@@ -193,7 +195,7 @@ fn a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started() 
     assert!(!died.success(), "the creator was killed: {died:?}");
     drop(child);
 
-    let started = std::time::Instant::now();
+    let started = crate::util::test_ambient::instant_now();
     let calls = loop {
         let calls = FakeRuntime::reaper_calls(&relay);
         if (calls.len() >= 4

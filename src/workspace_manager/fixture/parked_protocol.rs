@@ -191,7 +191,7 @@ pub(crate) fn read_report_within(
     reader: &mut impl std::io::Read,
     deadline: std::time::Instant,
 ) -> std::io::Result<[u8; REPORT_LEN]> {
-    read_report_within_by(reader, deadline, std::time::Instant::now)
+    read_report_within_by(reader, deadline, crate::util::test_ambient::instant_now)
 }
 
 /// [`read_report_within`] with `now` in place of `Instant::now`: the clock
@@ -294,7 +294,7 @@ impl ParkedFork {
         if self.ended.get().is_some() {
             return false;
         }
-        let started = std::time::Instant::now();
+        let started = crate::util::test_ambient::instant_now();
         loop {
             match self.observe() {
                 Ok(Observed::NotEnded) => return true,

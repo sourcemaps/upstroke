@@ -107,7 +107,7 @@ fn fifo_bounded<T: std::fmt::Debug + Send + 'static>(
 
 #[cfg(unix)]
 fn finished_within<T>(worker: &std::thread::JoinHandle<T>, wait: Duration) -> bool {
-    let start = std::time::Instant::now();
+    let start = crate::util::test_ambient::instant_now();
     while !worker.is_finished() {
         if start.elapsed() >= wait {
             return false;

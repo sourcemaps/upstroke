@@ -149,7 +149,7 @@ pub(crate) mod export {
     use crate::topology::effects::HookHarness;
 
     pub(super) fn export(harness: &Arc<Mutex<HookHarness>>) {
-        let Ok(dir) = std::env::var(OBSERVATIONS_ENV) else {
+        let Ok(dir) = crate::util::test_ambient::env_var(OBSERVATIONS_ENV) else {
             return;
         };
         export_into(Path::new(&dir), harness);

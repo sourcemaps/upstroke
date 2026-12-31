@@ -120,6 +120,16 @@ pub fn user_upstroke_dir() -> Option<PathBuf> {
     home.is_absolute().then(|| home.join(".upstroke"))
 }
 
+pub(crate) fn claude_oauth_token_env(key: &str) -> Option<std::ffi::OsString> {
+    (key == "CLAUDE_CODE_OAUTH_TOKEN")
+        .then(|| std::env::var_os(key))
+        .flatten()
+}
+
+pub(crate) fn host_process_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().collect()
+}
+
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.is_absolute() {
@@ -607,6 +617,32 @@ pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
             left.display(),
             right.display()
         ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_ambient {
+    use std::ffi::{OsStr, OsString};
+    use std::time::{Instant, SystemTime};
+
+    pub(crate) fn instant_now() -> Instant {
+        Instant::now()
+    }
+
+    pub(crate) fn system_time_now() -> SystemTime {
+        SystemTime::now()
+    }
+
+    pub(crate) fn env_var(key: &str) -> Result<String, std::env::VarError> {
+        std::env::var(key)
+    }
+
+    pub(crate) fn env_var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
+        std::env::var_os(key)
+    }
+
+    pub(crate) fn env_vars_os() -> Vec<(OsString, OsString)> {
+        std::env::vars_os().collect()
     }
 }
 

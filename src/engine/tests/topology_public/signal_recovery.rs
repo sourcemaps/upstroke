@@ -319,7 +319,9 @@ pub(super) fn run_the_signal_tests_helper_is_settled_when_the_command_delivering
 
 #[cfg(unix)]
 pub(super) fn run_topology_signalled_child() {
-    let Some(repo) = std::env::var_os("UPSTROKE_TOPOLOGY_SIGNAL_REPO").map(PathBuf::from) else {
+    let Some(repo) =
+        crate::util::test_ambient::env_var_os("UPSTROKE_TOPOLOGY_SIGNAL_REPO").map(PathBuf::from)
+    else {
         return;
     };
     // Each worker writes its pid where the parent finds it, then sleeps as before.
