@@ -357,12 +357,20 @@ impl UnpublishedRoot for RealRoot {
 
     fn remove(&self, hooks: &mut dyn EffectHooks) -> Result<bool, UpstrokeError> {
         if self.twist == Twist::RemovalFails {
-            return self.manager.remove_execution_root(&mut ErrorAt(
-                EffectSiteId::Worktree(crate::topology::effects::WorktreeSite::RemoveExecutionRoot),
-                HookPhase::Before,
-            ));
+            return self.manager.remove_execution_root(
+                &mut ErrorAt(
+                    EffectSiteId::Worktree(
+                        crate::topology::effects::WorktreeSite::RemoveExecutionRoot,
+                    ),
+                    HookPhase::Before,
+                ),
+                crate::workspace_manager::RootRemoval::OfAbortedCreation,
+            );
         }
-        self.manager.remove_execution_root(hooks)
+        self.manager.remove_execution_root(
+            hooks,
+            crate::workspace_manager::RootRemoval::OfAbortedCreation,
+        )
     }
 }
 

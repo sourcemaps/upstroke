@@ -6,6 +6,58 @@
 
 use super::*;
 
+/// The root's removal is finalization's last step on the run's worktrees, so the
+/// registrations its walks deleted are made durable there, inside the site and
+/// before anything of the root goes.
+#[test]
+fn finalization_syncs_the_common_git_directory_within_the_execution_roots_removal() {
+    let planted = plant_finished_run_with(
+        "finalize-root-barrier",
+        RunOutcome::Complete,
+        AlphaEnd::Published,
+        FinishedResidue {
+            snapshot: true,
+            staging: true,
+            prepared_pin: true,
+        },
+    );
+    let fixture = &planted.fixture;
+    let runtime = runtime_holding_the_record();
+    let certifies = AlwaysCertifies;
+    let given = Given::healthy(fixture, &runtime, &certifies);
+    let harness = harness();
+    let mut hooks = BarrierHooks::armed(
+        &harness,
+        (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
+        Injection::Proceed,
+    );
+    let (result, _) = resume_with(fixture, &mut hooks, &given);
+    let text = message(&result.expect_err("the resume finalizes then refuses"));
+    assert!(
+        text.contains("already finished as") && text.contains("finalized"),
+        "{text}"
+    );
+
+    let timeline = hooks.timeline();
+    let synced_by = |phase: HookPhase| {
+        let site = EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot);
+        timeline
+            .iter()
+            .find(|seen| seen.site == site && seen.phase == phase)
+            .map(|seen| seen.synced_dirs.as_slice())
+            .unwrap_or_else(|| panic!("`{site}`/{phase} was not reached: {timeline:?}"))
+    };
+    let taken = &synced_by(HookPhase::After)[synced_by(HookPhase::Before).len()..];
+    let manager = fixture.manager();
+    assert!(
+        taken
+            .iter()
+            .any(|synced| synced.as_path() == manager.common_git_dir()),
+        "between the site's two phases: {taken:?}"
+    );
+    assert_finalized(&planted, &RunOutcome::Complete, "after the barriers");
+}
+
 pub(in super::super) fn candidates_refs_of(fixture: &Fixture) -> Vec<(String, String)> {
     let mut refs: Vec<(String, String)> = fixture
         .manager()

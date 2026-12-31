@@ -648,7 +648,10 @@ fn finalize_as(
                     .remove_staging_leftovers(&mut NoHooks)
                     .expect("the staging leftovers");
                 execution_root_removed = manager
-                    .remove_execution_root(hooks)
+                    .remove_execution_root(
+                        hooks,
+                        crate::workspace_manager::RootRemoval::AtFinalization,
+                    )
                     .expect("finalization's last step");
             }
         }

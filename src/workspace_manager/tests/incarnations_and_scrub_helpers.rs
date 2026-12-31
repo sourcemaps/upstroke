@@ -141,7 +141,7 @@ fn the_final_sweep_removes_an_instance_an_earlier_incarnation_added_after_the_sc
     let (mut hooks, shared) = harness();
     let removed = fixture
         .manager
-        .remove_execution_root(&mut hooks)
+        .remove_execution_root(&mut hooks, RootRemoval::AtFinalization)
         .expect("finalization's last step");
     assert!(removed, "the sweep left the root empty, and it was removed");
     assert!(!late.exists() && !late_admin.exists());
@@ -162,6 +162,173 @@ fn the_final_sweep_removes_an_instance_an_earlier_incarnation_added_after_the_sc
         ),
         1
     );
+}
+
+/// Finalization's last step, by the two calls `finalize.rs` makes for it: the
+/// staging leftovers, and then the root, which waits for the registration
+/// store's barriers.
+pub(super) fn remove_root_as_finalization_does(
+    manager: &WorkspaceManager,
+    hooks: &mut dyn EffectHooks,
+) -> Result<bool, UpstrokeError> {
+    manager.remove_staging_leftovers(hooks)?;
+    manager.remove_execution_root(hooks, RootRemoval::AtFinalization)
+}
+
+/// The execution root and the directories it was created with all stand.
+pub(super) fn assert_root_stands(manager: &WorkspaceManager, place: &str) {
+    for directory in ["", "intents", "tasks", "merge", "snapshots"] {
+        let path = manager.execution_root().join(directory);
+        assert!(path.is_dir(), "{place}: {} stays", path.display());
+    }
+}
+
+/// An instance an earlier incarnation's writer added has no intent, so once the
+/// final sweep has deleted its checkout and its registration no walk finds it
+/// again. A barrier the sweep was refused is then taken by finalization's next
+/// attempt, which keeps the root until the store's barrier and that of the
+/// directory above it both hold.
+#[test]
+fn a_store_barrier_the_final_sweep_was_refused_is_retaken_before_the_root_goes() {
+    let fixture = Fixture::created("final-sweep-barrier");
+    let manager = &fixture.manager;
+    let slot = Slot::Task {
+        key: "alpha".to_owned(),
+        generation: 1,
+    };
+    let late = of_incarnation(&fixture, "inc-0").slot_path(&slot);
+    late_add(&fixture, &late);
+    let late_admin = super::fixture::registration_of(manager, &late);
+    let common = manager.common_git_dir();
+    let store = common.join("worktrees");
+
+    for (refused, attempt) in [
+        (store.as_path(), "the sweep that deletes the instance"),
+        (store.as_path(), "a retry that finds nothing to delete"),
+        (common, "a retry refused at the directory above the store"),
+    ] {
+        let _fault = crate::util::fail_barriers_at(refused);
+        let error = remove_root_as_finalization_does(manager, &mut NoHooks).expect_err(attempt);
+        assert!(
+            error.to_string().contains("injected barrier fault"),
+            "{attempt}: it ends at the barrier's own error: {error}"
+        );
+        assert!(
+            !late.exists() && !late_admin.exists(),
+            "{attempt}: the instance is gone"
+        );
+        assert!(
+            manager.intents().expect("the three sources").is_empty(),
+            "{attempt}: nothing names the instance any more"
+        );
+        assert_root_stands(manager, attempt);
+    }
+
+    let mut hooks = harness().0.recording_durability();
+    assert!(
+        remove_root_as_finalization_does(manager, &mut hooks).expect("both barriers hold"),
+        "the root is removed"
+    );
+    assert_eq!(
+        synced_directories(&hooks.ledger()),
+        [store.as_path(), common],
+        "the store, and then the directory above it"
+    );
+}
+
+/// A run whose removals left no registration store has nothing to sync there.
+/// The store's own removal is held by the common git directory, which is
+/// synced before the root goes. Once the root is gone, nothing is synced.
+#[test]
+fn a_finalization_with_no_registration_store_syncs_the_common_git_directory() {
+    let fixture = Fixture::created("final-sweep-no-store");
+    let manager = &fixture.manager;
+    let common = manager.common_git_dir();
+    assert!(!common.join("worktrees").exists(), "no store");
+
+    let mut hooks = harness().0.recording_durability();
+    assert!(
+        remove_root_as_finalization_does(manager, &mut hooks).expect("nothing refuses"),
+        "the root is removed"
+    );
+    assert_eq!(synced_directories(&hooks.ledger()), [common]);
+
+    let _fault = crate::util::fail_barriers_at(common);
+    assert!(
+        !remove_root_as_finalization_does(manager, &mut NoHooks)
+            .expect("an attempt after the root went takes no barrier"),
+        "no root is there to remove"
+    );
+}
+
+/// A run whose creation is aborted never made a registration, so its root's
+/// removal takes no barrier of the store: a common git directory that refuses
+/// to be synced does not keep such a root.
+#[test]
+fn the_root_of_an_aborted_creation_goes_without_the_common_git_directory() {
+    let fixture = Fixture::created("aborted-root");
+    let _fault = crate::util::fail_barriers_at(fixture.manager.common_git_dir());
+    assert!(
+        fixture
+            .manager
+            .remove_execution_root(&mut NoHooks, RootRemoval::OfAbortedCreation)
+            .expect("no barrier of the store is taken"),
+        "the root is removed"
+    );
+}
+
+/// A barrier taken through a link would answer for the directory it names, so
+/// a link at the repository's own store refuses finalization and the root
+/// stays. A link that leads nowhere holds no registration: the store counts as
+/// gone, the directory above the place it names is synced in its stead, and the
+/// link is left as it is.
+#[test]
+fn a_link_at_the_repositorys_own_store_refuses_finalization_unless_it_leads_nowhere() {
+    let fixture = Fixture::created("final-sweep-store-linked");
+    let manager = &fixture.manager;
+    let common = manager.common_git_dir();
+    let store = common.join("worktrees");
+    let elsewhere = fixture.root.join("elsewhere");
+    create_dir(&elsewhere);
+    let above = pinned_target(&fixture.root);
+    plant_directory_link(&elsewhere, &store);
+
+    let error = remove_root_as_finalization_does(manager, &mut NoHooks)
+        .expect_err("a link at the store refuses the root's removal");
+    let message = refusal_of(&error);
+    assert!(
+        message.contains("symlink or reparse point")
+            && message.contains(&store.display().to_string()),
+        "the refusal names the link: {message}"
+    );
+    assert_root_stands(manager, "a link at the store");
+
+    super::fixture::remove_dir(&elsewhere);
+    let mut hooks = harness().0.recording_durability();
+    assert!(
+        remove_root_as_finalization_does(manager, &mut hooks)
+            .expect("nothing is behind the link any more"),
+        "the root is removed"
+    );
+    assert_eq!(
+        synced_directories(&hooks.ledger()),
+        [above.as_path(), common],
+        "the directory above the place the link names, and the one that holds the link"
+    );
+    assert!(
+        fs::symlink_metadata(&store).is_ok(),
+        "the operator's link is left alone"
+    );
+}
+
+/// The directories whose barrier held, in the order `ledger` has them.
+pub(super) fn synced_directories(ledger: &DurabilityLedger) -> Vec<PathBuf> {
+    ledger
+        .records()
+        .into_iter()
+        .filter(|record| record.step == DurableStep::SyncedDirectory)
+        .map(|record| record.path)
+        .collect()
 }
 
 /// One frozen scrub step, `finalize.rs`'s private `scrub_slots`, through the

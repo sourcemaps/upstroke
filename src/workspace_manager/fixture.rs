@@ -40,8 +40,9 @@ mod sampling;
 use self::observations::act_at;
 pub(crate) use self::observations::{
     AccessAct, AccessPlanting, WriteMoment, at_next_write, before_registry_access,
-    note_access_start, note_marker_read_attempt, note_removal_attempt, note_slept_pause,
-    observe_marker_read_attempts, observe_removal_attempts, slept_pauses,
+    note_access_start, note_marker_read_attempt, note_refused_barriers, note_removal_attempt,
+    note_slept_pause, observe_marker_read_attempts, observe_refused_barriers,
+    observe_removal_attempts, slept_pauses,
 };
 #[cfg(any(unix, windows))]
 pub(crate) use self::parked_protocol::rest_within;
