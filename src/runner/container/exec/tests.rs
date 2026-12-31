@@ -370,6 +370,7 @@ impl Fixture {
 
     #[cfg(unix)]
     fn runner_over(&self, policy: RunnerPolicy) -> ContainerRunner {
+        let (repo, private_root) = (self.repo.clone(), self.private_root.clone());
         ContainerRunner::new(
             policy,
             self.identity.clone(),
@@ -379,6 +380,14 @@ impl Fixture {
             Box::new(self.runtime.clone()),
         )
         .expect("a container policy")
+        .with_mount_check(Box::new(move || {
+            MountContext::bind_with(
+                &repo,
+                fixtures::plain_checkout(&repo.join(".git")),
+                &private_root,
+                &[],
+            )
+        }))
         .with_hooks(Box::new(RecordingHooks::new(self.trace.clone())))
         .with_poll(Duration::ZERO)
     }
@@ -1263,6 +1272,95 @@ fn a_recorded_mount_inside_the_common_directory_the_runner_is_given_refuses_the_
         "a refused plan wrote an intent"
     );
     assert!(fixture.runtime.fake().container_names().is_empty());
+}
+
+/// The runner checks each container's configured mounts against a list made at that moment. Without
+/// the check, with one that fails, or with a list that isn't bound to a checkout, it accepts none.
+#[cfg(unix)]
+#[test]
+fn a_runner_accepts_a_configured_mount_only_with_a_fresh_check() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const UNCHECKED: &str = "no check of the checkout was given to this runner, so no configured \
+                             mount is accepted";
+
+    let fixture = Fixture::new("mount-fresh-check", true);
+    let (policy, _shared, _tools) = fixture.mounted_policy();
+    let request = gate_request(
+        ShellKind::Sh.spec("exit 0"),
+        fixture.task_a.clone(),
+        Duration::from_secs(10),
+        gate_id(0),
+    );
+    let runner = |policy: RunnerPolicy| {
+        ContainerRunner::new(
+            policy,
+            fixture.identity.clone(),
+            &fixture.repo,
+            fixtures::plain_checkout(&fixture.repo.join(".git")),
+            image_environment(),
+            Box::new(fixture.runtime.clone()),
+        )
+        .expect("a container policy")
+    };
+    let refusal = |runner: &ContainerRunner| {
+        runner
+            .plan(&request)
+            .expect_err("a configured mount is refused")
+            .to_string()
+    };
+
+    let unchecked = refusal(&runner(policy.clone()));
+    assert!(unchecked.contains(UNCHECKED), "{unchecked}");
+    let unbound =
+        refusal(&runner(policy.clone()).with_mount_check(Box::new(|| Ok(MountContext::unbound()))));
+    assert!(unbound.contains(UNCHECKED), "{unbound}");
+    let failed = refusal(&runner(policy.clone()).with_mount_check(Box::new(|| {
+        Err(UpstrokeError::Refused {
+            message: "the checkout could not be checked".to_owned(),
+        })
+    })));
+    assert!(
+        failed.contains("the checkout could not be checked"),
+        "{failed}"
+    );
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counting = |policy: RunnerPolicy| {
+        let (asked, repo, private_root) = (
+            Arc::clone(&asked),
+            fixture.repo.clone(),
+            fixture.private_root.clone(),
+        );
+        runner(policy).with_mount_check(Box::new(move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            MountContext::bind_with(
+                &repo,
+                fixtures::plain_checkout(&repo.join(".git")),
+                &private_root,
+                &[],
+            )
+        }))
+    };
+    let checked = counting(policy);
+    for containers in 1..=2 {
+        checked
+            .plan(&request)
+            .expect("a mount beside every withheld path is planned");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            containers,
+            "the list is made once for each container"
+        );
+    }
+    counting(container_policy())
+        .plan(&request)
+        .expect("a policy without mounts is planned");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "without a configured mount there is nothing to check"
+    );
 }
 
 #[test]
@@ -4651,6 +4749,7 @@ impl MountedReal {
         docker: &crate::runner::container::DockerCli,
         policy: RunnerPolicy,
     ) -> ContainerRunner {
+        let (repo, private_root) = (self.repo.clone(), self.identity.private_root.clone());
         ContainerRunner::new(
             policy,
             self.identity.clone(),
@@ -4660,6 +4759,13 @@ impl MountedReal {
             Box::new(docker.clone()),
         )
         .expect("a container policy")
+        .with_mount_check(Box::new(move || {
+            MountContext::bind(
+                &repo,
+                fixtures::plain_checkout(&repo.join(".git")),
+                &private_root,
+            )
+        }))
         .with_poll(Duration::from_millis(10))
     }
 
