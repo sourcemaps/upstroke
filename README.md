@@ -6,10 +6,10 @@
 > [!WARNING]
 > **Upstroke is no longer developed and has known security problems that won't be fixed.** Use it
 > only on repositories and plans that you trust completely; that includes starting, resuming or
-> answering a run in a checkout that came from someone else. Agents and checks run with your user's
-> rights, and you can't count on any sandbox to hold them back. Keep Upstroke's settings folder
-> writable only by you. Don't keep the only copy of anything in a checkout while a run works there:
-> the clean-up throws uncommitted files away.
+> answering a run in a checkout that came from someone else. By default, agents and checks run with
+> your user's rights, and you can't count on any sandbox or container to hold them back. Keep
+> Upstroke's settings folder writable only by you. Don't keep the only copy of anything in a checkout
+> while a run works there: the clean-up throws uncommitted files away.
 
 `upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
 GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
@@ -169,8 +169,8 @@ trust, neither Codex's sandbox nor the container runner: the warning at the top 
 
 ## Security
 Use Upstroke only on repositories and plans that you trust completely, with either runner: it has
-known security problems that won't be fixed. Gates also run the candidate's own build and test code,
-on the host as your OS account. A dedicated OS account or VM can limit the damage, but it doesn't
+known security problems that won't be fixed. Gates also run the candidate's own build and test code;
+on the host runner that happens as your OS account. A dedicated OS account or VM can limit the damage, but it doesn't
 make untrusted input safe ([design/20](design/20_design_safety_and_permissions.md)).
 
 ## Documentation
