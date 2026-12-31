@@ -7,9 +7,9 @@
 > **Upstroke is no longer developed and has known security problems that won't be fixed.** Use it
 > only on repositories and plans that you trust completely; that includes starting, resuming or
 > answering a run in a checkout that came from someone else. Agents and checks run with your user's
-> rights, and no sandbox holds them back. Keep Upstroke's settings folder writable only by you.
-> Don't keep the only copy of anything in a checkout while a run works there: the clean-up throws
-> uncommitted files away.
+> rights, and you can't count on any sandbox to hold them back. Keep Upstroke's settings folder
+> writable only by you. Don't keep the only copy of anything in a checkout while a run works there:
+> the clean-up throws uncommitted files away.
 
 `upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
 GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
@@ -56,12 +56,6 @@ another model family, which is probed before the run is created, unless
 The Codex CLI must also list that reviewer's model, with the review's effort level and not as
 retired. `codex debug models` shows the list; other Codex models may be missing from it.
 On Windows, Codex can review but not implement.
-
-To try `master` without compiling it, sign in to GitHub and open the latest
-[Nightly run](https://github.com/sourcemaps/upstroke/actions/workflows/nightly.yml): it packages the
-newest commit that passed CI, or links the run that already did. The archives are kept for five days.
-They are not releases: `upstroke --version` prints the version in `Cargo.toml`, so only the archive
-name and `SHA256SUMS` identify the commit.
 
 ## Quick start
 | Command | What it does |
@@ -126,6 +120,9 @@ cmd = "cargo test"
 ```
 
 ## Guarantees
+This is how the engine was built to work. None of it is protection against code or plans you don't
+trust, neither Codex's sandbox nor the container runner: the warning at the top comes first.
+
 - **Agents edit files; the engine owns git and never pushes.**
 - **The engine never calls a model API.** Models run only inside the vendors' own CLIs.
 - **A run makes no network request of its own.** One command does, and only when asked:
@@ -171,9 +168,10 @@ cmd = "cargo test"
   until the next `run` or `resume`.
 
 ## Security
-Host-run mode is for trusted repositories and plans, because gates run the candidate's own build
-and test code as your OS account. Use a dedicated OS account or VM for untrusted input
-([design/20](design/20_design_safety_and_permissions.md)).
+Use Upstroke only on repositories and plans that you trust completely, with either runner: it has
+known security problems that won't be fixed. Gates also run the candidate's own build and test code,
+on the host as your OS account. A dedicated OS account or VM can limit the damage, but it doesn't
+make untrusted input safe ([design/20](design/20_design_safety_and_permissions.md)).
 
 ## Documentation
 - [DESIGN.md](DESIGN.md) and [`design/`](design/): the design, one section per file.
