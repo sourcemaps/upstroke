@@ -3,6 +3,14 @@
 [![CI](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml/badge.svg)](https://github.com/sourcemaps/upstroke/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/sourcemaps/upstroke.svg)](LICENSE)
 
+> [!WARNING]
+> **Upstroke is no longer developed and has known security problems that won't be fixed.** Use it
+> only on repositories and plans that you trust completely; that includes starting, resuming or
+> answering a run in a checkout that came from someone else. Agents and checks run with your user's
+> rights, and no sandbox holds them back. Keep Upstroke's settings folder writable only by you.
+> Don't keep the only copy of anything in a checkout while a run works there: the clean-up throws
+> uncommitted files away.
+
 `upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
 GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
 the run's gates (your build and test commands) and, by default, a model review.
@@ -33,9 +41,10 @@ test script; any other repository has no gates until you add them. A change veri
 older head is checked again on the combined tree before it lands.
 
 ## Status
-`v0.1.0`, the sequential conductor, is the only tagged release ([CHANGELOG](CHANGELOG.md)). This
-README describes `master`, where v0.2 is in progress and unreleased; capacity is tracked for the
-whole machine and reported, not acted on.
+Development ended on 31 December 2026. `v0.1.0`, the sequential conductor, is the only tagged
+release ([CHANGELOG](CHANGELOG.md)), and there will be no v0.2. This README describes `master`,
+which holds unfinished and unreleased work towards it; capacity is tracked for the whole machine and
+reported, not acted on.
 
 ## Install
 From a checkout of `master`, `cargo install --locked --path .` builds `upstroke` into Cargo's `bin`
@@ -178,6 +187,6 @@ grant (Apache-2.0 §6): use "upstroke" to refer to this project, not to present 
 as the original.
 
 Outside contributions are not being accepted at present; [CONTRIBUTING.md](CONTRIBUTING.md) says
-why, and carries the workflow and the Contributor Licence Agreement. Bug reports and questions are
-welcome as issues. Rust changes follow the [coding standards](CODING_STANDARDS.md), and the design
-lives in [DESIGN.md](DESIGN.md).
+why, and carries the workflow and the Contributor Licence Agreement. Development has ended, so
+issues are closed as well. Rust changes followed the [coding standards](CODING_STANDARDS.md), and
+the design lives in [DESIGN.md](DESIGN.md).
