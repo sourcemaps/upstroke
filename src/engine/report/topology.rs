@@ -360,6 +360,14 @@ impl RunReport {
             })
             .collect();
         let started = fold.started();
+        if budget_stop.is_some() && started.is_some_and(|run| run.limits.max_parallel > 1) {
+            warnings.push(
+                "the budget stop did not cut off work already started: with `max_parallel` above \
+                 one, that work, its later review passes and re-asks included, can take this \
+                 run's total above what had been spent at the stop, by an amount not known then"
+                    .to_owned(),
+            );
+        }
         Self {
             run_id: started.map(|run| run.run_id.clone()).unwrap_or_default(),
             branch: started.map(|run| run.branch.clone()).unwrap_or_default(),
