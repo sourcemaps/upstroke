@@ -421,6 +421,13 @@ record-before-authoritative-effect plus exact, narrow adoption:
 | After the ref moved, before `task_merged` | If the ref equals the recorded proposed SHA, append `task_merged`; any third SHA is foreign history and resume refuses. |
 | `task_merged` exists but the ref disagrees | Refuse; the log and integration branch no longer describe the same run. |
 
+A run makes this comparison once more before it records `run_finished`, whatever
+its outcome. The run ref must name the last merged commit, or the run's base
+commit when nothing has merged yet. If it is missing or names another commit,
+the end is refused: `run_finished` is not written and every candidate ref stays,
+so the run can be resumed once the ref is put back. With nothing merged yet, a
+resume creates a missing ref again at the base commit.
+
 Worktree cleanup happens only after the event proving the corresponding state
 is terminal. Internal candidate/prepared refs remain until `run_finished`, then
 may be pruned after the report is durable. The run lock still excludes two
