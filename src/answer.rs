@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::engine::topology::observe::{self, FoundOpen};
 use crate::error::UpstrokeError;
+use crate::events::{self, Event, RunState};
 use crate::interaction::{self, QuestionRecord};
 use crate::ir::{Answer, Question, QuestionId};
 use crate::rundir::{self, FoundQuestion, RunDirClass};
@@ -15,6 +16,9 @@ pub enum Reply {
     Option(usize),
     Text(String),
     Decline,
+    /// Asks a person: called with the question as it is shown, it returns the text typed for it. The
+    /// answer is written only while that question stands as shown.
+    Ask(fn(&str) -> Result<String, UpstrokeError>),
 }
 
 #[derive(Debug)]
@@ -28,25 +32,20 @@ pub struct Answered {
 pub fn answer(repo_root: &Path, wanted: &str, reply: Reply) -> Result<Answered, UpstrokeError> {
     let found = match locate(repo_root, wanted)? {
         Located::Legacy(found) => found,
-        Located::Topology(open) => return answer_open(open, reply),
+        Located::Topology(open) => return answer_open(repo_root, open, reply),
     };
     let id = QuestionId(found.question_id.clone());
-    let questions = found.public.join("questions");
-
-    let path = questions.join(format!("{}.json", found.question_id));
-    let text = std::fs::read_to_string(&path).map_err(|source| UpstrokeError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    let record: QuestionRecord = serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
-        message: format!("{}: {e}", path.display()),
-    })?;
+    let record = question_record(&found)?;
 
     if let Some(existing) = &record.answer {
         return Err(already_answered(&found.question_id, Some(existing)));
     }
 
+    let asks = matches!(reply, Reply::Ask(_));
     let answer = reply_answer(&record.question, reply)?;
+    if asks {
+        still_as_shown(repo_root, &found.question_id, &found.run_id, &record)?;
+    }
 
     let answers = found.public.join("answers");
     std::fs::create_dir_all(&answers).map_err(|source| UpstrokeError::Io {
@@ -66,10 +65,11 @@ pub fn answer(repo_root: &Path, wanted: &str, reply: Reply) -> Result<Answered, 
 }
 
 pub fn show(repo_root: &Path, wanted: &str) -> Result<String, UpstrokeError> {
-    let found = match locate(repo_root, wanted)? {
-        Located::Legacy(found) => found,
-        Located::Topology(open) => return Ok(interaction::render_question(&open.asked.question)),
-    };
+    let (_, record) = as_shown(locate(repo_root, wanted)?)?;
+    Ok(interaction::render_question(&record.question))
+}
+
+fn question_record(found: &FoundQuestion) -> Result<QuestionRecord, UpstrokeError> {
     let path = found
         .public
         .join("questions")
@@ -78,16 +78,51 @@ pub fn show(repo_root: &Path, wanted: &str) -> Result<String, UpstrokeError> {
         path: path.clone(),
         source,
     })?;
-    let record: QuestionRecord = serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
+    serde_json::from_str(&text).map_err(|e| UpstrokeError::Parse {
         message: format!("{}: {e}", path.display()),
-    })?;
-    Ok(interaction::render_question(&record.question))
+    })
+}
+
+/// The run `located` belongs to, and its question as it is shown.
+fn as_shown(located: Located) -> Result<(String, QuestionRecord), UpstrokeError> {
+    match located {
+        Located::Legacy(found) => {
+            let record = question_record(&found)?;
+            Ok((found.run_id, record))
+        }
+        Located::Topology(open) => Ok((open.run_id, QuestionRecord::open(open.asked.question))),
+    }
+}
+
+/// Refuses unless the question's full id still finds it in the same run, open and word for word as a
+/// person was shown it: while they thought, the run can have moved on, or another have come.
+fn still_as_shown(
+    repo_root: &Path,
+    id: &str,
+    run_id: &str,
+    shown: &QuestionRecord,
+) -> Result<(), UpstrokeError> {
+    let why = match locate(repo_root, id).and_then(as_shown) {
+        Ok((now_in, now)) if now_in == run_id && now == *shown => return Ok(()),
+        Ok((now_in, _)) if now_in == run_id => "it was answered or changed meanwhile".to_owned(),
+        Ok((now_in, _)) => format!("that id now finds a question of run {now_in}"),
+        Err(refused) => refused.to_string(),
+    };
+    Err(UpstrokeError::Refused {
+        message: format!(
+            "the question you were shown, {id} of run {run_id}, is not there as shown any more, so \
+             your answer was not recorded: {why}. `upstroke answer {id}` shows what is there now"
+        ),
+    })
 }
 
 fn reply_answer(question: &Question, reply: Reply) -> Result<Answer, UpstrokeError> {
     let answer = match reply {
         Reply::Decline => Answer::Declined,
         Reply::Text(text) => interaction::interpret(question, &text),
+        Reply::Ask(ask) => {
+            interaction::interpret(question, &ask(&interaction::render_question(question))?)
+        }
         Reply::Option(choice) => {
             interaction::answer_for_option(question, choice).ok_or_else(|| {
                 UpstrokeError::Refused {
@@ -121,41 +156,108 @@ enum Located {
 struct Census {
     committed: Vec<String>,
     unclassified: Vec<String>,
+    /// The runs whose log shows no start of a run, and which may have asked something all the same.
+    unread: Vec<String>,
 }
 
 fn census(repo_root: &Path) -> Census {
     let mut census = Census {
         committed: Vec::new(),
         unclassified: Vec::new(),
+        unread: Vec::new(),
     };
     for run_id in rundir::run_dir_names(repo_root) {
-        match rundir::classify_run_dir(&rundir::public_dir(repo_root, &run_id)) {
+        let public = rundir::public_dir(repo_root, &run_id);
+        match rundir::classify_run_dir(&public) {
             RunDirClass::Committed => census.committed.push(run_id),
-            RunDirClass::Husk => {}
+            RunDirClass::Husk if has_asked_nothing(&public) => {}
+            RunDirClass::Husk => census.unread.push(run_id),
             RunDirClass::Indeterminate => census.unclassified.push(run_id),
         }
     }
     census
 }
 
+/// Whether this folder looks like that of a run that stopped while it was being made: its log is not
+/// there, or is a plain file that reads to its end without one whole line, and nothing else shows
+/// that a run had started or asked. Anything else may hold a question.
+fn has_asked_nothing(public: &Path) -> bool {
+    let log = public.join(rundir::EVENT_LOG);
+    let unwritten = match std::fs::symlink_metadata(&log) {
+        Ok(entry) => {
+            entry.is_file()
+                && crate::util::read_file_bounded(&log).is_ok_and(|bytes| !bytes.contains(&b'\n'))
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let there = |name: &str| std::fs::symlink_metadata(public.join(name)).is_ok();
+    // The log was read first: a run that starts in between writes its first line before any question.
+    // A folder gets its plan before its log, and before the plan a marker (schema 4) or `questions`
+    // (schemas 1 to 3). A plan with neither is left by a schema-4 run that had started.
+    unwritten
+        && (there(rundir::QUESTIONS_DIR) || there(rundir::MARKER) || !there(rundir::PLAN))
+        && question_files(&public.join("questions"))
+            .is_ok_and(|names| !names.iter().any(|name| name.ends_with(".json")))
+}
+
 struct LegacyCandidates {
-    exact: Option<FoundQuestion>,
+    exact: Vec<FoundQuestion>,
     prefixed: Vec<FoundQuestion>,
+    /// The runs whose question files could not be listed, or lack one that the log names.
+    unlisted: Vec<String>,
+}
+
+/// The names in a run's `questions` folder. A run without one has asked nothing. A link to nothing in
+/// its place does not say that.
+fn question_files(questions: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_dir(questions) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect(),
+        Err(missing)
+            if missing.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(questions).is_err() =>
+        {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the log of a run of schema 1 to 3 holds an open question that has no file. The run writes
+/// the log first, so one that was killed or met a full disk in between leaves such a question until
+/// it is resumed. A log that does not read to its end is not compared.
+fn lacks_a_question_file(public: &Path) -> bool {
+    events::read_all(&public.join(rundir::EVENT_LOG), &mut Vec::new()).is_ok_and(|events| {
+        let tasks = events.iter().filter_map(Event::task).map(str::to_owned);
+        let mut state = RunState::new(tasks.collect());
+        for event in &events {
+            state.apply(event);
+        }
+        state.open_questions().iter().any(|asked| {
+            let file = interaction::answer_path(&public.join("questions"), &asked.question.id);
+            std::fs::symlink_metadata(file).is_err()
+        })
+    })
 }
 
 fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyCandidates {
     let wanted_upper = wanted.to_ascii_uppercase();
     let mut candidates = LegacyCandidates {
-        exact: None,
+        exact: Vec::new(),
         prefixed: Vec::new(),
+        unlisted: Vec::new(),
     };
     for run_id in runs {
         let public = rundir::public_dir(repo_root, run_id);
-        let Ok(entries) = std::fs::read_dir(public.join("questions")) else {
+        let Ok(names) = question_files(&public.join("questions")) else {
+            candidates.unlisted.push(run_id.clone());
             continue;
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        if lacks_a_question_file(&public) {
+            candidates.unlisted.push(run_id.clone());
+        }
+        for name in names {
             let Some(question_id) = name.strip_suffix(".json") else {
                 continue;
             };
@@ -165,7 +267,7 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
                 question_id: question_id.to_owned(),
             };
             if question_id.eq_ignore_ascii_case(wanted) {
-                candidates.exact = Some(found);
+                candidates.exact.push(found);
             } else if question_id.to_ascii_uppercase().starts_with(&wanted_upper) {
                 candidates.prefixed.push(found);
             }
@@ -175,12 +277,15 @@ fn legacy_candidates(repo_root: &Path, runs: &[String], wanted: &str) -> LegacyC
 }
 
 fn locate(repo_root: &Path, wanted: &str) -> Result<Located, UpstrokeError> {
-    let census = census(repo_root);
-    let topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
-    if topology.is_silent() && census.unclassified.is_empty() {
-        return rundir::find_question(repo_root, wanted).map(Located::Legacy);
-    }
-    let legacy = legacy_candidates(repo_root, &census.committed, wanted);
+    locate_in(repo_root, wanted, &census(repo_root))
+}
+
+/// Looks only among the runs of this one census: a second look could take a run the first one did
+/// not see, and answer it from a file its log never wrote.
+fn locate_in(repo_root: &Path, wanted: &str, census: &Census) -> Result<Located, UpstrokeError> {
+    let mut topology = observe::open_question_candidates(repo_root, &census.committed, wanted);
+    topology.unread.extend_from_slice(&census.unread);
+    let legacy = legacy_candidates(repo_root, &topology.legacy, wanted);
     decide(
         wanted,
         &rundir::runs_root(repo_root),
@@ -198,27 +303,53 @@ fn decide(
     unclassified: &[String],
 ) -> Result<Located, UpstrokeError> {
     let refused = |message: String| UpstrokeError::Refused { message };
-    match (legacy.exact, topology.exact) {
-        (Some(found), None) => return Ok(Located::Legacy(found)),
-        (None, Some(open)) => return Ok(Located::Topology(open)),
-        (Some(found), Some(open)) => {
-            return Err(refused(format!(
-                "`{wanted}` is the id of question {} in run {} and of question {} in run {}; an \
-                 answer to one id cannot say which run it is for, so nothing was written",
-                found.question_id, found.run_id, open.asked.question.id, open.run_id
-            )));
-        }
-        (None, None) => {}
-    }
-    if let Some(settled) = topology
+    let settled: Vec<&observe::SettledQuestion> = topology
         .settled
         .iter()
-        .find(|settled| settled.question_id.eq_ignore_ascii_case(wanted))
-    {
+        .filter(|settled| settled.question_id.eq_ignore_ascii_case(wanted))
+        .collect();
+    let holders: Vec<String> = legacy
+        .exact
+        .iter()
+        .map(|found| (found.question_id.as_str(), found.run_id.as_str()))
+        .chain(
+            topology
+                .exact
+                .iter()
+                .map(|open| (open.asked.question.id.as_str(), open.run_id.as_str())),
+        )
+        .chain(
+            settled
+                .iter()
+                .map(|settled| (settled.question_id.as_str(), settled.run_id.as_str())),
+        )
+        .map(|(id, run_id)| format!("{id} in run {run_id}"))
+        .collect();
+    if holders.len() > 1 {
+        return Err(refused(format!(
+            "`{wanted}` is the id of {} questions ({}); an answer to one id cannot say which run it \
+             is for, so nothing was written. If one of these run folders is a copy, move it out \
+             of {} first",
+            holders.len(),
+            holders.join(", "),
+            runs_root.display()
+        )));
+    }
+    if let Some(settled) = settled.first() {
         return Err(refused(no_longer_open(settled)));
     }
+    if let Some(found) = legacy.exact.pop() {
+        return Ok(Located::Legacy(found));
+    }
+    if let Some(open) = topology.exact.pop() {
+        return Ok(Located::Topology(open));
+    }
     let matched = legacy.prefixed.len() + topology.prefixed.len() + topology.settled.len();
-    if matched == 1 && unclassified.is_empty() && topology.unread.is_empty() {
+    if matched == 1
+        && unclassified.is_empty()
+        && topology.unread.is_empty()
+        && legacy.unlisted.is_empty()
+    {
         if let Some(found) = legacy.prefixed.pop() {
             return Ok(Located::Legacy(found));
         }
@@ -229,7 +360,7 @@ fn decide(
             return Err(refused(no_longer_open(settled)));
         }
     }
-    let note = unread_note(unclassified, &topology.unread);
+    let note = unread_note(unclassified, &topology.unread, &legacy.unlisted);
     let mut named: Vec<&str> = legacy
         .prefixed
         .iter()
@@ -252,7 +383,7 @@ fn decide(
             "no question with that id under {}{note}",
             runs_root.display()
         ),
-        [only] if topology.unread.is_empty() => format!(
+        [only] if topology.unread.is_empty() && legacy.unlisted.is_empty() => format!(
             "that prefix matches one question ({only}) among the runs that classified, and a \
              run that did not may hold another; use the full question id{note}"
         ),
@@ -276,7 +407,7 @@ fn no_longer_open(settled: &observe::SettledQuestion) -> String {
     )
 }
 
-fn unread_note(unclassified: &[String], unobserved: &[String]) -> String {
+fn unread_note(unclassified: &[String], unobserved: &[String], unlisted: &[String]) -> String {
     let unclassified = match unclassified {
         [] => String::new(),
         [only] => format!(
@@ -305,17 +436,31 @@ fn unread_note(unclassified: &[String], unobserved: &[String]) -> String {
             several.join(", ")
         ),
     };
-    format!("{unclassified}{unobserved}")
+    let unlisted = if unlisted.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; and the question files of run {} could not be listed, or one its log names is \
+             missing, so whether that id is among them is unknown",
+            unlisted.join(" and run ")
+        )
+    };
+    format!("{unclassified}{unobserved}{unlisted}")
 }
 
-fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError> {
+fn answer_open(repo_root: &Path, open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError> {
     let question = &open.asked.question;
     let answers = open.paths.answers();
     if let Some(existing) = interaction::read_answer(&answers, &question.id)? {
         return Err(already_answered(question.id.as_str(), Some(&existing)));
     }
+    let asks = matches!(reply, Reply::Ask(_));
     let answer = reply_answer(question, reply)?;
     observe::check_reply(&open.asked, &answer)?;
+    if asks {
+        let shown = QuestionRecord::open(question.clone());
+        still_as_shown(repo_root, question.id.as_str(), &open.run_id, &shown)?;
+    }
     std::fs::create_dir_all(&answers).map_err(|source| UpstrokeError::Io {
         path: answers.clone(),
         source,
@@ -331,7 +476,8 @@ fn answer_open(open: FoundOpen, reply: Reply) -> Result<Answered, UpstrokeError>
     })
 }
 
-/// Publish `record`, refusing as already answered if another was published first.
+/// Publish `record` in the run's own folder, refusing as already answered if another was published
+/// first. `stage_answer` refuses a folder that is a link, for every caller.
 fn publish(
     answers: &Path,
     id: &QuestionId,
@@ -416,6 +562,83 @@ mod tests {
             ],
         });
         interaction::write_question(&questions, &record).expect("write question");
+    }
+
+    #[test]
+    fn a_run_the_census_missed_answers_for_nothing() {
+        let tree = scratch("missed");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        let log = rundir::public_dir(&repo, "01RUN").join("events.jsonl");
+        let header = std::fs::read_to_string(&log).expect("header");
+        let schema_4 = header.replacen("\"schema\":3", "\"schema\":4", 1);
+        assert_ne!(schema_4, header);
+        std::fs::write(&log, schema_4).expect("a schema-4 header");
+        let missed = Census {
+            committed: Vec::new(),
+            unclassified: Vec::new(),
+            unread: Vec::new(),
+        };
+        for wanted in ["q-01ABC", "q-01A"] {
+            let Err(refused) = locate_in(&repo, wanted, &missed) else {
+                panic!("`{wanted}` was answered from a run the census had not seen");
+            };
+            let message = refused.to_string();
+            assert!(message.contains("no question with that id"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_first_line_cannot_be_read_answers_for_nothing() {
+        let tree = scratch("unreadable");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        let log = rundir::public_dir(&repo, "01RUN").join("events.jsonl");
+        let header = std::fs::read_to_string(&log).expect("header");
+        let listed = header.replacen("{\"schema\":3,\"run_id\":\"01RUN\"}", "[4,\"01RUN\"]", 1);
+        assert_ne!(listed, header);
+        std::fs::write(&log, listed).expect("a first line in another form");
+        assert_eq!(census(&repo).committed, ["01RUN"]);
+        for wanted in ["q-01ABC", "q-01A"] {
+            let refused = answer(&repo, wanted, Reply::Option(1))
+                .expect_err("a run whose first line cannot be read");
+            let message = refused.to_string();
+            assert!(
+                message.contains("the log of run `01RUN` could not be read"),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_never_written_through_a_link() {
+        let tree = scratch("linked");
+        let repo = tree.path().join("repo");
+        seed(&repo, "01RUN", "q-01ABC");
+        seed(&repo, "02RUN", "q-02DEF");
+        let other = rundir::public_dir(&repo, "01RUN").join("answers");
+        std::fs::create_dir_all(&other).expect("the other run's answers");
+        let link = rundir::public_dir(&repo, "02RUN").join("answers");
+        std::os::unix::fs::symlink(&other, &link).expect("link");
+
+        let refused = answer(&repo, "q-02DEF", Reply::Option(1)).expect_err("a linked folder");
+        assert!(
+            refused
+                .to_string()
+                .contains("no answer was read or written"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(&other).expect("the folder").count(), 0);
+
+        std::fs::remove_file(&link).expect("the link");
+        answer(&repo, "q-02DEF", Reply::Option(1)).expect("the run's own folder");
+
+        let elsewhere = tree.path().join("elsewhere");
+        seed(&elsewhere, "03RUN", "q-03GHI");
+        let whole = rundir::public_dir(&repo, "03RUN");
+        std::os::unix::fs::symlink(rundir::public_dir(&elsewhere, "03RUN"), &whole).expect("link");
+        answer(&repo, "q-03GHI", Reply::Option(1)).expect("a run whose whole folder is a link");
     }
 
     #[test]
@@ -601,7 +824,11 @@ mod tests {
     }
 
     fn legacy(exact: Option<FoundQuestion>, prefixed: Vec<FoundQuestion>) -> LegacyCandidates {
-        LegacyCandidates { exact, prefixed }
+        LegacyCandidates {
+            exact: exact.into_iter().collect(),
+            prefixed,
+            unlisted: Vec::new(),
+        }
     }
 
     fn schema_4(
@@ -611,10 +838,11 @@ mod tests {
         unread: &[&str],
     ) -> observe::OpenCandidates {
         observe::OpenCandidates {
-            exact,
+            exact: exact.into_iter().collect(),
             prefixed,
             settled,
             unread: unread.iter().map(|run_id| (*run_id).to_owned()).collect(),
+            legacy: Vec::new(),
         }
     }
 
@@ -816,7 +1044,7 @@ mod tests {
 
     /// Where only legacy runs answer, the composed path refuses in the legacy
     /// finder's own sentences: checked against `rundir::find_question` itself for
-    /// the two refusals a fixture can reach (no fixture classifies a directory
+    /// the three refusals a fixture can reach (no fixture classifies a directory
     /// `Indeterminate`; see `RunDirClass`).
     #[test]
     fn the_composed_refusals_are_the_legacy_finders_sentences_where_only_legacy_runs_answer() {
@@ -824,7 +1052,10 @@ mod tests {
         let repo = tree.path().join("repo");
         seed(&repo, "01RUN", "q-1A");
         seed(&repo, "02RUN", "q-1B");
-        for wanted in ["q-1", "q-nope"] {
+        for run in ["01RUN", "02RUN"] {
+            seed(&repo, run, "q-2");
+        }
+        for wanted in ["q-1", "q-2", "q-nope"] {
             let committed = census(&repo).committed;
             let composed = decide(
                 wanted,
@@ -841,5 +1072,284 @@ mod tests {
             assert!(composed.is_some(), "{wanted}: refused");
             assert_eq!(composed, today, "{wanted}");
         }
+    }
+
+    /// A run folder copied beside itself brings its questions along, and their ids say nothing about
+    /// which of the two is meant.
+    #[test]
+    fn an_id_two_runs_hold_is_refused_and_names_both() {
+        let tree = scratch("copied-run");
+        let repo = tree.path().join("repo");
+        for run in ["01RUN", "02RUN"] {
+            seed(&repo, run, "q-01ABC");
+        }
+        for refused in [
+            answer(&repo, "q-01ABC", Reply::Option(1)).map(|_| ()),
+            show(&repo, "q-01ABC").map(|_| ()),
+        ] {
+            let message = refused.expect_err("one id in two runs").to_string();
+            assert!(
+                message.contains("cannot say which run it is for"),
+                "{message}"
+            );
+            assert!(
+                message.contains("q-01ABC in run 01RUN, q-01ABC in run 02RUN"),
+                "{message}"
+            );
+        }
+        for run in ["01RUN", "02RUN"] {
+            assert!(!rundir::public_dir(&repo, run).join("answers").exists());
+        }
+        let settled_elsewhere = decided(
+            "q-1",
+            legacy(None, Vec::new()),
+            schema_4(
+                Some(open_at("01A", "q-1")),
+                Vec::new(),
+                vec![settled_at("01B", "q-1")],
+                &[],
+            ),
+            &[],
+        );
+        assert!(
+            settled_elsewhere
+                .as_ref()
+                .is_err_and(|message| message.contains("cannot say which run it is for")),
+            "{settled_elsewhere:?}"
+        );
+    }
+
+    /// A run that is there and cannot be read may hold the question a prefix means, so it is named
+    /// and the prefix refused. A full id still answers.
+    #[test]
+    fn a_prefix_is_refused_beside_a_run_that_cannot_be_read() {
+        type Break = fn(&Path);
+        let cases: &[(&str, Break, &str)] = &[
+            (
+                "log",
+                |run| {
+                    let log = run.join(rundir::EVENT_LOG);
+                    std::fs::remove_file(&log).expect("the log");
+                    std::fs::create_dir(&log).expect("no file any more");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "line",
+                |run| {
+                    std::fs::write(run.join(rundir::EVENT_LOG), "no start of a run\n")
+                        .expect("the log");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            #[cfg(unix)]
+            (
+                "away",
+                |run| {
+                    let (log, away) = (run.join(rundir::EVENT_LOG), run.join("away.jsonl"));
+                    std::fs::remove_file(&log).expect("the log");
+                    std::fs::write(&away, "").expect("an empty file");
+                    std::os::unix::fs::symlink(&away, &log).expect("a link to it");
+                    std::fs::remove_dir_all(run.join("questions")).expect("the questions");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "lost",
+                |run| {
+                    std::fs::remove_file(run.join(rundir::EVENT_LOG)).expect("the log");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            (
+                "cut",
+                |run| {
+                    std::fs::write(run.join(rundir::EVENT_LOG), "{\"ts\":").expect("the log");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            #[cfg(unix)]
+            (
+                "both",
+                |run| {
+                    std::fs::remove_file(run.join(rundir::EVENT_LOG)).expect("the log");
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::fs::write(&questions, "").expect("no folder any more");
+                },
+                "the log of run `01RUN` could not be read",
+            ),
+            #[cfg(unix)]
+            (
+                "list",
+                |run| {
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::fs::write(&questions, "").expect("no folder any more");
+                },
+                "the question files of run 01RUN could not be listed",
+            ),
+            #[cfg(unix)]
+            (
+                "link",
+                |run| {
+                    let questions = run.join("questions");
+                    std::fs::remove_dir_all(&questions).expect("the questions");
+                    std::os::unix::fs::symlink("gone", &questions).expect("a link to nothing");
+                },
+                "the question files of run 01RUN could not be listed",
+            ),
+        ];
+        for (case, broken, named) in cases {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "01RUN", "q-01ABC");
+            seed(&repo, "02RUN", "q-01XYZ");
+            broken(&rundir::public_dir(&repo, "01RUN"));
+            let refused = answer(&repo, "q-01", Reply::Option(1))
+                .expect_err(case)
+                .to_string();
+            assert!(refused.contains(named), "{case}: {refused}");
+            assert!(
+                refused.contains("matches one question (q-01XYZ)"),
+                "{case}: {refused}"
+            );
+            answer(&repo, "q-01XYZ", Reply::Option(1)).expect("by its full id");
+        }
+    }
+
+    /// A run that stopped while it was being made leaves no log, or one without a whole line, and no
+    /// question file, for good. It has asked nothing, so a prefix still finds the one question there
+    /// is.
+    #[test]
+    fn a_prefix_answers_beside_a_run_that_never_wrote_a_whole_line() {
+        for (case, log, folder) in [
+            ("bare", None, false),
+            ("none", None, true),
+            ("empty", Some(""), true),
+            ("torn", Some("{\"ts\":\"2026-08-20T00:00:00Z\",\"ev"), false),
+        ] {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "02RUN", "q-01XYZ");
+            let husk = rundir::public_dir(&repo, "01RUN");
+            std::fs::create_dir_all(&husk).expect("a run being made");
+            if folder {
+                let questions = husk.join("questions");
+                std::fs::create_dir(&questions).expect("its questions");
+                std::fs::write(questions.join(".DS_Store"), "").expect("no question file");
+                std::fs::write(husk.join(rundir::PLAN), "{}").expect("its plan");
+            }
+            if let Some(log) = log {
+                std::fs::write(husk.join(rundir::EVENT_LOG), log).expect("its log");
+            }
+            show(&repo, "q-01").expect(case);
+            let recorded = answer(&repo, "q-01", Reply::Option(1)).expect(case);
+            assert_eq!(recorded.run_id, "02RUN", "{case}");
+        }
+    }
+
+    thread_local! {
+        /// What happens to the runs while a person is still thinking.
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Types `1` for the question it is shown, once what the test put in `MEANWHILE` has happened.
+    fn the_first_option(shown: &str) -> Result<String, UpstrokeError> {
+        assert!(shown.contains("question q-01ABC "), "{shown}");
+        if let Some(change) = MEANWHILE.take() {
+            change();
+        }
+        Ok("1\n".to_owned())
+    }
+
+    fn rewrite(repo: &Path, change: impl FnOnce(&mut QuestionRecord)) {
+        let questions = rundir::public_dir(repo, "01RUN").join("questions");
+        let text = std::fs::read_to_string(questions.join("q-01ABC.json")).expect("the file");
+        let mut record: QuestionRecord = serde_json::from_str(&text).expect("a question record");
+        change(&mut record);
+        interaction::write_question(&questions, &record).expect("the file, rewritten");
+    }
+
+    fn unlog(repo: &Path) {
+        let log = rundir::public_dir(repo, "01RUN").join(rundir::EVENT_LOG);
+        std::fs::remove_file(log).expect("the log");
+    }
+
+    /// The number typed at the prompt counts in the options that were shown. What comes in that
+    /// question's place while a person thinks takes no answer.
+    #[test]
+    fn a_question_that_is_not_there_as_shown_takes_no_answer() {
+        type Change = fn(&Path);
+        let cases: [(&str, Change, &str); 5] = [
+            (
+                "gone",
+                |repo| {
+                    unlog(repo);
+                    seed(repo, "02RUN", "q-01XYZ");
+                },
+                "no question with that id",
+            ),
+            (
+                "moved",
+                |repo| {
+                    unlog(repo);
+                    seed(repo, "02RUN", "q-01ABC");
+                },
+                "that id now finds a question of run 02RUN",
+            ),
+            (
+                "copied",
+                |repo| seed(repo, "02RUN", "q-01ABC"),
+                "cannot say which run it is for",
+            ),
+            (
+                "turned",
+                |repo| rewrite(repo, |record| record.question.options.reverse()),
+                "it was answered or changed meanwhile",
+            ),
+            (
+                "answered",
+                |repo| rewrite(repo, |record| record.answer = Some(Answer::Declined)),
+                "it was answered or changed meanwhile",
+            ),
+        ];
+        let asked_while = |case: &str, change: Change| {
+            let tree = scratch(case);
+            let repo = tree.path().join("repo");
+            seed(&repo, "01RUN", "q-01ABC");
+            let changed = repo.clone();
+            MEANWHILE.set(Some(Box::new(move || change(&changed))));
+            let given = answer(&repo, "q-01", Reply::Ask(the_first_option));
+            (tree, repo, given)
+        };
+        for (case, change, why) in cases {
+            let (_tree, repo, given) = asked_while(case, change);
+            let refused = given.expect_err(case).to_string();
+            assert!(
+                refused.contains("the question you were shown, q-01ABC of run 01RUN,"),
+                "{case}: {refused}"
+            );
+            assert!(refused.contains(why), "{case}: {refused}");
+            for run in ["01RUN", "02RUN"] {
+                let answers = rundir::public_dir(&repo, run).join("answers");
+                assert!(!answers.exists(), "{case}: {run} took an answer");
+            }
+        }
+        let (_tree, _repo, given) = asked_while("stays", |repo| seed(repo, "02RUN", "q-01XYZ"));
+        let recorded = given.expect("the question shown, though its prefix now fits two");
+        assert_eq!(
+            (recorded.run_id.as_str(), recorded.question_id.as_str()),
+            ("01RUN", "q-01ABC")
+        );
+        assert_eq!(
+            recorded.answer,
+            Answer::Answered {
+                text: "retry on frontier".to_owned()
+            }
+        );
     }
 }
